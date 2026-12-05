@@ -12,9 +12,7 @@ export const MEASURE_MIN_SECONDS = 20;
 /** The window the offset must hold still over (less than 0.1 dB) to lock. */
 export const MEASURE_STABLE_SECONDS = 10;
 export const MEASURE_STABLE_DB = 0.1;
-/** `ab_measure`'s `max_seconds` range and default. */
-export const MEASURE_MAX_MIN = 10;
-export const MEASURE_MAX_MAX = 300;
+/** Default `max_seconds` for `ab_measure`. */
 export const MEASURE_MAX_DEFAULT = 60;
 
 export type MeasurePhase =

@@ -8,7 +8,7 @@ import { COMPARE_STAGE_NAME, filterName, stagePatch, type CompareMemory, type Co
 import { deepEqual } from "./chain";
 import { RECOMMENDED_PRESET } from "./filterDesign";
 import { patchError } from "./abPatch";
-import { configFromSystem, ditherInfo } from "./effects";
+import { configFromSystem, ditherInfo, loadsOf } from "./effects";
 
 /** The stages the builder switches on or off, in the order it lists them. */
 export const CUSTOM_STAGES: readonly CompareStage[] = ["harmonics", "eq", "tilt", "crossfeed", "conv", "dc", "pitch"];
@@ -82,6 +82,11 @@ function sameDesign(a: unknown, b: unknown): boolean {
  * `systems` resolves a harmonics system id; `memory` is what an EQ "on"
  * starts from when A has dropped its EQ.
  */
+function comparisonHarmonics(system: HarmonicsSystem, previous: ChainConfig["harmonics"]) {
+  const config = configFromSystem(system, true, loadsOf(previous));
+  return { ...config, dc_block: previous?.dc_block ?? config.dc_block };
+}
+
 export function buildCustom(a: ChainConfig, sel: CustomSel, systems: readonly HarmonicsSystem[] = [], memory: CompareMemory = {}): CustomBuild {
   let patch: Obj = {};
   const changes: string[] = [];
@@ -100,9 +105,8 @@ export function buildCustom(a: ChainConfig, sel: CustomSel, systems: readonly Ha
         errors.push(`Harmonics system “${sel.harmonicsSystem}” is not offered by this engine.`);
         continue;
       }
-      // The whole stage from the system: its layers and routing replace A's.
-      const cfg = configFromSystem(sys, true);
-      add({ harmonics: { ...cfg, dc_block: a.harmonics?.dc_block ?? cfg.dc_block, routing: cfg.routing ?? null } }, `harmonics ${sys.name}`);
+      // The whole stage from the system: its layers replace A's.
+      add({ harmonics: comparisonHarmonics(sys, a.harmonics) }, `harmonics ${sys.name}`);
       continue;
     }
     const target = sel.stages[stage];
@@ -171,9 +175,10 @@ export function selFromChain(a: ChainConfig, b: ChainConfig, systems: readonly H
     if (sa !== sb) sel.stages[stage] = sb ? "on" : "off";
   }
   const hb = b.harmonics;
-  if (hb?.enabled && hb.system && systems.some((s) => s.id === hb.system) && !deepEqual(a.harmonics, hb)) {
+  const system = hb?.enabled ? systems.find((item) => deepEqual(hb, comparisonHarmonics(item, a.harmonics))) : undefined;
+  if (system && !deepEqual(a.harmonics, hb)) {
     delete sel.stages.harmonics;
-    sel.harmonicsSystem = hb.system;
+    sel.harmonicsSystem = system.id;
   }
   // The engine runs "recommended" when neither a preset nor a design is set.
   const filterOf = (u: ChainConfig["upsampler"]): CustomFilter => (!u.preset && u.design ? { design: structuredClone(u.design) } : { preset: u.preset ?? RECOMMENDED_PRESET });

@@ -23,8 +23,8 @@ class SpyTransport extends MockTransport {
 }
 
 let stores: AppStore[] = [];
-async function setup(opts: { digital?: boolean; secondary?: boolean } = {}) {
-  const daemon = new MockDaemon({ digitalVolume: opts.digital });
+async function setup(opts: { secondary?: boolean } = {}) {
+  const daemon = new MockDaemon();
   const t = new SpyTransport(daemon);
   const s = new AppStore(t, { secondary: opts.secondary });
   stores.push(s);

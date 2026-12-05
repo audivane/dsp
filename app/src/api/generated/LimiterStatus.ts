@@ -5,6 +5,9 @@
  * block (headroom steps in `auto_headroom`, limiting onsets in `limit`) and
  * the largest gain reduction of that block. In `meters` the daemon reports
  * the running event total and the largest reduction of the report window.
- * `headroom_db` is the currently held automatic headroom.
+ * `headroom_db` is the virtual DAC headroom applied now, the cut heard
+ * (after what the volume covers where it sits before the virtual DAC; the
+ * whole need with a Harmonics volume after the Source point);
+ * `learned_db` is what the music asked for before the volume.
  */
-export type LimiterStatus = { active: boolean, headroom_db: number, gain_reduction_db: number, events: number, };
+export type LimiterStatus = { active: boolean, headroom_db: number, learned_db: number, gain_reduction_db: number, events: number, };

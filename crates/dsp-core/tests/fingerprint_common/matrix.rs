@@ -67,16 +67,13 @@ pub const COST4_PICKS: &[(&str, u32, u32)] = &[
     ("lanczos2047", 88_200, 96_000),
     ("flattop_xlong", 88_200, 44_100),
 ];
-/// Headroom of the chain cases, dB.
-pub const CHAIN_HEADROOM_DB: f64 = 3.5;
 
 #[derive(Clone, Debug)]
 pub enum Design {
     Preset(FilterPreset),
     Custom(&'static str, Box<UpsamplerConfig>),
-    /// A design built through the chain (`Chain::try_new`) with
-    /// [`CHAIN_HEADROOM_DB`] of headroom; at a unity ratio the chain must
-    /// build without an upsampler.
+    /// A design built through the chain (`Chain::try_new`); at a unity
+    /// ratio the chain must build without an upsampler.
     Chain(Box<Design>),
 }
 
@@ -210,58 +207,6 @@ pub fn rational_pairs() -> Vec<(u32, RateRatio)> {
     pairs
 }
 
-/// The output rates a rate ladder can ask for: every graph rate times 1 to
-/// 16 up to 768 kHz, and the high rates (io-pw's `MASK_OUTPUT_RATES`, which
-/// the daemon's `ladder_output_rates_are_the_graph_rate_multiples` pins to this formula).
-pub fn mask_output_rates() -> Vec<u32> {
-    let mut v: Vec<u32> = ALLOWED_RATES
-        .iter()
-        .flat_map(|&r| (1..=16).map(move |m| r * m))
-        .filter(|&r| r <= 768_000)
-        .chain(HIGH_OUTPUT_RATES.iter().copied())
-        .collect();
-    v.sort_unstable();
-    v.dedup();
-    v
-}
-
-/// The rational pairs a rate ladder can ask for that [`rational_pairs`]
-/// does not cover: every input in `ALLOWED_RATES` to every ladder-only
-/// output rate of [`mask_output_rates`] (132.3 kHz, 144 kHz, 480 kHz, ...),
-/// within the engine's term limit.
-pub fn ladder_pairs() -> Vec<(u32, RateRatio)> {
-    let tier_b: std::collections::HashSet<(u32, RateRatio)> =
-        rational_pairs().into_iter().collect();
-    let mut pairs = Vec::new();
-    for &input in ALLOWED_RATES {
-        for output in mask_output_rates() {
-            let r = RateRatio::from_rates(input, output);
-            if r.is_integer() || r.up > MAX_RATIONAL_TERM || r.down > MAX_RATIONAL_TERM {
-                continue;
-            }
-            if !tier_b.contains(&(input, r)) {
-                pairs.push((input, r));
-            }
-        }
-    }
-    pairs
-}
-
-/// The ladder tier (`--ignored`): every single-kernel preset at every
-/// [`ladder_pairs`] pair (tier B has every integer pair and the other
-/// rational ones). Not fingerprinted: it checks that what the rate mask
-/// accepts builds, and gates every construction.
-pub fn tier_ladder() -> Vec<Case> {
-    let pairs = ladder_pairs();
-    let mut cases = Vec::new();
-    for &p in FilterPreset::ALL.iter().filter(|&&p| is_kernel(p)) {
-        for &(input, r) in &pairs {
-            cases.push(Case::preset(p, input, r));
-        }
-    }
-    dedup(cases)
-}
-
 /// Tier B (`--ignored`): every preset at every integer ratio and every
 /// single-kernel preset at every rational pair.
 pub fn tier_b() -> Vec<Case> {
@@ -309,11 +254,7 @@ pub fn custom_designs() -> Vec<(&'static str, UpsamplerConfig, &'static [u32])> 
         taps_unit: TapsUnit::Output,
         ..base.clone()
     };
-    let output = |bits, dither| OutputConfig {
-        bits,
-        dither,
-        headroom_db: 0.0,
-    };
+    let output = |bits, dither| OutputConfig { bits, dither };
     let up = |m: ManualConfig| m.into_upsampler_config().unwrap();
     vec![
         (
@@ -540,8 +481,8 @@ pub fn custom_cases() -> Vec<Case> {
 }
 
 /// The chain entry point: every preset at a unity ratio (the chain must
-/// build without an upsampler) and with headroom at x4, two rational
-/// presets and two custom designs with headroom.
+/// build without an upsampler) and at x4, two rational presets and two
+/// custom designs.
 pub fn chain_cases() -> Vec<Case> {
     let chain = |d: Design, source_rate, ratio| Case {
         design: Design::Chain(Box::new(d)),

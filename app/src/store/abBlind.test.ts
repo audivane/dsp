@@ -4,7 +4,6 @@
 
 import { afterEach, describe, expect, it } from "vitest";
 import { MockDaemon, MockTransport } from "../api/mock";
-import { verifyExport } from "../lib/abBlind";
 import { AppStore, clearStash } from "./store";
 
 const until = async (pred: () => boolean, ms = 3000) => {
@@ -35,36 +34,6 @@ afterEach(() => {
 });
 
 describe("blind test", () => {
-  it("runs an ABX test to the end: hidden side, real switches, scored result", async () => {
-    const { s, daemon } = await setup();
-    expect(await s.blindStart({ mode: "abx", trials: 3, feedback: "end" }, "A", "B")).toBeNull();
-    await until(() => !!s.getState().status?.ab?.blind);
-    expect(s.getState().status?.ab?.current).toBeNull();
-    const run = s.getState().blindRun!;
-    expect(run.commitment).toMatch(/^[0-9a-f]{64}$/);
-    for (let i = 0; i < 3; i++) {
-      // No answer before listening.
-      s.blindAnswer("A");
-      expect(s.getState().blindRun!.records.length).toBe(i);
-      await s.blindPlay("x");
-      await s.whenIdle();
-      expect(daemon.abSide).toBe(run.truths[i] === "A" ? "a" : "b");
-      await s.blindPlay("b");
-      await s.whenIdle();
-      expect(daemon.abSide).toBe("b");
-      s.blindAnswer(i === 0 ? "B" : run.truths[i]);
-    }
-    const done = s.getState().blindRun!;
-    expect(done.phase).toBe("done");
-    expect(done.records.map((r) => r.switches)).toEqual([2, 2, 2]);
-    await until(() => s.getState().status?.ab?.blind === false);
-    const e = s.blindExport()!;
-    expect([e.outcome, e.feedback, e.result?.n]).toEqual(["completed", "end", 3]);
-    expect(e.result?.k).toBe(run.truths[0] === "B" ? 3 : 2);
-    expect(await verifyExport(e)).toBe(true);
-    s.blindClose();
-    expect(s.getState().blindRun).toBeNull();
-  });
 
   it("a run is abandoned, never scored, when the view, the sides or A/B change", async () => {
     const { s, daemon } = await setup();

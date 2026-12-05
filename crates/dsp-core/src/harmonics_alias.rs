@@ -8,8 +8,9 @@
 //! and flux layers have no degree at all), so the aliasing is measured: a
 //! full-scale sine near the top of the audio band runs through the whole
 //! stage at the real output rate, and everything that lands in
-//! 20 Hz..=20 kHz other than the tone is aliasing (its own harmonics all lie
-//! above 20 kHz).
+//! 20 Hz..=20 kHz other than the tone is measured (its own harmonics all lie
+//! above 20 kHz). A mains-fed circuit's matched silence render is subtracted
+//! to remove the hum it produces with no signal.
 //!
 //! # Probe
 //!
@@ -24,19 +25,26 @@
 //!
 //! # Measurement
 //!
-//! A parallel stage of Chebyshev layers only (tilt included) is a
+//! A stage of one layer whose Chebyshev terms alone run (tilt included) is a
 //! polynomial of degree at most 9 through linear filters, so its steady
 //! state is exact in closed form ([`Harmonics::steady_tone`], every order up
-//! to H15 at its folded frequency). Any other stage (series, flux, tape,
-//! sag/bias) is simulated at the output rate, settled
+//! to H15 at its folded frequency). Any other stage (two or more layers in
+//! series, flux, tape, sag/bias) is simulated at the output rate, settled
 //! ([`READOUT_SETTLE_SECONDS`] or more, envelopes presettled), and the
 //! window's spectrum taken with one real FFT. A series stage is simulated
-//! whole; a parallel one is separable as its readout tones
-//! ([`crate::harmonics_sim`]): the rest of the stage (bank, flux) simulated
-//! whole, which is cheap, plus `s ×` each slow unit's (tape layer's,
-//! sag/bias supply's) path spectrum, cached by the unit's parameters and the
-//! rate, so editing one layer re-simulates only that one. Every result is
-//! also cached by the whole stage's parameters and the rate.
+//! whole; a single-layer stage with slow parts is separable as its readout
+//! tones ([`crate::harmonics_sim`]): the rest of the stage (bank, flux)
+//! simulated whole, which is cheap, plus `s ×` each slow unit's (tape
+//! layer's, sag/bias supply's) path spectrum, cached by the unit's
+//! parameters and the rate, so editing one layer re-simulates only that one.
+//! Every result is also cached by the whole stage's parameters and the rate.
+//!
+//! # Output stage
+//!
+//! The output stage (a linear filter after the layers) shapes each alias by
+//! its response where the alias lands, against the tone's:
+//! `|H(f_alias)|² / |H(f_tone)|²` on each partial's power, exact for the
+//! steady state. The simulations run the layers alone and apply it so.
 //!
 //! # Threshold
 //!
@@ -49,11 +57,11 @@
 //! reported, but a warning would only nag (a hot tape layer measures about
 //! -80 dBc even at 768 kHz).
 
+use crate::harmonics::HarmonicsAnalysisConfig;
 use crate::harmonics::{Harmonics, HarmonicsError, READOUT_SETTLE_SECONDS};
 use crate::harmonics_layer::AUDIO_BAND_HZ;
-use crate::harmonics_sim::{Lru, unit_key, unlabeled};
+use crate::harmonics_sim::{Lru, unlabeled};
 use crate::{Complex64, Stage, lin_to_db};
-use audivane_protocol::HarmonicsConfig;
 use audivane_protocol::ipc::HarmonicsAliasing;
 use std::f64::consts::PI;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -157,7 +165,11 @@ pub(crate) fn none(rate: f64) -> HarmonicsAliasing {
 
 /// The aliasing of `stage` (built from `config` at `rate`), measured
 /// (module docs).
-pub(crate) fn measure(config: &HarmonicsConfig, stage: &Harmonics, rate: f64) -> HarmonicsAliasing {
+pub(crate) fn measure(
+    config: &HarmonicsAnalysisConfig,
+    stage: &Harmonics,
+    rate: f64,
+) -> HarmonicsAliasing {
     let probe = Probe::at(rate);
     if !stage.is_enabled() {
         none(rate)
@@ -165,17 +177,17 @@ pub(crate) fn measure(config: &HarmonicsConfig, stage: &Harmonics, rate: f64) ->
         closed_form(stage, rate, probe)
     } else if stage.is_series() {
         let settle_s = stage.readout_settle_s();
-        sum_spectrum(&whole(stage, rate, probe, settle_s), rate, probe)
+        sum_spectrum(stage, &whole(stage, rate, probe, settle_s), rate, probe)
     } else {
         separable(config, stage, rate, probe)
     }
 }
 
-/// A Chebyshev-only parallel stage: every order's folded frequency and
+/// A single static Chebyshev layer: every order's folded frequency and
 /// level from its exact steady state.
 fn closed_form(stage: &Harmonics, rate: f64, probe: Probe) -> HarmonicsAliasing {
     let h = stage.steady_tone(rate, probe.freq, 1.0);
-    let h1 = h[1].norm_sqr();
+    let h1 = h[1].norm_sqr() * shape(stage, probe.freq);
     let mut sum = Sum::new();
     for (k, hk) in h.iter().enumerate().skip(2) {
         if k as f64 * probe.freq <= 0.5 * rate {
@@ -184,10 +196,17 @@ fn closed_form(stage: &Harmonics, rate: f64, probe: Probe) -> HarmonicsAliasing 
         let f = (k as f64 * probe.freq).rem_euclid(rate);
         let f = f.min(rate - f);
         if Probe::in_band(f) {
-            sum.add(f, hk.norm_sqr() / h1);
+            sum.add(f, hk.norm_sqr() * shape(stage, f) / h1);
         }
     }
     sum.finish(probe.freq)
+}
+
+/// The output stage's power response at `hz` (1 without one).
+fn shape(stage: &Harmonics, hz: f64) -> f64 {
+    stage
+        .output_filter()
+        .map_or(1.0, |f| f.response(hz).norm_sqr())
 }
 
 /// One period of the probe and the probe for `settle_s` (rounded up to
@@ -224,15 +243,25 @@ fn whole(stage: &Harmonics, rate: f64, probe: Probe, settle_s: f64) -> Vec<Compl
     if stage.dynamic_layers() > 0 {
         stage.presettle(&period);
     }
-    stage.process(&mut [buf.as_mut_slice()]);
+    let quiet = stage.has_circuit_hum().then(|| {
+        let mut quiet = vec![0.0; buf.len()];
+        stage.clone().process_layers(&mut [&mut quiet]);
+        quiet
+    });
+    stage.process_layers(&mut [buf.as_mut_slice()]);
+    if let Some(quiet) = quiet {
+        for (sample, hum) in buf.iter_mut().zip(quiet) {
+            *sample -= hum;
+        }
+    }
     spectrum(&buf, probe.n)
 }
 
-/// A parallel stage with slow units: separable as its tones
+/// A single layer with slow parts: separable as its tones
 /// ([`crate::harmonics_sim`]), the rest (bank, flux) simulated whole (cheap)
 /// plus `s ×` each slow unit's path, its spectrum from the unit cache.
 fn separable(
-    config: &HarmonicsConfig,
+    config: &HarmonicsAnalysisConfig,
     stage: &Harmonics,
     rate: f64,
     probe: Probe,
@@ -245,7 +274,7 @@ fn separable(
         let mut xc = vec![0.0; buf.len()];
         crate::harmonics::clamp_input(&buf, &mut xc);
         for unit in &units {
-            let key = (unit_key(config, &unit.indices), rate.to_bits());
+            let key = (unit.key(config), rate.to_bits());
             let cached = lock(&UNITS).get_mut(&key).cloned();
             let path = cached.unwrap_or_else(|| {
                 let p = Arc::new(spectrum(&unit.group.path(&xc, probe.n), probe.n));
@@ -257,17 +286,23 @@ fn separable(
             }
         }
     }
-    sum_spectrum(&spec, rate, probe)
+    sum_spectrum(stage, &spec, rate, probe)
 }
 
-/// The aliases in a probe's spectrum: every in-band bin but the tone's.
-fn sum_spectrum(spec: &[Complex64], rate: f64, probe: Probe) -> HarmonicsAliasing {
-    let h1 = spec[probe.bin].norm_sqr();
+/// The aliases in a probe's spectrum (the layers' output): every in-band
+/// bin but the tone's, through `stage`'s output stage.
+fn sum_spectrum(
+    stage: &Harmonics,
+    spec: &[Complex64],
+    rate: f64,
+    probe: Probe,
+) -> HarmonicsAliasing {
+    let h1 = spec[probe.bin].norm_sqr() * shape(stage, probe.freq);
     let mut sum = Sum::new();
     for (j, x) in spec.iter().enumerate() {
         let f = j as f64 * rate / probe.n as f64;
         if j != probe.bin && Probe::in_band(f) {
-            sum.add(f, x.norm_sqr() / h1);
+            sum.add(f, x.norm_sqr() * shape(stage, f) / h1);
         }
     }
     sum.finish(probe.freq)
@@ -283,12 +318,18 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn key(config: &HarmonicsConfig, rate: f64) -> Key {
+fn key(config: &HarmonicsAnalysisConfig, rate: f64) -> Key {
     let layers: Vec<_> = config.layers.iter().map(unlabeled).collect();
     (
         format!(
-            "{} {:?} dc_block={} {layers:?}",
-            config.enabled, config.routing, config.dc_block
+            // The drive follow, the volume it is built at, its shared top
+            // and which layers it moves (the volume position, `cache_key`):
+            // none of it is in the layer fields.
+            "{} dc_block={} {layers:?} output={} {}",
+            config.enabled,
+            config.dc_block,
+            crate::output_stage::config_key(config),
+            crate::harmonics::follow::cache_key(config)
         ),
         rate.to_bits(),
     )
@@ -297,13 +338,16 @@ fn key(config: &HarmonicsConfig, rate: f64) -> Key {
 /// [`measure`] of `stage` (built from `config` at `rate`), from the cache
 /// when the stage has been measured before.
 pub(crate) fn measure_cached(
-    config: &HarmonicsConfig,
+    config: &HarmonicsAnalysisConfig,
     stage: &Harmonics,
     rate: f64,
 ) -> HarmonicsAliasing {
     if !stage.is_enabled() || stage.alias_closed_form() {
         return measure(config, stage, rate);
     }
+    // As the stage runs it: linked flux layers resolved and the follow's
+    // shared top pinned, so the key names what playback plays.
+    let config = &*crate::harmonics::follow::resolved(config);
     let key = key(config, rate);
     if let Some(a) = lock(&CACHE).get_mut(&key) {
         return *a;
@@ -317,10 +361,10 @@ pub(crate) fn measure_cached(
 /// cached). Off the audio thread (milliseconds in closed form or cached;
 /// up to a few tenths of a second for tape layers at 768 kHz).
 pub fn aliasing(
-    config: &HarmonicsConfig,
+    config: &HarmonicsAnalysisConfig,
     output_rate: f64,
 ) -> Result<HarmonicsAliasing, HarmonicsError> {
-    let stage = Harmonics::try_new(config, output_rate, 1)?;
+    let stage = Harmonics::try_analysis(config, output_rate, 1)?;
     Ok(measure_cached(config, &stage, output_rate))
 }
 
@@ -333,9 +377,37 @@ pub(crate) fn clear_cache() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use audivane_protocol::HarmonicsLayer;
 
     fn layer(id: &str) -> audivane_protocol::HarmonicsLayer {
-        HarmonicsConfig::from_preset(id).unwrap().layers[0].clone()
+        HarmonicsAnalysisConfig::from_preset(id).unwrap().layers[0].clone()
+    }
+
+    #[test]
+    fn the_alias_cache_keys_on_applied_drive_and_layer_membership() {
+        // The tube's 6 dB top is shared. The control ahead of the entire
+        // stage also moves the flux tape, which aliases when driven.
+        let rate = 96_000.0;
+        let mut held = HarmonicsAnalysisConfig::from_preset("se_triode_high_mu").unwrap();
+        if let HarmonicsLayer::Chebyshev(c) = &mut held.layers[0] {
+            c.drive_db = -6.0;
+        }
+        held.layers.insert(0, layer("tape"));
+        held.drive_follows_volume = Some(audivane_protocol::DriveFollow::new(-20.0));
+        let mut driven = held.clone();
+        driven.volume_position = Some(crate::harmonics::VolumePosition { first_following: 0 });
+        let cases = [(&driven, -40.0), (&driven, -10.0), (&held, -10.0)];
+        let measure = |(c, db)| aliasing(&crate::harmonics::at_volume(c, db), rate).unwrap();
+        let [quiet, loud, tape_held] = cases.map(measure);
+        assert!(
+            (loud.level_db - quiet.level_db).abs() > 0.5,
+            "{quiet:?} -> {loud:?}"
+        );
+        assert!(
+            (loud.level_db - tape_held.level_db).abs() > 0.5,
+            "{loud:?} vs {tape_held:?}"
+        );
+        assert_eq!(cases.map(measure), [quiet, loud, tape_held]);
     }
 
     #[test]
@@ -344,18 +416,10 @@ mod tests {
         let rate = 96_000.0;
         let mut sag = layer("pp_pentode_feedback");
         if let HarmonicsLayer::Chebyshev(c) = &mut sag {
-            c.sag = Some(HarmonicsSag {
-                depth_db: 3.0,
-                attack_ms: 20.0,
-                release_ms: 200.0,
-            });
-            c.bias = Some(HarmonicsBias {
-                depth: 0.1,
-                attack_ms: 300.0,
-                release_ms: 2_000.0,
-            });
+            c.sag = Some(HarmonicsSag::new(3.0, 20.0, 200.0));
+            c.bias = Some(HarmonicsBias::new(0.1, 300.0, 2_000.0));
         }
-        let cfg = HarmonicsConfig {
+        let cfg = HarmonicsAnalysisConfig {
             layers: vec![
                 layer("se_triode_high_mu"),
                 layer("tape"),
@@ -363,12 +427,13 @@ mod tests {
                 layer("tape_vintage"),
                 sag,
             ],
-            ..HarmonicsConfig::from_preset("triode").unwrap()
+            ..HarmonicsAnalysisConfig::from_preset("triode").unwrap()
         };
-        let stage = Harmonics::try_new(&cfg, rate, 1).unwrap();
+        let stage = Harmonics::try_analysis(&cfg, rate, 1).unwrap();
         let probe = Probe::at(rate);
         let split = separable(&cfg, &stage, rate, probe);
         let all = sum_spectrum(
+            &stage,
             &whole(&stage, rate, probe, stage.readout_settle_s()),
             rate,
             probe,
@@ -384,11 +449,11 @@ mod tests {
         );
         assert_eq!(split.worst_hz, all.worst_hz);
         // Chebyshev layers alone: the closed form is the simulation's.
-        let cfg = HarmonicsConfig::from_preset("diff_pair").unwrap();
-        let stage = Harmonics::try_new(&cfg, rate, 1).unwrap();
+        let cfg = HarmonicsAnalysisConfig::from_preset("diff_pair").unwrap();
+        let stage = Harmonics::try_analysis(&cfg, rate, 1).unwrap();
         assert!(stage.alias_closed_form());
         let exact = closed_form(&stage, rate, probe);
-        let sim = sum_spectrum(&whole(&stage, rate, probe, 0.0), rate, probe);
+        let sim = sum_spectrum(&stage, &whole(&stage, rate, probe, 0.0), rate, probe);
         assert!(
             (exact.level_db - sim.level_db).abs() < 0.01,
             "{exact:?} {sim:?}"

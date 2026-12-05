@@ -150,16 +150,6 @@ export function comparing(ab: AbConfig | null | undefined, patch: Record<string,
   return deepEqual(ab.b.patch, patch);
 }
 
-/** The stage a running stage compare is about, or null. */
-export function comparedStage(ab: AbConfig | null | undefined, a: ChainConfig, memory: CompareMemory = {}): CompareStage | null {
-  if (!ab || !("patch" in ab.b)) return null;
-  for (const s of Object.keys(COMPARE_STAGE_NAME) as CompareStage[]) {
-    const r = stagePatch(a, s, memory);
-    if ("patch" in r && deepEqual(ab.b.patch, r.patch)) return s;
-  }
-  return null;
-}
-
 export type BKind = "flat" | "preset" | "stage" | "filter" | "output" | "custom" | "patch";
 
 /** What side B is, for the A/B view: a kind and plain words. */

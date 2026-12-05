@@ -32,7 +32,6 @@ fn eq_config() -> ChainConfig {
         output: OutputConfig {
             bits: 32,
             dither: DitherKind::None,
-            headroom_db: 0.0,
         },
         ..ChainConfig::neutral()
     }

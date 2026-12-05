@@ -264,7 +264,6 @@ fn recommended_builds_the_cards_kernel() {
     let out = OutputConfig {
         bits: 16,
         dither: DitherKind::None,
-        headroom_db: 0.0,
     };
     let card = recommended_card(ManualConfig::default()).with_output(&out);
     for (rate, ratio) in [

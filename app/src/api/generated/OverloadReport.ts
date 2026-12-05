@@ -26,6 +26,11 @@ output_rate: number,
  */
 load: number, action: OverloadAction, 
 /**
+ * The Circuit fallback's solver rate, Hz. Check `applied` before
+ * displaying it as the rate in use.
+ */
+solver_rate_hz?: number, 
+/**
  * Plain text for the UI.
  */
 message: string, 

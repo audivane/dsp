@@ -11,11 +11,6 @@ After=graphical-session-pre.target
 [Service]
 Type=simple
 ExecStart=/usr/bin/audivane-dsp --foreground
-# After any stop, a crash included: in the software (fixed hardware level)
-# and hybrid volume modes, bring the DAC's hardware volume down to the
-# configured level so the next program to open it directly is not at the
-# card's fixed level. A no-op in the other modes. `-`: never fail the stop.
-ExecStopPost=-/usr/bin/audivane-dsp --volume-failsafe
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=10
@@ -49,6 +44,10 @@ ProtectHome=read-only
 # daemon could neither create it nor save ("Read-only file system").
 ConfigurationDirectory=audivane-dsp
 ReadWritePaths=-%h/.config/audivane-dsp
+# The followers' clock history lives in $XDG_STATE_HOME/audivane-dsp
+# (`follower-clocks.json`); StateDirectory= creates it writable, as above.
+StateDirectory=audivane-dsp
+ReadWritePaths=-%h/.local/state/audivane-dsp
 # The control socket and the default-sink crash-recovery file live in
 # $XDG_RUNTIME_DIR (`audivane-dsp.sock`, `audivane-dsp/default-sink-restore.json`).
 ReadWritePaths=-%t

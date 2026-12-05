@@ -5,7 +5,7 @@ use crate::error::{PwError, Result};
 use pipewire as pw;
 use pw::spa;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering, fence};
 
 /// Lightweight non-blocking Linux `eventfd` wrapper for RT-safe wakeups.
 pub(crate) struct EventFd {
@@ -76,6 +76,9 @@ pub(crate) struct SynchronizedIo {
     io_position: AtomicPtr<spa::sys::spa_io_position>,
     io_clock: AtomicPtr<spa::sys::spa_io_clock>,
     reader_active: AtomicBool,
+    /// Upper 32 bits are the observation generation. Lower 32 bits hold
+    /// the sampled rate, or zero if no rate has landed in this generation.
+    rate_observation: AtomicU64,
 }
 
 /// Generous threshold after which a stalled reader quiescence logs a single
@@ -88,6 +91,7 @@ impl SynchronizedIo {
             io_position: AtomicPtr::new(std::ptr::null_mut()),
             io_clock: AtomicPtr::new(std::ptr::null_mut()),
             reader_active: AtomicBool::new(false),
+            rate_observation: AtomicU64::new(0),
         }
     }
 
@@ -96,6 +100,7 @@ impl SynchronizedIo {
     pub(crate) fn store_position(&self, ptr: *mut spa::sys::spa_io_position) {
         self.io_position.store(ptr, Ordering::SeqCst);
         self.quiesce_reader();
+        self.invalidate_observed_rate();
     }
 
     /// Update `SPA_IO_Clock` pointer and quiesce until the ALSA RT reader
@@ -103,6 +108,7 @@ impl SynchronizedIo {
     pub(crate) fn store_clock(&self, ptr: *mut spa::sys::spa_io_clock) {
         self.io_clock.store(ptr, Ordering::SeqCst);
         self.quiesce_reader();
+        self.invalidate_observed_rate();
     }
 
     /// Clear both IO pointers (e.g. on `Unconnected`) and quiesce.
@@ -111,6 +117,37 @@ impl SynchronizedIo {
             .store(std::ptr::null_mut(), Ordering::SeqCst);
         self.io_clock.store(std::ptr::null_mut(), Ordering::SeqCst);
         self.quiesce_reader();
+        self.invalidate_observed_rate();
+    }
+
+    /// Advance the observation generation without changing the mapped
+    /// clock, so an in-flight RT read cannot restore a cleared rate.
+    pub(crate) fn invalidate_observed_rate(&self) {
+        let _ =
+            self.rate_observation
+                .try_update(Ordering::Release, Ordering::Relaxed, |previous| {
+                    let generation = (previous >> u32::BITS) as u32;
+                    Some(u64::from(generation.wrapping_add(1)) << u32::BITS)
+                });
+    }
+
+    /// Most recent valid graph clock rate sampled by the ALSA reader.
+    pub(crate) fn observed_rate(&self) -> Option<u32> {
+        let rate = self.rate_observation.load(Ordering::Acquire) as u32;
+        (rate != 0).then_some(rate)
+    }
+
+    fn publish_observed_rate(&self, previous: u64, rate: u32) {
+        if previous as u32 != rate {
+            let tagged = (previous & !(u32::MAX as u64)) | u64::from(rate);
+            // A single attempt keeps this bounded on the audio thread.
+            let _ = self.rate_observation.compare_exchange(
+                previous,
+                tagged,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
     }
 
     /// Block unconditionally until `reader_active` is observed `false`: it
@@ -212,11 +249,6 @@ impl<T, const N: usize> BoundedEventStash<T, N> {
             slots: std::array::from_fn(|_| None),
             len: 0,
         }
-    }
-
-    #[inline]
-    pub(crate) fn has_pending(&self) -> bool {
-        self.len > 0
     }
 
     pub(crate) fn flush(&mut self, tx: &mut rtrb::Producer<T>, notify_efd: &EventFd) -> bool {
@@ -327,6 +359,7 @@ pub(crate) fn read_target_clock(
     default_rate: u32,
     default_duration: u64,
 ) -> (u32, u64) {
+    let observation = io.rate_observation.load(Ordering::Relaxed);
     io.with_clock(|clk_opt| {
         let Some(clk) = clk_opt else {
             return (default_rate, default_duration);
@@ -345,6 +378,9 @@ pub(crate) fn read_target_clock(
                 fence(Ordering::Acquire);
                 let s2 = std::ptr::read_volatile(&(*clk).target_seq);
                 if s1 == s2 {
+                    if rate.num == 1 && rate.denom >= 8_000 && dur != 0 {
+                        io.publish_observed_rate(observation, rate.denom);
+                    }
                     let r = if rate.denom != 0 {
                         rate.denom
                     } else {
@@ -584,6 +620,51 @@ impl FadeRamp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graph_rate_observation_excludes_fallbacks_and_old_sessions() {
+        let io = SynchronizedIo::new();
+        assert_eq!(read_target_clock(&io, 48_000, 1024), (48_000, 1024));
+        assert_eq!(io.observed_rate(), None);
+
+        // SAFETY: spa_io_clock is a C struct of integers, floats and
+        // fixed-size byte arrays. A zero value represents an unset clock.
+        let mut clock: spa::sys::spa_io_clock = unsafe { std::mem::zeroed() };
+        clock.target_rate.num = 1;
+        clock.target_rate.denom = 44_100;
+        clock.target_duration = 512;
+        io.store_clock(&mut clock);
+        assert_eq!(read_target_clock(&io, 48_000, 1024), (44_100, 512));
+        assert_eq!(io.observed_rate(), Some(44_100));
+
+        io.clear_all();
+        assert_eq!(io.observed_rate(), None);
+        assert_eq!(read_target_clock(&io, 48_000, 1024), (48_000, 1024));
+        assert_eq!(io.observed_rate(), None);
+    }
+
+    #[test]
+    fn a_clock_read_from_before_resume_cannot_republish_the_old_rate() {
+        let io = SynchronizedIo::new();
+        let playing = io.rate_observation.load(Ordering::Relaxed);
+        io.publish_observed_rate(playing, 48_000);
+        let before_pause = io.rate_observation.load(Ordering::Relaxed);
+
+        io.invalidate_observed_rate();
+        let during_pause = io.rate_observation.load(Ordering::Relaxed);
+        io.invalidate_observed_rate();
+
+        // Both outstanding reads finish after streaming resumes.
+        io.publish_observed_rate(before_pause, 48_000);
+        io.publish_observed_rate(during_pause, 48_000);
+        assert_eq!(io.observed_rate(), None);
+
+        let after_resume = io.rate_observation.load(Ordering::Relaxed);
+        io.publish_observed_rate(after_resume, 44_100);
+        assert_eq!(io.observed_rate(), Some(44_100));
+        io.publish_observed_rate(before_pause, 48_000);
+        assert_eq!(io.observed_rate(), Some(44_100));
+    }
 
     #[test]
     fn fade_ramp_unity_is_bit_exact_and_fade_out_reaches_zero() {

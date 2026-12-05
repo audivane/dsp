@@ -324,22 +324,6 @@ pub fn owned_props_pod_with_max(view: &SinkVolumeView, channels: usize, max: f32
     ])
 }
 
-/// Only PipeWire's own scaling back to unity (`softVolumes` 1, `softMute`
-/// false, plus `volume` 1 when the write set the master volume). Not enough
-/// on its own for our sinks (see [`on_props_changed`]); kept for tools and
-/// tests.
-pub fn neutral_props_pod(channels: usize, reset_master: bool) -> Vec<u8> {
-    let n = channels.max(1);
-    let mut properties = vec![
-        prop(spa::sys::SPA_PROP_softVolumes, float_array(vec![1.0; n])),
-        prop(spa::sys::SPA_PROP_softMute, Value::Bool(false)),
-    ];
-    if reset_master {
-        properties.push(prop(spa::sys::SPA_PROP_volume, Value::Float(1.0)));
-    }
-    serialize_props(properties)
-}
-
 // ---------------------------------------------------------------- driver side
 
 /// Shared between the engine's control threads and its PipeWire thread.

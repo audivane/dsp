@@ -28,7 +28,26 @@
         "+"
       ],
       "drive_db": 0.0,
-      "amount": 1.0
+      "amount": 1.0,
+      "clip": {
+        "device": "triode",
+        "positive": {
+          "headroom": 1.0,
+          "knee": 2.0,
+          "conduct": 0.15,
+          "onset": 0.05
+        },
+        "negative": {
+          "headroom": 0.4,
+          "knee": 2.5,
+          "conduct": 1.0,
+          "onset": 0.05
+        },
+        "blocking": {
+          "charge_ms": 2.0,
+          "recover_ms": 50.0
+        }
+      }
     }
   },
   {
@@ -60,15 +79,35 @@
         "+"
       ],
       "drive_db": 0.0,
-      "amount": 1.0
+      "amount": 1.0,
+      "clip": {
+        "device": "pentode",
+        "positive": {
+          "headroom": 0.5236,
+          "knee": 1.19,
+          "conduct": 0.0396,
+          "onset": 0.0118,
+          "conduct_from": 1.2
+        },
+        "negative": {
+          "headroom": 0.4336,
+          "knee": 1.786,
+          "conduct": 1.0,
+          "onset": 0.0702
+        },
+        "blocking": {
+          "charge_ms": 2.1,
+          "recover_ms": 22.0
+        }
+      }
     }
   },
   {
     "id": "se_triode_high_mu",
     "name": "Single-ended triode, high-mu",
     "origin": "computed",
-    "reference": "0 dBFS = grid swing of 1 V peak",
-    "source": "Computed by examples/harmonics_presetgen.rs (static curve projected onto T2..T9): Koren triode model for 12AX7 (mu=100, ex=1.4, kg1=1060, kp=600, kvb=300); common cathode with resistive load, supply 300 V, plate load 100 kohm, fixed bias -1.5 V, grid swing +/-1 V peak = 0 dBFS (grid current ignored); quiescent plate 204.7 V at 0.95 mA; https://www.normankoren.com/Audio/Tubemodspice_article.html (Table 1)",
+    "reference": "0 dBFS = grid swing of 1 V peak (60 V peak output)",
+    "source": "Computed by examples/harmonics_presetgen.rs (static curve projected onto T2..T9): Koren triode model (high-mu small-signal triode, mu=100, ex=1.4, kg1=1060, kp=600, kvb=300); common cathode with resistive load, supply 300 V, plate load 100 kohm, fixed bias -1.5 V, grid swing +/-1 V peak (60.0 V peak output) = 0 dBFS (grid current ignored); quiescent plate 204.7 V at 0.95 mA; https://www.normankoren.com/Audio/Tubemodspice_article.html",
     "layer": {
       "kind": "chebyshev",
       "levels_db": [
@@ -92,25 +131,1082 @@
         "+"
       ],
       "drive_db": 0.0,
-      "amount": 1.0
+      "amount": 1.0,
+      "clip": {
+        "device": "triode",
+        "positive": {
+          "headroom": 1.8348,
+          "knee": 4.959,
+          "conduct": 0.9345,
+          "onset": 0.2846,
+          "conduct_from": 0.5
+        },
+        "negative": {
+          "headroom": 1.0147,
+          "knee": 2.16,
+          "conduct": 1.0,
+          "onset": 0.0532
+        }
+      }
     }
   },
   {
     "id": "se_triode_low_mu",
     "name": "Single-ended triode, low-mu",
     "origin": "computed",
-    "reference": "0 dBFS = grid swing of 3 V peak",
-    "source": "Computed by examples/harmonics_presetgen.rs (static curve projected onto T2..T9): Koren triode model for 6DJ8 (mu=28, ex=1.3, kg1=330, kp=320, kvb=300); common cathode with resistive load, supply 250 V, plate load 10 kohm, fixed bias -3 V, grid swing +/-3 V peak = 0 dBFS (grid current ignored); quiescent plate 130.3 V at 11.97 mA; https://www.normankoren.com/Audio/Tubemodspice_article.html (Table 1)",
+    "reference": "0 dBFS = grid swing of 71 V peak (6.4 W rated output)",
+    "source": "Computed by examples/harmonics_presetgen.rs (static curve projected onto T2..T9): Koren triode model (directly heated low-mu power triode, mu=3.92, ex=1.5, kg1=2140.3, kp=64, kvb=300); transformer-coupled class-A common cathode, plate supply 350 V, AC load 4 kohm, fixed bias -73 V, grid swing +/-71 V peak (6.4 W into load) = 0 dBFS (grid current ignored); quiescent 350.0 V at 63.4 mA; https://www.normankoren.com/Audio/Tubemodspice_article.html",
     "layer": {
       "kind": "chebyshev",
       "levels_db": [
-        -36.5,
-        -46.3,
+        -29.0,
+        -39.4,
+        -52.8,
+        -63.3,
+        -75.4,
+        -82.3,
+        -115.0,
+        -102.4
+      ],
+      "signs": [
+        "+",
+        "-",
+        "+",
+        "-",
+        "+",
+        "-",
+        "+",
+        "-"
+      ],
+      "drive_db": 0.0,
+      "amount": 1.0,
+      "load_law": {
+        "exponent": 0.45,
+        "low_exponent": 0.7
+      },
+      "clip": {
+        "device": "triode",
+        "positive": {
+          "headroom": 0.4057,
+          "knee": 1.0,
+          "conduct": 0.0934,
+          "onset": 0.0133,
+          "conduct_from": 0.0211
+        },
+        "negative": {
+          "headroom": 0.2899,
+          "knee": 2.911,
+          "conduct": 1.0,
+          "onset": 0.0377
+        },
+        "blocking": {
+          "charge_ms": 4.089,
+          "recover_ms": 70.5,
+          "curves": {
+            "shifts": [
+              0.1,
+              0.2,
+              0.35,
+              0.5,
+              0.75,
+              1.0,
+              1.5
+            ],
+            "span": 4.0,
+            "deltas": [
+              [
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.38741,
+                0.3874,
+                0.38739,
+                0.38735,
+                0.38729,
+                0.38717,
+                0.38692,
+                0.38643,
+                0.38546,
+                0.38358,
+                0.38007,
+                0.37385,
+                0.36361,
+                0.3482,
+                0.32703,
+                0.30034,
+                0.26914,
+                0.23504,
+                0.20022,
+                0.16707,
+                0.1375,
+                0.11239,
+                0.09166,
+                0.07472,
+                0.06086,
+                0.04942,
+                0.03991,
+                0.03191,
+                0.02512,
+                0.01932,
+                0.01432,
+                0.00998,
+                0.0062,
+                0.0029,
+                0.0,
+                -0.00255,
+                -0.00479,
+                -0.00677,
+                -0.00852,
+                -0.01006,
+                -0.01143,
+                -0.01263,
+                -0.01371,
+                -0.01466,
+                -0.01551,
+                -0.01628,
+                -0.01696,
+                -0.01757,
+                -0.01809,
+                -0.01852,
+                -0.01879,
+                0.01632,
+                0.07185,
+                0.07594,
+                0.07737,
+                0.07822,
+                0.0788,
+                0.07923,
+                0.07956,
+                0.07983,
+                0.08005,
+                0.08024,
+                0.08039,
+                0.08053,
+                0.08064,
+                0.08074,
+                0.08083,
+                0.08091,
+                0.08097,
+                0.08103,
+                0.08108,
+                0.08112,
+                0.08116,
+                0.08119,
+                0.08122,
+                0.08124,
+                0.08126,
+                0.08128,
+                0.08129,
+                0.0813,
+                0.0813,
+                0.0813,
+                0.0813,
+                0.0813,
+                0.08129,
+                0.08128,
+                0.08127,
+                0.08126,
+                0.08124,
+                0.08122,
+                0.0812,
+                0.08117,
+                0.08115,
+                0.08112,
+                0.08109,
+                0.08106,
+                0.08103,
+                0.08099,
+                0.08095
+              ],
+              [
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.71141,
+                0.7114,
+                0.7114,
+                0.71138,
+                0.71135,
+                0.71129,
+                0.71117,
+                0.71092,
+                0.71042,
+                0.70945,
+                0.70756,
+                0.70403,
+                0.69778,
+                0.68747,
+                0.67188,
+                0.65033,
+                0.62281,
+                0.58983,
+                0.55209,
+                0.51034,
+                0.46527,
+                0.41751,
+                0.36773,
+                0.31679,
+                0.26607,
+                0.2176,
+                0.17378,
+                0.13631,
+                0.10545,
+                0.08042,
+                0.06009,
+                0.04344,
+                0.02965,
+                0.0181,
+                0.00833,
+                0.0,
+                -0.00715,
+                -0.01332,
+                -0.01866,
+                -0.0233,
+                -0.02735,
+                -0.03088,
+                -0.03396,
+                -0.03665,
+                -0.03902,
+                -0.0411,
+                -0.04294,
+                -0.04456,
+                -0.046,
+                -0.04724,
+                -0.04829,
+                -0.04908,
+                -0.01433,
+                0.04363,
+                0.10291,
+                0.13903,
+                0.14217,
+                0.14387,
+                0.14501,
+                0.14585,
+                0.1465,
+                0.14702,
+                0.14745,
+                0.1478,
+                0.14811,
+                0.14836,
+                0.14858,
+                0.14878,
+                0.14894,
+                0.14908,
+                0.14921,
+                0.14932,
+                0.14941,
+                0.14949,
+                0.14956,
+                0.14962,
+                0.14966,
+                0.1497,
+                0.14973,
+                0.14975,
+                0.14977,
+                0.14977,
+                0.14977,
+                0.14977,
+                0.14975,
+                0.14974,
+                0.14971,
+                0.14968,
+                0.14965,
+                0.14961,
+                0.14956,
+                0.14951,
+                0.14946,
+                0.1494,
+                0.14934,
+                0.14927,
+                0.14919,
+                0.14912,
+                0.14903,
+                0.14895
+              ],
+              [
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01786,
+                1.01785,
+                1.01785,
+                1.01783,
+                1.0178,
+                1.01774,
+                1.01762,
+                1.01737,
+                1.01687,
+                1.0159,
+                1.01401,
+                1.01048,
+                1.00423,
+                0.99392,
+                0.97833,
+                0.95678,
+                0.92926,
+                0.89626,
+                0.85851,
+                0.81672,
+                0.77154,
+                0.72352,
+                0.6731,
+                0.62062,
+                0.56639,
+                0.51063,
+                0.45357,
+                0.39538,
+                0.33633,
+                0.27683,
+                0.21776,
+                0.1609,
+                0.10906,
+                0.06477,
+                0.02875,
+                0.0,
+                -0.02302,
+                -0.04168,
+                -0.057,
+                -0.06973,
+                -0.08042,
+                -0.08947,
+                -0.09717,
+                -0.10376,
+                -0.10941,
+                -0.11427,
+                -0.11846,
+                -0.12208,
+                -0.12521,
+                -0.1279,
+                -0.13018,
+                -0.132,
+                -0.0981,
+                -0.04078,
+                0.01815,
+                0.07787,
+                0.13796,
+                0.19548,
+                0.20125,
+                0.20388,
+                0.20564,
+                0.20694,
+                0.20796,
+                0.20878,
+                0.20946,
+                0.21004,
+                0.21052,
+                0.21094,
+                0.2113,
+                0.21161,
+                0.21188,
+                0.21212,
+                0.21233,
+                0.21251,
+                0.21266,
+                0.21279,
+                0.21291,
+                0.213,
+                0.21308,
+                0.21314,
+                0.21319,
+                0.21323,
+                0.21325,
+                0.21326,
+                0.21326,
+                0.21324,
+                0.21322,
+                0.21319,
+                0.21314,
+                0.21309,
+                0.21303,
+                0.21296,
+                0.21288,
+                0.21279,
+                0.21269,
+                0.21259,
+                0.21247,
+                0.21235,
+                0.21222,
+                0.21208
+              ],
+              [
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10699,
+                1.10698,
+                1.10698,
+                1.10697,
+                1.10696,
+                1.10693,
+                1.10687,
+                1.10674,
+                1.10649,
+                1.106,
+                1.10502,
+                1.10314,
+                1.09961,
+                1.09336,
+                1.08305,
+                1.06746,
+                1.0459,
+                1.01838,
+                0.98539,
+                0.94764,
+                0.90585,
+                0.86067,
+                0.81265,
+                0.76222,
+                0.70975,
+                0.65551,
+                0.59974,
+                0.54265,
+                0.48437,
+                0.42507,
+                0.36484,
+                0.30381,
+                0.24212,
+                0.18,
+                0.11795,
+                0.05716,
+                0.0,
+                -0.05039,
+                -0.09206,
+                -0.12533,
+                -0.15176,
+                -0.17298,
+                -0.19024,
+                -0.20448,
+                -0.21635,
+                -0.22633,
+                -0.23477,
+                -0.24195,
+                -0.24806,
+                -0.25327,
+                -0.25769,
+                -0.26141,
+                -0.26442,
+                -0.2315,
+                -0.17496,
+                -0.11664,
+                -0.05733,
+                0.00263,
+                0.06303,
+                0.12366,
+                0.18422,
+                0.21029,
+                0.21399,
+                0.21636,
+                0.21811,
+                0.21949,
+                0.22061,
+                0.22155,
+                0.22235,
+                0.22303,
+                0.22363,
+                0.22415,
+                0.22461,
+                0.22501,
+                0.22537,
+                0.22569,
+                0.22597,
+                0.22622,
+                0.22644,
+                0.22664,
+                0.22681,
+                0.22696,
+                0.22708,
+                0.22719,
+                0.22728,
+                0.22736,
+                0.22742,
+                0.22746,
+                0.22749,
+                0.22751,
+                0.22751,
+                0.2275,
+                0.22748,
+                0.22745,
+                0.2274,
+                0.22734,
+                0.22728,
+                0.2272,
+                0.22711,
+                0.22701,
+                0.2269
+              ],
+              [
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11816,
+                1.11815,
+                1.11815,
+                1.11815,
+                1.11814,
+                1.11813,
+                1.1181,
+                1.11803,
+                1.11791,
+                1.11766,
+                1.11717,
+                1.11619,
+                1.1143,
+                1.11078,
+                1.10453,
+                1.09422,
+                1.07863,
+                1.05707,
+                1.02955,
+                0.99656,
+                0.9588,
+                0.91702,
+                0.87184,
+                0.82382,
+                0.77339,
+                0.72091,
+                0.66668,
+                0.61091,
+                0.55381,
+                0.49554,
+                0.43623,
+                0.37599,
+                0.31492,
+                0.25312,
+                0.19065,
+                0.12758,
+                0.064,
+                0.0,
+                -0.06424,
+                -0.1283,
+                -0.19114,
+                -0.25058,
+                -0.30349,
+                -0.34761,
+                -0.38298,
+                -0.41112,
+                -0.4337,
+                -0.45207,
+                -0.4672,
+                -0.47979,
+                -0.49033,
+                -0.49918,
+                -0.50658,
+                -0.51266,
+                -0.48229,
+                -0.42786,
+                -0.37126,
+                -0.31334,
+                -0.25446,
+                -0.19485,
+                -0.13466,
+                -0.07402,
+                -0.01303,
+                0.0482,
+                0.10952,
+                0.17066,
+                0.19725,
+                0.2014,
+                0.20419,
+                0.20632,
+                0.20803,
+                0.20946,
+                0.21068,
+                0.21174,
+                0.21267,
+                0.2135,
+                0.21423,
+                0.21489,
+                0.21548,
+                0.21602,
+                0.21651,
+                0.21695,
+                0.21735,
+                0.21772,
+                0.21806,
+                0.21836,
+                0.21864,
+                0.21889,
+                0.21912,
+                0.21932,
+                0.21951,
+                0.21967,
+                0.21982,
+                0.21995,
+                0.22006,
+                0.22015,
+                0.22024,
+                0.2203,
+                0.22035,
+                0.22039,
+                0.22041,
+                0.22043
+              ],
+              [
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.11829,
+                1.11829,
+                1.11828,
+                1.11827,
+                1.11824,
+                1.11818,
+                1.11805,
+                1.1178,
+                1.11731,
+                1.11633,
+                1.11445,
+                1.11092,
+                1.10467,
+                1.09436,
+                1.07877,
+                1.05721,
+                1.02969,
+                0.9967,
+                0.95895,
+                0.91716,
+                0.87198,
+                0.82396,
+                0.77353,
+                0.72106,
+                0.66682,
+                0.61105,
+                0.55395,
+                0.49568,
+                0.43637,
+                0.37613,
+                0.31506,
+                0.25326,
+                0.19078,
+                0.12771,
+                0.0641,
+                0.0,
+                -0.06453,
+                -0.12944,
+                -0.19468,
+                -0.26015,
+                -0.32571,
+                -0.39093,
+                -0.4548,
+                -0.51514,
+                -0.56884,
+                -0.61364,
+                -0.6496,
+                -0.67821,
+                -0.70117,
+                -0.71979,
+                -0.73503,
+                -0.74749,
+                -0.72238,
+                -0.67231,
+                -0.61934,
+                -0.56445,
+                -0.50808,
+                -0.45054,
+                -0.39205,
+                -0.33276,
+                -0.27284,
+                -0.21237,
+                -0.15147,
+                -0.09022,
+                -0.0287,
+                0.03299,
+                0.09472,
+                0.15624,
+                0.18317,
+                0.18763,
+                0.19071,
+                0.1931,
+                0.19506,
+                0.19673,
+                0.19816,
+                0.19943,
+                0.20055,
+                0.20155,
+                0.20246,
+                0.20328,
+                0.20403,
+                0.20472,
+                0.20535,
+                0.20593,
+                0.20646,
+                0.20696,
+                0.20741,
+                0.20784,
+                0.20823,
+                0.20859,
+                0.20892,
+                0.20923,
+                0.20951,
+                0.20978,
+                0.21002,
+                0.21024,
+                0.21044,
+                0.21063,
+                0.21079,
+                0.21094
+              ],
+              [
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.1183,
+                1.11829,
+                1.11828,
+                1.11827,
+                1.11824,
+                1.11818,
+                1.11805,
+                1.11781,
+                1.11731,
+                1.11633,
+                1.11445,
+                1.11092,
+                1.10467,
+                1.09436,
+                1.07877,
+                1.05722,
+                1.0297,
+                0.9967,
+                0.95895,
+                0.91716,
+                0.87198,
+                0.82396,
+                0.77353,
+                0.72106,
+                0.66682,
+                0.61106,
+                0.55396,
+                0.49568,
+                0.43637,
+                0.37613,
+                0.31507,
+                0.25326,
+                0.19078,
+                0.12771,
+                0.0641,
+                0.0,
+                -0.06453,
+                -0.12945,
+                -0.19472,
+                -0.2603,
+                -0.32614,
+                -0.39222,
+                -0.45851,
+                -0.52498,
+                -0.5916,
+                -0.65833,
+                -0.72516,
+                -0.792,
+                -0.85869,
+                -0.92483,
+                -0.98937,
+                -1.05005,
+                -1.06846,
+                -1.05459,
+                -1.03028,
+                -0.99779,
+                -0.95909,
+                -0.91569,
+                -0.86866,
+                -0.81878,
+                -0.76662,
+                -0.71259,
+                -0.65701,
+                -0.60015,
+                -0.5422,
+                -0.48335,
+                -0.42373,
+                -0.36346,
+                -0.30266,
+                -0.24142,
+                -0.17982,
+                -0.11793,
+                -0.05582,
+                0.00642,
+                0.06865,
+                0.13064,
+                0.15801,
+                0.16289,
+                0.16635,
+                0.16911,
+                0.17142,
+                0.17342,
+                0.17517,
+                0.17673,
+                0.17814,
+                0.17942,
+                0.1806,
+                0.18167,
+                0.18267,
+                0.18359,
+                0.18445,
+                0.18525,
+                0.186,
+                0.1867,
+                0.18736,
+                0.18797,
+                0.18855,
+                0.1891,
+                0.18961,
+                0.1901
+              ]
+            ],
+            "load_follow": 0.8488,
+            "load_ms": 1.604
+          }
+        }
+      }
+    }
+  },
+  {
+    "id": "se_triode_driver",
+    "name": "Single-ended triode, driver",
+    "origin": "computed",
+    "reference": "0 dBFS = grid swing of 5.5 V peak (97.9 V peak output)",
+    "source": "Computed by examples/harmonics_presetgen.rs (static curve projected onto T2..T9): Koren triode model (medium-mu line-stage triode, mu=21.5, ex=1.3, kg1=1180, kp=84, kvb=300); common cathode with a constant-current plate load, quiescent plate 200 V, AC load 150 kohm (the next grid's resistor), fixed bias -6 V, grid swing +/-5.5 V peak (97.9 V peak output) = 0 dBFS (grid current ignored); quiescent current 9.78 mA; https://www.normankoren.com/Audio/Tubemodspice_article.html",
+    "layer": {
+      "kind": "chebyshev",
+      "levels_db": [
+        -32.1,
+        -57.2,
         -77.5,
-        -76.6,
-        -88.6,
-        -96.6,
-        -109.9,
+        -79.0,
+        -87.3,
+        -97.3,
+        -108.0,
+        -119.2
+      ],
+      "signs": [
+        "+",
+        "+",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "drive_db": 0.0,
+      "amount": 1.0,
+      "clip": {
+        "device": "triode",
+        "positive": {
+          "headroom": 0.5686,
+          "knee": 1.184,
+          "conduct": 0.1254,
+          "onset": 0.0331,
+          "conduct_from": 0.0909
+        },
+        "negative": {
+          "headroom": 8.0,
+          "knee": 1.696,
+          "conduct": 1.0,
+          "onset": 0.0055
+        },
+        "blocking": {
+          "charge_ms": 4.0,
+          "recover_ms": 47.0
+        }
+      }
+    }
+  },
+  {
+    "id": "se_triode_line",
+    "name": "Single-ended triode, line stage",
+    "origin": "computed",
+    "reference": "0 dBFS = grid swing of 2 V peak (24.1 V peak output)",
+    "source": "Computed by examples/harmonics_presetgen.rs (static curve projected onto T2..T9): Koren triode model (medium-mu line-stage triode, mu=21.5, ex=1.3, kg1=1180, kp=84, kvb=300); common cathode with resistive load, supply 250 V, plate load 22 kohm, fixed bias -6 V, grid swing +/-2 V peak (24.1 V peak output) = 0 dBFS (grid current ignored); quiescent plate 155.9 V at 4.28 mA; https://www.normankoren.com/Audio/Tubemodspice_article.html",
+    "layer": {
+      "kind": "chebyshev",
+      "levels_db": [
+        -30.3,
+        -74.0,
+        null,
+        -111.8,
+        null,
+        null,
+        null,
         null
       ],
       "signs": [
@@ -118,32 +1214,52 @@
         "-",
         "+",
         "-",
-        "-",
-        "-",
-        "-",
+        "+",
+        "+",
+        "+",
         "+"
       ],
       "drive_db": 0.0,
-      "amount": 1.0
+      "amount": 1.0,
+      "clip": {
+        "device": "triode",
+        "positive": {
+          "headroom": 2.7884,
+          "knee": 32.0,
+          "conduct": 0.0,
+          "onset": 0.3472,
+          "conduct_from": 2.0
+        },
+        "negative": {
+          "headroom": 6.4003,
+          "knee": 1.262,
+          "conduct": 1.0,
+          "onset": 0.3158
+        },
+        "blocking": {
+          "charge_ms": 4.0,
+          "recover_ms": 47.0
+        }
+      }
     }
   },
   {
     "id": "se_pentode",
     "name": "Single-ended pentode",
     "origin": "computed",
-    "reference": "0 dBFS = grid swing of 4 V peak",
-    "source": "Computed by examples/harmonics_presetgen.rs (static curve projected onto T2..T9): Koren pentode model for 6550 (mu=7.9, ex=1.35, kg1=890, kg2=4800 [screen current, not used], kp=60, kvb=24); common cathode with resistive load, supply 400 V, screen 250 V, plate load 3 kohm, fixed bias -24 V, grid swing +/-4 V peak = 0 dBFS (grid current ignored); quiescent plate 229.0 V at 57.01 mA; https://www.normankoren.com/Audio/Tubemodspice_article.html (Table 1)",
+    "reference": "0 dBFS = grid swing of 10 V peak (9.4 W rated output)",
+    "source": "Computed by examples/harmonics_presetgen.rs (static curve projected onto T2..T9): Koren pentode model (power pentode, mu=7.9, ex=1.35, kg1=890, kg2=4800 [screen current, not used], kp=60, kvb=24); transformer-coupled class-A common cathode, plate supply 350 V, screen 250 V, AC load 3 kohm, fixed bias -22 V, grid swing +/-10 V peak (9.4 W into load) = 0 dBFS (grid current ignored); quiescent 350.0 V at 76.0 mA; https://www.normankoren.com/Audio/Tubemodspice_article.html",
     "layer": {
       "kind": "chebyshev",
       "levels_db": [
-        -27.8,
-        -38.8,
-        -56.0,
-        -76.0,
-        -95.7,
-        -109.2,
-        -114.8,
-        null
+        -22.1,
+        -26.0,
+        -38.7,
+        -55.8,
+        -73.1,
+        -68.6,
+        -72.1,
+        -82.0
       ],
       "signs": [
         "+",
@@ -156,26 +1272,64 @@
         "+"
       ],
       "drive_db": 0.0,
-      "amount": 1.0
+      "amount": 1.0,
+      "clip": {
+        "device": "pentode",
+        "positive": {
+          "headroom": 0.5236,
+          "knee": 1.19,
+          "conduct": 0.0396,
+          "onset": 0.0118,
+          "conduct_from": 1.2
+        },
+        "negative": {
+          "headroom": 0.4336,
+          "knee": 1.786,
+          "conduct": 1.0,
+          "onset": 0.0702
+        },
+        "blocking": {
+          "charge_ms": 2.1,
+          "recover_ms": 22.0
+        }
+      }
+    }
+  },
+  {
+    "id": "pp_triode_splitter",
+    "name": "Push-pull triode input and phase splitter",
+    "origin": "computed",
+    "reference": "Small-signal input and trimmed resistor-tail splitter, fitted at the output of the matched class-A push-pull triode reference circuit",
+    "source": "Positive residual H2 from the complete matched circuit. The reflected load and bass shelf fit its output-referred phase and magnitude on a nominal resistor and ported speaker.",
+    "layer": {
+      "kind": "chebyshev",
+      "levels_db": [-28.0, null, null, null, null, null, null, null],
+      "drive_db": -24.0,
+      "load_law": { "exponent": 0.5, "low_exponent": 0.65 },
+      "tilt": {
+        "low": { "hz": 30.0, "db": -3.5 },
+        "high": { "hz": 2000.0, "db": 0.0 },
+        "low_even": true
+      }
     }
   },
   {
     "id": "pp_triode",
     "name": "Push-pull triode, balanced",
     "origin": "computed",
-    "reference": "0 dBFS = grid swing of 8 V peak per half",
-    "source": "Computed by examples/harmonics_presetgen.rs (static curve projected onto T2..T9): Koren triode model for 12AU7 (mu=21.5, ex=1.3, kg1=1180, kp=84, kvb=300); two halves in difference, supply 300 V, 20 kohm per half, fixed bias -8 V, grid swing +/-8 V peak per half = 0 dBFS (grid current ignored); second-half gain +0.0 dB; quiescent plate 198.0 V at 5.10 mA per half; https://www.normankoren.com/Audio/Tubemodspice_article.html (Table 1)",
+    "reference": "0 dBFS = grid swing of 68 V peak per half (16.3 W rated output)",
+    "source": "Computed by examples/harmonics_presetgen.rs (static curve projected onto T2..T9): Koren triode model (directly heated low-mu power triode, mu=3.92, ex=1.5, kg1=2140.3, kp=64, kvb=300); transformer-coupled class-A push-pull pair, plate supply 350 V, 5 kohm plate-to-plate (2.5 kohm per half), fixed bias -70 V, grid swing +/-68 V peak per half (16.3 W into load) = 0 dBFS (grid current ignored); second-half gain +0.0 dB; quiescent 350.0 V at 80.6 mA per tube; https://www.normankoren.com/Audio/Tubemodspice_article.html",
     "layer": {
       "kind": "chebyshev",
       "levels_db": [
         null,
-        -48.1,
+        -36.2,
         null,
-        -68.8,
+        -57.9,
         null,
-        -87.8,
+        -79.0,
         null,
-        -110.5
+        null
       ],
       "signs": [
         "+",
@@ -185,42 +1339,92 @@
         "+",
         "-",
         "+",
-        "-"
+        "+"
       ],
       "drive_db": 0.0,
-      "amount": 1.0
+      "amount": 1.0,
+      "load_law": {
+        "exponent": 0.5,
+        "low_exponent": 0.65
+      },
+      "clip": {
+        "device": "triode",
+        "positive": {
+          "headroom": 0.264,
+          "knee": 1.0,
+          "conduct": 0.1419,
+          "onset": 0.1047,
+          "conduct_from": 0.0294
+        },
+        "negative": {
+          "headroom": 0.264,
+          "knee": 1.0,
+          "conduct": 0.1419,
+          "onset": 0.1047,
+          "conduct_from": 0.0294
+        },
+        "blocking": {
+          "charge_ms": 1.32,
+          "recover_ms": 22.0
+        }
+      }
     }
   },
   {
     "id": "pp_triode_imbalanced",
     "name": "Push-pull triode, 1 dB imbalance",
     "origin": "computed",
-    "reference": "0 dBFS = grid swing of 8 V peak per half",
-    "source": "Computed by examples/harmonics_presetgen.rs (static curve projected onto T2..T9): Koren triode model for 12AU7 (mu=21.5, ex=1.3, kg1=1180, kp=84, kvb=300); two halves in difference, supply 300 V, 20 kohm per half, fixed bias -8 V, grid swing +/-8 V peak per half = 0 dBFS (grid current ignored); second-half gain +1.0 dB; quiescent plate 198.0 V at 5.10 mA per half; https://www.normankoren.com/Audio/Tubemodspice_article.html (Table 1)",
+    "reference": "0 dBFS = grid swing of 68 V peak per half (18.4 W rated output)",
+    "source": "Computed by examples/harmonics_presetgen.rs (static curve projected onto T2..T9): Koren triode model (directly heated low-mu power triode, mu=3.92, ex=1.5, kg1=2140.3, kp=64, kvb=300); transformer-coupled class-A push-pull pair, plate supply 350 V, 5 kohm plate-to-plate (2.5 kohm per half), fixed bias -70 V, grid swing +/-68 V peak per half (18.4 W into load) = 0 dBFS (grid current ignored); second-half gain +1.0 dB; quiescent 350.0 V at 80.6 mA per tube; https://www.normankoren.com/Audio/Tubemodspice_article.html",
     "layer": {
       "kind": "chebyshev",
       "levels_db": [
-        -44.1,
-        -48.1,
-        -92.0,
-        -68.8,
-        -100.3,
-        -87.8,
+        -51.4,
+        -36.2,
+        -72.0,
+        -57.9,
+        -94.1,
+        -79.0,
         null,
-        -110.5
+        null
       ],
       "signs": [
         "-",
         "-",
-        "+",
+        "-",
+        "-",
+        "-",
         "-",
         "+",
-        "-",
-        "+",
-        "-"
+        "+"
       ],
       "drive_db": 0.0,
-      "amount": 1.0
+      "amount": 1.0,
+      "load_law": {
+        "exponent": 0.5,
+        "low_exponent": 0.65
+      },
+      "clip": {
+        "device": "triode",
+        "positive": {
+          "headroom": 0.2607,
+          "knee": 1.0,
+          "conduct": 0.1451,
+          "onset": 0.118,
+          "conduct_from": 0.0294
+        },
+        "negative": {
+          "headroom": 0.2678,
+          "knee": 1.0,
+          "conduct": 0.1382,
+          "onset": 0.0932,
+          "conduct_from": 0.0294
+        },
+        "blocking": {
+          "charge_ms": 1.32,
+          "recover_ms": 22.0
+        }
+      }
     }
   },
   {
@@ -252,31 +1456,245 @@
         "+"
       ],
       "drive_db": 0.0,
-      "amount": 1.0
+      "amount": 1.0,
+      "clip": {
+        "device": "solid_state",
+        "positive": {
+          "headroom": 0.604,
+          "knee": 1.582,
+          "conduct": 1.0,
+          "onset": 0.0567
+        },
+        "negative": {
+          "headroom": 0.604,
+          "knee": 1.582,
+          "conduct": 1.0,
+          "onset": 0.0567
+        }
+      }
+    }
+  },
+  {
+    "id": "se_mosfet_class_a",
+    "name": "Single-ended MOSFET, class A",
+    "origin": "computed",
+    "reference": "0 dBFS = rated output (drain current +80 % / -79 % of its quiescent value)",
+    "source": "Computed by examples/harmonics_presetgen.rs (static curve projected onto T2..T9): Square-law MOSFET (i = K (v_gs - V_t)^2); single-ended class-A stage with local degeneration g_m R_s = 30 (a source follower into its load) and no global feedback; drain current swings +80 % / -79 % of the quiescent current at 0 dBFS (rated output, never cut off)",
+    "layer": {
+      "kind": "chebyshev",
+      "levels_db": [
+        -47.8,
+        -60.5,
+        -71.2,
+        -80.9,
+        -90.0,
+        -98.6,
+        -107.0,
+        -115.2
+      ],
+      "signs": [
+        "+",
+        "-",
+        "+",
+        "-",
+        "+",
+        "-",
+        "+",
+        "-"
+      ],
+      "drive_db": 0.0,
+      "amount": 1.0,
+      "load_law": {
+        "exponent": 1.0
+      },
+      "clip": {
+        "device": "solid_state",
+        "positive": {
+          "headroom": 0.5529,
+          "knee": 32.0,
+          "conduct": 1.0,
+          "onset": 0.0068
+        },
+        "negative": {
+          "headroom": 0.2777,
+          "knee": 30.297,
+          "conduct": 1.0,
+          "onset": 0.001
+        }
+      }
+    }
+  },
+  {
+    "id": "pp_mosfet_class_a",
+    "name": "Push-pull MOSFET, class A",
+    "origin": "computed",
+    "reference": "0 dBFS = rated output (12.8 V peak / 10.24 W into 8 ohm, 1 A per device, 0.5 dB mismatch)",
+    "source": "Computed by examples/harmonics_presetgen.rs (static curve projected onto T2..T9): EKV complementary class-A MOSFET source-follower pair on a shared output node (V_t = 4 V, K_n = 1.170 / K_p = 1.312 A/V^2, g_m mismatch +0.5 dB, lambda = 0.002/V, I_q = 1 A each, R_s = 0.1 ohm per source, z_out = 0.27 ohm, +/-20 V rails); 12.8 V peak (10.24 W) into 8 ohm at 0 dBFS, no global feedback",
+    "layer": {
+      "kind": "chebyshev",
+      "levels_db": [
+        -78.1,
+        -77.3,
+        -109.2,
+        -113.2,
+        null,
+        null,
+        null,
+        null
+      ],
+      "signs": [
+        "-",
+        "-",
+        "-",
+        "-",
+        "+",
+        "+",
+        "+",
+        "+"
+      ],
+      "drive_db": 0.0,
+      "amount": 1.0,
+      "load_law": {
+        "exponent": 1.0
+      },
+      "clip": {
+        "device": "solid_state",
+        "positive": {
+          "headroom": 0.539,
+          "knee": 7.81,
+          "conduct": 1.0,
+          "onset": 0.0536
+        },
+        "negative": {
+          "headroom": 0.5384,
+          "knee": 8.314,
+          "conduct": 1.0,
+          "onset": 0.0219
+        }
+      }
+    }
+  },
+  {
+    "id": "se_jfet_driver",
+    "name": "Single-ended JFET, driver",
+    "origin": "computed",
+    "reference": "0 dBFS = 13.2 V peak drain swing (drives a class-A MOSFET follower to rated output into 8 ohm)",
+    "source": "Computed by examples/harmonics_presetgen.rs (static curve projected onto T2..T9): EKV N-JFET common-source front end (I_DSS = 24 mA, V_p = -1.2 V, I_q = 12 mA, g_m R_s = 15, lambda = 0.005/V, R_s = 511 ohm to -20 V, R_d = 2577 ohm to +36 V); 13.2 V peak drain swing (2.83 V peak input) = 0 dBFS, no global feedback",
+    "layer": {
+      "kind": "chebyshev",
+      "levels_db": [
+        -53.7,
+        -69.0,
+        -87.1,
+        -103.4,
+        -119.3,
+        null,
+        null,
+        null
+      ],
+      "signs": [
+        "+",
+        "-",
+        "+",
+        "-",
+        "+",
+        "+",
+        "+",
+        "+"
+      ],
+      "drive_db": 0.0,
+      "amount": 1.0,
+      "clip": {
+        "device": "solid_state",
+        "positive": {
+          "headroom": 0.1829,
+          "knee": 2.429,
+          "conduct": 1.0,
+          "onset": 0.004
+        },
+        "negative": {
+          "headroom": 1.36,
+          "knee": 14.245,
+          "conduct": 1.0,
+          "onset": 0.0765
+        }
+      }
+    }
+  },
+  {
+    "id": "otl_cathode_follower",
+    "name": "OTL triode cathode follower",
+    "origin": "computed",
+    "reference": "0 dBFS = grid swing of 30 V peak (14.6 V peak / 357 mW into 300 ohm)",
+    "source": "Computed by examples/harmonics_presetgen.rs (static curve projected onto T2..T9): Koren triode model (low-mu OTL output triode, mu=2, ex=1.4, kg1=1400, kp=14, kvb=300); OTL cathode follower AC-coupled to 300 ohm load, quiescent plate-to-cathode 135 V, bias -45 V (120.3 mA, output impedance 102 ohm), grid swing +/-30 V peak (14.6 V peak / 357 mW into load) = 0 dBFS; https://www.normankoren.com/Audio/Tubemodspice_article.html",
+    "layer": {
+      "kind": "chebyshev",
+      "levels_db": [
+        -36.0,
+        -55.1,
+        -75.4,
+        -95.3,
+        -115.1,
+        null,
+        null,
+        null
+      ],
+      "signs": [
+        "+",
+        "-",
+        "+",
+        "-",
+        "+",
+        "+",
+        "+",
+        "+"
+      ],
+      "drive_db": 0.0,
+      "amount": 1.0,
+      "load_law": {
+        "exponent": 0.6,
+        "low_exponent": 0.45
+      },
+      "clip": {
+        "device": "triode",
+        "positive": {
+          "headroom": 7.9848,
+          "knee": 31.881,
+          "conduct": 0.0373,
+          "onset": 0.0611,
+          "conduct_from": 2.1035
+        },
+        "negative": {
+          "headroom": 1.7999,
+          "knee": 2.756,
+          "conduct": 1.0,
+          "onset": 0.1964
+        }
+      }
     }
   },
   {
     "id": "solid_state_feedback",
     "name": "High-feedback solid state",
     "origin": "archetype",
-    "reference": "0 dBFS sine near full output, levels at 1 kHz",
-    "source": "Archetype: a class-AB transistor amplifier with heavy global feedback and dominant-pole compensation, near full output; mostly odd orders (soft clipping of a symmetrical output stage) with a little H2, about 0.05 % THD at 1 kHz; the loop gain falls 6 dB/oct above about 2 kHz, so the residual distortion rises 6 dB/oct toward the treble (about +17 dB by 20 kHz)",
+    "reference": "0 dBFS sine near rated power (100 W into 8 ohm), levels at 1 kHz",
+    "source": "Archetype: a class-AB transistor power amplifier with heavy global feedback and dominant-pole compensation (open-loop pole near 6 kHz), near rated power (100 W into 8 ohm); mostly odd orders from soft symmetrical stage compression with a trace of H2 from complementary mismatch, about 0.04 % THD at 1 kHz; loop gain at each product frequency sets that order's distortion, so order k rises 6 dB/oct above 6 kHz / k, capped at +20 dB (about 0.12 % THD at 6 kHz and 0.27 % at 20 kHz); class AB at the optimum idle (the emitter resistors' quiescent drop equal to the thermal voltage), so its crossover residue is small and, with the loop gain falling, rises toward the treble; it clips hard at its rails and sticks there for about 50 us as its loop recovers",
     "layer": {
       "kind": "chebyshev",
       "levels_db": [
-        -78.0,
+        -80.0,
         -68.0,
-        -94.0,
-        -76.0,
+        -98.0,
+        -78.0,
         null,
-        -86.0,
+        -88.0,
         null,
-        -96.0
+        -98.0
       ],
       "signs": [
         "+",
         "-",
-        "+",
+        "-",
         "+",
         "+",
         "-",
@@ -293,32 +1711,128 @@
         "high": {
           "hz": 2000.0,
           "db": 20.0
-        }
+        },
+        "orders": [
+          {
+            "low": {
+              "hz": 100.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 3000.0,
+              "db": 20.0
+            }
+          },
+          null,
+          {
+            "low": {
+              "hz": 100.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 1500.0,
+              "db": 20.0
+            }
+          },
+          {
+            "low": {
+              "hz": 100.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 1200.0,
+              "db": 20.0
+            }
+          },
+          {
+            "low": {
+              "hz": 100.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 1000.0,
+              "db": 20.0
+            }
+          },
+          {
+            "low": {
+              "hz": 100.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 857.1,
+              "db": 20.0
+            }
+          },
+          {
+            "low": {
+              "hz": 100.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 750.0,
+              "db": 20.0
+            }
+          },
+          {
+            "low": {
+              "hz": 100.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 666.7,
+              "db": 20.0
+            }
+          }
+        ]
+      },
+      "clip": {
+        "device": "solid_state",
+        "positive": {
+          "headroom": 0.1,
+          "knee": 12.0,
+          "conduct": 1.0,
+          "onset": 0.05
+        },
+        "negative": {
+          "headroom": 0.1,
+          "knee": 12.0,
+          "conduct": 1.0,
+          "onset": 0.05
+        },
+        "recovery_ms": 0.05
+      },
+      "crossover": {
+        "class": "ab",
+        "law": "exponential",
+        "idle": 1.0,
+        "feedback_db": 40.0,
+        "loop_hz": 6000.0
       }
     }
   },
   {
-    "id": "pp_pentode_feedback",
-    "name": "Push-pull pentode, feedback",
+    "id": "solid_state_low_feedback",
+    "name": "Low-feedback solid state",
     "origin": "archetype",
-    "reference": "0 dBFS sine near full output, levels at 1 kHz",
-    "source": "Archetype: a push-pull pentode output stage with moderate global feedback through an output transformer, near full output; mostly odd orders (about 0.6 % H3 at 1 kHz) with a little H2 from imbalance; the odd orders rise 12 dB/oct below about 60 Hz, up to +12 dB, as the transformer core nears saturation, and all orders rise 6 dB/oct above about 6 kHz, up to +6 dB, as the feedback falls",
+    "reference": "0 dBFS sine near rated power (100 W into 8 ohm), levels at 1 kHz",
+    "source": "Archetype: a class-AB transistor power amplifier with light global feedback (about 18 dB) and a wider open-loop dominant pole near 15 kHz, near rated power (100 W into 8 ohm); about 0.16 % THD at 1 kHz, mostly odd orders with slight complementary H2; order k rises 6 dB/oct above 15 kHz / k, capped at +16 dB, and low feedback leaves moderate load dependence (exponent 0.5) as output-device current swing rises into low impedances; class AB at the optimum idle, its crossover residue reduced by the lighter loop; it clips more softly than a high-feedback amp (the output stage's own compression shows before the rails) and sticks only briefly",
     "layer": {
       "kind": "chebyshev",
       "levels_db": [
-        -62.0,
-        -44.0,
-        -78.0,
-        -58.0,
+        -68.0,
+        -56.0,
+        -86.0,
+        -68.0,
         null,
-        -72.0,
+        -80.0,
         null,
-        -86.0
+        -92.0
       ],
       "signs": [
         "+",
         "-",
-        "+",
+        "-",
         "+",
         "+",
         "-",
@@ -329,13 +1843,405 @@
       "amount": 1.0,
       "tilt": {
         "low": {
-          "hz": 60.0,
+          "hz": 100.0,
+          "db": 0.0
+        },
+        "high": {
+          "hz": 5000.0,
+          "db": 16.0
+        },
+        "orders": [
+          {
+            "low": {
+              "hz": 100.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 7500.0,
+              "db": 16.0
+            }
+          },
+          null,
+          {
+            "low": {
+              "hz": 100.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 3750.0,
+              "db": 16.0
+            }
+          },
+          {
+            "low": {
+              "hz": 100.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 3000.0,
+              "db": 16.0
+            }
+          },
+          {
+            "low": {
+              "hz": 100.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 2500.0,
+              "db": 16.0
+            }
+          },
+          {
+            "low": {
+              "hz": 100.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 2142.9,
+              "db": 16.0
+            }
+          },
+          {
+            "low": {
+              "hz": 100.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 1875.0,
+              "db": 16.0
+            }
+          },
+          {
+            "low": {
+              "hz": 100.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 1666.7,
+              "db": 16.0
+            }
+          }
+        ]
+      },
+      "load_law": {
+        "exponent": 0.5
+      },
+      "clip": {
+        "device": "solid_state",
+        "positive": {
+          "headroom": 0.25,
+          "knee": 5.0,
+          "conduct": 1.0,
+          "onset": 0.05
+        },
+        "negative": {
+          "headroom": 0.25,
+          "knee": 5.0,
+          "conduct": 1.0,
+          "onset": 0.05
+        },
+        "recovery_ms": 0.02
+      },
+      "crossover": {
+        "class": "ab",
+        "law": "exponential",
+        "idle": 1.0,
+        "feedback_db": 18.0,
+        "loop_hz": 15000.0
+      }
+    }
+  },
+  {
+    "id": "pp_pentode_feedback",
+    "name": "Push-pull pentode, feedback",
+    "origin": "archetype",
+    "reference": "0 dBFS sine near rated power (40 W into 8 ohm), levels at 1 kHz",
+    "source": "Archetype: a push-pull power pentode stage with moderate global feedback (about 14 dB) around an ungapped output transformer (open-loop pole near 18 kHz), near rated power (40 W into 8 ohm); mostly odd orders (about 0.6 % H3 at 1 kHz) with residual H2 from slight tube mismatch; the transformer core's bass rise is its own layer (a linked push-pull output transformer, as in the push-pull amp system), and order k rises 6 dB/oct above 18 kHz / k, capped at +14 dB, as loop gain falls; class AB1 with the pair's overlap at 60 % of the swing, its crossover residue reduced by the feedback and rising as the loop gain falls; past its edge the grids draw current through the driver (soft) and the plates reach the knee, with blocking as the coupling capacitors charge",
+    "layer": {
+      "kind": "chebyshev",
+      "levels_db": [
+        -60.0,
+        -44.0,
+        -84.0,
+        -58.0,
+        null,
+        -72.0,
+        null,
+        -86.0
+      ],
+      "signs": [
+        "+",
+        "-",
+        "-",
+        "+",
+        "+",
+        "-",
+        "+",
+        "+"
+      ],
+      "drive_db": 0.0,
+      "amount": 1.0,
+      "tilt": {
+        "low": {
+          "hz": 45.0,
+          "db": 0.0
+        },
+        "high": {
+          "hz": 6000.0,
+          "db": 14.0
+        },
+        "orders": [
+          {
+            "low": {
+              "hz": 45.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 9000.0,
+              "db": 14.0
+            }
+          },
+          null,
+          {
+            "low": {
+              "hz": 45.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 4500.0,
+              "db": 14.0
+            }
+          },
+          {
+            "low": {
+              "hz": 45.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 3600.0,
+              "db": 14.0
+            }
+          },
+          {
+            "low": {
+              "hz": 45.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 3000.0,
+              "db": 14.0
+            }
+          },
+          {
+            "low": {
+              "hz": 45.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 2571.4,
+              "db": 14.0
+            }
+          },
+          {
+            "low": {
+              "hz": 45.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 2250.0,
+              "db": 14.0
+            }
+          },
+          {
+            "low": {
+              "hz": 45.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 2000.0,
+              "db": 14.0
+            }
+          }
+        ]
+      },
+      "load_law": {
+        "exponent": 0.35,
+        "low_exponent": 0.45
+      },
+      "clip": {
+        "device": "pentode",
+        "positive": {
+          "headroom": 0.5236,
+          "knee": 1.19,
+          "conduct": 0.0396,
+          "onset": 0.0118,
+          "conduct_from": 1.2
+        },
+        "negative": {
+          "headroom": 0.5236,
+          "knee": 1.19,
+          "conduct": 0.0396,
+          "onset": 0.0118,
+          "conduct_from": 1.2
+        },
+        "blocking": {
+          "charge_ms": 1.32,
+          "recover_ms": 22.0
+        }
+      },
+      "crossover": {
+        "class": "ab",
+        "law": "three_halves",
+        "idle": 0.6,
+        "feedback_db": 14.0,
+        "loop_hz": 18000.0
+      }
+    }
+  },
+  {
+    "id": "pp_pentode_low_feedback",
+    "name": "Push-pull pentode, light feedback",
+    "origin": "archetype",
+    "reference": "0 dBFS sine near rated power (40 W into 8 ohm), levels at 1 kHz",
+    "source": "Archetype: a push-pull power pentode stage with light global feedback (about 6 dB) around an ungapped output transformer (open-loop pole near 18 kHz), near rated power (40 W into 8 ohm); about 1.2 % H3 at 1 kHz with residual H2 from slight tube mismatch; the odd orders rise 12 dB/oct below about 45 Hz, up to +12 dB, and order k rises 6 dB/oct above 18 kHz / k, capped at +6 dB; with only 6 dB of feedback, the loop-gain rise with load nearly cancels the pentode's open-loop rise (load exponent 0.1); class AB1 with the pair's overlap at 60 % of the swing, its crossover residue barely reduced by the light loop; past its edge the grids draw current through the driver (soft) and the plates reach the knee, with blocking as the coupling capacitors charge",
+    "layer": {
+      "kind": "chebyshev",
+      "levels_db": [
+        -54.0,
+        -38.0,
+        -78.0,
+        -52.0,
+        null,
+        -66.0,
+        null,
+        -80.0
+      ],
+      "signs": [
+        "+",
+        "-",
+        "-",
+        "+",
+        "+",
+        "-",
+        "+",
+        "+"
+      ],
+      "drive_db": 0.0,
+      "amount": 1.0,
+      "tilt": {
+        "low": {
+          "hz": 45.0,
           "db": 12.0
         },
         "high": {
           "hz": 6000.0,
           "db": 6.0
+        },
+        "orders": [
+          {
+            "low": {
+              "hz": 45.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 9000.0,
+              "db": 6.0
+            }
+          },
+          null,
+          {
+            "low": {
+              "hz": 45.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 4500.0,
+              "db": 6.0
+            }
+          },
+          {
+            "low": {
+              "hz": 45.0,
+              "db": 12.0
+            },
+            "high": {
+              "hz": 3600.0,
+              "db": 6.0
+            }
+          },
+          {
+            "low": {
+              "hz": 45.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 3000.0,
+              "db": 6.0
+            }
+          },
+          {
+            "low": {
+              "hz": 45.0,
+              "db": 12.0
+            },
+            "high": {
+              "hz": 2571.4,
+              "db": 6.0
+            }
+          },
+          {
+            "low": {
+              "hz": 45.0,
+              "db": 0.0
+            },
+            "high": {
+              "hz": 2250.0,
+              "db": 6.0
+            }
+          },
+          {
+            "low": {
+              "hz": 45.0,
+              "db": 12.0
+            },
+            "high": {
+              "hz": 2000.0,
+              "db": 6.0
+            }
+          }
+        ]
+      },
+      "load_law": {
+        "exponent": 0.1
+      },
+      "clip": {
+        "device": "pentode",
+        "positive": {
+          "headroom": 0.5236,
+          "knee": 1.19,
+          "conduct": 0.0396,
+          "onset": 0.0118,
+          "conduct_from": 1.2
+        },
+        "negative": {
+          "headroom": 0.5236,
+          "knee": 1.19,
+          "conduct": 0.0396,
+          "onset": 0.0118,
+          "conduct_from": 1.2
+        },
+        "blocking": {
+          "charge_ms": 1.32,
+          "recover_ms": 22.0
         }
+      },
+      "crossover": {
+        "class": "ab",
+        "law": "three_halves",
+        "idle": 0.6,
+        "feedback_db": 6.0,
+        "loop_hz": 18000.0
       }
     }
   },
@@ -343,27 +2249,130 @@
     "id": "output_transformer",
     "name": "Output transformer",
     "origin": "archetype",
-    "reference": "H3 at 20 Hz for a 0 dBFS sine",
-    "source": "Archetype: output transformer core saturation; core flux rises 6 dB/oct below the 100 Hz corner (H3 about 12 dB/oct), and the 12 dB boost limit flattens it below 25 Hz as the winding resistance does; about 6 % H3 at 20 Hz, 3.5 % at 40 Hz and 0.4 % at 1 kHz at full scale",
+    "reference": "THD at 96 Hz for a 0 dBFS sine at rated power",
+    "source": "Archetype: single-ended output transformer on grain-oriented silicon steel, voltage driven, after the runtime circuit reference: the standing plate current needs an air gap (here it carries 70 % of the magnetising force at the operating point) and holds the core at 0.3 of its saturation flux, so its curve is off centre and it makes mostly H2, about 20 dB over its H3, rising 1 dB per dB and 12 dB per octave toward the bass, and saturates first on the half-cycle that adds to the standing flux. Minor loops about a DC bias are nearly reversible, so it keeps a tenth of the steel's hysteresis. Bass corner 20 Hz from its primary inductance; at rated power 1 % THD at 96 Hz (4.8 times the corner)",
     "layer": {
       "kind": "flux",
-      "corner_hz": 100.0,
-      "max_boost_db": 12.0,
-      "target_h3_db": -24.0,
-      "calibration_hz": 20.0
+      "corner_hz": 20.0,
+      "max_boost_db": 24.0,
+      "target_h3_db": -40.0,
+      "calibration_hz": 96.0,
+      "calibration_thd": true,
+      "transformer": {
+        "material": "grain_oriented_steel",
+        "gap": 2.33,
+        "dc_bias": -0.3,
+        "hysteresis": 0.1
+      }
+    }
+  },
+  {
+    "id": "se_output_transformer_amorphous",
+    "name": "Output transformer, amorphous core",
+    "origin": "archetype",
+    "reference": "THD at 96 Hz for a 0 dBFS sine at rated power",
+    "source": "Archetype: single-ended output transformer on an iron-based amorphous C-core, gapped and biased as the silicon-steel one (0.3 of its saturation flux) with a squarer curve and a narrower loop: mostly H2 from the bias, its H3 lower at low levels and rising faster toward rated power (the squarer knee); 0.8 % THD at 96 Hz at rated power (20 Hz bass corner)",
+    "layer": {
+      "kind": "flux",
+      "corner_hz": 20.0,
+      "max_boost_db": 24.0,
+      "target_h3_db": -42.0,
+      "calibration_hz": 96.0,
+      "calibration_thd": true,
+      "transformer": {
+        "material": "amorphous",
+        "gap": 2.33,
+        "dc_bias": -0.3,
+        "hysteresis": 0.1
+      }
+    }
+  },
+  {
+    "id": "pp_output_transformer",
+    "name": "Push-pull output transformer",
+    "origin": "archetype",
+    "reference": "THD at 27 Hz for a 0 dBFS sine at rated power",
+    "source": "Archetype: push-pull output transformer on interleaved grain-oriented silicon steel, ungapped (the opposing plate currents cancel their DC flux), so it keeps its full permeability: bass corner 6 Hz, 1 % THD (nearly all H3) at rated power at 27 Hz (4.5 times the corner, as for an ungapped core). Its soft knee and, below about a tenth of its knee flux, its Rayleigh loops make its H3 fall about 1 dB per dB of level, not the 2 dB of a cubic curve",
+    "layer": {
+      "kind": "flux",
+      "corner_hz": 6.0,
+      "max_boost_db": 24.0,
+      "target_h3_db": -40.0,
+      "calibration_hz": 27.0,
+      "calibration_thd": true,
+      "transformer": {
+        "material": "grain_oriented_steel"
+      }
+    }
+  },
+  {
+    "id": "pp_output_transformer_nickel",
+    "name": "Push-pull output transformer, nickel core",
+    "origin": "archetype",
+    "reference": "THD at 24 Hz for a 0 dBFS sine at rated power",
+    "source": "Archetype: push-pull output transformer on 50 % nickel-iron laminations, ungapped: higher permeability (bass corner 4 Hz for the same winding) and a narrow hysteresis loop, but a lower saturation flux (about 1.5 T), so it reaches 1 % THD at rated power at 24 Hz (6 times the corner); its low-level loop is a fraction of the steel's, so below full output it is markedly cleaner (at 20 Hz about 10 dB less THD 10 to 20 dB down), close to the steel core near the floor",
+    "layer": {
+      "kind": "flux",
+      "corner_hz": 4.0,
+      "max_boost_db": 24.0,
+      "target_h3_db": -40.0,
+      "calibration_hz": 24.0,
+      "calibration_thd": true,
+      "transformer": {
+        "material": "nickel50"
+      }
+    }
+  },
+  {
+    "id": "pp_output_transformer_economy",
+    "name": "Push-pull output transformer, economy core",
+    "origin": "archetype",
+    "reference": "THD at 30 Hz for a 0 dBFS sine at rated power",
+    "source": "Archetype: push-pull output transformer on non-oriented silicon-steel EI laminations, ungapped: a softer knee and the widest hysteresis loop of the steels, bass corner 10 Hz and 1 % THD at rated power at 30 Hz (3 times the corner)",
+    "layer": {
+      "kind": "flux",
+      "corner_hz": 10.0,
+      "max_boost_db": 24.0,
+      "target_h3_db": -40.0,
+      "calibration_hz": 30.0,
+      "calibration_thd": true,
+      "transformer": {
+        "material": "non_oriented_steel"
+      }
+    }
+  },
+  {
+    "id": "interstage_transformer",
+    "name": "Interstage transformer",
+    "origin": "archetype",
+    "reference": "THD at 60 Hz for a 0 dBFS sine at the driver's full swing",
+    "source": "Archetype: single-ended interstage transformer between a driver and a power grid on 50 % nickel-iron, gapped for the driver's plate current (bias 0.3 of its saturation flux): mostly H2 from the bias, 0.5 % THD at 60 Hz at the driver's full swing, bass corner 15 Hz",
+    "layer": {
+      "kind": "flux",
+      "corner_hz": 15.0,
+      "max_boost_db": 24.0,
+      "target_h3_db": -46.0,
+      "calibration_hz": 60.0,
+      "calibration_thd": true,
+      "transformer": {
+        "material": "nickel50",
+        "gap": 2.33,
+        "dc_bias": -0.3,
+        "hysteresis": 0.1
+      }
     }
   },
   {
     "id": "tape",
     "name": "Tape, hot",
     "origin": "archetype",
-    "reference": "H3 at 1 kHz for a 0 dBFS sine",
-    "source": "Archetype: tape saturation driven hot; about 3 % H3 at 1 kHz at full scale (near maximum output level), rising about 10 dB toward the bass (about 9 % at 40 Hz) below a 400 Hz corner with a 6 dB boost limit",
+    "reference": "H3 at 1 kHz for a 0 dBFS sine at tape MOL (3 % H3)",
+    "source": "Archetype: tape saturation driven to maximum output level (MOL, 3 % H3 at 1 kHz = -30.5 dBc at full scale), rising toward the bass below a 110 Hz corner with a 3.5 dB boost limit: about 4 dB more H3 at 100 Hz and 7 dB more at 40 Hz, as 15 ips tape's MOL falls 2 to 3.5 dB in the bass",
     "layer": {
       "kind": "flux",
-      "corner_hz": 400.0,
-      "max_boost_db": 6.0,
-      "target_h3_db": -30.0,
+      "corner_hz": 110.0,
+      "max_boost_db": 3.5,
+      "target_h3_db": -30.5,
       "calibration_hz": 1000.0
     }
   },
@@ -371,28 +2380,35 @@
     "id": "tape_master",
     "name": "Mastering tape",
     "origin": "archetype",
-    "reference": "H3 at 1 kHz for a 0 dBFS sine",
-    "source": "Archetype: well-aligned mastering tape (Jiles-Atherton hysteresis), fitted to measurements of a real reel-to-reel recorder at its maximum output level: about 3 % H3 at 1 kHz at full scale (narrow loop, width 0.25), falling about 2 dB per dB of level; a record/playback bass EQ pair (+3.5 dB below 100 Hz into the core, exact inverse after) lets the distortion rise toward the bass as measured (H3 about +8 dB at 40 Hz); a small field offset leaves only a trace of H2 (about -49 dBc at 1 kHz)",
+    "reference": "H3 at 1 kHz for a 0 dBFS sine at tape MOL (3 % H3, about +9 dB over 0 VU)",
+    "source": "Archetype: well-aligned 15 ips mastering tape on an IEC machine (Jiles-Atherton hysteresis), calibrated to maximum output level (MOL: 3.0 % H3 = -30.5 dBc at 1 kHz at full scale, about 0.2 % at -12 dBFS; narrow loop, width 0.25), falling about 2 dB per dB of level. The treble reaches the core at its playback level, so H3 stays about flat with frequency as on real decks, and short wavelengths saturate on their own, each on its own level (a loud treble leaves the mids): a mastering formulation's 10 kHz saturation output (SOL) peaks 4.5 dB below its 1 kHz MOL at 15 ips IEC (datasheet: MOL +12.5 dB and SOL +10.5 dB at 15 ips NAB), so a full-scale 10 kHz tone compresses about 4.5 dB (4.7 at 96 kHz, 4.2 at 44.1 kHz) with H3 near -30.5 dBc. A bass EQ pair (+3.5 dB below 100 Hz into the core, exact inverse after) puts H3 at 40 Hz about 8 dB over 1 kHz (8.6 dB on a measured 7.5 ips deck); a +1.5 dB head bump near 50 Hz and a 2.5 µm playback gap shape the playback; a small field offset leaves a trace of H2 (about -49 dBc at 1 kHz)",
     "layer": {
       "kind": "hysteresis",
       "saturation": 0.35,
       "width": 0.25,
       "amount": 1.0,
-      "target_h3_db": -30.0,
+      "target_h3_db": -30.5,
       "calibration_hz": 1000.0,
       "bass_eq": {
         "hz": 100.0,
         "db": 3.5
       },
-      "asymmetry": 0.03
+      "asymmetry": 0.03,
+      "machine": {
+        "speed_ips": 15.0,
+        "eq": "iec",
+        "sol_gap_db": 4.5,
+        "head_bump_db": 1.5,
+        "gap_um": 2.5
+      }
     }
   },
   {
     "id": "tape_studio",
     "name": "Studio tape",
     "origin": "archetype",
-    "reference": "H3 at 1 kHz for a 0 dBFS sine",
-    "source": "Archetype: studio tape (Jiles-Atherton hysteresis) driven about 2 dB past the measured recorder's maximum output level: about 5.6 % H3 at 1 kHz at full scale (medium loop, width 0.35) with the measured level law; a record/playback bass EQ pair (+3.5 dB below 110 Hz into the core, exact inverse after) lets the distortion rise toward the bass; a moderate field offset gives H2 about -35 dBc at 1 kHz",
+    "reference": "H3 at 1 kHz for a 0 dBFS sine about 2.5 dB past tape MOL",
+    "source": "Archetype: 15 ips studio tape on a NAB machine (Jiles-Atherton hysteresis) driven about 2.5 dB past maximum output level: about 5.6 % H3 (-25 dBc) at 1 kHz at full scale and 0.45 % at -12 dBFS (medium loop, width 0.35). NAB's 3180 µs bass pre-emphasis drives the bass into the core (H3 at 40 Hz about 8 dB over 1 kHz); a high output formulation's 10 kHz saturation output peaks about level with its 1 kHz MOL at 15 ips NAB, as its datasheet gives (a full-scale 10 kHz tone compresses about 3.5 dB, H3 near -25 dBc); a +2 dB head bump near 50 Hz and a 2.5 µm gap; a moderate field offset gives H2 about -35 dBc at 1 kHz",
     "layer": {
       "kind": "hysteresis",
       "saturation": 0.35,
@@ -400,31 +2416,485 @@
       "amount": 1.0,
       "target_h3_db": -25.0,
       "calibration_hz": 1000.0,
-      "bass_eq": {
-        "hz": 110.0,
-        "db": 3.5
-      },
-      "asymmetry": 0.13
+      "asymmetry": 0.13,
+      "machine": {
+        "speed_ips": 15.0,
+        "eq": "nab",
+        "sol_gap_db": 2.5,
+        "head_bump_db": 2.0,
+        "gap_um": 2.5
+      }
     }
   },
   {
     "id": "tape_vintage",
     "name": "Vintage tape",
     "origin": "archetype",
-    "reference": "H3 at 1 kHz for a 0 dBFS sine",
-    "source": "Archetype: vintage tape (Jiles-Atherton hysteresis) driven about 4 dB past the measured recorder's maximum output level: about 9 % H3 at 1 kHz at full scale (10 % calibrated on the symmetric core; wider loop, width 0.4) with the measured level law; a record/playback bass EQ pair (+4 dB below 110 Hz into the core, exact inverse after) lets the distortion rise toward the bass; the field offset fitted to the measured machine gives H2 about -23 dBc at 1 kHz, close to H3",
+    "reference": "H3 at 1 kHz for a 0 dBFS sine about 2 dB past tape MOL",
+    "source": "Archetype: a vintage 7.5 ips NAB reel-to-reel deck on older tape (Jiles-Atherton hysteresis), aligned but driven about 2 dB past maximum output level: about 5 % H3 (-26 dBc) at 1 kHz at full scale and 0.5 % at -12 dBFS (wide loop, width 0.45). At half speed the wavelengths halve: the treble saturates about 6 dB below MOL at 10 kHz (a high output formulation's 7.5 ips datasheet gives 6.5), so a full-scale 10 kHz tone compresses about 9 dB (7.4 at 44.1 kHz) and a 4 kHz tone about 6 dB, H3 staying near the 1 kHz level. Driven to 3 % H3 at 1 kHz it compresses 0.2 / 1.1 / 3.8 / 5.3 dB at 1 / 2 / 4 / 6.3 kHz (a measured 7.5 ips deck: 0.2 / 1.4 / 3.0 / 3.1) with H3 at 4 kHz -30.5 dBc (the deck's -33.7), and the bass pre-emphasis gives about 13 % THD at 40 Hz at full scale; a +1.5 dB head bump near 25 Hz and a 3 µm gap; a small field offset gives H2 about -36 dBc at 1 kHz at full scale and -45 dBc at -12 dBFS",
+    "layer": {
+      "kind": "hysteresis",
+      "saturation": 0.35,
+      "width": 0.45,
+      "amount": 1.0,
+      "target_h3_db": -26.0,
+      "calibration_hz": 1000.0,
+      "asymmetry": 0.12,
+      "machine": {
+        "speed_ips": 7.5,
+        "eq": "nab",
+        "sol_gap_db": 2.5,
+        "head_bump_db": 1.5,
+        "gap_um": 3.0
+      }
+    }
+  },
+  {
+    "id": "tape_30ips",
+    "name": "Mastering tape, 30 ips",
+    "origin": "archetype",
+    "reference": "H3 at 1 kHz for a 0 dBFS sine at tape MOL (3 % H3)",
+    "source": "Archetype: 30 ips mastering tape on an AES machine (Jiles-Atherton hysteresis) at maximum output level: 3.0 % H3 (-30.5 dBc) at 1 kHz at full scale, about 0.2 % at -12 dBFS (narrow loop, width 0.25). Twice the speed doubles the wavelengths: the treble saturates at about its MOL at 10 kHz (a mastering formulation's 30 ips datasheet gives 1.5 dB below), so a full-scale 10 kHz tone compresses about 2 dB (H3 near -30.5 dBc). The bass EQ pair (+3.5 dB below 100 Hz into the core) and a larger head bump (+2.5 dB near 100 Hz, which lifts the bass tones' harmonics too) put H3 at 40 Hz about 11 dB over 1 kHz; a 2.5 µm gap; a small field offset gives H2 about -49 dBc at 1 kHz",
+    "layer": {
+      "kind": "hysteresis",
+      "saturation": 0.35,
+      "width": 0.25,
+      "amount": 1.0,
+      "target_h3_db": -30.5,
+      "calibration_hz": 1000.0,
+      "bass_eq": {
+        "hz": 100.0,
+        "db": 3.5
+      },
+      "asymmetry": 0.03,
+      "machine": {
+        "speed_ips": 30.0,
+        "eq": "aes",
+        "sol_gap_db": 4.5,
+        "head_bump_db": 2.5,
+        "gap_um": 2.5
+      }
+    }
+  },
+  {
+    "id": "tape_slow",
+    "name": "Tape, 3.75 ips",
+    "origin": "archetype",
+    "reference": "H3 at 1 kHz for a 0 dBFS sine at tape MOL (3 % H3)",
+    "source": "Archetype: 3.75 ips tape holding its treble like a measured 3.75 ips deck's (Jiles-Atherton hysteresis, 90/3180 µs EQ; formulation gap 0 dB, a long play datasheet gives 1.5) at maximum output level: 3.0 % H3 (-30.5 dBc) at 1 kHz at full scale and about 0.3 % at -12 dBFS (wide loop, width 0.4). At a quarter of 15 ips the treble saturates far below MOL: it compresses 0.8 / 2.8 / 4.6 / 5 dB at 1 / 2 / 4 / 6.3 kHz at full scale (the deck: 0.8 / 1.4 / 4.9 / 10), H3 staying near the 1 kHz level (-30.7 dBc at 4 kHz, the deck's -30.4). The 3180 µs bass pre-emphasis puts H3 at 40 Hz about 9 dB over 1 kHz; a +1 dB head bump near 12.5 Hz and a 2 µm gap (a fine head for the short wavelengths); a field offset gives H2 about -39 dBc at 1 kHz",
     "layer": {
       "kind": "hysteresis",
       "saturation": 0.35,
       "width": 0.4,
       "amount": 1.0,
-      "target_h3_db": -20.0,
+      "target_h3_db": -30.5,
       "calibration_hz": 1000.0,
-      "bass_eq": {
-        "hz": 110.0,
-        "db": 4.0
+      "asymmetry": 0.1,
+      "machine": {
+        "speed_ips": 3.75,
+        "eq": "iec",
+        "sol_gap_db": 0.0,
+        "head_bump_db": 1.0,
+        "gap_um": 2.0
+      }
+    }
+  },
+  {
+    "id": "ss_class_ab_cold",
+    "name": "Solid state, cold bias",
+    "origin": "archetype",
+    "reference": "0 dBFS sine near rated power (100 W into 8 ohm), levels at 1 kHz",
+    "source": "Archetype: the high-feedback class-AB transistor amplifier biased cold (the emitter resistors' quiescent drop at 0.3 of the thermal voltage): the gain dips at the crossing, so crossover products stand out at low levels and rise toward the treble as the loop gain falls",
+    "layer": {
+      "kind": "chebyshev",
+      "levels_db": [
+        -80.0,
+        -68.0,
+        -98.0,
+        -78.0,
+        null,
+        -88.0,
+        null,
+        -98.0
+      ],
+      "signs": [
+        "+",
+        "-",
+        "-",
+        "+",
+        "+",
+        "-",
+        "+",
+        "+"
+      ],
+      "drive_db": 0.0,
+      "amount": 1.0,
+      "tilt": {
+        "low": {
+          "hz": 100.0,
+          "db": 0.0
+        },
+        "high": {
+          "hz": 2000.0,
+          "db": 10.0
+        }
       },
-      "asymmetry": 0.5
+      "clip": {
+        "device": "solid_state",
+        "positive": {
+          "headroom": 0.1,
+          "knee": 12.0,
+          "conduct": 1.0,
+          "onset": 0.05
+        },
+        "negative": {
+          "headroom": 0.1,
+          "knee": 12.0,
+          "conduct": 1.0,
+          "onset": 0.05
+        },
+        "recovery_ms": 0.05
+      },
+      "crossover": {
+        "class": "ab",
+        "law": "exponential",
+        "idle": 0.3,
+        "feedback_db": 40.0,
+        "loop_hz": 2000.0
+      }
+    }
+  },
+  {
+    "id": "ss_class_ab_hot",
+    "name": "Solid state, hot bias",
+    "origin": "archetype",
+    "reference": "0 dBFS sine near rated power (100 W into 8 ohm), levels at 1 kHz",
+    "source": "Archetype: the high-feedback class-AB transistor amplifier biased hot (three times the optimum idle): the gain peaks at the crossing (gm doubling), a milder crossover signature than a cold bias",
+    "layer": {
+      "kind": "chebyshev",
+      "levels_db": [
+        -80.0,
+        -68.0,
+        -98.0,
+        -78.0,
+        null,
+        -88.0,
+        null,
+        -98.0
+      ],
+      "signs": [
+        "+",
+        "-",
+        "-",
+        "+",
+        "+",
+        "-",
+        "+",
+        "+"
+      ],
+      "drive_db": 0.0,
+      "amount": 1.0,
+      "tilt": {
+        "low": {
+          "hz": 100.0,
+          "db": 0.0
+        },
+        "high": {
+          "hz": 2000.0,
+          "db": 10.0
+        }
+      },
+      "clip": {
+        "device": "solid_state",
+        "positive": {
+          "headroom": 0.1,
+          "knee": 12.0,
+          "conduct": 1.0,
+          "onset": 0.05
+        },
+        "negative": {
+          "headroom": 0.1,
+          "knee": 12.0,
+          "conduct": 1.0,
+          "onset": 0.05
+        },
+        "recovery_ms": 0.05
+      },
+      "crossover": {
+        "class": "ab",
+        "law": "exponential",
+        "idle": 3.0,
+        "feedback_db": 40.0,
+        "loop_hz": 2000.0
+      }
+    }
+  },
+  {
+    "id": "ss_class_b",
+    "name": "Solid state, class B",
+    "origin": "archetype",
+    "reference": "0 dBFS sine near rated power (100 W into 8 ohm), levels at 1 kHz",
+    "source": "Archetype: the high-feedback transistor amplifier in class B (idle at conduction onset): strong crossover products at low levels, held down by the feedback and rising toward the treble",
+    "layer": {
+      "kind": "chebyshev",
+      "levels_db": [
+        -80.0,
+        -68.0,
+        -98.0,
+        -78.0,
+        null,
+        -88.0,
+        null,
+        -98.0
+      ],
+      "signs": [
+        "+",
+        "-",
+        "-",
+        "+",
+        "+",
+        "-",
+        "+",
+        "+"
+      ],
+      "drive_db": 0.0,
+      "amount": 1.0,
+      "tilt": {
+        "low": {
+          "hz": 100.0,
+          "db": 0.0
+        },
+        "high": {
+          "hz": 2000.0,
+          "db": 10.0
+        }
+      },
+      "clip": {
+        "device": "solid_state",
+        "positive": {
+          "headroom": 0.1,
+          "knee": 12.0,
+          "conduct": 1.0,
+          "onset": 0.05
+        },
+        "negative": {
+          "headroom": 0.1,
+          "knee": 12.0,
+          "conduct": 1.0,
+          "onset": 0.05
+        },
+        "recovery_ms": 0.05
+      },
+      "crossover": {
+        "class": "b",
+        "law": "exponential",
+        "idle": 1.0,
+        "feedback_db": 40.0,
+        "loop_hz": 2000.0
+      }
+    }
+  },
+  {
+    "id": "pp_pentode_ab_hot",
+    "name": "Push-pull pentode, hot bias",
+    "origin": "archetype",
+    "reference": "0 dBFS sine near rated power (40 W into 8 ohm), levels at 1 kHz",
+    "source": "Archetype: the push-pull pentode stage with feedback, biased hot (the pair's overlap at 85 % of the swing, near class A): little crossover",
+    "layer": {
+      "kind": "chebyshev",
+      "levels_db": [
+        -60.0,
+        -44.0,
+        -84.0,
+        -58.0,
+        null,
+        -72.0,
+        null,
+        -86.0
+      ],
+      "signs": [
+        "+",
+        "-",
+        "-",
+        "+",
+        "+",
+        "-",
+        "+",
+        "+"
+      ],
+      "drive_db": 0.0,
+      "amount": 1.0,
+      "tilt": {
+        "low": {
+          "hz": 45.0,
+          "db": 12.0
+        },
+        "high": {
+          "hz": 6000.0,
+          "db": 6.0
+        }
+      },
+      "load_law": {
+        "exponent": 0.3
+      },
+      "clip": {
+        "device": "pentode",
+        "positive": {
+          "headroom": 0.5236,
+          "knee": 1.19,
+          "conduct": 0.0396,
+          "onset": 0.0118,
+          "conduct_from": 1.2
+        },
+        "negative": {
+          "headroom": 0.5236,
+          "knee": 1.19,
+          "conduct": 0.0396,
+          "onset": 0.0118,
+          "conduct_from": 1.2
+        },
+        "blocking": {
+          "charge_ms": 1.32,
+          "recover_ms": 22.0
+        }
+      },
+      "crossover": {
+        "class": "ab",
+        "law": "three_halves",
+        "idle": 0.85,
+        "feedback_db": 14.0,
+        "loop_hz": 6000.0
+      }
+    }
+  },
+  {
+    "id": "pp_pentode_class_b",
+    "name": "Push-pull pentode, class B",
+    "origin": "archetype",
+    "reference": "0 dBFS sine near rated power (40 W into 8 ohm), levels at 1 kHz",
+    "source": "Archetype: the push-pull pentode stage with feedback in class B (biased near cutoff): crossover products at every level, reduced by the feedback",
+    "layer": {
+      "kind": "chebyshev",
+      "levels_db": [
+        -60.0,
+        -44.0,
+        -84.0,
+        -58.0,
+        null,
+        -72.0,
+        null,
+        -86.0
+      ],
+      "signs": [
+        "+",
+        "-",
+        "-",
+        "+",
+        "+",
+        "-",
+        "+",
+        "+"
+      ],
+      "drive_db": 0.0,
+      "amount": 1.0,
+      "tilt": {
+        "low": {
+          "hz": 45.0,
+          "db": 12.0
+        },
+        "high": {
+          "hz": 6000.0,
+          "db": 6.0
+        }
+      },
+      "load_law": {
+        "exponent": 0.3
+      },
+      "clip": {
+        "device": "pentode",
+        "positive": {
+          "headroom": 0.5236,
+          "knee": 1.19,
+          "conduct": 0.0396,
+          "onset": 0.0118,
+          "conduct_from": 1.2
+        },
+        "negative": {
+          "headroom": 0.5236,
+          "knee": 1.19,
+          "conduct": 0.0396,
+          "onset": 0.0118,
+          "conduct_from": 1.2
+        },
+        "blocking": {
+          "charge_ms": 1.32,
+          "recover_ms": 22.0
+        }
+      },
+      "crossover": {
+        "class": "b",
+        "law": "three_halves",
+        "idle": 0.6,
+        "feedback_db": 14.0,
+        "loop_hz": 6000.0
+      }
+    }
+  },
+  {
+    "id": "class_d",
+    "name": "Class D",
+    "origin": "archetype",
+    "reference": "0 dBFS sine near rated power, levels at 1 kHz",
+    "source": "Archetype: a class D power amplifier with feedback around its modulator, near rated power: very low distortion, mostly H3, rising toward the treble as the loop gain falls; it clips hard at the modulator's limit, about 1 dB past rated output, with no crossover",
+    "layer": {
+      "kind": "chebyshev",
+      "levels_db": [
+        -96.0,
+        -80.0,
+        -110.0,
+        -92.0,
+        null,
+        -102.0,
+        null,
+        null
+      ],
+      "signs": [
+        "+",
+        "-",
+        "+",
+        "+",
+        "+",
+        "+",
+        "+",
+        "+"
+      ],
+      "drive_db": 0.0,
+      "amount": 1.0,
+      "tilt": {
+        "low": {
+          "hz": 100.0,
+          "db": 0.0
+        },
+        "high": {
+          "hz": 3000.0,
+          "db": 12.0
+        }
+      },
+      "clip": {
+        "device": "class_d",
+        "positive": {
+          "headroom": 0.12,
+          "knee": 32.0,
+          "conduct": 1.0,
+          "onset": 0.05
+        },
+        "negative": {
+          "headroom": 0.12,
+          "knee": 32.0,
+          "conduct": 1.0,
+          "onset": 0.05
+        }
+      }
     }
   }
 ]

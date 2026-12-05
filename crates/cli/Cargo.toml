@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 audivane-dsp-core.workspace = true
+audivane-dsp-brir.workspace = true
 audivane-protocol.workspace = true
 anyhow.workspace = true
 clap.workspace = true

@@ -22,7 +22,7 @@ import {
   type StageTarget,
 } from "../lib/abCustom";
 import { deepEqual } from "../lib/chain";
-import { DITHERS, ditherInfo } from "../lib/effects";
+import { stageSystem, DITHERS, ditherInfo } from "../lib/effects";
 import { engineLimits } from "../lib/engineLimits";
 import { FAMILIES, familyPresets, PHASE_LABEL, presetBlockReason, rationalPipelines } from "../lib/filterPresets";
 import { RECOMMENDED_PRESET } from "../lib/filterDesign";
@@ -122,7 +122,7 @@ export function AbCustomBuilder() {
   const filterValue = !sel.filter ? "" : "design" in sel.filter ? "design" : "p:" + sel.filter.preset;
   const aHarm = stageState(a, "harmonics", memory) === "on";
   const harmValue = sel.harmonicsSystem ? "s:" + sel.harmonicsSystem : (sel.stages.harmonics ?? (aHarm ? "on" : "off"));
-  const aSystem = a.harmonics?.system ? sys.find((s) => s.id === a.harmonics!.system) : undefined;
+  const aSystem = a.harmonics ? stageSystem(a.harmonics, sys) : undefined;
   const bits = sel.output?.bits ?? a.output.bits;
   const dither = sel.output?.dither ?? a.output.dither;
   const setOutput = (nb: number, d: DitherKind) => edit((s) => ({ ...s, output: nb === a.output.bits && d === a.output.dither ? undefined : { bits: nb, dither: d } }));

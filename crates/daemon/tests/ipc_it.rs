@@ -151,7 +151,7 @@ fn every_call_round_trips() {
             config: None,
             freq_hz: 1_000.0,
             level_dbfs: 0.0,
-            traces: vec![audivane_protocol::ipc::HarmonicsSpectrumTrace::Layer { layer: 9 }],
+            traces: vec![audivane_protocol::ipc::HarmonicsSpectrumTrace::Device { device: "missing".into(), isolated: false }],
         }),
         common::Reply::Error(e) if e.code == RpcError::INVALID_PARAMS
     ));
@@ -163,13 +163,7 @@ fn every_call_round_trips() {
     assert_eq!(systems, audivane_protocol::harmonics_systems());
     let readout: audivane_protocol::ipc::HarmonicsReadout =
         serde_json::from_value(client.ok(Call::HarmonicsReadout {
-            config: Some(audivane_protocol::HarmonicsConfig {
-                system: None,
-                enabled: true,
-                layers: vec![tape],
-                dc_block: true,
-                routing: Default::default(),
-            }),
+            config: Some(fitted_harmonics(vec![tape])),
             sweep: true,
             sweep_freq_hz: None,
             sweep_level_dbfs: None,
@@ -182,13 +176,9 @@ fn every_call_round_trips() {
     // The sweeps at one tone and one level, as the app's sliders ask.
     let moved: audivane_protocol::ipc::HarmonicsReadout =
         serde_json::from_value(client.ok(Call::HarmonicsReadout {
-            config: Some(audivane_protocol::HarmonicsConfig {
-                system: None,
-                enabled: true,
-                layers: vec![presets.iter().find(|p| p.id == "tape").unwrap().to_layer()],
-                dc_block: true,
-                routing: Default::default(),
-            }),
+            config: Some(fitted_harmonics(vec![
+                presets.iter().find(|p| p.id == "tape").unwrap().to_layer(),
+            ])),
             sweep: true,
             sweep_freq_hz: Some(100.0),
             sweep_level_dbfs: Some(-6.0),
@@ -206,21 +196,15 @@ fn every_call_round_trips() {
         .to_layer();
     let hyst_readout: audivane_protocol::ipc::HarmonicsReadout =
         serde_json::from_value(client.ok(Call::HarmonicsReadout {
-            config: Some(audivane_protocol::HarmonicsConfig {
-                system: None,
-                enabled: true,
-                layers: vec![studio],
-                dc_block: true,
-                routing: Default::default(),
-            }),
+            config: Some(fitted_harmonics(vec![studio])),
             sweep: false,
             sweep_freq_hz: None,
             sweep_level_dbfs: None,
         }))
         .unwrap();
     assert!(hyst_readout.peak_gain_db > 0.5, "{hyst_readout:?}");
-    assert_eq!(hyst_readout.below_clean_rate.len(), 1);
-    assert_eq!(hyst_readout.below_clean_rate[0].layer, 0);
+    // Tape layers oversample internally: clean at every rate.
+    assert!(hyst_readout.below_clean_rate.is_empty(), "{hyst_readout:?}");
     // A layer with sag: the under-load sweep next to the static one.
     let mut sagging = presets
         .iter()
@@ -232,13 +216,7 @@ fn every_call_round_trips() {
     }
     let sag_readout: audivane_protocol::ipc::HarmonicsReadout =
         serde_json::from_value(client.ok(Call::HarmonicsReadout {
-            config: Some(audivane_protocol::HarmonicsConfig {
-                system: None,
-                enabled: true,
-                layers: vec![sagging],
-                dc_block: true,
-                routing: Default::default(),
-            }),
+            config: Some(fitted_harmonics(vec![sagging])),
             sweep: true,
             sweep_freq_hz: None,
             sweep_level_dbfs: None,
@@ -252,16 +230,10 @@ fn every_call_round_trips() {
         .find(|p| p.id == "se_triode_high_mu")
         .unwrap()
         .to_layer();
-    let chained = audivane_protocol::HarmonicsConfig {
-        system: None,
-        enabled: true,
-        layers: vec![curve, studio_layer(&presets)],
-        dc_block: true,
-        routing: audivane_protocol::HarmonicsRouting::Series,
-    };
+    let chained = fitted_harmonics(vec![curve, studio_layer(&presets)]);
     client.ok(Call::SetHarmonics(Some(chained.clone())));
     let raw = client.ok(Call::GetConfig);
-    assert_eq!(raw["chain"]["harmonics"]["routing"], "series");
+    assert!(raw["chain"]["harmonics"].get("routing").is_none());
     let config: EngineConfig = serde_json::from_value(raw).unwrap();
     assert_eq!(config.chain.harmonics.as_ref(), Some(&chained));
     let series_readout: audivane_protocol::ipc::HarmonicsReadout =
@@ -366,7 +338,7 @@ fn every_call_round_trips() {
     assert_eq!(vol.volume_db, -12.5);
     assert_eq!(vol.balance_db, 3.0);
     assert!(vol.muted);
-    assert!(!vol.hardware);
+    assert!(!vol.hardware_muted);
     assert_eq!(vol.min_db, -120.0);
     assert_eq!(vol.max_db, 0.0);
     let config: EngineConfig = serde_json::from_value(client.ok(Call::GetConfig)).unwrap();
@@ -801,6 +773,14 @@ fn changes_survive_a_restart() {
     let mut client = harness.client();
     client.ok(Call::SetEq(Some(profile())));
     client.ok(Call::SetDspEnabled { enabled: false });
+    // A refused replacement leaves the stored config as it was.
+    assert!(matches!(
+        client.call(Call::SetConfig(EngineConfig {
+            device: "pulse".into(),
+            ..EngineConfig::default()
+        })),
+        Reply::Error(_)
+    ));
     harness.daemon.shutdown();
     drop(client);
     // The next daemon (main.rs does this) loads the persisted file.
@@ -1107,6 +1087,19 @@ fn presets_round_trip_and_track_the_active_one() {
 // ---------------------------------------------------------------- devices
 
 // ---------------------------------------------------------------- persistence
+
+fn fitted_harmonics(
+    layers: Vec<audivane_protocol::HarmonicsLayer>,
+) -> audivane_protocol::HarmonicsConfig {
+    use audivane_protocol::{
+        HARMONICS_LINE_PEAK_V, HarmonicsConfig, HarmonicsDevice, HarmonicsInputJack,
+    };
+    HarmonicsConfig::linear(
+        vec![HarmonicsDevice::fitted_line("fit", layers)],
+        HarmonicsInputJack::line(),
+        HARMONICS_LINE_PEAK_V,
+    )
+}
 
 fn studio_layer(
     presets: &[audivane_protocol::HarmonicsPreset],

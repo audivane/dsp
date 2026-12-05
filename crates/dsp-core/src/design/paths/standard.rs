@@ -26,8 +26,8 @@
 //! | decimation, rates, grid cutoff | `keep`; no fallback window; `design_ratio` |
 //!
 //! Delays: linear `floor((N - 1) / 2)` at integer ratios and exactly
-//! `(N - 1) / 2` on rational grids, none for minimum phase, the largest
-//! tap for intermediate phase.
+//! `(N - 1) / 2` on rational grids. Minimum and intermediate phase use
+//! the first tap with the largest magnitude.
 
 pub(crate) mod combos;
 

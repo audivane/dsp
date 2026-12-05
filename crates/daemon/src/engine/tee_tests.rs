@@ -2,15 +2,20 @@
 //! alignment delay and the per-device slots, offline, and the processor around
 //! them (the master bit-identical and no slower with no follower).
 
+use super::limits::ms_frames;
 use super::*;
 use crate::engine::processor::{ActiveChain, DaemonProcessor, MeterBank, PendingSwap, RtDspCmd};
 use crate::engine::varispeed::{FOLLOWED_MAX_SPEED, VarispeedRtCmd};
 use audivane_dsp_core::chain::{Chain, ChainSpec};
+use audivane_dsp_core::drift::FRAME;
 use audivane_dsp_core::varispeed::{Varispeed, VarispeedSpec};
 use audivane_io_pw::EngineAudioProcessor;
+use audivane_protocol::ipc::EngineConfig;
 use audivane_protocol::ipc::SinkChoice;
 use audivane_protocol::{ChainConfig, DitherKind, EqProfile, OutputConfig, RateRatio, RateTarget};
+use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 const RATE: u32 = 48_000;
@@ -26,7 +31,6 @@ fn eq_chain() -> ActiveChain {
             output: OutputConfig {
                 bits: 32,
                 dither: DitherKind::None,
-                headroom_db: 0.0,
             },
             ..ChainConfig::neutral()
         },
@@ -51,7 +55,6 @@ fn x2_chain() -> ActiveChain {
             output: OutputConfig {
                 bits: 32,
                 dither: DitherKind::None,
-                headroom_db: 0.0,
             },
             ..ChainConfig::neutral()
         },

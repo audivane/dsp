@@ -224,7 +224,7 @@ mod tests {
         assert!(file_path(Path::new("/cfg"), "../passwd").is_err());
         assert_eq!(file_stem("a/b").unwrap(), "a%2Fb");
         assert_eq!(file_stem("100%").unwrap(), "100%25");
-        let dir = Path::new("/home/you/.config/audivane-dsp/overlays");
+        let dir = Path::new("/config/audivane-dsp/overlays");
         assert_eq!(
             file_path(dir, "Monitor 5").unwrap(),
             dir.join("Monitor 5.json")

@@ -15,6 +15,21 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: false,
     chunkSizeWarningLimit: 800,
+    rolldownOptions: {
+      output: {
+        // Split the bundle along feature lines so no single chunk trips the
+        // 800 kB warning. Static chunks keep load order identical.
+        codeSplitting: {
+          groups: [
+            { name: "react", test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/ },
+            { name: "tauri", test: /node_modules[\\/]@tauri-apps[\\/]/ },
+            { name: "harmonics", test: /[\\/]src[\\/]views[\\/]Harmonics/ },
+            { name: "views", test: /[\\/]src[\\/]views[\\/]/ },
+            { name: "app", test: /[\\/]src[\\/]/ },
+          ],
+        },
+      },
+    },
   },
   test: {
     environment: "node",

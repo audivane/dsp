@@ -260,7 +260,7 @@ impl Slot {
 /// Counters a pool keeps for the control plane (all relaxed).
 #[derive(Debug, Default)]
 pub struct PoolStats {
-    /// Blocks in which a lane missed its deadline (the chain went silent).
+    /// Blocks with a worker deadline miss or an over-budget inline fallback.
     pub late_blocks: AtomicU64,
     /// Lanes the audio thread ran itself because their worker was busy.
     pub inline_runs: AtomicU64,
@@ -291,12 +291,20 @@ impl LanePool {
         H: WorkerHook,
     {
         let on_start = Arc::new(on_start);
-        let stats = Arc::new(PoolStats::default());
-        let mut slots = Vec::new();
+        // A failure to spawn a later worker still shuts down the earlier
+        // ones through the partially built pool's Drop.
+        let mut pool = Self {
+            slots: Vec::new(),
+            stats: Arc::new(PoolStats::default()),
+            min_wait_ns: AtomicU64::new(MIN_WAIT.as_nanos() as u64),
+        };
         for i in 0..workers.min(MAX_WORKERS) {
             let slot = Arc::new(Slot::new());
-            let (thread_slot, thread_stats, start) =
-                (Arc::clone(&slot), Arc::clone(&stats), Arc::clone(&on_start));
+            let (thread_slot, thread_stats, start) = (
+                Arc::clone(&slot),
+                Arc::clone(&pool.stats),
+                Arc::clone(&on_start),
+            );
             std::thread::Builder::new()
                 .name(format!("audivane-lane-{}", i + 1))
                 .spawn(move || {
@@ -305,13 +313,9 @@ impl LanePool {
                     thread_slot.ready.store(true, Ordering::Release);
                     worker_loop(&thread_slot, &thread_stats, &mut hook);
                 })?;
-            slots.push(slot);
+            pool.slots.push(slot);
         }
-        Ok(Arc::new(Self {
-            slots,
-            stats,
-            min_wait_ns: AtomicU64::new(MIN_WAIT.as_nanos() as u64),
-        }))
+        Ok(Arc::new(pool))
     }
 
     pub fn workers(&self) -> usize {

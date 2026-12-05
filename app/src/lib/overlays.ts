@@ -241,17 +241,6 @@ export function boundsNormalisationDb(lower: readonly Point[], upper: readonly P
   return (normalisationDb(lower, refHz) + normalisationDb(upper, refHz)) / 2;
 }
 
-export function displayBounds(
-  lower: readonly Point[],
-  upper: readonly Point[],
-  refHz: number,
-  offsetDb = 0,
-): { lower: Point[]; upper: Point[] } {
-  const norm = boundsNormalisationDb(lower, upper, refHz);
-  const shift = (pts: readonly Point[]) => pts.map(([f, db]) => [f, db - norm + offsetDb] as Point);
-  return { lower: shift(lower), upper: shift(upper) };
-}
-
 // ------------------------------------------------------------------ EQ link
 
 /**

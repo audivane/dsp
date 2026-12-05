@@ -1,5 +1,182 @@
 # Changelog
 
+## 0.12.0
+
+706 commits in the private repository since 0.11.2.
+
+### Highlights
+
+- **Harmonics: build a system.** The signal path shows the virtual DAC,
+  recording, amplifier and load slots, with an editor for each device.
+  Start from a stock system or build a path from Blank. The amp sees the
+  next device's input impedance, including your speaker or headphone
+  load. Choose a built-in load or import a measured REW, ZMA or CSV
+  impedance curve.
+- **Circuit and Approximation.** Run tube, MOSFET or class AB feedback
+  circuits with editable parts, or use a lighter fitted model. Devices
+  can carry both and switch between them. Refit an approximation after
+  changing the circuit or load and see how closely it follows the
+  circuit over the volume range. The stock systems include new circuit
+  variants and updated transformer, tape and loaded amplifier models.
+- **Volume inside Harmonics.** Place the knob at the source, at a passive
+  pot, at an amplifier's input pot or after the path. Turning it up
+  drives the devices after it harder. Tape in the Recording slot runs
+  at the recording's level. The amp gain switch adds 0, 3 or 6 dB, and
+  the volume slider marks where a full-scale signal starts clipping
+  the amp. Optional amp protection limits peaks before the amp.
+- **Harmonics Analysis.** On the music, see input level, the nonlinear
+  residual after removing the small-signal response, and its history.
+  Test signals show the loaded response, impedance, harmonic spectrum
+  and sweeps by frequency and level. Aliasing is reported separately
+  from harmonic distortion.
+- **Measured crossfeed for headphones.** Load a SOFA or HeSuVi/Impulcifer
+  WAV in Stereo image. SOFA lets you choose the speaker angles. Adjust
+  each ear's level after choosing the response.
+- **Class AB amp: accurate at clip when the CPU keeps up.** The class AB
+  circuit gets 1.5 times more solver work than before, which brings its
+  distortion at the clip point in line with an offline circuit simulator
+  (H4 was about 16 dB too high). Each stereo channel solves on its own
+  CPU core, so clipping one channel no longer slows the other. If the
+  amp makes an output fall behind,
+  that output steps back to the previous work limit and shows "Class AB
+  solver work reduced". It returns after 3 seconds without trouble, and
+  waits longer if it keeps falling behind. Offline renders, analysis,
+  A/B and fitting always use the higher limit.
+
+### Harmonics in detail
+
+The curve layers introduced in 0.11 now form the Approximation model.
+Devices connect at line or speaker jacks. A load box brings a speaker
+output back to line level.
+
+- **Circuit models, new in 0.12.** A nodal circuit solver runs each amp
+  in double precision at its own solver rate, with polyphase resampling
+  around it. Models:
+  - single-ended triode amp, with fixed or cathode bias, a solid-state
+    or tube rectifier and CLC supply, or direct coupling;
+  - push-pull triode amp, with matched or mismatched tubes;
+  - push-pull pentode amp, with a solid-state or tube rectifier;
+  - tube line stage with an optional cathode follower, also used for the
+    OTL headphone amp and the tube output stage;
+  - zero-feedback class A MOSFET follower;
+  - class AB solid-state power amp: a bipolar output stage inside a
+    global feedback loop, with high injection, junction charge and
+    storage time in its transistors, which recovers from rail clipping.
+- **Supplies and transformers are part of the circuit.** Rectifiers,
+  reservoir capacitors and chokes make the B+ sag with the music, and
+  devices on one chassis share their rails. Output transformers
+  saturate toward the bass. Swapping a tube (high-mu, medium-mu or a
+  low-mu power triode) brings the operating point for its role, checked
+  against its plate voltage and dissipation limits.
+- **Editing a circuit.** A circuit comes fully wired from its topology.
+  Edit part values beside the circuit diagram, add or remove optional
+  parts such as a cathode bypass or a follower, and set pot values and
+  tapers. Edits apply while the music plays.
+- **Solver rates and CPU.** Low, Standard, High, Highest or Match
+  output. Auto starts at Standard and steps down on eligible circuits
+  under sustained load. Each circuit has a minimum rate. Independent
+  circuit lines solve in parallel on worker threads, and a hard cap on
+  solver work per block keeps heavy clipping from stalling playback.
+  Each circuit counts its clipped and fallback samples.
+- **Circuit to Approximation fitting.** The 0.11 layers live on as the
+  Approximation, a lighter model built from the same parts: signed H2 to
+  H9 curves, frequency shaping, supply sag and bias shift, a transformer
+  or tape core, plus a new output network. The fitter turns a circuit
+  into these layers: it measures the loaded circuit at the input voltage
+  it is wired for, across the drive range, and fits the curves, their
+  frequency shaping and the core, and fits the output network to the
+  loaded complex response. Stock systems that carry both models ship
+  with a fit for their circuit.
+  Refit a device after editing its circuit or changing its load.
+  The in-app fit measures the circuit with test tones in the background
+  and reports how closely it follows the circuit across the volume
+  range. Every stock fit now comes from an in-house method that trains
+  it end to end on recorded music against its circuit, scored with a
+  masking model, with test tones as a check.
+- **Loads.** Nine built-in loads (bookshelf, sealed, floorstanding and
+  full-range speakers, an electrostatic panel, dynamic and planar
+  headphones, multi-driver in-ear monitors) or a flat resistor, or
+  import a measured REW, ZMA or CSV impedance curve. The amp's output
+  impedance and transformer or output filter shape the response into it.
+- **Stock systems.** 18 systems, up from 9, from class A and class AB
+  solid-state amps through single-ended, push-pull, OTL and mixed tube
+  chains to class D and mastering tape. Every part stays editable, and a
+  saved copy of a stock system can be reset to the calibrated stock.
+
+### Changed
+
+- **Volume is software only.** The engine leaves the DAC's mixer and
+  playback switch alone. Old volume modes migrate to a software setting
+  and ceiling based on the previous listening level. If the mixer was
+  already turned down, playback can be lower after the upgrade.
+- **Peak protection.** The final output limiter runs during DSP playback.
+  Old Limiter Off settings become Limit, and the amp-specific switch for
+  skipping the final limiter is gone. Fixed output headroom is gone too.
+  With Auto headroom, each output learns one cut from playback that
+  stays through edits and comparisons. Turning down a digital volume
+  ahead of the virtual DAC can cover that cut.
+- **A/B levels.** Auto headroom shares the cut learned from the music
+  across both sides. Level matching still turns down the louder side.
+  If a side has its volume in a Harmonics path, that level match acts
+  at its knob and changes how hard the amp is driven. A track-based
+  measurement cannot lock if the final limiter was reducing level.
+- **Saved Harmonics settings.** Older configurations and presets are
+  converted to device paths where possible. Parallel layers now run in
+  series. The old Drive follows volume switch and the separate Volume
+  device give way to the knob position. Old Cap volume settings become
+  amp limiting. Old solver tiers below a circuit's minimum become Auto.
+- **Loads and presets.** Switching systems keeps the last load for that
+  jack level, except for full systems that bring their own load. The
+  engine measures the new load's level against Harmonics off in the
+  background and ramps in the small-signal correction during playback.
+- **Recommended systems order.** The list starts with the class A and
+  class AB solid-state amps, then single-ended and push-pull tube amps,
+  mixed tube and solid-state chains and headphone amps. The class D amp,
+  Mastering tape and Mastered on tape, played on tubes close the list.
+
+### Fixed
+
+- The service can save the failsafe mute record and follower clocks in its
+  state directory.
+- The rate picker accounts for active followers and recognises different
+  ALSA names for the same device. A failed follower open keeps its last
+  probe, and a follower muted by room calibration stops restricting the
+  listed rates.
+- Compatible width edits in measured crossfeed keep the convolution
+  history, so moving the width control avoids starting the response over.
+
+### Known limitations
+
+- Harmonics plays one series path per output, from one source to one
+  load.
+- Circuit models cost more CPU than approximations. The class AB circuit
+  needs at least the Standard solver and two fast CPU cores: with
+  128-frame buffers, a steady tone at its clip point can still run late
+  on weaker machines. Larger buffers avoid it. Heavy clipping can trigger
+  solver fallback, shown in the circuit's counter.
+- Driven hard into clipping with loud treble, the class AB circuit
+  distorts less than the real circuit: the solver cannot follow how
+  long the amp stays stuck at the rail, so it falls back to a cleaner
+  output for those samples.
+- Measured crossfeed leaves headphone compensation to you, for example
+  with EQ.
+- A/B switches the main output only.
+
+### Coming next
+
+- **Multi-output Harmonics.** One system spread across several DACs,
+  with crossovers and an amp and load per output, to model setups such
+  as bi-amping or separate amps for the mains and a sub.
+- **More approximations fitted on music.** Extend the end-to-end music
+  fitting (differentiable DSP) from the class A and class AB amps to
+  every system, with extra blocks where a circuit needs them, at
+  approximation CPU cost.
+- **More circuit models.** New amp topologies, and circuit versions of
+  the devices that only have an approximation today, such as class D
+  and tape.
+- **Lighter circuits.** Lower solver cost for the class AB circuit at
+  small buffers, so it keeps full accuracy on more CPUs.
+
 ## 0.11.2
 
 - Room calibration: a switch. The loaded calibration can be turned off and

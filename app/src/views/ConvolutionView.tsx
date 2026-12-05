@@ -12,6 +12,7 @@ import { ConvResponsePanel, useConvResponse, type ConvTarget } from "./ConvRespo
 
 const GAIN_RANGE = { min: -24, max: 12, step: 0.5 } as const;
 const CAP_RANGE = { min: 0, max: 24, step: 0.5 } as const;
+const BINAURAL_CAP_RANGE = { min: 0, max: 30, step: 0.5 } as const;
 const SUBSONIC_RANGE = { min: 5, max: 60, step: 1 } as const;
 
 function GainSlider({ value, onCommit, label }: { value: number; onCommit: (v: number) => void | Promise<unknown>; label: string }) {
@@ -120,6 +121,10 @@ export function ConvolutionView() {
         <div className="fact" title="A chain whose convolution boosts more than this on any output is refused">
           <div className="k">Boost cap</div>
           <StepSlider className="gain" value={safety.max_boost_db} label="Boost cap" range={CAP_RANGE} format={(v) => `+${v} dB`} onCommit={(v) => st.setConvolutionSafety({ max_boost_db: v })} showValue />
+        </div>
+        <div className="fact" title="The same cap for a measured binaural crossfeed: an uncompensated HRTF carries the ear's own resonance, which a room filter does not">
+          <div className="k">Binaural cap</div>
+          <StepSlider className="gain" value={safety.binaural_max_boost_db} label="Binaural cap" range={BINAURAL_CAP_RANGE} format={(v) => `+${v} dB`} onCommit={(v) => st.setConvolutionSafety({ binaural_max_boost_db: v })} showValue />
         </div>
         <div className="fact" title="Warn when an output has gain below this frequency (a sub's driver has limited excursion there)">
           <div className="k">Subsonic limit</div>

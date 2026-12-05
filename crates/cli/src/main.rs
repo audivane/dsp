@@ -131,10 +131,9 @@ pub struct ProcessArgs {
     /// --quantum).
     #[arg(long, default_value_t = 1024)]
     pub block: usize,
-    /// The engine's graph quantum at 48 kHz (its `quantum` setting). The
-    /// chain is built with the block the live engine uses at the file's
-    /// rate, so the reported latency is what `status.filter_latency_ms`
-    /// shows for this chain.
+    /// Target buffer duration in 48 kHz frames (the engine's `quantum`).
+    /// The chain uses the nearest power of two at the file's rate, with
+    /// the same block bounds as the live engine.
     #[arg(long, default_value_t = 1024, value_parser = clap::value_parser!(u32).range(i64::from(audivane_protocol::ipc::MIN_QUANTUM)..=i64::from(audivane_protocol::ipc::MAX_QUANTUM)))]
     pub quantum: u32,
     /// Remove the reported chain latency from the output.

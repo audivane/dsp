@@ -42,24 +42,22 @@
 //!   half). An impulse at input frame i reaches the grid taps
 //!   `k = m M - i L`, so every tap the runtime holds is in exactly one term
 //!   of one output frame of the hash (`rational_probe_reaches_every_tap`).
-//! - Chain cases (`chain:<design>`) build through `Chain::try_new` with
-//!   [`CHAIN_HEADROOM_DB`] of output headroom (folded into the kernel). At a
+//! - Chain cases (`chain:<design>`) build through `Chain::try_new`. At a
 //!   unity ratio the chain must build and have no upsampler; otherwise its
 //!   upsampler's response must equal, bit for bit, the same runtime built
-//!   alone and scaled by `db_to_lin(-headroom)`.
+//!   alone.
 //!
-//! Tier A runs by default; tier B (`--ignored`) covers every preset at every
+//! Tier A runs by default in six shards. Capture, RSS measurement and
+//! environment filters use the whole Tier A matrix in `tier_a_fingerprints`.
+//! Tier B (`--ignored`) covers every preset at every
 //! integer ratio and every rational pair, and runs the post-build safety gate
 //! over every distinct construction (`taps_hash`), compared against the
 //! committed
 //! `tests/fixtures/filter-safety-exemptions.tsv` and the library's
 //! exemptions (`design::safety::EXEMPTIONS`). The numeric report and the
 //! memory and time tables go to `AVDSP_FINGERPRINT_ARTIFACTS` (default
-//! `filter-fingerprints/` in Cargo's test temporary directory). The ladder
-//! tier (`tier_ladder_builds`, with tier B) covers the rational pairs only a
-//! rate ladder asks for (every input to the ladder-only output rates: 132.3
-//! kHz, 144 kHz, 480 kHz, ...), for every single-kernel preset, without
-//! fingerprints. A preset case that feasibility accepts (the rate mask, two
+//! `filter-fingerprints/` in Cargo's test temporary directory).
+//! A preset case that feasibility accepts (the rate mask, two
 //! pipelines; with four, a subset) must build: the build adds only the
 //! kernel and the safety gate, which do not depend on the pipelines.
 //!
@@ -70,20 +68,21 @@
 //! rows stay), under an exclusive lock; `AVDSP_FINGERPRINT_RSS=1` also runs
 //! cases estimated above 256 MiB alone, for their peak resident set;
 //! `AVDSP_FINGERPRINT_CHUNK=k/n`, `AVDSP_FINGERPRINT_ONLY=name,name`,
-//! `AVDSP_FINGERPRINT_THREADS=n` (workers: at most 16; the default is the
-//! machine's cores, up to 16), `AVDSP_FINGERPRINT_DIR=path` (trial runs) and
-//! `AVDSP_FINGERPRINT_PANIC=<key>` (a pool self-test) narrow or perturb a
-//! run. Capture in the default test profile:
+//! `AVDSP_FINGERPRINT_THREADS=n` (workers; the default uses the current
+//! CPU limit per test and shares the machine cores across shards),
+//! `AVDSP_FINGERPRINT_DIR=path`
+//! (trial runs) and `AVDSP_FINGERPRINT_PANIC=<key>` (a pool self-test) narrow
+//! or perturb a run. Capture in the default test profile:
 //!
 //! ```text
 //! AVDSP_FINGERPRINT_WRITE=1 cargo test -p audivane-dsp-core --test filter_fingerprints -- --include-ignored --nocapture
 //! ```
 //!
-//! Concurrency is bounded by memory: a case is admitted while the summed
-//! estimates of the running cases stay under half the available memory, and
-//! a case estimated above 1 GiB runs alone. Workers are the machine's cores,
-//! at most 16. A case whose construction (`taps_hash`, when the runtime was
-//! built from a recorded kernel or block FFT) another case is already
+//! Each pool limits its running cases to its share of half the available
+//! memory. Within each pool, cases above 1 GiB run alone. The largest
+//! estimates start first, which helps keep slower cases from ending the run
+//! alone. A case whose construction (`taps_hash`, when the runtime was built
+//! from a recorded kernel or block FFT) another case in its pool is already
 //! probing shares that runtime hash: the fixture has every pair of such
 //! non-chain rows with one `taps_hash` on one hash. Chain cases and the
 //! runtime kinds always probe their own (a chain folds its headroom into the
@@ -103,7 +102,6 @@ use std::time::Instant;
 
 use audivane_dsp_core::bypass::hash_u64;
 use audivane_dsp_core::chain::{Chain, ChainSpec};
-use audivane_dsp_core::db_to_lin;
 use audivane_dsp_core::design::upsampler::{Stage, preset_error};
 use audivane_dsp_core::design::{
     self, BuildContext, DesignError, FilterDesign, Named, Refusal, catalogue,
@@ -111,7 +109,7 @@ use audivane_dsp_core::design::{
 use audivane_dsp_core::presets::{FilterPreset, PresetError, UpsamplerRuntime};
 use audivane_dsp_core::test_support::{Record, capture};
 use audivane_protocol::{ChainConfig, FilterPhase, RateRatio, RateTarget, UpsamplerConfig};
-use matrix::{CHAIN_HEADROOM_DB, COST4_PICKS, Case, Design};
+use matrix::{COST4_PICKS, Case, Design};
 use realfft::RealFftPlanner;
 
 // ------------------------------------------------------------ heap counter
@@ -822,12 +820,10 @@ fn chain_config(inner: &Design, rate: u32, ratio: RateRatio) -> ChainConfig {
         Some(k) => RateTarget::Ratio(k),
         None => RateTarget::Rate(ratio.output_rate(rate).expect("an output rate")),
     };
-    let mut config = ChainConfig {
+    ChainConfig {
         upsampler,
         ..ChainConfig::neutral()
-    };
-    config.output.headroom_db = CHAIN_HEADROOM_DB;
-    config
+    }
 }
 
 fn run_chain(inner: &Design, rate: u32, ratio: RateRatio) -> Outcome {
@@ -899,7 +895,7 @@ fn run_chain(inner: &Design, rate: u32, ratio: RateRatio) -> Outcome {
     if let Err(e) = fill_built(&mut row, &mut memory, up, &records, how) {
         failures.push(e);
     }
-    // The same runtime built alone, scaled by the expected headroom gain.
+    // The same runtime built alone.
     let alone = match inner {
         Design::Preset(p) => {
             build_alone(&Named::preset(*p), rate, ratio, CHANNELS).map_err(|e| e.to_string())
@@ -910,7 +906,6 @@ fn run_chain(inner: &Design, rate: u32, ratio: RateRatio) -> Outcome {
     };
     match alone {
         Ok(mut rt) => {
-            rt.scale_output(db_to_lin(-CHAIN_HEADROOM_DB));
             let block_fft = row.kind == "chain"
                 && matches!(inner, Design::Preset(p)
                     if matches!(catalogue::design(*p), FilterDesign::BlockFft(_)));
@@ -918,8 +913,8 @@ fn run_chain(inner: &Design, rate: u32, ratio: RateRatio) -> Outcome {
             let got = row.runtime_hash.unwrap_or_default();
             if want != got {
                 failures.push(format!(
-                    "headroom: the chain's upsampler response ({got:016x}) is not the runtime \
-                     scaled by db_to_lin(-{CHAIN_HEADROOM_DB}) ({want:016x})"
+                    "the chain's upsampler response ({got:016x}) is not the runtime's \
+                     ({want:016x})"
                 ));
             }
         }
@@ -1500,15 +1495,18 @@ struct PoolRun {
 }
 
 /// Run `cases` on a memory-bounded pool.
-fn run_all(cases: &[Case], gate: bool) -> PoolRun {
-    // The machine's cores, at most 16: more only wait on the memory admission.
-    let default_threads = std::thread::available_parallelism().map_or(8, |n| n.get().min(16));
+fn run_all(cases: &[Case], gate: bool, pools: usize) -> PoolRun {
+    let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let cpu_budget = std::env::var("AUDIVANE_CPUS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(cores);
     let threads = std::env::var("AVDSP_FINGERPRINT_THREADS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(default_threads)
-        .clamp(1, 16);
-    let budget = mem_available() / 2;
+        .unwrap_or(cores.div_ceil(pools).min(cpu_budget))
+        .clamp(1, cores.max(1) * 2);
+    let budget = mem_available() / (2 * pools as u64);
     let estimates: Vec<u64> = cases.iter().map(|c| estimate(c, gate)).collect();
     // Alone: above 1 GiB; with AVDSP_FINGERPRINT_RSS=1, also a
     // construction above 256 MiB (the gate runs once per construction, so
@@ -1520,9 +1518,10 @@ fn run_all(cases: &[Case], gate: bool) -> PoolRun {
         .map(|(c, &e)| e > SOLO_BYTES || (rss_mode && estimate(c, false) > RSS_BYTES))
         .collect();
     // The shared cases first, then the solo ones, so a solo case never
-    // holds the pool back while it has other work.
+    // holds the pool back while it has other work; within each, the largest
+    // estimates first, so the run does not end on one slow case.
     let mut order: Vec<usize> = (0..cases.len()).collect();
-    order.sort_by_key(|&i| (solo[i], i));
+    order.sort_by_key(|&i| (solo[i], std::cmp::Reverse(estimates[i]), i));
     eprintln!(
         "{} cases, {threads} threads, memory budget {} MiB, {} run alone",
         cases.len(),
@@ -1757,7 +1756,7 @@ fn env_diff(fixture: &[String], env: &[String]) -> Option<String> {
     Some(msg)
 }
 
-fn run_tier(tier: &str, all: Vec<Case>, gate: bool) {
+fn run_tier(tier: &str, all: Vec<Case>, gate: bool, pools: usize) {
     let (cases, filtered) = select(all);
     let env = environment();
     let fixture_path = fixtures_dir().join(FIXTURE);
@@ -1788,7 +1787,7 @@ fn run_tier(tier: &str, all: Vec<Case>, gate: bool) {
         ran,
         gates,
         mut failures,
-    } = run_all(&cases, gate);
+    } = run_all(&cases, gate, pools);
     let secs = start.elapsed().as_secs_f64();
 
     let mut rows = BTreeMap::new();
@@ -1803,7 +1802,7 @@ fn run_tier(tier: &str, all: Vec<Case>, gate: bool) {
         "tier {tier}: {} cases in {secs:.1} s; status counts: {statuses:?}",
         cases.len()
     );
-    if tier == "a" {
+    if !gate {
         for &(name, input, output) in COST4_PICKS {
             let r = RateRatio::from_rates(input, output);
             let key = format!("{name}\t{input}\t{}/{}", r.up, r.down);
@@ -2148,13 +2147,88 @@ fn admission_released_on_unwind() {
     assert_eq!(*a.state.lock().unwrap(), (0, 0, false));
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TierAShard {
+    Gaussian,
+    GaussianApodized,
+    Flattop,
+    Rational441,
+    Rational48,
+    IntegerAndCustom,
+}
+
+impl TierAShard {
+    const COUNT: usize = 6;
+
+    fn for_case(case: &Case) -> Self {
+        // The three longest design families dominate the build and impulse
+        // times. Keep each family together to retain its shared probes.
+        match case.design {
+            Design::Preset(FilterPreset::GaussianHuge) => Self::Gaussian,
+            Design::Preset(FilterPreset::GaussianHugeApod) => Self::GaussianApodized,
+            Design::Preset(FilterPreset::FlattopHuge) => Self::Flattop,
+            Design::Preset(_)
+                if !case.ratio.is_integer() && case.source_rate.is_multiple_of(11_025) =>
+            {
+                Self::Rational441
+            }
+            Design::Preset(_) if !case.ratio.is_integer() => Self::Rational48,
+            _ => Self::IntegerAndCustom,
+        }
+    }
+
+    fn run(self, report: &str) {
+        let whole_tier = write_mode()
+            || std::env::var("AVDSP_FINGERPRINT_RSS").is_ok_and(|v| v == "1")
+            || std::env::var_os("AVDSP_FINGERPRINT_CHUNK").is_some()
+            || std::env::var_os("AVDSP_FINGERPRINT_ONLY").is_some();
+        if whole_tier {
+            if self == Self::IntegerAndCustom {
+                run_tier("a", matrix::tier_a(), false, 1);
+            }
+            return;
+        }
+        let cases: Vec<_> = matrix::tier_a()
+            .into_iter()
+            .filter(|case| Self::for_case(case) == self)
+            .collect();
+        assert!(!cases.is_empty(), "empty Tier A shard {report}");
+        run_tier(report, cases, false, Self::COUNT);
+    }
+}
+
 #[test]
 fn tier_a_fingerprints() {
-    run_tier("a", matrix::tier_a(), false);
+    TierAShard::IntegerAndCustom.run("a-integer-custom");
+}
+
+#[test]
+fn tier_a_fingerprints_gaussian() {
+    TierAShard::Gaussian.run("a-gaussian");
+}
+
+#[test]
+fn tier_a_fingerprints_gaussian_apodized() {
+    TierAShard::GaussianApodized.run("a-gaussian-apodized");
+}
+
+#[test]
+fn tier_a_fingerprints_flattop() {
+    TierAShard::Flattop.run("a-flattop");
+}
+
+#[test]
+fn tier_a_fingerprints_rational_441_family() {
+    TierAShard::Rational441.run("a-rational-441");
+}
+
+#[test]
+fn tier_a_fingerprints_rational_48_family() {
+    TierAShard::Rational48.run("a-rational-48");
 }
 
 #[test]
 #[ignore = "tier B: about half an hour; run before and after every filter refactor step"]
 fn tier_b_fingerprints() {
-    run_tier("b", matrix::tier_b(), true);
+    run_tier("b", matrix::tier_b(), true, 1);
 }

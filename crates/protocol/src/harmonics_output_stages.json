@@ -1,0 +1,135 @@
+[
+  {
+    "id": "set_triode",
+    "name": "Single-ended triode, no feedback",
+    "description": "Directly heated triode with an 8 ohm output tap and no global feedback: 3 ohm source impedance (damping factor about 2.7 into 8 ohm) lets speaker impedance peaks and dips modulate the response; the gapped output transformer rolls off below 15 Hz and above 40 kHz (Q 0.7).",
+    "default_load": "ported_2way_8",
+    "stage": {
+      "source_ohm": 3.0,
+      "nominal_ohm": 8.0,
+      "low_hz": 15.0,
+      "high": {
+        "hz": 40000.0,
+        "q": 0.7
+      }
+    }
+  },
+  {
+    "id": "set_triode_small",
+    "name": "Single-ended triode, small transformer",
+    "description": "Single-ended triode with a compact, bandwidth-limited output transformer: 3.5 ohm source impedance (damping factor about 2.3 into 8 ohm), lower primary inductance putting the bass corner at 25 Hz, and more leakage inductance bringing the treble resonance down to 35 kHz (Q 0.8 into 8 ohm: within 0.25 dB to 20 kHz, the output impedance rising to about 12 ohm at 20 kHz).",
+    "default_load": "ported_2way_8",
+    "stage": {
+      "source_ohm": 3.5,
+      "nominal_ohm": 8.0,
+      "low_hz": 25.0,
+      "high": {
+        "hz": 35000.0,
+        "q": 0.8
+      }
+    }
+  },
+  {
+    "id": "se_pentode",
+    "name": "Single-ended pentode, no feedback",
+    "description": "Zero-feedback single-ended pentode on an 8 ohm tap with an effective 16 ohm source impedance (damping factor 0.5 into 8 ohm). A fixed-screen pentode's plate resistance alone would reflect to tens or hundreds of ohms; 16 ohm stands for a practical build's light local voltage feedback (plate to grid, around the output tube only). It still acts near a current source, with strong speaker-following peaks and dips, and transformer corners at 25 Hz and 35 kHz (Q 0.55).",
+    "default_load": "ported_2way_8",
+    "stage": {
+      "source_ohm": 16.0,
+      "nominal_ohm": 8.0,
+      "low_hz": 25.0,
+      "high": {
+        "hz": 35000.0,
+        "q": 0.55
+      }
+    }
+  },
+  {
+    "id": "pp_triode",
+    "name": "Push-pull triode, no feedback",
+    "description": "Zero-feedback push-pull triode pair on an 8 ohm tap: two tubes share the load for a 2 ohm output impedance (damping factor 4), and DC flux cancellation lets the ungapped core keep its full permeability: about 33 H of primary inductance on a 5 kohm plate-to-plate winding (53 mH at the 8 ohm tap) puts the bass corner at 4.8 Hz. The upper-band fit uses a 47 kHz resonance at Q 0.67, giving about 0.33 dB of loss at 20 kHz into 8 ohms relative to 1 kHz.",
+    "default_load": "ported_2way_8",
+    "stage": {
+      "source_ohm": 2.0,
+      "nominal_ohm": 8.0,
+      "low_hz": 4.8,
+      "high": {
+        "hz": 47000.0,
+        "q": 0.67
+      }
+    }
+  },
+  {
+    "id": "pp_feedback",
+    "name": "Push-pull with feedback",
+    "description": "Push-pull pentode power amp with 14 dB of global negative feedback around the output transformer: the pentodes' high plate resistance gives about 10 ohm open loop at the 8 ohm tap, which the feedback divides by 5 to 2 ohm (damping factor 4), and the closed-loop bandwidth widens to 6 Hz and 60 kHz (Q 0.8). The transformer itself turns at 6 Hz against its open-loop source: about 74 H of primary inductance on a 5 kohm plate-to-plate winding (118 mH at the 8 ohm tap). The feedback lowers the impedance its core sees, and the loop's coupling sets the closed-loop bass corner.",
+    "default_load": "ported_2way_8",
+    "stage": {
+      "source_ohm": 2.0,
+      "nominal_ohm": 8.0,
+      "low_hz": 6.0,
+      "feedback": {
+        "db": 14.0,
+        "open_loop_low_hz": 6.0
+      },
+      "high": {
+        "hz": 60000.0,
+        "q": 0.8
+      }
+    }
+  },
+  {
+    "id": "solid_state",
+    "name": "Solid-state amp",
+    "description": "Direct-coupled transistor power amp with heavy global feedback: 0.05 ohm output impedance (damping factor 160 into 8 ohm) and no output transformer or bandwidth-limiting LC filter, so speaker impedance swings barely move the response.",
+    "default_load": "ported_2way_8",
+    "stage": {
+      "source_ohm": 0.05,
+      "nominal_ohm": 8.0
+    }
+  },
+  {
+    "id": "class_a_follower",
+    "name": "Class A source follower, no feedback",
+    "description": "Direct-coupled single-ended class A MOSFET source follower with no global feedback: its output impedance is about 1/g_m, 0.27 ohm (damping factor about 30 into 8 ohm), with no output transformer or filter, so speaker impedance peaks and dips move the response by about 0.2 dB.",
+    "default_load": "ported_2way_8",
+    "stage": {
+      "source_ohm": 0.27,
+      "nominal_ohm": 8.0
+    }
+  },
+  {
+    "id": "class_d",
+    "name": "Class D, output filter outside the feedback",
+    "description": "Switching amp whose LC reconstruction filter sits outside the feedback loop: 0.1 ohm midband source impedance (damping factor 40 into 4 ohm, set by filter inductor resistance and output FETs outside the loop) and a second-order Butterworth filter tuned to 42 kHz (Q 0.707) into 4 ohm. Its output impedance rises to about 3.6 ohm at 20 kHz, so the response lifts 1.5 dB at 20 kHz into 8 ohm and falls 0.2 dB into 4 ohm.",
+    "default_load": "ported_3way_4",
+    "stage": {
+      "source_ohm": 0.1,
+      "nominal_ohm": 4.0,
+      "high": {
+        "hz": 42000.0,
+        "q": 0.707
+      }
+    }
+  },
+  {
+    "id": "otl_headphone",
+    "name": "Tube headphone amp, no output transformer",
+    "description": "Output-transformerless (OTL) tube headphone amp intended for 300 ohm dynamic headphones: roughly 100 ohm source impedance with no transformer bandwidth limits, boosting a headphone's primary bass resonance and altering low-impedance loads strongly.",
+    "default_load": "headphone_dynamic_300",
+    "stage": {
+      "source_ohm": 100.0,
+      "nominal_ohm": 300.0
+    }
+  },
+  {
+    "id": "headphone_jack",
+    "name": "Headphone jack, 10 Ω",
+    "description": "Integrated amp, audio interface or portable jack with a 10 ohm series build-out resistor into a nominal 32 ohm load: negligible effect on high-impedance or flat planar headphones, audible bass bump or crossover tilt on low-impedance dynamic headphones and multi-driver in-ear monitors.",
+    "default_load": "headphone_dynamic_32",
+    "stage": {
+      "source_ohm": 10.0,
+      "nominal_ohm": 32.0
+    }
+  }
+]

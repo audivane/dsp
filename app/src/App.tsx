@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { StatusBar } from "./components/StatusBar";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
-import { Close } from "./components/Icons";
+import { Close, Logo } from "./components/Icons";
 import { useMainViewMemory } from "./store/mainView";
 import { store, useApp } from "./store/store";
 import { AbView } from "./views/AbView";
@@ -20,7 +20,7 @@ import { LimiterView } from "./views/LimiterView";
 import { PitchView } from "./views/PitchView";
 import { versionSkew } from "./lib/versions";
 import { assignments, deviceLabel, heldOutputName, heldWas, initialPicks } from "./lib/devices";
-import type { UnresolvedDevice } from "./api/types";
+import type { ChainConfig, UnresolvedDevice } from "./api/types";
 
 function Toast() {
   const t = useApp((s) => s.toast);
@@ -260,12 +260,55 @@ function MainArea() {
   );
 }
 
+function ConnectedApp() {
+  useShortcuts();
+  useDevicesOnFocus();
+  return (
+    <div className="app">
+      <TopBar />
+      <EngineErrorBanner />
+      <Sidebar />
+      <MainArea />
+      <StatusBar />
+      <Toast />
+    </div>
+  );
+}
+
+function needsHarmonicsUpgrade(chain: ChainConfig | undefined) {
+  const harmonics = chain?.harmonics;
+  return harmonics != null && (!Array.isArray(harmonics.devices) || !Array.isArray(harmonics.edges));
+}
+
+function EngineUpgradeRequired() {
+  const usesSystemPackage = useApp((s) => s.appImage?.systemPackage);
+  const restarting = useApp((s) => s.restarting);
+  return (
+    <main className="down">
+      <div className="down-card">
+        <div className="brand"><Logo /><span>Audivane <b>DSP</b></span></div>
+        <h1>Update the Audivane DSP engine</h1>
+        <p>The running engine uses an older Harmonics format.</p>
+        {usesSystemPackage ? (
+          <p>This AppImage uses your installed package. Run <code>avdsp upgrade</code> to update it.</p>
+        ) : (
+          <p>Install the engine version that comes with this app. Restart the engine if you already updated it.</p>
+        )}
+        <button className="btn primary" disabled={restarting} onClick={() => void store().restartEngine()}>
+          {restarting ? "Restarting…" : "Restart engine"}
+        </button>
+      </div>
+    </main>
+  );
+}
+
 export function App() {
   const conn = useApp((s) => s.conn);
   const hasConfig = useApp((s) => !!s.config);
+  const needsUpgrade = useApp((s) =>
+    needsHarmonicsUpgrade(s.config?.chain) || needsHarmonicsUpgrade(s.config?.ab?.chain_b),
+  );
   const [grace, setGrace] = useState(true);
-  useShortcuts();
-  useDevicesOnFocus();
   useEffect(() => {
     store().connect();
     const t = setTimeout(() => setGrace(false), 1200);
@@ -277,14 +320,6 @@ export function App() {
     if (conn === "down" && !grace) return (<><EngineDown /><Toast /></>);
     return <div className="connecting" role="status">Connecting to the engine…</div>;
   }
-  return (
-    <div className="app">
-      <TopBar />
-      <EngineErrorBanner />
-      <Sidebar />
-      <MainArea />
-      <StatusBar />
-      <Toast />
-    </div>
-  );
+  if (needsUpgrade) return <><EngineUpgradeRequired /><Toast /></>;
+  return <ConnectedApp />;
 }

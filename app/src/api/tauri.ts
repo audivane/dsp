@@ -5,7 +5,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { KeysState, MainViewMemory, OsdPayload, ShellEvent, ShellView, UiSettings, WindowLabel } from "./shell";
-import { type AppImageSetup, type AppUpdateState, DaemonError, ErrorCode, type IrInfo, type Transport, type TransportHandlers } from "./transport";
+import { type AppImageSetup, type AppUpdateState, DaemonError, ErrorCode, type IrInfo, type ParsedImpedance, type Transport, type TransportHandlers } from "./transport";
 import type { DaemonEvent, EngineConfig, ResponseWindowRequest, UpsamplerConfig, UpsamplerResponse } from "./types";
 
 /** Messages on the `daemon_subscribe` channel (see `Hub` in src-tauri/src/app.rs). */
@@ -177,6 +177,25 @@ export class TauriTransport implements Transport {
       filters: [{ name: "Calibration bundle", extensions: ["json", "JSON"] }],
     });
     return typeof picked === "string" ? picked : null;
+  }
+
+  async pickBinauralResponse(): Promise<string | null> {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({
+      title: "Choose binaural response",
+      multiple: false,
+      directory: false,
+      filters: [{ name: "Binaural responses", extensions: ["sofa", "SOFA", "wav", "WAV"] }],
+    });
+    return typeof picked === "string" ? picked : null;
+  }
+
+  async importImpedance(): Promise<ParsedImpedance | null> {
+    try {
+      return await invoke<ParsedImpedance | null>("impedance_import");
+    } catch (e) {
+      throw toError(e);
+    }
   }
 
   async irInfo(path: string): Promise<IrInfo | null> {

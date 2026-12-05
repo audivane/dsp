@@ -1,17 +1,18 @@
 import { useEffect, useRef, useState } from "react";
 import { BALANCE_MAX_DB, VOLUME_MAX_DB, VOLUME_MIN_DB, type VolumeStatus } from "../api/types";
 import { fmtDb, fmtLevelDb } from "../lib/format";
-import { HeldHeadroomTag } from "./HeldHeadroom";
+import { dacHeadroomText } from "../lib/signalPath";
 import { balanceTaper, volumeSliderTaper } from "../lib/taper";
-import { volumeOnDac } from "../lib/volumeKeys";
 import { abStoppedByOverload, topBarLabel } from "../lib/abCompare";
 import { store, useApp, volumeWritable, type VolumeDraft, type VolumeGesture } from "../store/store";
 import { SKINS, setSkin, useSkin } from "../theme";
 import { FineSlider } from "./FineSlider";
+import { useDacHeadroom, useHeadroomCovered } from "./useLimiterMeter";
 import { WHEEL_HINT } from "./sliderWheel";
 import { Arrow, Check, Device, Logo, Speaker, ThemeIcon } from "./Icons";
 import { PresetControl } from "./PresetMenu";
 import { deviceLabel } from "../lib/devices";
+import { clipMarks } from "../lib/volumeSettings";
 
 export { deviceLabel } from "../lib/devices";
 
@@ -56,108 +57,71 @@ export function useVolumeModel() {
   const legacy = !!vs && !volumeWritable(vs);
   // A new connection remounts the sliders, ending any gesture in progress.
   const epoch = useApp((s) => s.connEpoch);
-  const sink = useApp((s) => s.status?.active_sink ?? null);
-  const dspOn = useApp((s) => s.config?.dsp_enabled ?? true);
   // What the controls show, and the level state a gesture begins from.
   const view = st.volumeView();
   const v = view?.level ?? null;
   const begin = () => st.beginVolumeGesture(view);
-  // Digital volume lives on the DSP path only: on the Direct sink (or with
-  // the DSP bypassed) the signal is bit-perfect and never scaled.
-  const bitPerfect = volumeOnDac(vs, sink, dspOn);
-  const off = !v || !vs || bitPerfect;
-  // Balance is always digital gain on the DSP path, even when the DAC's
-  // hardware mixer does the volume, so it does nothing on Direct or Bypass.
-  const dspBypassed = sink === "direct" || !dspOn;
+  // The volume is digital on every path: bit-perfect only at unity.
+  const bitPerfect = !!vs && vs.software_db === 0 && vs.balance_db === 0 && !vs.muted;
+  const off = !v || !vs;
   const title = !haveStatus
     ? "Waiting for the engine"
     : legacy
       ? "Update the engine: this version does not report volume revisions, so the app cannot change the volume safely. Use avdsp ctl volume meanwhile."
       : vs && !fresh
         ? "Waiting for the engine"
-        : !v || !vs ? "Volume needs a newer engine" : bitPerfect ? BIT_PERFECT_TIP : undefined;
+        : !v || !vs ? "Volume needs a newer engine" : undefined;
   // -40..ceiling gets 80% of the travel; the rest reaches the engine's minimum.
   // A level below the reported range (an engine that reports its card's
   // floor) still shows where it is.
   const volTaper = volumeSliderTaper(vs?.min_db, vs?.max_db, v && vs ? v.volume_db : null, VOLUME_MIN_DB, VOLUME_MAX_DB);
-  const volText = bitPerfect ? "on DAC" : v && vs ? `${fmtLevelDb(v.volume_db)} dB` : "-";
-  return { st, vs, v, epoch, begin, bitPerfect, off, dspBypassed, title, volTaper, volText };
+  const volText = v && vs ? `${fmtLevelDb(v.volume_db)} dB` : "-";
+  return { st, vs, v, epoch, begin, bitPerfect, off, title, volTaper, volText };
 }
 
-export const BIT_PERFECT_TIP = "Bit-perfect: set the volume on the DAC. The Direct path (and Bypass) never applies digital volume.";
-
-/** HW / DIG next to the volume: where the level is applied, and whether
- *  that keeps the output bit-perfect. */
+/** DIG next to the volume while the engine scales the signal: the volume
+ *  is always digital (on Direct too), so the output is bit-perfect only at
+ *  0 dB, centred and unmuted. The DAC's mixer is never written. */
 export function VolumeModeTag({ vs, v, bitPerfect }: { vs: VolumeStatus | null; v: VolumeDraft | null; bitPerfect: boolean }) {
-  if (!vs || !v) return null;
-  return vs.hardware && vs.software_db !== 0 ? (
-    // Below the card's range (or with hybrid's split) part of the
-    // level is digital: not bit-perfect.
-    <span
-      className="hw"
-      title={`Hardware and digital volume: the DAC's control is at ${fmtDb(vs.hardware_db ?? 0, 1, false)} dB and the engine applies a further ${fmtDb(vs.software_db, 1, false)} dB digitally (64-bit float, before dither), so the output is not bit-perfect.`}
-    >
-      HW+DIG
-    </span>
-  ) : vs.hardware && vs.muted ? (
-    // Muted, the signal is not passed through untouched: no
-    // bit-perfect claim. The status does not say which mute is used.
-    <span
-      className="hw"
-      title="Hardware volume: the DAC's own volume control carries the master volume. Muted: the output is silenced on the DAC's mute switch when it has one, otherwise digitally by the engine, so nothing is passed through bit-perfect."
-    >
-      HW
-    </span>
-  ) : vs.hardware && vs.balance_db === 0 ? (
-    <span className="hw" title="Hardware volume: the DAC's own volume control is used, so the output stays bit-perfect">
-      HW
-    </span>
-  ) : vs.hardware ? (
-    // The master volume is in hardware, but the balance is digital.
-    <span
-      className="hw"
-      title="Hardware volume: the DAC's own volume control carries the master volume. The balance is applied digitally on the DSP path, so that output is not bit-perfect."
-    >
-      HW
-    </span>
-  ) : bitPerfect ? null : (
-    <span
-      className="sw"
-      title="Digital volume: the DAC has no hardware volume control, so the engine scales the signal in 64-bit float before dither. The Direct path is never scaled."
-    >
+  if (!vs || !v || bitPerfect) return null;
+  return (
+    <span className="sw" title="Digital volume: the engine scales the signal in 64-bit float before dither, on every path, so the output is not bit-perfect.">
       DIG
     </span>
   );
 }
 
 export function VolumeControls() {
-  const { st, vs, v, epoch, begin, bitPerfect, off, dspBypassed, title, volTaper, volText } = useVolumeModel();
-  const balOff = off || dspBypassed;
-  const BAL_BYPASS_TIP = "Balance is applied on the DSP path only; Direct playback and Bypass stay bit-perfect.";
+  const { st, vs, v, epoch, begin, bitPerfect, off, title, volTaper, volText } = useVolumeModel();
+  // Digital, like the volume, on every path (DSP, Direct, Bypass).
+  const BAL_TIP = "Balance is digital on every path, Direct and Bypass included: off centre the output is not bit-perfect.";
   const bal = v?.balance_db ?? 0;
   const balText = !v ? "-" : bal === 0 ? "C" : (bal < 0 ? "L " : "R ") + fmtLevelDb(Math.abs(bal));
   const balTaper = balanceTaper(BALANCE_MAX_DB);
   const hint = `Arrow keys or wheel: 0.5 dB, with Shift 0.1 dB, with Alt 0.01 dB; Page Up/Down: 6 dB. Double-click the value to type it. ${WHEEL_HINT}`;
   return (
     <>
-      <div className={"ctl" + (bitPerfect ? " bit-perfect" : "")} title={off ? title : hint}>
+      <div className="ctl" title={off ? title : hint}>
         <label htmlFor="vol">Vol</label>
-        <FineSlider
-          key={`vol-${epoch}`}
-          id="vol"
-          label="Volume"
-          value={v && vs ? v.volume_db : null}
-          taper={volTaper}
-          disabled={off}
-          text={volText}
-          title={off ? title : hint}
-          onBegin={begin}
-          onChange={(db, mode, g) => st.setVolume({ volume_db: db }, mode, g as VolumeGesture | null)}
-        />
+        <div className="vol-col">
+          <FineSlider
+            key={`vol-${epoch}`}
+            id="vol"
+            label="Volume"
+            value={v && vs ? v.volume_db : null}
+            taper={volTaper}
+            disabled={off}
+            text={volText}
+            title={off ? title : hint}
+            marks={clipMarks(vs)}
+            onBegin={begin}
+            onChange={(db, mode, g) => st.setVolume({ volume_db: db }, mode, g as VolumeGesture | null)}
+          />
+          <VolumeCaption clipDb={vs?.amp_clip_db} volumeDb={v && vs ? v.volume_db : null} />
+        </div>
         <VolumeModeTag vs={vs} v={v} bitPerfect={bitPerfect} />
-        {!bitPerfect && <HeldHeadroomTag />}
       </div>
-      <div className="ctl" title={off ? title : dspBypassed ? BAL_BYPASS_TIP : `${hint} Double-click the slider to centre.`}>
+      <div className="ctl" title={off ? title : `${BAL_TIP} ${hint} Double-click the slider to centre.`}>
         <label htmlFor="bal">Bal</label>
         <FineSlider
           key={`bal-${epoch}`}
@@ -165,10 +129,10 @@ export function VolumeControls() {
           label="Balance"
           value={v ? bal : null}
           taper={balTaper}
-          disabled={balOff}
+          disabled={off}
           fillFrom="centre"
           text={balText}
-          title={off ? title : dspBypassed ? BAL_BYPASS_TIP : `±3 dB takes 70% of the travel. Double-click to centre. ${WHEEL_HINT}`}
+          title={off ? title : `${BAL_TIP} ±3 dB takes 70% of the travel. Double-click to centre. ${WHEEL_HINT}`}
           onBegin={begin}
           onChange={(db, mode, g) => st.setVolume({ balance_db: db }, mode, g as VolumeGesture | null)}
           onReset={() => st.setVolume({ balance_db: 0 }, "commit", begin())}
@@ -185,6 +149,28 @@ export function VolumeControls() {
         <Speaker muted={!!v?.muted} />
       </button>
     </>
+  );
+}
+
+/** Under the volume: where the amp clips, and the learned DAC headroom (only while there is some). */
+export function VolumeCaption({ clipDb, volumeDb }: { clipDb: number | null | undefined; volumeDb: number | null }) {
+  const { learned } = useDacHeadroom();
+  const covered = useHeadroomCovered();
+  const headroom = dacHeadroomText(learned, volumeDb, covered);
+  if (clipDb == null && !headroom) return null;
+  return (
+    <div className="vol-cap">
+      {clipDb != null && (
+        <span className="c" title="From here up a full-scale recording clips the amp in Harmonics. Moves with Gain, the A/B side's level and the learned DAC headroom where the volume does not cover it.">
+          Amp clips from {fmtDb(clipDb, 1)} dB
+        </span>
+      )}
+      {headroom && (
+        <span title={covered
+          ? "The virtual DAC turns down for overs from room correction and EQ; the volume gives it back once it is at least that far down. Set on the Limiter page."
+          : "The virtual DAC turns down for overs from room correction and EQ. With the Harmonics volume at a pot, a device's pot or after the path it is a cut at any volume: hot tracks play that much quieter. Set on the Limiter page."}>{headroom}</span>
+      )}
+    </div>
   );
 }
 

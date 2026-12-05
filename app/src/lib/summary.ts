@@ -6,12 +6,7 @@ import { convList, irPaths } from "./chain";
 import { presetSummary } from "./filterPresets";
 import { RECOMMENDED_PRESET, designSummary, planLatencyMs } from "./filterDesign";
 import { RECOMMENDED_LABEL, isRecommendedUpsampler } from "./upsamplerRecommended";
-import { fmtRate, fmtSampleFormat, fmtTaps } from "./format";
-
-/** A running ratio (`rate_ratio` in status and responses) as a number. */
-export function rateRatioValue(r: RateRatio): number {
-  return r.up / Math.max(1, r.down);
-}
+import { fmtSampleFormat, fmtTaps } from "./format";
 
 /** "×4" for integer ratios, "160/147" otherwise. */
 export function rateRatioText(r: RateRatio): string {
@@ -21,20 +16,6 @@ export function rateRatioText(r: RateRatio): string {
 /** Whether the ratio changes the rate at all (not ×1). */
 export function isResampling(r: RateRatio): boolean {
   return r.up !== r.down;
-}
-
-/**
- * The note shown when the device runs a smaller ratio than the target
- * wants at `graphRate` (it cannot take source × ratio), or null. `running`
- * is `Status.rate_ratio`: `Status.ratio` is 0 while a fractional ratio runs.
- */
-export function ratioCapNote(graphRate: number, wantedRatio: number, running: RateRatio): string | null {
-  const now = rateRatioValue(running);
-  if (!(now < wantedRatio * (1 - 1e-9))) return null;
-  const top = fmtRate(Math.round(graphRate * now));
-  return isResampling(running)
-    ? `This device plays up to ${top} from a ${fmtRate(graphRate)} source: it runs ${rateRatioText(running)}.`
-    : `This device plays up to ${top} from a ${fmtRate(graphRate)} source, so nothing is upsampled.`;
 }
 
 export function ratioText(t: RateTarget): string {

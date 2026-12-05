@@ -630,11 +630,6 @@ impl HeadStage {
         ch.prev_in.copy_from_slice(input);
     }
 
-    /// Rough cost of one `process_block` in the model's units.
-    pub fn block_cost(&self, ir_idx: usize) -> f64 {
-        head_block_cost(self.block, self.branches, self.parts(ir_idx))
-    }
-
     /// Bytes of the shared filter spectra.
     pub fn shared_bytes(&self) -> usize {
         self.ir_spectra
@@ -898,13 +893,11 @@ impl Schedule {
     }
 
     /// Run this base block's share of the period's work through `run`
-    /// (each job in order), then move to the next base block. Returns the
-    /// model cost of the work done.
-    fn run_share(&self, s: &mut Slicer, num_parts: usize, mut run: impl FnMut(Job)) -> f64 {
+    /// (each job in order), then move to the next base block.
+    fn run_share(&self, s: &mut Slicer, num_parts: usize, mut run: impl FnMut(Job)) {
         s.tick += 1;
         let last = s.tick == self.ticks;
         let target = s.total * s.tick as f64 / self.ticks as f64;
-        let mut spent = 0.0;
         // Run jobs until this block's share is reached, rounding to the
         // nearest job so the overshoot does not accumulate in one direction.
         while s.job != Job::Done {
@@ -914,13 +907,11 @@ impl Schedule {
             }
             run(s.job);
             s.done += cost;
-            spent += cost;
             s.job = self.next_job(s.job);
         }
         if last {
             s.tick = 0;
         }
-        spent
     }
 
     /// The jobs of one period, base block by base block, as the runtime
@@ -1210,15 +1201,8 @@ impl TailStage {
 
     /// One base block for this stage: add this period's precomputed output
     /// into `out` (`input.len() * branches` frames, interleaved by branch),
-    /// store the input, and run this block's share of the work. Returns the
-    /// model cost of the work done.
-    pub fn tick(
-        &mut self,
-        ir_idx: usize,
-        ch: &mut TailChannel,
-        input: &[f64],
-        out: &mut [f64],
-    ) -> f64 {
+    /// store the input, and run this block's share of the work.
+    pub fn tick(&mut self, ir_idx: usize, ch: &mut TailChannel, input: &[f64], out: &mut [f64]) {
         let b0 = input.len();
         let b = self.sched.block;
         let r = self.sched.branches;
@@ -1245,9 +1229,8 @@ impl TailStage {
         let sched = self.sched;
         let num_parts = ch.num_parts;
         let mut slicer = ch.slicer;
-        let spent = sched.run_share(&mut slicer, num_parts, |job| self.run_job(ir_idx, ch, job));
+        sched.run_share(&mut slicer, num_parts, |job| self.run_job(ir_idx, ch, job));
         ch.slicer = slicer;
-        spent
     }
 }
 

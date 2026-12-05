@@ -15,12 +15,14 @@ is how to build, run and test. Design notes: [docs/pipewire-driver.md](docs/pipe
 | `crates/io-pw` | | PipeWire sinks driven by the DAC clock, routing |
 | `crates/daemon` | `audivane-dsp` | the engine (systemd user service) |
 | `crates/cli` | `avdsp` | offline processing, tests, benchmarks, daemon control |
+| `crates/brir` | | SOFA and HeSuVi/Impulcifer binaural response loaders |
+| `app/src-tauri` | `audivane-dsp-ui` | desktop app, Tauri shell behind the `gui` feature |
 
 ## Build and test
 
 ```sh
 cargo build                       # dev; dsp-core is always opt-level 3
-cargo nextest run                 # all tests, parallel (or: cargo test)
+cargo nextest run --workspace     # all workspace tests, parallel
 cargo nextest run -p audivane-dsp-core
 cargo build --profile fastrel     # optimized, thin LTO, incremental: benches/spikes
 cargo build --release             # fat LTO, no debug info: the shipped engine and CLI
@@ -34,9 +36,56 @@ The suite keeps what a listener cannot check by ear or by using the app:
 bit-perfect paths, no allocation on the audio thread, bounds that keep the
 output from getting loud, numeric accuracy against references, wedges and
 the integrity of config and preset files. Behaviour a tester sees or hears
-in normal use is left to testers. Two tests are behind `#[ignore]` (run
-with `cargo nextest run --run-ignored all`): tier B of the filter
-fingerprints and the real-PipeWire default-sink test.
+in normal use is left to testers. Behind `#[ignore]` (run with
+`cargo nextest run --run-ignored all`): tier B of the filter fingerprints,
+the real-PipeWire default-sink test, the music corpus below and the
+overload and amp protection reports.
+
+Long Harmonics qualification runs (the clipping playback sweeps, the music
+corpus, the full line stage solver matrix) build only with the dsp-core
+feature `qualification`. Run them before a solver or clipping change lands:
+
+```sh
+cargo nextest run --cargo-profile fastrel -p audivane-dsp-core --features qualification \
+    -E 'test(/clipping_playback_sweep|line_stage_full_qualification/)'
+AUDIVANE_MUSIC_CORPUS=<dir> cargo nextest run --cargo-profile fastrel -p audivane-dsp-core \
+    --features qualification --run-ignored all -E 'test(feedback_music_corpus)'
+```
+
+The Harmonics circuit fitter starts with a loaded magnitude fit. It then
+measures a coherent small-signal multisine at the wired jack from 4 Hz to
+36 kHz, including points outside the audio band to constrain the knees.
+The comparison removes declared renderer latency, fixes polarity from the
+1 kHz tone and matches gain magnitude at 1 kHz. The fit updates the existing
+network's LF corner, HF corner and Q where those sections are present.
+It uses alternating frequency bins for bounded least squares. The other
+bins must show lower relative complex RMS error and at most a 1 dB increase
+in RMS magnitude error in each octave. The candidate also has to realise
+within the magnitude fit's pole count at 44.1, 48, 88.2, 96, 176.4 and
+192 kHz. If the probe or candidate fails these checks, the fitter keeps the
+magnitude result.
+
+Build the `harmonics_circuit_fit` example with `--features qualification`
+and use `--measure-network` to inspect the fit or `--refit-network` to test
+existing catalog fits with their nonlinear parameters held fixed. For a
+catalog update, run `--verify-volume` on the candidate catalog and check
+genre-and-drive median music nulls against the shipped approximations.
+
+The Class AB research tool (the `classab_research` example) reproduces the
+engine measurements of the Class AB amplifier study: offline renders under
+each work-admission arm and paced callback timing. Build it with the feature
+`classab-research` for timing, or `classab-research-solver` for renders with
+solver ablations and traces. The features add research hooks only; the
+default build and playback do not change. See
+[docs/classab-research.md](docs/classab-research.md).
+
+The io-alsa overload backstop (`SIGXCPU` demotes the audio thread) runs
+simulated by default. With rtkit, run it under real-time scheduling (it
+fails if rtkit does not grant it):
+
+```sh
+AUDIVANE_IT_RT=1 cargo nextest run -p audivane-io-alsa -E 'binary(/rt_overload/)'
+```
 
 The daemon and IPC/CLI suites (driven with raw protocol lines and the real
 `avdsp` binary on a temporary socket, against a `MockEngine`; the binary is
@@ -56,7 +105,7 @@ original values are restored even if a test panics.
 
 ## Build from source
 
-Needs Rust (stable), Node 22+, clang, and the development packages for
+Needs Rust (stable), Node 22.13 or newer, clang, and the development packages for
 WebKitGTK 4.1, GTK 3, PipeWire (1.0 or newer), ALSA and
 D-Bus. On Ubuntu/Debian:
 
@@ -83,18 +132,15 @@ packaging/release/release.sh --clean    # cold build (drops the cached target di
 
 One build makes all four artifacts: the three packages and the AppImage. It
 compiles inside a rootless Ubuntu 24.04 root (`packaging/release/baseline.sh`,
-set up once in ~6 minutes, no root or containers), so the binaries need only
-glibc 2.39 and run on Ubuntu/Debian 24.04+, Fedora 40+ and Arch. nfpm (pinned,
-checksummed) wraps the same files into `.deb`, `.rpm` and `.pkg.tar.zst`, then
-the Arch package is installed in the Arch build root and the `.deb` in a
-throwaway copy of the Ubuntu root as smoke tests, each installed twice so the
-upgrade scriptlet runs too (`archroot.sh smoke <pkg> [<upgrade-pkg>]`,
-`baseline.sh deb-smoke <deb> [<upgrade-deb>]`). `appimage.sh` then puts the
-same staged files into an AppImage (appimagetool and the static type 2
-runtime, both pinned and checksummed; see `packaging/appimage/README.md`).
-Output: the three packages, the AppImage and `SHA256SUMS`, ready to attach to
-a GitHub release. The `Release packages` GitHub workflow runs the same scripts
-on demand (manual trigger only) when no local machine is available.
+set up without root or containers). The binaries require glibc 2.39 or newer.
+The packages target Ubuntu 24.04+, Debian 13+, Fedora 40+ and Arch. The
+build writes `SHA256SUMS` and uses the same staged files for all four
+formats. The local script installs the Arch and Debian packages twice in
+build roots to exercise the upgrade scriptlets, and runs the AppImage's
+bundled CLI and setup status. The manual `Release packages` GitHub
+workflow builds and uploads the artifacts on Ubuntu 24.04.
+See [the AppImage build notes](packaging/appimage/README.md) for its runtime
+and packaging details.
 
 The engine uses the `release` profile (fat LTO, one codegen unit, no debug
 info: every packaged binary is stripped); the app uses `release-ui` (thin LTO,
@@ -140,7 +186,7 @@ cargo build --profile fastrel -p audivane-dsp-daemon -p audivane-dsp-cli
 target/fastrel/audivane-dsp --foreground            # or: systemctl --user start audivane-dsp
 avdsp ctl status
 avdsp ctl eq set ~/eq/ParametricEQ.txt              # AutoEQ / Equalizer APO file
-avdsp ctl upsample --max-rate 768000 --taps 100000  # 44.1k→705.6k, 48k→768k
+avdsp ctl upsample --max-rate 768000 --taps 100000  # 44.1 to 705.6 kHz, 48 to 768 kHz
 avdsp ctl ab set other.txt && avdsp ctl ab b        # A/B, K-weighted level match
 avdsp ctl route --app strawberry direct             # bit-perfect path for one app
 avdsp ctl mode system                               # everything through Audivane DSP
@@ -152,7 +198,7 @@ avdsp ctl selftest
 ```
 
 Config lives in `$XDG_CONFIG_HOME/audivane-dsp/config.json` (minimal:
-`{"device":"hw:CARD=DAC,DEV=0"}`). The socket is
+`{"device":"hw:CARD=USB,DEV=0"}`). The socket is
 `$XDG_RUNTIME_DIR/audivane-dsp.sock`. A systemd user unit is in
 `packaging/audivane-dsp.service`. On exit (or on the next start after a crash)
 the daemon restores PipeWire's `settings` keys and the session default sink from
@@ -167,24 +213,29 @@ Offline tools (no daemon needed): `avdsp process`, `render`, `eq`, `levelmatch`,
 | Script | Proves |
 | --- | --- |
 | `tests/daemon/daemon_ctl_e2e.sh` | real daemon + `avdsp ctl`: EQ+×4 level exact, A/B level, selftest, Direct bit-perfect, release/acquire, clean shutdown |
-| `tests/daemon/engine_direct.sh` | Direct sink bit-perfect at 44.1k and 48k incl. rate switch |
+| `tests/daemon/test_bitperfect.sh` | 48 kHz 24-bit playback through the current engine in Direct mode, exact on every captured sample; its third argument pins the negotiated word (`s32`, `s24_3` packed, `s16` with a 16-bit source) |
 | `tests/daemon/engine_dsp.sh` | 60 s EQ + 65k-tap ×4: no xruns, level within 0.05 dB |
 | `tests/daemon/engine_ab.sh` | gapless A/B switching with level offset |
 | `tests/daemon/engine_swap_gap.sh` | live EQ edits on a long filter without gaps |
 | `tests/daemon/engine_rate_follow.sh` | `MaxRate` resolved per source rate (44.1/48/96k) |
 | `tests/daemon/engine_high_rates.sh` | 352.8k/384k graph rates at ×2 and 705.6k/768k at ×1 under `MaxRate(768000)`, quantum capped at 8192, level exact |
 | `tests/daemon/engine_rate_conflict.sh` | 44.1k + 48k apps at once: rate settles on the first app in both orders, hands over when it stops, 2 s dwell |
-| `tests/daemon/engine_direct_dsp_upsample.sh` | Direct ↔ DSP keeps upsampling across config changes |
+| `tests/daemon/engine_direct_dsp_upsample.sh` | switching between Direct and DSP keeps upsampling across config changes |
 | `tests/daemon/engine_release.sh` | 20× rapid release/acquire with WirePlumber |
 | `tests/daemon/engine_device_switch.sh` | device handoff, error state, recovery |
 | `tests/daemon/engine_metadata.sh` | PipeWire settings restored, also after `kill -9` |
-| `tests/daemon/engine_volume.sh` | sink volume applied once (by the engine), ceiling, guard lock/limit, Direct held at unity |
+| `tests/daemon/engine_volume.sh` | sink volume applied once (by the engine), ceiling, guard lock/limit, Direct sink held at unity with engine volume applied |
 | `tests/daemon/engine_xrun.sh` | forced xrun recovers |
-| `tests/spike/test_*.sh` | driver spike tests (60 s drift, bit-perfect, rate switch) |
 | `tests/stress/direct_start.sh` | 30x fresh-start stress for the Direct bit-perfect path (not in the suite; `tests/stress/direct_start.sh 30`) |
 | `tests/reference/run.py` | DSP vs numpy/scipy (EQ, convolution, upsampling, bypass, level match) |
 
-Run them all: `for t in tests/daemon/*.sh tests/spike/test_*.sh; do bash "$t" || break; done`.
+Run them all: `for t in tests/daemon/*.sh; do bash "$t" || break; done`.
+
+The bit-perfect script takes an optional binary directory (default
+`target/fastrel`) and ALSA Loopback substream (default 1). It requires
+WirePlumber 0.5, a free loopback substream and the built `audivane-dsp`
+and `avdsp` binaries. The script locks the rig and starts its own
+PipeWire graph and D-Bus session.
 
 ### Gap telemetry
 
@@ -196,5 +247,5 @@ reopens/resumes/rate switches/fades, idle stops, prime/drain silence periods and
 sink stream start/pause counts. The rig scripts print the last snapshot when
 they fail, so a dropout can be attributed to the engine ring, the source client
 or the capture path without guessing.
-Unix-socket tests need a short `$TMPDIR` (socket paths are limited to 108 bytes);
-use `TMPDIR=/tmp` if a sandbox sets a long one.
+Unix-socket paths are limited to 107 bytes. Use `TMPDIR=/tmp` for the
+Unix-socket tests if a sandbox sets a long path.

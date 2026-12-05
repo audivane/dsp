@@ -158,8 +158,8 @@ cmd_install() {
   done
 
   exe=$(unit_path "$LIB/audivane-dsp")
-  setline ExecStart= "$exe --foreground" < "$APPDIR/usr/lib/systemd/user/audivane-dsp.service" \
-    | setline ExecStopPost= "-$exe --volume-failsafe" | text "$UNIT" 644
+  setline ExecStart= "$exe --foreground" < "$APPDIR/usr/lib/systemd/user/audivane-dsp.service" |
+    text "$UNIT" 644
   [ -d "$WANTS" ] || printf 'd %s\n' "$WANTS" >> "$NEW"
 
   ui=$(exec_arg "$LIB/audivane-dsp-ui")

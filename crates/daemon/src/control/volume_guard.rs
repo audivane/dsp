@@ -258,20 +258,9 @@ impl LevelGuard {
     }
 }
 
-/// Smallest step of a guarded rise: modes that move the card's mixer step
-/// in whole dB (a typical mixer step is 0.5 or 1 dB, and each step is a
-/// mixer write); digital volume is ramped by the engine, so any step will
-/// do.
-pub fn slew_step_db(mode: audivane_protocol::ipc::VolumeMode, hardware: bool) -> f64 {
-    use audivane_protocol::ipc::VolumeMode;
-    match mode {
-        VolumeMode::Auto | VolumeMode::Hardware if hardware => HW_SLEW_STEP_DB,
-        _ => 0.0,
-    }
-}
-
-/// See [`slew_step_db`].
-pub const HW_SLEW_STEP_DB: f64 = 1.0;
+/// Smallest step of a guarded rise: the volume is software, ramped by the
+/// engine, so any step will do.
+pub const SLEW_STEP_DB: f64 = 0.0;
 
 /// How long a new stream may settle (its app's own initial volume, a
 /// WirePlumber restore) before the guard treats changes as sudden.

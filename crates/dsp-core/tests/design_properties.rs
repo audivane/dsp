@@ -7,9 +7,10 @@
 //!
 //! The generator is a seeded xorshift (no new dependency). The default
 //! seed is fixed, so the default run is reproducible; `AVDSP_DESIGN_SEED`
-//! replays (or varies) it, and the seed is printed with every failure.
-//! The default run caps kernels at 262 144 grid taps (65 536 for a phase
-//! transform) and takes a few seconds; `--ignored` runs the full limits.
+//! replays the full generated record (or varies it), and the seed is
+//! printed with every failure. The `qualification` feature also checks
+//! the full record. Kernels are capped at 262 144 grid taps (65 536 for
+//! a phase transform).
 
 use audivane_dsp_core::design::{
     self, Accept, ArithmeticPath, BandSpec, BlockFftDesign, BlockSize, BuildContext, CascadeStage,
@@ -815,9 +816,11 @@ fn run_cases(cases: Vec<Case>, seed: u64) -> Report {
         failures: Vec::new(),
     });
     let next = AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .min(8);
+    let threads = std::env::var("AUDIVANE_CPUS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+        .clamp(1, cases.len());
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
@@ -936,6 +939,18 @@ fn property_run(count: usize, cap: usize) {
 
 #[test]
 fn generated_designs_keep_the_contract() {
+    // Preserve the original recorded indices for explicit seed replay.
+    let count = if std::env::var_os("AVDSP_DESIGN_SEED").is_some() {
+        300
+    } else {
+        120
+    };
+    property_run(count, 1 << 18);
+}
+
+#[cfg(feature = "qualification")]
+#[test]
+fn qualification_generated_designs_keep_the_contract() {
     property_run(300, 1 << 18);
 }
 

@@ -17,14 +17,15 @@ interface Case {
 const cases = (fixture as { cases: Case[] }).cases;
 
 describe("EQ curve matches dsp-core", () => {
-  it("has fixture cases", () => expect(cases.length).toBeGreaterThanOrEqual(4));
-
   for (const c of cases) {
     it(`total response: ${c.name}`, () => {
+      expect(c.freqs.length).toBeGreaterThan(0);
+      expect(c.total_db.length).toBe(c.freqs.length);
       const got = responseDb(c.bands, c.preamp_db, c.sample_rate, c.freqs);
       got.forEach((v, i) => expect(Math.abs(v - c.total_db[i])).toBeLessThan(1e-9));
     });
     it(`per-band response: ${c.name}`, () => {
+      expect(c.band_db.length).toBe(c.bands.length);
       c.bands.forEach((b, j) => {
         const k = design(b, c.sample_rate);
         c.freqs.forEach((f, i) => expect(Math.abs(magDb(k, f, c.sample_rate) - c.band_db[j][i])).toBeLessThan(1e-9));

@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { hasSection, sectionEnabled, sectionSet, type EqSection } from "../lib/chain";
 import { channelsMatch, profilePeakGainDb } from "../lib/eqmath";
-import { fmtDb, parseNumber } from "../lib/format";
+import { fmtDb } from "../lib/format";
 import { EQ_MIN_HEIGHT, MAX_PLOT_HEIGHT, PLOT_HEIGHT_KEYS, usePersistentHeight } from "../lib/plotHeight";
 import { store, useApp } from "../store/store";
 import { Download, Power, Redo, Undo } from "../components/Icons";
 import { OverlayMenu } from "../components/OverlayMenu";
 import { CompareButton } from "../components/StageParts";
+import { NumberInput } from "../components/NumberInput";
 import { ResizeHandle } from "../components/ResizeHandle";
 import { BandStrip } from "./BandStrip";
 import { EqGraph } from "./EqGraph";
@@ -48,7 +49,6 @@ export function ImportApoButton({ className = "btn", label = "Import", onText }:
 
 function Preamp({ value }: { value: number }) {
   const auto = useApp((s) => s.autoPreamp);
-  const [text, setText] = useState<string | null>(null);
   const st = store();
   return (
     <div className="preamp">
@@ -56,16 +56,18 @@ function Preamp({ value }: { value: number }) {
       {auto ? (
         <b className="num">{fmtDb(value, 1, false)} dB</b>
       ) : (
-        <input
-          aria-labelledby="preamp-label"
-          value={text ?? fmtDb(value, 1, false)}
-          onChange={(e) => setText(e.target.value)}
-          onBlur={() => {
-            const v = text === null ? null : parseNumber(text);
-            setText(null);
-            if (v !== null && v !== value) st.setManualPreamp(Math.max(-60, Math.min(12, Math.round(v * 10) / 10)));
+        <NumberInput
+          aria-describedby="preamp-label"
+          aria-label="Preamp in dB"
+          value={value}
+          min={-60}
+          max={12}
+          step={0.5}
+          format={(v) => fmtDb(v, 1, false)}
+          onCommit={(v) => {
+            const db = Math.round(v * 10) / 10;
+            if (db !== value) st.setManualPreamp(db);
           }}
-          onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
         />
       )}
       <button

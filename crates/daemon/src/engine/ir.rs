@@ -2,9 +2,12 @@
 //! resampling (`audivane_dsp_core::resample::resample_ir`, the filter kept) and per-rate cache.
 
 use crate::api::EngineError;
+use audivane_dsp_brir::Angles;
+use audivane_dsp_core::binaural::BinauralSet;
 use audivane_dsp_core::conv_safety::RowGain;
 use audivane_dsp_core::matrix::ConvIrs;
 use audivane_dsp_core::resample::resample_ir;
+use audivane_protocol::CrossfeedConfig;
 use audivane_protocol::ipc::RpcError;
 use hound::{SampleFormat, WavReader};
 use std::collections::HashMap;
@@ -29,10 +32,25 @@ struct CacheKey {
 pub struct IrCache {
     decoded: HashMap<(PathBuf, Option<SystemTime>), DecodedIr>,
     resampled: HashMap<CacheKey, Vec<Vec<f64>>>,
+    /// Measured binaural sets, at the file's own rate (the stage resamples).
+    brir: Vec<BrirEntry>,
     /// The convolution guards' row gains of recent combined convolutions
     /// (chain A's and B's): an edit elsewhere does not redo them.
     row_gains: Vec<RowGainsEntry>,
 }
+
+/// A memo of one loaded binaural set.
+#[derive(Debug)]
+struct BrirEntry {
+    path: PathBuf,
+    mtime: Option<SystemTime>,
+    azimuth_bits: u64,
+    elevation_bits: u64,
+    set: BinauralSet,
+}
+
+/// How many binaural sets [`IrCache`] keeps.
+const BRIR_KEPT: usize = 4;
 
 /// A memo of [`audivane_dsp_core::conv_safety::row_gains`].
 #[derive(Debug)]
@@ -55,6 +73,7 @@ impl IrCache {
     pub fn clear(&mut self) {
         self.decoded.clear();
         self.resampled.clear();
+        self.brir.clear();
         self.row_gains.clear();
     }
 
@@ -86,6 +105,59 @@ impl IrCache {
             gains: gains.clone(),
         });
         gains
+    }
+
+    /// The measured binaural set a `binaural` crossfeed config asks for, at
+    /// the file's own rate (the stage resamples it), memoised by path, mtime
+    /// and speaker angles. `None` when the config is not binaural; an error
+    /// when it is and the file cannot be read.
+    pub fn brir_for(
+        &mut self,
+        crossfeed: Option<&CrossfeedConfig>,
+    ) -> Result<Option<BinauralSet>, EngineError> {
+        let Some(cfg) = crossfeed.filter(|c| c.wants_binaural()) else {
+            return Ok(None);
+        };
+        if cfg.binaural_path.as_os_str().is_empty() {
+            return Err(EngineError::new(
+                RpcError::INVALID_PARAMS,
+                "the binaural crossfeed mode needs a file (binaural_path)",
+            ));
+        }
+        let mtime = std::fs::metadata(&cfg.binaural_path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        let (az, el) = (
+            cfg.speaker_azimuth_deg.to_bits(),
+            cfg.speaker_elevation_deg.to_bits(),
+        );
+        if let Some(hit) = self.brir.iter().find(|e| {
+            e.path == cfg.binaural_path
+                && e.mtime == mtime
+                && e.azimuth_bits == az
+                && e.elevation_bits == el
+        }) {
+            return Ok(Some(hit.set.clone()));
+        }
+        let set = audivane_dsp_brir::load(
+            &cfg.binaural_path,
+            Angles {
+                azimuth_deg: cfg.speaker_azimuth_deg,
+                elevation_deg: cfg.speaker_elevation_deg,
+            },
+        )
+        .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e.to_string()))?;
+        if self.brir.len() >= BRIR_KEPT {
+            self.brir.remove(0);
+        }
+        self.brir.push(BrirEntry {
+            path: cfg.binaural_path.clone(),
+            mtime,
+            azimuth_bits: az,
+            elevation_bits: el,
+            set: set.clone(),
+        });
+        Ok(Some(set))
     }
 
     /// Load a WAV impulse response from `path`, resample cleanly to `target_rate`

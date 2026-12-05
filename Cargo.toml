@@ -6,6 +6,7 @@ members = ["crates/*", "app/src-tauri"]
 # its Tauri/WebKitGTK half sits behind the non-default `gui` feature: without
 # it only the pure daemon client and EQ maths are built and tested.
 default-members = [
+    "crates/brir",
     "crates/cli",
     "crates/daemon",
     "crates/dsp-core",
@@ -15,7 +16,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.11.2"
+version = "0.12.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 authors = ["Triet"]
@@ -23,6 +24,7 @@ publish = false
 
 [workspace.dependencies]
 audivane-dsp-core = { path = "crates/dsp-core" }
+audivane-dsp-brir = { path = "crates/brir" }
 audivane-protocol = { path = "crates/protocol" }
 audivane-io-pw = { path = "crates/io-pw" }
 audivane-io-alsa = { path = "crates/io-alsa" }

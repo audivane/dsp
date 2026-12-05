@@ -2,7 +2,7 @@
 // daemon over the Unix socket) or an in-memory mock for the plain browser.
 
 import type { ShellTransport } from "./shell";
-import type { DaemonEvent, EngineConfig, ResponseWindowRequest, UpsamplerConfig, UpsamplerResponse } from "./types";
+import type { DaemonEvent, EngineConfig, ImpedanceCurve, ResponseWindowRequest, UpsamplerConfig, UpsamplerResponse } from "./types";
 
 export class DaemonError extends Error {
   constructor(
@@ -52,6 +52,17 @@ export interface TransportHandlers {
   onConnection(state: ConnState, detail?: string): void;
 }
 
+/** An impedance curve parsed from text (`audivane_protocol::parse_impedance_text`). */
+export interface ParsedImpedance {
+  curve: ImpedanceCurve;
+  /** Data rows read, before duplicates were merged and a dense export thinned. */
+  raw_points: number;
+  /** Rows whose phase was past ±90° and was clamped. */
+  clamped_phase_points: number;
+  /** Resampled to at most 500 log-spaced points. */
+  thinned: boolean;
+}
+
 export interface IrInfo {
   channels: number;
   frames: number;
@@ -98,10 +109,14 @@ export interface Transport extends ShellTransport {
   installAppImage(loginStart: boolean): Promise<void>;
   /** Native file picker for an impulse response; null when cancelled. */
   pickImpulseResponse(): Promise<string | null>;
+  /** Native file picker for a binaural response; null when cancelled. */
+  pickBinauralResponse(): Promise<string | null>;
   /** Native file picker for a room-calibration bundle manifest; null when cancelled. */
   pickCalibrationBundle(): Promise<string | null>;
   /** WAV header facts of an impulse response, if readable by the UI process. */
   irInfo(path: string): Promise<IrInfo | null>;
+  /** Open and parse an impedance export with the native dialog. Null on cancel. */
+  importImpedance(): Promise<ParsedImpedance | null>;
   copyText(text: string): Promise<void>;
   /**
    * Overlay files (targets, bounds, measurements), stored by the app process in

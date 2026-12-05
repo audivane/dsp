@@ -32,7 +32,7 @@ try {
         }, [skin, view]);
         // The tray popup and the on-screen display are windows of their own,
         // at their own sizes (src-tauri/src/app.rs).
-        const own = { popup: [320, 184], osd: [264, 76] }[view];
+        const own = { popup: [320, 184], osd: [280, 104] }[view];
         if (own) {
           const c2 = await browser.newContext({ viewport: { width: own[0], height: own[1] }, deviceScaleFactor: 2 });
           await c2.addInitScript((s) => localStorage.setItem("avdsp-skin", s), skin);

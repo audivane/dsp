@@ -1,0 +1,143 @@
+{
+  "kind": "chebyshev",
+  "load_law": {
+    "exponent": 0.35,
+    "low_exponent": 0.45,
+    "oversample": true,
+    "supply_gain": 0.76
+  },
+  "levels_db": [
+    -68.0,
+    -44.0,
+    -84.0,
+    -58.0,
+    null,
+    -72.0,
+    null,
+    -86.0
+  ],
+  "signs": [
+    "+",
+    "-",
+    "-",
+    "+",
+    "+",
+    "-",
+    "+",
+    "+"
+  ],
+  "drive_db": -4.0,
+  "amount": 1.0,
+  "tilt": {
+    "low": {
+      "hz": 45.0,
+      "db": 0.0
+    },
+    "high": {
+      "hz": 4000.0,
+      "db": 14.0,
+      "slope": 18
+    },
+    "orders": [
+      {
+        "low": {
+          "hz": 45.0,
+          "db": 0.0
+        },
+        "high": {
+          "hz": 6000.0,
+          "db": 14.0,
+          "slope": 12
+        }
+      },
+      null,
+      {
+        "low": {
+          "hz": 45.0,
+          "db": 0.0
+        },
+        "high": {
+          "hz": 3000.0,
+          "db": 14.0,
+          "slope": 18
+        }
+      },
+      {
+        "low": {
+          "hz": 45.0,
+          "db": 0.0
+        },
+        "high": {
+          "hz": 2400.0,
+          "db": 14.0,
+          "slope": 18
+        }
+      },
+      {
+        "low": {
+          "hz": 45.0,
+          "db": 0.0
+        },
+        "high": {
+          "hz": 2000.0,
+          "db": 14.0,
+          "slope": 18
+        }
+      },
+      {
+        "low": {
+          "hz": 45.0,
+          "db": 0.0
+        },
+        "high": {
+          "hz": 1714.3,
+          "db": 14.0,
+          "slope": 18
+        }
+      },
+      {
+        "low": {
+          "hz": 45.0,
+          "db": 0.0
+        },
+        "high": {
+          "hz": 1500.0,
+          "db": 14.0,
+          "slope": 18
+        }
+      },
+      {
+        "low": {
+          "hz": 45.0,
+          "db": 0.0
+        },
+        "high": {
+          "hz": 1333.3,
+          "db": 14.0,
+          "slope": 18
+        }
+      }
+    ]
+  },
+  "clip": {
+    "device": "pentode",
+    "positive": {
+      "headroom": 0.5236,
+      "knee": 1.19,
+      "conduct": 0.0396,
+      "onset": 0.0118,
+      "conduct_from": 1.2
+    },
+    "negative": {
+      "headroom": 0.5236,
+      "knee": 1.19,
+      "conduct": 0.0396,
+      "onset": 0.0118,
+      "conduct_from": 1.2
+    },
+    "blocking": {
+      "charge_ms": 1.32,
+      "recover_ms": 22.0
+    }
+  }
+}

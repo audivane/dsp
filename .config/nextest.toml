@@ -1,0 +1,15 @@
+# The heaviest tests start first, so the short ones fill the cores around
+# them instead of the run ending on a few long tests.
+[[profile.default.overrides]]
+filter = "test(tier_a_fingerprints)"
+priority = 100
+
+[[profile.default.overrides]]
+filter = "test(/^engine::follower::tests::/) | test(/conv_swap_tests/) | test(/^harmonics/) | binary(no_alloc) | binary(channel_workers) | binary(design_properties) | binary(limiter) | binary(nupc_presets) | test(/^varispeed::/) | test(analytic_k_offset_matches_offline_lufs)"
+priority = 50
+
+# The engine's volume tests wait on background work (the amp clip probe):
+# one that hangs is killed after 5 minutes instead of holding a slot.
+[[profile.default.overrides]]
+filter = "test(/^engine::volume_tests::/)"
+slow-timeout = { period = "60s", terminate-after = 5 }

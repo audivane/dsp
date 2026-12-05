@@ -131,25 +131,6 @@ fn first_playback_channel(selem: &Selem<'_>) -> SelemChannelId {
     SelemChannelId::FrontLeft
 }
 
-/// A name for the card of `device` that survives reboots and other cards
-/// coming and going: its ALSA id (`/proc/asound/cardN/id`, e.g. "Loopback"),
-/// or the `CARD=` name in the device string. `None` when neither is known.
-pub fn card_identity(device: &str) -> Option<String> {
-    let rest = device
-        .strip_prefix("hw:")
-        .or_else(|| device.strip_prefix("plughw:"))?;
-    let card_part = rest.split(',').next().unwrap_or("");
-    let named = card_part.strip_prefix("CARD=").unwrap_or(card_part);
-    if !named.is_empty() && named.parse::<u32>().is_err() {
-        return Some(named.to_string());
-    }
-    let index = card_index_from_device(device).ok()?;
-    std::fs::read_to_string(format!("/proc/asound/card{index}/id"))
-        .ok()
-        .map(|id| id.trim().to_string())
-        .filter(|id| !id.is_empty())
-}
-
 /// Run `read` on the volume element [`apply_playback_volume`] uses on the
 /// card of `device`; `Ok(None)` when no element qualifies.
 fn with_playback_element<T>(

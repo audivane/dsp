@@ -4,6 +4,7 @@
 // what to offer and how to say it.
 
 import type { DeviceInfo, FollowerConfig, FollowerStatus } from "../api/types";
+import { isSameDevice, sameDeviceId } from "./devices";
 
 /** At most this many followers (`MAX_FOLLOWERS`). */
 export const MAX_FOLLOWERS = 3;
@@ -27,9 +28,33 @@ export function followsVolume(config: FollowerConfig): boolean | null {
   return typeof config.follow_volume === "boolean" ? config.follow_volume : null;
 }
 
-/** Whether a configured device string names this list entry (the engine compares the strings). */
+/**
+ * Whether a follower plays Harmonics: its effective chain's, as the engine
+ * reports it, else its patch's word on it, else the main chain's.
+ */
+export function followerHarmonicsOn(config: FollowerConfig, status: FollowerStatus | undefined, mainOn: boolean): boolean {
+  if (status?.chain) return !!status.chain.harmonics?.enabled;
+  const patch = config.chain_patch;
+  if (patch && "harmonics" in patch) {
+    const h = patch.harmonics as { enabled?: boolean } | null;
+    return h === null ? false : typeof h?.enabled === "boolean" ? h.enabled : mainOn;
+  }
+  return mainOn;
+}
+
+/**
+ * What following the main volume means for a follower without Harmonics
+ * while the main output plays through an amp: it tracks the mains below the
+ * amp's clip, and above it the mains compress while it does not.
+ */
+export function followerAmpNote(follows: boolean | null, followerHarmonics: boolean, mainHarmonics: boolean): string | null {
+  if (!follows || followerHarmonics || !mainHarmonics) return null;
+  return "Follows the main volume plus its offset, with no amp of its own: it tracks the mains below the amp's clip point. Above it the mains compress and this output does not, as with a separate sub amp.";
+}
+
+/** Whether a configured device string names this list entry, in any spelling the engine resolves. */
 function isDevice(d: DeviceInfo, id: string): boolean {
-  return d.id === id;
+  return isSameDevice(d, id);
 }
 
 /**
@@ -39,7 +64,7 @@ function isDevice(d: DeviceInfo, id: string): boolean {
  */
 export function followerCandidates(devices: readonly DeviceInfo[], mainDevice: string, followers: readonly FollowerConfig[]): DeviceInfo[] {
   if (followers.length >= MAX_FOLLOWERS) return [];
-  return devices.filter((d) => !d.active && !isDevice(d, mainDevice) && !followers.some((f) => f.device === d.id));
+  return devices.filter((d) => !d.active && !isDevice(d, mainDevice) && !followers.some((f) => isDevice(d, f.device)));
 }
 
 /** Why nothing can be added, or null when something can. */
@@ -51,7 +76,7 @@ export function addBlockedReason(candidates: readonly DeviceInfo[], followers: r
 
 /** The follower whose device the main output would move to, or null. */
 export function followerOn(device: string, followers: readonly FollowerConfig[]): FollowerConfig | null {
-  return followers.find((f) => f.device === device) ?? null;
+  return followers.find((f) => sameDeviceId(f.device, device)) ?? null;
 }
 
 /** A row of the list: the config entry (with any draft) and its status, matched by device. */
@@ -150,6 +175,7 @@ export function followerDetail(s: FollowerStatus | null, mainLatencyMs?: number 
   if (s.device_rate > 0) parts.push(`${(s.device_rate / 1000).toLocaleString("en-US", { maximumFractionDigits: 1 })} kHz`);
   parts.push(`${s.xruns} ${s.xruns === 1 ? "xrun" : "xruns"}`);
   if (s.skips > 0) parts.push(`${s.skips} ${s.skips === 1 ? "skip" : "skips"}`);
+  if (s.class_ab_work_cap === "reduced") parts.push("Class AB solver work reduced");
   return parts.join(" · ");
 }
 

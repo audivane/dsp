@@ -5,9 +5,10 @@
 //! test's main thread or a busy helper) must take it.
 //!
 //! Its own file: `RLIMIT_RTTIME` and the handler's counters are per
-//! process. It runs for real when rtkit grants real-time scheduling
-//! (`SCHED_RR`); otherwise it sends the signal to a helper thread itself
-//! (simulated). The output says which ran.
+//! process. By default it sends the signal to a helper thread itself
+//! (simulated). With `AUDIVANE_IT_RT=1` it runs for real under rtkit's
+//! real-time scheduling (`SCHED_RR`) and fails if rtkit does not grant it
+//! (DEV.md).
 
 use audivane_io_alsa::{
     audio_thread_demotions, current_tid, install_overload_guard, last_overload_tid,
@@ -84,11 +85,19 @@ fn the_audio_thread_is_demoted_when_another_thread_takes_the_signal() {
         std::thread::yield_now();
     }
     let helper = tids[0].load(Ordering::Acquire);
+    let real = std::env::var_os("AUDIVANE_IT_RT").is_some();
 
-    let (real, audio_tid) = std::thread::spawn(move || {
+    let audio_tid = std::thread::spawn(move || {
         block_sigxcpu_here();
         let tid = register_audio_thread();
-        let real = promote_current_thread_rt(10).is_ok() && thread_is_realtime(0);
+        if real {
+            promote_current_thread_rt(10)
+                .expect("AUDIVANE_IT_RT is set: rtkit must grant real-time scheduling");
+            assert!(
+                thread_is_realtime(0),
+                "AUDIVANE_IT_RT is set: the thread did not become real-time"
+            );
+        }
         let signals = overload_signals();
         let demotions = audio_thread_demotions();
         if real {
@@ -99,7 +108,6 @@ fn the_audio_thread_is_demoted_when_another_thread_takes_the_signal() {
             // thread handles it and must demote this one by id.
             std::hint::black_box(spin_for(Duration::from_micros(3 * hard)));
         } else {
-            eprintln!("rt_overload_threads: rtkit promotion unavailable");
             unsafe {
                 libc::syscall(libc::SYS_tgkill, libc::getpid(), helper, libc::SIGXCPU);
             }
@@ -109,14 +117,19 @@ fn the_audio_thread_is_demoted_when_another_thread_takes_the_signal() {
             }
         }
         assert!(overload_signals() > signals, "SIGXCPU handled");
-        assert!(
-            audio_thread_demotions() > demotions,
-            "audio thread demotion recorded"
-        );
+        if real {
+            assert!(
+                audio_thread_demotions() > demotions,
+                "audio thread demotion recorded"
+            );
+        } else {
+            // At normal priority there is nothing to demote: a signal only.
+            assert_eq!(audio_thread_demotions(), demotions);
+        }
         assert!(!thread_is_realtime(0), "the audio thread was demoted by id");
         assert_ne!(last_overload_tid(), tid, "another thread took the signal");
         unregister_audio_thread(tid);
-        (real, tid)
+        tid
     })
     .join()
     .expect("audio thread (killed at the hard limit if not demoted)");

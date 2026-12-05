@@ -346,7 +346,6 @@ fn quantizer_point(kind: DitherKind, span: Duration) -> f64 {
     let output = OutputConfig {
         bits: 16,
         dither: kind,
-        headroom_db: 0.0,
     };
     let mut q = Quantizer::with_sample_rate(&output, 2, 1, 192_000);
     let mut l = vec![0.0; FRAMES];

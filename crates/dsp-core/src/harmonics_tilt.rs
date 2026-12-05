@@ -101,6 +101,12 @@ impl TiltState {
             }
         }
     }
+
+    /// Whether it is at rest (zero in, zero out).
+    #[inline]
+    pub(crate) fn at_rest(&self) -> bool {
+        self.low.iter().chain(&self.high).all(|&v| v == 0.0)
+    }
 }
 
 /// One shelf as a cascade, by order, run first to last: a first-order
@@ -1138,8 +1144,6 @@ mod tests {
         }
     }
 
-    const SLOPES: [Option<u8>; 5] = [None, Some(6), Some(12), Some(18), Some(24)];
-
     #[test]
     fn the_default_slopes_are_the_unsloped_design_bit_for_bit() {
         for rate in [44_100.0, 768_000.0] {
@@ -1165,6 +1169,18 @@ mod tests {
     #[test]
     fn sloped_l1_norms_are_tight_upper_bounds() {
         for rate in [44_100.0, 192_000.0, 768_000.0] {
+            assert_tight_sloped_l1(rate, 2, (20.0, 24.0), (2_000.0, 0.0), Some(24), Some(6));
+            assert_tight_sloped_l1(rate, 2, (2_000.0, -24.0), (200.0, -24.0), Some(6), Some(24));
+            assert_tight_sloped_l1(rate, 9, (100.0, 0.0), (500.0, 24.0), Some(6), Some(24));
+        }
+    }
+
+    #[cfg(feature = "qualification")]
+    #[test]
+    fn qualification_sloped_l1_norms_across_rates_slopes_and_orders() {
+        const SLOPES: [Option<u8>; 5] = [None, Some(6), Some(12), Some(18), Some(24)];
+
+        for rate in [44_100.0, 192_000.0, 768_000.0] {
             for slope in SLOPES {
                 for (low, high) in [
                     ((20.0, 24.0), (2_000.0, 0.0)),
@@ -1176,25 +1192,32 @@ mod tests {
                     // The slope on both shelves, and on one only.
                     for (sl, sh) in [(slope, slope), (slope, Some(24)), (Some(6), slope)] {
                         for k in [2, 9] {
-                            let f = TiltFilter::new(
-                                &sloped((low.0, low.1, sl), (high.0, high.1, sh)),
-                                k,
-                                rate,
-                            )
-                            .unwrap();
-                            let l1 = f.l1_norm();
-                            // The slowest pole here (a 6 dB/oct cut of 24
-                            // dB from H2 of 20 Hz, 2.5 Hz) decays within 2 s.
-                            let brute = brute_l1(&f, (4.0 * rate) as usize);
-                            let what = format!("{rate} {low:?}/{sl:?} {high:?}/{sh:?} H{k}");
-                            assert!(l1 >= brute, "{what}: {l1} < {brute}");
-                            assert!(l1 <= brute * (1.0 + 1e-6) + 1e-9, "{what}: {l1} vs {brute}");
-                            assert!(l1 >= f.dc_gain().abs());
+                            assert_tight_sloped_l1(rate, k, low, high, sl, sh);
                         }
                     }
                 }
             }
         }
+    }
+
+    fn assert_tight_sloped_l1(
+        rate: f64,
+        k: usize,
+        low: (f64, f64),
+        high: (f64, f64),
+        sl: Option<u8>,
+        sh: Option<u8>,
+    ) {
+        let f =
+            TiltFilter::new(&sloped((low.0, low.1, sl), (high.0, high.1, sh)), k, rate).unwrap();
+        let l1 = f.l1_norm();
+        // The slowest pole here (a 6 dB/oct cut of 24
+        // dB from H2 of 20 Hz, 2.5 Hz) decays within 2 s.
+        let brute = brute_l1(&f, (4.0 * rate) as usize);
+        let what = format!("{rate} {low:?}/{sl:?} {high:?}/{sh:?} H{k}");
+        assert!(l1 >= brute, "{what}: {l1} < {brute}");
+        assert!(l1 <= brute * (1.0 + 1e-6) + 1e-9, "{what}: {l1} vs {brute}");
+        assert!(l1 >= f.dc_gain().abs());
     }
 
     #[test]

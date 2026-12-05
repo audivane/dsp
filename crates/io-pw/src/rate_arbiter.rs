@@ -568,20 +568,6 @@ mod tests {
     }
 
     #[test]
-    fn earliest_client_wins_regardless_of_list_order() {
-        // Neither plays at the current rate: start order decides, not the
-        // order the clients are listed in (HashMap order in the engine).
-        let p = policy(RateConflict::KeepCurrent);
-        let a = client(BRAVE, "Brave", 48_000, 5);
-        let b = client(GAME, "game", 44_100, 7);
-        for dsp in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
-            let c = choose_rate(&dsp_inputs(&p, 96_000, &dsp)).unwrap();
-            assert_eq!(c.rate, 48_000);
-            assert!(matches!(c.reason, Reason::FirstStarted { .. }));
-        }
-    }
-
-    #[test]
     fn every_mode_settles_in_both_start_orders() {
         for mode in [
             RateConflict::KeepCurrent,
@@ -608,35 +594,49 @@ mod tests {
                 assert_eq!(s.rate, expected, "{mode:?} first={first}");
             }
         }
-    }
 
-    #[test]
-    fn direct_sink_client_overrides_dsp_clients() {
-        let p = policy(RateConflict::Highest);
-        let dsp = [client(BRAVE, "Brave", 96_000, 0)];
-        let direct = [client(PLAYER, "player", 44_100, 3)];
-        let inp = RateInputs {
-            policy: &p,
-            current: 96_000,
-            direct_active: true,
-            direct: &direct,
-            dsp: &dsp,
-            direct_policy: None,
-            dsp_policy: None,
-            direct_native: None,
-            dsp_native: None,
-        };
-        let c = choose_rate(&inp).unwrap();
-        assert_eq!(c.rate, 44_100);
-        assert!(c.direct);
-        assert_eq!(
-            RateArbiter::new().decide(&inp, Instant::now(), false),
-            Verdict::Switch(c)
-        );
-        // Linked to Direct but nothing running there yet: no opinion, the
-        // DSP clients do not take over.
-        let inp = RateInputs { direct: &[], ..inp };
-        assert_eq!(choose_rate(&inp), None);
+        // The earliest client wins whatever the list order.
+        {
+            // Neither plays at the current rate: start order decides, not the
+            // order the clients are listed in (HashMap order in the engine).
+            let p = policy(RateConflict::KeepCurrent);
+            let a = client(BRAVE, "Brave", 48_000, 5);
+            let b = client(GAME, "game", 44_100, 7);
+            for dsp in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+                let c = choose_rate(&dsp_inputs(&p, 96_000, &dsp)).unwrap();
+                assert_eq!(c.rate, 48_000);
+                assert!(matches!(c.reason, Reason::FirstStarted { .. }));
+            }
+        }
+
+        // A Direct sink client overrides DSP clients.
+        {
+            let p = policy(RateConflict::Highest);
+            let dsp = [client(BRAVE, "Brave", 96_000, 0)];
+            let direct = [client(PLAYER, "player", 44_100, 3)];
+            let inp = RateInputs {
+                policy: &p,
+                current: 96_000,
+                direct_active: true,
+                direct: &direct,
+                dsp: &dsp,
+                direct_policy: None,
+                dsp_policy: None,
+                direct_native: None,
+                dsp_native: None,
+            };
+            let c = choose_rate(&inp).unwrap();
+            assert_eq!(c.rate, 44_100);
+            assert!(c.direct);
+            assert_eq!(
+                RateArbiter::new().decide(&inp, Instant::now(), false),
+                Verdict::Switch(c)
+            );
+            // Linked to Direct but nothing running there yet: no opinion, the
+            // DSP clients do not take over.
+            let inp = RateInputs { direct: &[], ..inp };
+            assert_eq!(choose_rate(&inp), None);
+        }
     }
 
     #[test]

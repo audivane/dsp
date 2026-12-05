@@ -72,10 +72,6 @@ impl<T> Closing<T> {
         !std::mem::replace(&mut self.closing, true)
     }
 
-    pub fn is_closing(&self) -> bool {
-        self.closing
-    }
-
     /// The destruction itself is about to be queued: true only the first
     /// time per close (the page's answer and its time-out can both ask).
     pub fn queue(&mut self) -> bool {

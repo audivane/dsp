@@ -45,11 +45,6 @@ export function currentMainView(): MainViewMemory | null {
   return current ? current() : null;
 }
 
-/** Tests: a fresh page. */
-export function resetMainViewMemory() {
-  restored = false;
-}
-
 /** Keep `el`'s scroll position for `view`, and put it back once per page. */
 export function useMainViewMemory(el: RefObject<HTMLElement | null>, view: string) {
   useEffect(() => {

@@ -70,9 +70,19 @@ export interface RateChip {
   playing: boolean;
   /** The device does not play it with the current settings (an allowed one is kept, inactive). */
   unsupported: boolean;
+  /** The followers whose device cannot run it: each runs at the master's rate. */
+  followersBlocked: readonly string[];
   /** Clicking toggles it: always, except the last allowed rate. */
   canToggle: boolean;
   title: string;
+}
+
+/** A follower's device rates, as the engine probed them (`playable_rates`). */
+export interface FollowerRates {
+  /** Its name, for the chip's title. */
+  name: string;
+  /** The engine rates it plays; empty when unknown. */
+  rates: readonly number[];
 }
 
 export interface RateChipInputs {
@@ -81,29 +91,43 @@ export interface RateChipInputs {
   playable: readonly number[] | null | undefined;
   state: EngineState | null | undefined;
   graphRate: number | null | undefined;
+  /**
+   * The followers' devices: a rate one of them cannot run is greyed too,
+   * because every device plays at the master's rate.
+   */
+  followers?: readonly FollowerRates[];
 }
 
-export function rateChips({ policy, playable, state, graphRate }: RateChipInputs): RateChip[] {
+export function rateChips({ policy, playable, state, graphRate, followers = [] }: RateChipInputs): RateChip[] {
   const known = !!playable && playable.length > 0;
   return ENGINE_RATES.map((rate) => {
     const enabled = policy.allowed_rates.includes(rate);
     const isDefault = enabled && policy.default_rate === rate;
     const playing = state === "playing" && graphRate === rate;
     const unsupported = known && !playable!.includes(rate);
+    const followersBlocked = followers.filter((f) => f.rates.length > 0 && !f.rates.includes(rate)).map((f) => f.name);
     // `allowed_rates` is a preference kept across devices: always editable.
     const last = enabled && policy.allowed_rates.length === 1;
     const canToggle = !last;
     const name = fmtRate(rate);
     const parts: string[] = [];
     if (unsupported) parts.push(enabled ? "Kept, but not used on this device: PipeWire converts it to a rate the device plays." : "This device does not play it with the current settings: PipeWire would convert it.");
+    if (followersBlocked.length > 0) {
+      const who = followersBlocked.join(", ");
+      parts.push(
+        enabled
+          ? `Kept, but ${who} cannot run it: a device that also plays runs at the main device's rate, so ${who} would stop.`
+          : `${who} cannot run it: a device that also plays runs at the main device's rate, so ${who} would stop.`,
+      );
+    }
     if (last) parts.push(`${name} is the only allowed rate; allow another one first.`);
     else parts.push(enabled ? `Allowed. Click to stop using ${name}${unsupported ? "" : "; streams at it are then resampled by PipeWire"}.` : `Not allowed. Click to allow ${name}.`);
     if (isDefault) parts.push("Default rate: used while idle and when rate following is off.");
     if (playing) parts.push("Playing at this rate now.");
-    if (rate >= HIGH_RATE && !unsupported)
+    if (rate >= HIGH_RATE && !unsupported && followersBlocked.length === 0)
       parts.push("Allowing it lets e.g. DXD (352.8 kHz) streams reach the DAC without resampling; upsampling then uses a smaller ratio at this rate.");
-    if (enabled && !isDefault && !unsupported) parts.push("Right-click (or Shift+F10) to use it as the default.");
-    return { rate, enabled, isDefault, playing, unsupported, canToggle, title: parts.join(" ") };
+    if (enabled && !isDefault && !unsupported && followersBlocked.length === 0) parts.push("Right-click (or Shift+F10) to use it as the default.");
+    return { rate, enabled, isDefault, playing, unsupported, followersBlocked, canToggle, title: parts.join(" ") };
   });
 }
 

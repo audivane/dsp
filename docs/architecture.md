@@ -1,8 +1,8 @@
 # Audivane DSP: architecture
 
-Linux with PipeWire only. How to build and test is in [DEV.md](../DEV.md); the
-wire protocol is in [control-plane.md](control-plane.md); how the engine drives
-PipeWire from the DAC clock is in [pipewire-driver.md](pipewire-driver.md).
+Linux with PipeWire only. Build and test: [DEV.md](../DEV.md); the wire
+protocol: [control-plane.md](control-plane.md); the PipeWire clock driver:
+[pipewire-driver.md](pipewire-driver.md).
 
 A desktop app with a background engine that applies DSP to system-wide or
 single-app audio. With processing off, its output is bit-perfect, and the app
@@ -28,13 +28,12 @@ GPU filters.
 
 ## Decision: the engine owns the DAC and drives the graph
 
-The engine opens the DAC directly through ALSA `hw:` and exposes PipeWire
-sinks that it drives, timed by the DAC's buffer position.
+The engine opens the DAC directly through ALSA `hw:` and exposes PipeWire sinks
+that it drives, timed by the DAC's buffer position.
 
-Why: **a PipeWire graph runs at one sample rate per clock driver.** With an
-ordinary filter node, a 44.1 kHz player feeding a DAC running at 176.4 kHz is
-resampled by PipeWire *before* our DSP sees it, so our upsampler never gets
-the original samples.
+Why: **a PipeWire graph runs at one sample rate per clock driver.** An ordinary
+filter node would make PipeWire resample a 44.1 kHz player into a 176.4 kHz DAC
+*before* our DSP sees it, so our upsampler never gets the original samples.
 
 | Option | Upsampling | Drift | f64 to the last sample | Decision |
 | --- | --- | --- | --- | --- |
@@ -42,915 +41,569 @@ the original samples.
 | Two clocks (virtual sink + DAC with async resampling) | Yes | Corrected by adaptive async resampling | Yes | Rejected: permanent async resampler in the path |
 | **Engine is the driver** | Yes | None: DAC clock paces the graph | Yes, plus our own dither | **Chosen** |
 
-What this gives us:
+So the graph runs at the source rate; ALSA gets source × N on integer ratios up
+to ×64, integer output dithered exactly once, or an unchanged copy in bypass.
+Rate changes reopen the device, and PipeWire releases the DAC through
+`org.freedesktop.ReserveDevice1`, as JACK does.
 
-- The graph runs at the source rate; the engine writes to ALSA at source × N
-  on integer ratios up to ×64 (44.1 → 176.4 / 352.8 / 705.6 / 1411.2 /
-  2822.4, 48 → 192 / 384 / 768 / 1536 / 3072 kHz).
-- Integer output (S16, S24, S24_3 or S32) with our own dither, applied exactly
-  once.
-- True bypass: samples copied to ALSA unchanged.
-- Rate following: reopen the ALSA device with new hw params when the source
-  rate changes.
-- PipeWire releases the DAC through `org.freedesktop.ReserveDevice1`, the same
-  D-Bus protocol JACK uses.
-
-Cost: while the engine runs, it holds the DAC exclusively. In system-wide mode
-that's fine, since all audio goes through our sinks anyway. `release_device`
-hands it back to WirePlumber on demand.
-
-The pure-Rust `pw_stream` driver this needs works without a C SPA plugin or
-an in-process PipeWire module; see [pipewire-driver.md](pipewire-driver.md).
+Cost: the engine holds the DAC exclusively while it runs, fine in system-wide
+mode; `release_device` hands it back to WirePlumber. The pure-Rust `pw_stream`
+driver needs no C SPA plugin ([pipewire-driver.md](pipewire-driver.md)).
 
 ## Signal flow
 
-```
- Sources              PipeWire graph            Engine (f64)                 DAC
-                      (source rate)
+Two sinks feed one ALSA device at the DAC clock: **Audivane DSP** (chain in f64,
+dither once, integer out) and **Audivane Direct** (exact copy, bypass). The DAC's
+buffer position drives each graph cycle: one clock, no drift.
 
- System audio ──────► Audivane DSP ───────────► DC block
- (browsers, games)    (f32 in)                    │
-                          ▲                       ▼
- Music player ────────────┤                     Pitch shift, varispeed
- (routed per app)         │                       │
-        │                 │                       ▼
-        │                 │                     Stereo image (crossfeed, width)
-        │                 │                       │
-        │                 │                       ▼
-        │                 │                     EQ (f64 biquads)
-        │                 │                       │
-        │                 │                       ▼
-        │                 │                     Convolution (FFT)
-        │                 │                       │
-        │                 │                       ▼
-        │                 │                     Upsampler ×N
-        │                 │                       │
-        │                 │                       ▼
-        │                 │                     Harmonics
-        │                 │                       │
-        │                 │                       ▼
-        │                 │                     Volume/balance → Limiter
-        │                 │                       │
-        │                 │                       ▼
-        │                 │                     Dither, once ──────────► ALSA hw:
-        │                 │                                             rate × N
-        └───────────────► Audivane Direct ────► Bypass: exact copy ───► S16/S24/
-                          (no DSP)            (digital volume, if         S24_3/S32
-                                               any, + dither)              │
-                              ▲                                            │
-                              └──── DAC buffer position drives each ───────┘
-                                    graph cycle (one clock, no drift)
-```
-
-Every processing stage can be switched off. The DSP path always has the final
-volume/balance, quantizer and dither; the Direct sink has none of the chain.
+Chain order: varispeed, DC block, pitch, stereo image, EQ, convolution,
+upsampler, Harmonics, volume and balance, output limiter, quantizer and dither.
+DSP playback always runs the output limiter. Direct bypasses the DSP chain.
+A Harmonics path can place the master volume inside the path (see Volume).
+Balance and mute still apply at the output.
 
 ## Peak protection
 
-The linked limiter lives in `dsp-core::limiter`, after digital volume/balance
-and immediately before the shared quantizer, so volume attenuation provides
-headroom before limiting. A/B runs one limiter after mixing and level
-matching, and both sides share its config. True-peak detection interpolates
-only the sidechain, at a density set by the output rate family (8 points per
-44.1/48 kHz sample, the output samples alone from ×8, 352.8 or 384 kHz). At
-unity gain the audio is an exact delayed copy, and release snaps back to
-exactly unity. Monotonic queues schedule a bounded linear attack and hold over
-the detector support; release is exponential. The full look-ahead contributes
-to chain latency. All memory is allocated during construction, and
-processing/reset accept arbitrary call sizes without heap operations.
+The linked limiter (`dsp-core::limiter`) runs after digital volume/balance and
+before the shared quantizer, so volume attenuation provides headroom before
+limiting; A/B runs one limiter after mixing and level matching, both sides sharing
+its config. True-peak detection interpolates only the sidechain, at 8 points per
+44.1/48 kHz sample. At unity gain the audio is an exact delayed copy and release
+snaps back to unity; attack is a bounded linear hold, release exponential, and the
+look-ahead counts in latency. All memory is allocated at construction; processing
+and reset never touch the heap.
 
-Auto headroom learns the material's need in 0.5 dB steps (cap 12 dB) before
-the digital volume (the chain passes the block's volume gain), never releases
-it mid-stream, and subtracts the volume's own attenuation. The daemon carries
-it across rebuilds with an unchanged limiter config and output rate, and keeps
-a warming chain from deciding. `ClipStats` carries incremental events and the
-window's largest attenuation through the atomic meter bank. Direct and DSP-off
-paths do not run this stage.
+Auto headroom learns the material's peak requirement in 0.5 dB steps. The
+requirement belongs to the output and survives chain rebuilds, preset changes
+and A/B switches. A stream stop, device reopen or output rate change clears
+it. The cut, capped at 12 dB, acts at the virtual DAC: the Source point in
+Harmonics or the end of a plain chain before the limiter. When the digital
+volume is ahead of the virtual DAC its attenuation covers the learned cut.
+A pot or volume placed later keeps the full cut. Auto A/B shares the learned
+need across both sides, with one final limiter after the mix. Direct and
+DSP-off playback bypass the limiter and virtual DAC headroom.
 
 ## Feature design
 
-All DSP runs in f64 from the sink to the final quantizer. The audio thread
-never allocates, locks, logs or does I/O; filters are rebuilt on a worker
-thread and swapped in lock-free. An ALSA underrun it recovers from is
-counted in an atomic (also when the handle closes right after a tail
-drain), and the driver's control thread logs it. alsa-lib's own messages
-on that thread go to a counter too (a thread-local error handler set
-before it turns real-time), logged the same way.
+All DSP runs in f64 from the sink to the final quantizer. The audio thread never
+allocates, locks, logs or does I/O; filters are rebuilt on a worker thread and
+swapped in lock-free. An ALSA underrun it recovers from is counted in an atomic
+and logged by the driver's control thread.
 
 ### PCM quantization and noise shaping
 
-After volume and the limiter, `dither::Quantizer` converts planar f64 to
-interleaved, left-justified i32 at the negotiated output word length. It adds
-no signal latency and accepts arbitrary block lengths. Fixed dither and feedback modes
-keep a KISS generator, up to fifteen integrator states, five clean-input error
-delays and a sixth-order coloured-noise filter per channel. All memory is
-allocated at construction; process and reset perform no heap operations.
-Dither enters inside the feedback loop, with `w = scaled_input - raw_q`, so
-both dither and rounding error are shaped. Input headroom is specified in
-LSBs. A final packing clamp prevents signed-word wraparound without feeding
-the saturated value back into the fixed loops. `tpdf` uses the original
-generator at full-scale gain, `shaped` a rate-adaptive filter, and
-`headroom_tpdf` the per-channel KISS source. Explicit fixed modes enable a
-quantizer-only DSP path; Direct and the master DSP bypass still copy samples
-unchanged.
+`dither::Quantizer`, after volume and the limiter, converts planar f64 to
+interleaved, left-justified i32 at the negotiated word length, with no signal
+latency and arbitrary block lengths. Fixed dither and feedback modes keep a KISS
+generator, integrator and error-feedback states and a coloured-noise filter per
+channel; all memory is allocated at construction, and process and reset never
+touch the heap. Dither enters inside the feedback loop, so both dither and
+rounding error are shaped; input headroom is in LSBs. A final packing clamp
+prevents signed-word wraparound without feeding the saturated value back into the
+loops. `tpdf` uses the original generator at full-scale gain, `shaped` a
+rate-adaptive filter, `headroom_tpdf` the per-channel KISS source. Explicit fixed
+modes enable a quantizer-only path; Direct and the master bypass copy unchanged.
 
 ### Input and routing
 
 - Two sinks: **Audivane DSP** (full chain) and **Audivane Direct** (no DSP,
   bypass path).
-- System-wide: set `default.audio.sink` in PipeWire metadata.
-- Single app: move only the chosen streams with `target.object`, as
-  pavucontrol does.
-- Read MPRIS to show the current track and its native rate.
-- Input through the graph is f32, which is exact for sources up to 24-bit.
+- System-wide: set `default.audio.sink` in PipeWire metadata. Single app: move
+  only the chosen streams, as pavucontrol does.
+- MPRIS shows the current track and native rate. Input is f32, exact up to 24-bit.
 
 ### DC blocking
 
-- High-pass stage (`crates/dsp-core/src/dc_block.rs`), first at the source
-  rate, before pitch shifting and the stereo image. Off by default.
-- 2nd-order Butterworth high-pass (`Q = 1/sqrt(2)`, prewarped bilinear/RBJ) in
-  Direct Form I `f64`, cutoff `1.0..=20.0` Hz (default 5 Hz, where the
-  magnitude response is −0.017 dB at 20 Hz and −0.0097 dB at 23 Hz), zero
-  latency, per channel.
-- Bounded-input sample-peak maximum (L1 norm) is `‖h‖₁ ≈ 2.4345` (+7.73 dB on a
-  sign-matched worst-case input). Measured peak gains at 48 kHz / 5 Hz relative
-  to input peak: full-scale step from silence −0.004 dB, bass-rich multitone
-  +0.066 dB, synthetic kick −0.169 dB, settled full-scale bipolar step +6.0 dB,
-  5 Hz square wave +7.3 dB (bounded-input sign-matched maximum +7.73 dB). No
-  automatic gain compensation is applied (handled by EQ preamp or limiter if
-  needed). Direct and DSP-off paths skip it.
+- High-pass stage (`crates/dsp-core/src/dc_block.rs`), first in the chain at the
+  source rate (after varispeed), before pitch shifting and the stereo image. Off
+  by default.
+- 2nd-order Butterworth (`Q = 1/sqrt(2)`, prewarped bilinear) in Direct Form I
+  `f64`, cutoff 1 to 20 Hz (default 5 Hz), zero latency, per channel.
+- Bounded-input peak maximum (L1 norm) is `‖h‖₁ ≈ 2.4345` (+7.73 dB on a
+  sign-matched worst case), above any measured peak. No automatic gain
+  compensation (the EQ preamp or limiter handles it). Direct and DSP-off skip it.
 
 ### Stereo image
 
-- Stereo-only stage (`crates/dsp-core/src/crossfeed.rs`) at the source rate,
-  placed before EQ so headphone-correction EQ stays last before the
-  transducer.
-- Crossfeed modes `bs2b_default`, `bs2b_chu_moy`, `bs2b_jan_meier`,
-  `bs2b_custom` and `linkwitz` implement the published bs2b design (cross
-  low-pass, direct high shelf with its own corner), or Linkwitz's mono-flat
-  complementary pair with a 0.3 ms interaural delay. `bs2b_custom` takes a
-  cutoff (300..=2000 Hz) and feed (1..=15 dB); `none` runs the stage for its
-  width alone. First-order IIRs, zero latency.
-- Width (`width`, side gain 0..=2, 1 leaves the image unchanged) scales the
-  side signal after the crossfeed: 0 is mono, 2 twice as wide. `width_shape`
-  applies it at every frequency (`flat`) or above a corner only
-  (`above_bass`, corner 200..=2000 Hz), with a first-order high-pass on the
-  side's change. The mid is never changed, so mono passes bit-exact at every
-  width.
-- The crossfeed part scales both paths by one constant chosen at build time
-  that keeps the A-weighted loudness of stereo pink noise (correlation 0.5)
-  unchanged. The width is not loudness-compensated, so a step wider is
-  louder. Nothing cuts for safety: worst-case signals can exceed the input
-  peak by +1.4 to +5.6 dB, more with widening, and the limiter and the output
-  headroom catch it. The EQ preamp stays independent.
+- Stereo-only stage (`crates/dsp-core/src/crossfeed.rs`) at the source rate, before
+  EQ so headphone-correction EQ stays last before the transducer.
+- `bs2b_default`, `bs2b_chu_moy`, `bs2b_jan_meier`, `bs2b_custom` and `linkwitz`
+  implement the published bs2b design (cross low-pass, direct high shelf), or
+  Linkwitz's mono-flat pair with a 0.3 ms interaural delay; `none` runs the stage
+  for its width alone. First-order IIRs, zero latency.
+- X2 measured crossfeed loads four speaker-to-ear responses from SOFA or
+  HeSuVi/Impulcifer WAV via `crates/brir`. The engine resamples the IRs and
+  runs them in a two-input, two-output convolver. A common gain matches the
+  A-weighted loudness of centred pink noise. Independent ear trims follow
+  the width stage and count toward the measured response's boost cap.
+- Width (side gain 0..=2) scales the side after crossfeed, flat or above a
+  corner only. It leaves the mid channel unchanged and has no level
+  compensation. The conventional crossfeed presets level-match typical stereo
+  pink noise with width at its default.
 
 ### Harmonic distortion
 
 - The stage (`crates/dsp-core/src/harmonics.rs`) runs after the upsampler, at
-  the output rate, and before volume and the quantizer, so H2…H9 sit below
-  Nyquist when the ratio is high enough.
-- A Chebyshev layer sets H2…H9 (`levels_db`, dB relative to the
-  fundamental for a full-scale sine at drive 0 dB, `null` = off), a sign per
-  order (`signs`, `invert_even`), `drive_db` and `amount`, and can add a
-  frequency tilt, supply sag and bias shift.
-  `y = x + Σ a_k (T_k(x) − T_k(0))` gives exact levels for a full-scale sine.
-  The terms are evaluated one by one (Chebyshev recurrence) as pure
-  distortion `D_k = T_k − T_k'(0)·x − T_k(0)`, with the linear parts on the
-  direct path (`L = 1 + Σ_odd a_k T_k'(0)`), ready for a filter per order.
-  A 5 Hz DC blocker filters only the even (DC-making) terms. The stage plays
-  at its natural gain; its certified peak bound is reported (and counted by
-  the A/B headroom), never applied as a cut.
-- The stage is a list of layers (Chebyshev curves, transformer or tape-core
-  flux, tape hysteresis), added in parallel or run in series. A layer preset
+  the output rate, before the quantizer, so H2…H9 sit below Nyquist when the
+  ratio is high enough. The master volume drives the devices after its
+  configured position (`harmonics_volume.rs`). The output is calibrated
+  against Harmonics off on small signals and the final limiter controls peaks
+  above the output ceiling.
+- The stored config (`HarmonicsConfig` in
+  `crates/protocol/src/harmonics/wiring.rs`) is a graph of devices joined at
+  typed jacks: `source`, `amplifier`, `load_box`, `crossover` and `load`.
+  A jack is line or speaker level with an impedance, and each device
+  declares the channels it spans. Playback compiles the edges
+  (`crates/dsp-core/src/harmonics_wiring.rs`) into one chain from the source to
+  one load section with a common channel span. Crossovers and multi-section
+  loads are stored but refused for playback.
+- Each device is loaded by what it connects to: the next input jack's
+  impedance, plus any series resistance on the edge, terminates its output. A
+  speaker-level output reaches a line input only through a load box.
+- An amplifier has a Circuit model, an Approximation, or both, with one
+  active. Circuits (`CircuitModel` in `crates/protocol/src/circuit.rs`) are
+  single-ended triode, push-pull triode, push-pull pentode, class A MOSFET
+  follower, class AB feedback and tube line stage (including the OTL
+  headphone amp). The device's solver rate sets its working clock.
+  Auto starts at Standard and can step down on eligible circuits, within
+  each circuit's minimum. Approximations are fitted
+  parts: Chebyshev curves, transformer or tape flux cores, tape hysteresis,
+  and one output network for a power device.
+- A Chebyshev layer sets H2…H9 (`levels_db`, relative to the fundamental for a
+  full-scale sine at drive 0 dB) with a sign per order, `drive_db` and `amount`,
+  plus an optional tilt, supply sag and bias shift.
+  `y = x + Σ a_k (T_k(x) − T_k(0))` gives exact levels for a full-scale sine; each
+  term is pure distortion with the linear parts on the direct path, so each order
+  can take its own filter. A 5 Hz DC blocker filters only the even terms. The
+  certified peak bound is reported, never applied as a cut.
+- An Approximation's layers (Chebyshev curves, transformer or tape-core flux,
+  tape hysteresis) run in a chain, each feeding the next. A layer preset
   (`harmonics_presets.json`) fills one layer; a system preset
-  (`harmonics_systems.json`: a single-ended triode amp, a tube preamp into a
-  solid-state power amp, push-pull amps, a tube output stage, tape then
-  tubes) replaces the whole stage with layers and routing in one step. Either
-  way every layer stays editable and can be reset to its layer preset. The
-  Harmonics page offers systems at the top of its Layers panel (`avdsp ctl
-  harmonics systems` and `system <id>` on the command line).
+  (`harmonics_systems.json`, the same graph format) fills a whole path, and
+  every device stays editable ([control-plane.md](control-plane.md#presets)).
+- A power device's output network (`crates/dsp-core/src/output_stage.rs`)
+  turns its output impedance and transformer or output filter driving a load
+  into one linear filter, fitted off the audio thread. The load calibration
+  is measured on a worker and ramped at the Harmonics output. The certified
+  peak bound is diagnostic.
 
 ### Bit-perfect bypass
 
 - Bypass copies samples straight through: no f64 round trip, exact
   f32 → S16/S24/S24_3/S32 conversion.
-- The UI shows "Bit-perfect", or "Not bit-perfect" because a volume is not
-  100%, streams are mixing, the rate differs, or DSP is on. Volumes are shown
-  on the cubic scale desktop sliders use (linear 0.27 is 65%).
-- Self-test: play a known signal and hash the bytes handed to ALSA. Users with
-  S/PDIF loopback can also hash at the DAC input.
+- The UI shows "Bit-perfect", or "Not bit-perfect" for a volume below 100%, mixing
+  streams, a different rate, or DSP on. Volumes use the cubic scale desktop
+  sliders use.
+- Self-test: play a known signal and hash the bytes handed to ALSA; with S/PDIF
+  loopback, hash at the DAC input too.
 
 ### Sample rate and clock
 
-- When one stream plays, the graph switches to its rate; the engine reopens
-  ALSA at that rate, at rate × N when upsampling, or at an explicit output
-  rate (`{"rate": 48000}`: fractional or decimating, see "Rational
-  resampling" below).
-- Filters are recomputed for each new rate: biquad coefficients, resampled
-  impulse responses (cached per rate), upsampler kernels.
-- The upsampler stage runs behind the `UpsamplerRuntime` trait
-  (`crates/dsp-core/src/presets/runtime.rs`), so the polyphase windowed-sinc
-  engine (`Upsampler`), the rational runtime and the runtimes with fixed
-  filters (`crates/dsp-core/src/presets/`: x2/x3 stage cascades, short
-  interpolators, block FFT interpolation) share the same real-time path and
-  offline response measurement.
-- Every upsampler is built from one design type, `FilterDesign`
-  (`crates/protocol/src/design.rs`, re-exported from
-  `crates/dsp-core/src/design/`): `UpsamplerConfig` carries either a named
-  catalogue entry (`preset`, including `"recommended"`) or a full custom
-  `design` (`FilterDesign`). One
-  `BuildContext` (rate, ratio, channels, block, pipelines, the output an
-  automatic budget resolves against, the design workspace cap) drives
-  three steps, all off the audio thread: `feasibility` (cheap: ratio
-  rules and the budgets of `design::budget`, giving a `Plan` of grid
-  taps, construction workspace, resident memory and callback work),
-  `prepare` (the search, the kernel
-  and the post-build safety gate, `design::safety`) and `build` (the
-  runtime, headroom applied; none at ×1). The chain builds through
-  `design::upsampler`; the daemon validates and publishes its rate masks
-  with `feasibility` (a pair the mask offers passes `prepare`), and the
-  response measurement prepares its design at the ratio it measures.
-  `design::offline_kernel` exports a kernel within the construction
-  limits only.
-- Mute ramp around each switch, since the DAC needs time to relock.
-- Two streams at different rates: one gets resampled; the UI says which.
-- Only rates the DAC can play are offered. When the engine opens a device it
-  probes which (rate, format) pairs it takes (`crates/io-alsa/src/caps.rs`)
-  and publishes only the allowed rates it can play, directly or upsampled
-  (`crates/io-pw/src/rate_caps.rs`), to PipeWire. A 48 kHz-only USB device
-  therefore runs a 48 kHz graph and PipeWire resamples 44.1 kHz apps into it.
-  When the device cannot take source × the wanted ratio, a smaller ratio is
-  used (down to ×1), never a "nearest" device rate, so the graph rate is
-  always the device rate divided by the ratio.
-- Audivane Direct never runs the DSP chain, so a rate the DAC plays
-  natively plays ×1, bit-perfect. At a rate the DAC lacks, the engine
-  bypass resampler (`rate.bypass_resampler: "engine"`, the default) keeps
-  the graph at the source rate and converts it to the native rate PipeWire
-  would have moved to, at a fixed L/M (the resample-only mode; the rate is
-  `DesiredDspConfig::bypass_landing`). Converted rates are added to each
-  sink's native ones, never in their place, and only an app at exactly such
-  a rate runs the graph there, so a native rate is never converted and
-  nothing is converted twice. With `"pipewire"`, or a pair the engine cannot
-  build (or is still building), the stream moves the graph to a native rate
-  and PipeWire resamples it (reported as not bit-perfect); with no native
-  rate at all, Direct reports an error and the DSP path keeps working. DSP
-  off does the same on the DSP sink. A move the graph does not follow fails
-  the open after a bounded time (see "Playback modes and reopens").
-- The DAC period is the quantum PipeWire actually runs at the graph rate
-  (power-of-two rounding included), so one graph cycle feeds one period.
-  When PipeWire runs another quantum anyway, the extra cycles are spread out
-  and the sink ring keeps a cushion, so the output is never zero-filled.
-- Output rates go up to 3.072 MHz (`MAX_OUTPUT_RATE`). The driver probes
-  every multiple of a graph rate up to 768 kHz plus 1.4112, 1.536, 2.8224
-  and 3.072 MHz (`MASK_OUTPUT_RATES`, 36 rates); other multiples above
-  768 kHz are no DAC rate and the ladders step over them. Everything that
-  depends on the output rate is sized in time, not frames: the ALSA period
-  (the graph quantum × the ratio: 21 ms at 48 kHz × 64 with a 1024
-  quantum, 65 536 frames), the RT buffers (from the negotiated buffer),
-  the limiter look-ahead, and the post-spectrum ring (42.7 ms at
-  3.072 MHz; the analyser decimates by 2⁶ to the base family). A period
-  larger than half that ring (×64 at a 2048, 4096 or 8192 quantum) is
-  queued as the mean of each 2, 4 or 8 frames, at the rate divided as
-  much, so it still fits whole. A push that does not fit anyway drops
-  whole frames and starts a new spectrum epoch, so the analyser never
-  joins audio across the gap; when the post tap cannot complete an
-  analysis, the pre spectrum goes out without it (`post` empty). The processor's scratch covers a whole period at the
-  largest ratio (8192 frames × 64 × 2 channels, about 8 MiB for its i32
-  and f32 halves together), allocated before the audio thread starts. Very
-  high rates are large in bytes: S32 stereo at 3.072 MHz is 24.6 MB/s, and
-  ALSA's `*_near` sizing shortens the buffer where a driver caps its size
-  (USB audio commonly at 1 MiB, 42 ms there).
-- Dither targets the negotiated format's bit depth (S16 to 16 bits).
+- When one stream plays, the graph switches to its rate; the device reopens at
+  that rate, at rate × N when upsampling, or at an explicit output rate (`rate`,
+  fractional or decimating: "Rational resampling").
+- Every upsampler comes from one `FilterDesign`
+  (`crates/protocol/src/design.rs`), a catalogue `preset` or a custom `design`,
+  built off the audio thread in three steps: `feasibility` (ratio rules and a
+  `Plan` from `design::budget`), `prepare` (kernel behind the `design::safety`
+  gate) and `build`, behind the `UpsamplerRuntime` trait. A pair a published mask
+  offers passes `prepare`; filters are recomputed per rate.
+- Mute ramp around each switch, since the DAC needs time to relock. Two streams
+  at different rates: one is resampled, and the UI says which.
+- Only rates the DAC can play are offered: an open probes its (rate, format) pairs
+  (`crates/io-alsa/src/caps.rs`) and publishes the rates it plays directly or
+  upsampled. When source × the wanted ratio is not playable a smaller ratio is
+  used (down to ×1), never a "nearest" device rate: the graph rate is always the
+  device rate over the ratio.
+- Direct never runs the chain, so a native rate plays ×1, bit-perfect. At a rate
+  the DAC lacks, the bypass resampler keeps the graph at the source rate and
+  converts to the native rate PipeWire would have chosen; converted rates join
+  each sink's native ones, and only an app at exactly such a rate runs there, so
+  nothing is converted twice. With `"pipewire"`, or an unbuildable pair, the graph
+  moves to a native rate and PipeWire resamples (not bit-perfect); with no native
+  rate, Direct reports an error and the DSP path keeps working.
+- The DAC period is the quantum PipeWire runs at the graph rate: one graph cycle
+  feeds one period, and extra cycles are spread out with a cushion in the sink
+  ring, so the output is never zero-filled.
+- Output rates reach 3.072 MHz (`MAX_OUTPUT_RATE`), with `MASK_OUTPUT_RATES` (36
+  rates). Everything is sized in time: the ALSA period, RT buffers, limiter
+  look-ahead and the post-spectrum ring; a period over half the ring is averaged
+  down, and a push that still does not fit drops whole frames and starts a new
+  spectrum epoch. Period scratch at the largest ratio is allocated before the
+  audio thread starts.
+- Dither targets the negotiated format's bit depth.
 
-Which rate wins is decided by `crates/io-pw/src/rate_arbiter.rs`, a pure
-function of the running clients, the current rate and the time since the
-last switch (unit-tested without PipeWire):
-
-- Direct comes first: whatever plays into Audivane Direct (bit-perfect)
-  decides, takes priority over the DSP sink, and maps onto the native (×1)
-  rates only.
-- Agreeing clients are followed: each client's native rate is mapped to an
-  allowed rate, and if all running DSP-sink clients map to the same one, the
-  graph runs at it.
-- Disagreeing clients follow `rate.conflict`. `keep_current` (default) keeps
-  the current rate while any client still plays at it, otherwise the client
-  that started running first wins (a per-client start sequence number, never
-  map iteration order). `highest` takes the highest native rate, and
-  `default_rate` uses the default rate while they disagree.
-- Minimum dwell: no switch within 2 s of the previous one. A switch that is
-  still wanted when the dwell ends is made then (the PipeWire thread's
-  100 ms timer re-checks), so it is delayed, not dropped.
-- Our own fallout is ignored: a switch reopens ALSA and makes clients pause
-  and resume. For 1.5 s after a switch (longer while the driver still reports
-  `Switching`, at most 6 s), a client that pauses and resumes keeps its place
-  in the start order, and no new switch is made while the driver is still
-  switching.
-- Each distinct decision is logged once at info level with its reason, e.g.
-  `Rate: kept 48000: Brave still playing at 48000; others are resampled`.
-
-Without these rules, two apps at 44.1 and 48 kHz flip the graph back and
-forth forever: each switch pauses and resumes the clients, and whichever
-the registry map yields last wins the next round
-(`tests/daemon/engine_rate_conflict.sh` covers this on the loopback rig).
+Which rate wins is decided by `crates/io-pw/src/rate_arbiter.rs`, a pure function
+of the running clients, the current rate and the time since the last switch
+(unit-tested without PipeWire): Direct always wins, on native rates only; agreeing
+DSP-sink clients are followed; disagreeing ones follow `rate.conflict`
+(`keep_current` keeps the rate while any client plays at it, then the first to
+start wins, `highest` takes the highest, `default_rate` the default); nothing
+switches within 2 s of the last switch, and a switch still wanted then is made;
+for 1.5 s after a switch (at most 6 s while `Switching`) a pause and resume keeps a
+client's start order, so our own fallout never flips the graph. Without these
+rules, two apps at 44.1 and 48 kHz flip the graph back and forth forever
+(`tests/daemon/engine_rate_conflict.sh`).
 
 ### Varispeed
 
 - Plays the source at speed `s` (tempo and pitch together) with an adaptive
-  resampler: ×2 → a variable-step core at 2G → ÷2, at the graph rate
-  (`crates/dsp-core/src/varispeed.rs`).
-- Runs once, in the processor, **before** every chain: the chains (EQ,
-  convolution, the upsampler, A/B, swaps) get its planar f64 output at the
-  nominal rate and never see a variable ratio
-  (`crates/daemon/src/engine/varispeed.rs`). With the stage off they get
-  the source block unchanged.
-- The driver pulls about `s` times more source frames per period and
-  schedules graph cycles by watermark instead of one per quantum
-  (`crates/io-pw/src/varispeed_sched.rs`, `varispeed_rt.rs`); the speed
-  range is capped to what the negotiated period and quantum sustain.
-- DSP sink with DSP on only: Direct and DSP off never run it and stay
-  bit-perfect. Starting and stopping cross-fade over 5 ms before the
-  chains; a DSP toggle that drops the chain fades the processor's output
-  (through one transition that coalesces queued swaps first); the stage
-  holds 5 ms of source back so it can fade out when a pull comes back
-  empty.
-- Configured at the top level of `EngineConfig` (`varispeed`, off by
-  default) and controlled live with `set_varispeed` without rebuilding the
-  chains; `Status.varispeed` and `PassthroughBreak::Varispeed` report the
-  audio thread's applied state (see [control-plane.md](control-plane.md#varispeed)).
+  resampler at the graph rate (`crates/dsp-core/src/varispeed.rs`).
+- Runs once, in the processor, before every chain: chains get its planar f64
+  output at the nominal rate and never see a variable ratio
+  (`crates/daemon/src/engine/varispeed.rs`).
+- The driver pulls about `s` times more source frames per period and schedules
+  cycles by watermark instead of one per quantum; the range is capped to what the
+  period and quantum sustain.
+- DSP sink with DSP on only: Direct and DSP off stay bit-perfect. Start and stop
+  cross-fade over 5 ms; the stage holds 5 ms back so it can fade out when a pull
+  comes back empty.
+- Configured in `EngineConfig` (off by default) and controlled live without
+  rebuilding the chains; `Status.varispeed` reports the applied state
+  ([control-plane.md](control-plane.md#varispeed)).
 
 ### Multi-device output
 
 - Up to three **followers** play the master's source on other DACs
-  (`crates/daemon/src/engine/tee.rs`, `follower.rs`). The processor tees the
-  source block before the master's varispeed stage into one lock-free ring
-  per follower;
-  the master never waits on a follower.
-- Each follower has its own RT thread (one priority step below the
-  master's), its own varispeed stage at `speed · (1 + ε)` with ε from a
-  drift loop against the master's DAC position, and its own instance of
-  the master's chain, built for its device. Chain edits reach every
-  follower; A/B stays on the master; followers mute in Direct and with DSP
-  off.
-- The master is delayed up to 120 ms so the followers have source ahead; a
-  follower that needs more plays late by the rest (`unaligned`), and steps
-  back to aligned once it no longer needs it. While a
-  follower is configured the master's speed is capped at 1.996.
-- Configured in `EngineConfig.outputs.followers`, controlled live with
-  `set_follower`, reported in `Status.outputs` (see
-  [control-plane.md](control-plane.md#multi-device-output)).
+  (`crates/daemon/src/engine/tee.rs`, `follower.rs`): the processor tees the
+  source block before the master's varispeed stage into one lock-free ring per
+  follower, and the master never waits on a follower.
+- Each follower has its own RT thread (one priority step below), its own varispeed
+  stage at `speed · (1 + ε)` with ε from a drift loop against the master's DAC
+  position, and its own copy of the master's chain. Chain edits reach every
+  follower; A/B stays on the master; followers mute in Direct and with DSP off.
+- The master is delayed up to 120 ms so followers have source ahead; a follower
+  needing more plays late (`unaligned`) and steps back when it no longer needs it.
+  The master's speed is capped at 1.996 while a follower is configured.
+- Configured in `EngineConfig.outputs.followers`, controlled with `set_follower`,
+  reported in `Status.outputs`
+  ([control-plane.md](control-plane.md#multi-device-output)).
 
 ### Pitch shift
 
-- Tempo-preserving, phase-coherent multichannel pitch shift in `f64`
-  (Signalsmith Stretch, `crates/dsp-core/src/pitch.rs`), running at the source
-  rate before EQ and convolution so transducer/room corrections stay at their
-  fixed physical frequencies. Set in cents or semitones, or from one tuning
-  frequency to another (440 to 432 Hz); quality Low, High or Max.
-- Omitted from the chain (bit-exact bypass) when the effective shift is zero
-  or it is disabled; reports its input + output latency in `latency_out` so
-  A/B comparison stays time-aligned.
+- Tempo-preserving, phase-coherent multichannel shift in `f64` (Signalsmith
+  Stretch, `crates/dsp-core/src/pitch.rs`) at the source rate, before EQ and
+  convolution so transducer/room corrections stay at fixed physical frequencies.
+  Cents, semitones, or one tuning to another; quality Low, High or Max.
+- Omitted (bit-exact bypass) at zero effective shift; reports its input + output
+  latency in `latency_out` so A/B stays aligned.
 
 ### EQ
 
 - RBJ cookbook biquads in f64; transposed Direct Form II, or Direct Form I for
-  low-frequency, high-Q filters.
-- AutoEQ / Equalizer APO import.
-- Layered sections: linked (both channels) plus optional left / right.
-- Linked tilt filter (`TiltConfig`): constant dB/oct slope over `[start_hz, end_hz]`,
-  flat outside, with sharp corners and a configurable 0 dB pivot. Minimum
-  phase: the sharp target splits exactly into a smooth softplus ramp (a
-  first-order bilinear shelf cascade, three per octave) plus a cusp at each
-  corner (four peaking-type biquads each), all fitted per stream rate in the
-  digital domain at chain build. Each design is checked against the sharp
-  target (±0.1 dB outside ±1/6 oct of the corners, a slope-proportional
-  allowance inside, the delivered total within 0.1 dB); invalid bands and
-  failed checks are build errors. Start/end pivots anchor DC/Nyquist;
-  Hz/center pivots anchor the actual curve. An optional treble section
-  (`tilt_high`) makes a two-section tilt: bass below X, treble above Y,
-  0 dB between, both in one cascade. Bands lie within 20 Hz–20 kHz. Status
-  exposes effective bounds and clamping for both A/B chains.
+  low-frequency, high-Q filters. AutoEQ / Equalizer APO import. Layered sections:
+  linked (both channels) plus optional left / right.
+- Linked tilt (`TiltConfig`): constant dB/oct slope over `[start_hz, end_hz]`,
+  flat outside, sharp corners, a configurable 0 dB pivot. Minimum phase: the sharp
+  target splits exactly into a smooth softplus ramp plus a cusp at each corner,
+  fitted per stream rate at chain build and checked against the sharp target
+  (±0.1 dB outside ±1/6 oct of the corners); invalid bands are build errors.
+  Start/end pivots anchor DC/Nyquist, Hz/center pivots the curve. An optional
+  `tilt_high` section makes a two-section tilt in one cascade. Bands stay within
+  20 Hz–20 kHz; status exposes bounds for both A/B chains.
 - Bass and treble knobs (`tone`): a low shelf at 140 Hz and a high shelf at
-  4.9 kHz on every channel, ±6 dB, outside the band lists.
+  4.9 kHz, ±6 dB, outside the band lists.
 - Automatic preamp from the peak boost, plus a clip and inter-sample-over meter.
 
 ### Convolution
 
 - Non-uniform partitioned FFT convolution: small first partitions for low
-  latency, larger ones for long IRs.
-- On each rate change, resample the IR offline (its frequency response
-  kept) and swap it in.
-- An edit before an unchanged convolution (an EQ band) takes the playing
-  chain over in place: the new chain moves in its convolver and later
-  stages with their state, replaces it in the next period, and fades the
-  edit in at the convolution's input. An IR whose far taps cancel can take
-  the output past both settings' during the fade, so the chain bounds that
-  at build (`fade_bound.rs`) and picks the shortest fade within 0.125 FS,
-  or warms up instead. An edit that keeps the convolver's input copies its
-  state (budgeted per period); a new IR warms up for its ring (at most 1 s).
-  See [control-plane.md](control-plane.md#chain-wire-shapes-eq--convolution),
-  "Edits with a convolution loaded".
+  latency, larger ones for long IRs; on each rate change the IR is resampled
+  offline (its frequency response kept) and swapped in.
+- An edit before an unchanged convolution (an EQ band) takes the playing chain
+  over in place: the new chain moves in its convolver and later stages with their
+  state, replaces it in the next period, and fades the edit in at the
+  convolution's input. An IR whose far taps cancel can exceed both settings'
+  output during the fade, so the chain bounds that at build (`fade_bound.rs`) and
+  picks the shortest fade within 0.125 FS, or warms up instead. A new IR warms up
+  for its ring (at most 1 s). See
+  [control-plane.md](control-plane.md#chain-wire-shapes-eq--convolution).
 
 ### Upsampling
 
-- Kaiser-windowed sinc kernels designed in f64, linear, minimum or
-  intermediate phase. Intermediate phase blends the two (`phase_mix`, 0 =
-  minimum, 1 = linear) with the same magnitude: a fractional all-pass on the
-  root path, a partly folded scaled cepstrum on long kernels. The blend is
-  not finite, so it is cut where its tails fall under the error the
-  minimum-phase contract allows and checked like the minimum-phase twin; the
-  kernel ends up about 1.45x the design length at beta 14, up to 3.1x at
-  beta 2 (at most 4x).
-- Two ways to specify a design: manual (`taps`, Kaiser beta, a cutoff
-  fraction or "stop at Nyquist"), or band (`passband_end`, `stopband_start`,
-  `attenuation_db`), where the engine picks beta and the shortest length
-  from the same calibrated transition width as "stop at Nyquist". Manual
-  `taps` can count output taps or taps per input sample (the kernel then
-  lasts the same time at every ratio); band designs always do. A band's
-  passband end may be an absolute frequency (`passband_end_hz`), converted
-  to a fraction of the Nyquist when the design is built (Recommended's and
-  the apodizing preset's 20 kHz at every rate, or a Custom design's "Hz"
-  unit), so its kernel shortens as the source rate rises; where the
-  frequency does not fit the band at a rate, the band's fraction stands in
-  and the design check notes it.
-- The fixed output headroom (`output.headroom_db`, 0..12 dB, at the end of
-  the chain at every ratio) is folded into the kernel when no harmonics
-  stage follows, so it costs nothing per sample there.
-- Window: Kaiser (default; the narrowest transition for a length and
-  stopband) or Gaussian. A Gaussian-windowed sinc is the ideal low-pass
-  convolved with a Gaussian: an erf transition about 2x wider than Kaiser's
-  at the same length and stopband, no sidelobes of its own, and ringing that
-  dies away like a Gaussian (at 3/4 of the half length about 40 dB lower
-  than Kaiser's). Its transition is analytic, so band designs and "stop at
-  Nyquist" compute its length directly. Third, Tukey (`taper`, default 0.25):
-  flat over the middle so most coefficients are the ideal sinc, with a cosine
-  taper over the outer fraction of each half. Its stopband slopes down rather
-  than sitting at a floor (65,535 taps x8, taper 0.25: about -111 dB from 2%
-  past the cutoff, -152 dB from 10%), so it has no calibrated length formula
-  and is limited to fraction mode with linear phase. On the preset paths
-  the Custom builder also takes the DPSS (Slepian) window, the sequence with
-  the most energy within `NW / N` of DC (Kaiser approximates it at `beta =
-  pi NW`). It is built in O(N) at any length: the Slepian tridiagonal
-  eigenproblem rewritten as a Sturm-Liouville recurrence in a small
-  eigenvalue (its row sums are constant), solved by bisection on the
-  solution shot from the edge; checked against scipy. Its stopband model is
-  Kaiser's at `beta = pi NW`, 12 dB short of the formula (Kaiser: 14); at
-  one length it is within about 2 dB of a Kaiser window of the best beta,
-  mostly deeper.
-- Optimal designs (the `optimal` kind): an equiripple (Parks-McClellan)
-  or least-squares low-pass over a band, no window, on the fir paths, with
-  every phase. Equiripple is a short-filter design: about 16 M^2 work per
-  exchange, capped at 4 095 grid taps (past 4.6k it fails at clusters of
-  lengths from about 90 dB) and a 150 dB automatic budget (f64 stops
-  levelling the ripple near 1e-10); started from the least-squares
-  design's error peaks. Its flat stopband adds up in every polyphase
-  branch, so it also needs the depth that keeps the branches' DC gains
-  within the safety gate (about 76 dB at x8): fixed lengths short of it,
-  or past what f64 levels, are refused from Kaiser's estimate. Least
-  squares is solved by conjugate gradients with FFT products, up to 65 535
-  taps; its error floors at 137 to 153 dB. Against Kaiser at one length
-  (x8, band 0.9 to 1.0 of the Nyquist, the engine's error against the DC
-  gain): equiripple within 2.5 dB of the best Kaiser beta, least squares 5
-  to 10 dB short; the automatic lengths for one budget: equiripple 4 to 8 %
-  shorter than Kaiser's, least squares 1 to 2 %.
-- `craven_apod`: Peter Craven's apodizing filter (JAES 52(3), 2004), fully
-  down by the source Nyquist so the recording's own brick-wall ringing
-  there is removed and replaced by a gentle transition from 20 kHz, at
-  every source rate (the passband is the audio band, not a fraction of the
-  Nyquist, so the kernel shortens as the rate rises), minimum phase: a
-  Kaiser band design at 150 dB with the reflected phase.
-- "Keep the input samples" (`preserve_samples`): a linear-phase design at
-  cutoff 1.0 made into an exact Nyquist (M-th band) filter, 1 at the centre
-  and 0 at every `ratio`-th tap from it, odd length. The response reports
-  the leak at the input sample instants for every design.
-- FFT-based (zero-stuff, then FFT-convolve at the output rate). Direct
-  polyphase with 100k taps at 16× costs about 9 GMAC/s, which is too much CPU.
-- The FFT polyphase engine (`resample::Upsampler`) convolves the `ratio`
-  polyphase branches with non-uniform partitions, on the convolver's engine
-  (`dsp_core::nupc`): stage 0 is uniform at the input block (the chain
-  block's power of two, 64..1024, so the latency is that block times the
-  ratio for every kernel), and a long kernel's later taps run in stages of
-  4x larger blocks up to 32768 (lower above x16, to bound the output
-  buffers), each with one forward transform and one delay line shared by
-  every branch, time-sliced over its period so the heaviest callback stays
-  close to the mean. The schedule (`nupc::polyphase_plan`) merges a stage
-  into the one before it while that is cheaper by the job cost model;
-  kernels up to about 20 base blocks per branch keep one stage, the
-  uniformly partitioned engine, bit for bit. 8M taps x16 from 44.1 kHz on
-  512-frame blocks costs about 6 % of a core per channel instead of 110 %,
-  no more than from 48 kHz; resident about 130 MiB of shared spectra plus
-  20-37 MiB per channel.
-- Kernels up to 8M taps (`design::budget::MAX_KERNEL_TAPS`). Building
-  one may allocate at most the machine's design workspace, a quarter of
-  the total RAM within 1.5 to 4 GiB, read once at start-up. Latency grows
-  with length (1M linear-phase taps at 705.6 kHz ≈ 0.7 s), which is why
-  minimum phase is offered too. The app shows the engine's measured
-  response for the chosen design.
+- Kaiser-windowed sinc kernels in f64, linear, minimum or intermediate phase.
+  Intermediate blends the two (`phase_mix`) at equal magnitude (a fractional
+  all-pass on the root path, a partly folded scaled cepstrum on long kernels); the
+  blend is not finite, so it is cut where its tails fall under the minimum-phase
+  error contract and checked like that twin. The kernel ends up about 1.45x the
+  design length at beta 14, at most 4x.
+- A design is manual (`taps`, beta, a cutoff fraction or "stop at Nyquist") or band
+  (`passband_end`, `stopband_start`, `attenuation_db`), where the engine picks beta
+  and the shortest length from the calibrated transition width. Manual `taps` may
+  count output taps or taps per input sample; an absolute `passband_end_hz` is
+  converted when built, so its kernel shortens as the rate rises.
+- Window: Kaiser (default: narrowest transition for a length and stopband) or
+  Gaussian, the ideal low-pass convolved with a Gaussian (erf transition about 2x
+  wider, no sidelobes, analytic transition, so band designs compute its length).
+  Tukey (`taper`, default 0.25) sits at no floor, so it has no calibrated length
+  formula and stays in fraction mode with linear phase. The preset paths' Custom
+  builder also takes the DPSS (Slepian) window, built in O(N) using Dekker's
+  method to locate its eigenvalue.
+- Optimal designs (`optimal`): equiripple (Parks-McClellan) or least squares over a
+  band, no window, on the fir paths, with every phase. Equiripple is capped at
+  4 095 grid taps and a 150 dB budget, and its flat stopband adds up in every
+  polyphase branch, so it needs the depth that keeps branch DC gains within the
+  safety gate (about 76 dB at x8). Least squares uses conjugate gradients with FFT
+  products, up to 65 535 taps.
+- `craven_apod`: Craven's apodizing filter (JAES 52(3), 2004), fully down by the
+  source Nyquist so the recording's brick-wall ringing is replaced by a gentle
+  transition from 20 kHz at every rate, minimum phase: a Kaiser band design at
+  150 dB with the reflected phase.
+- "Keep the input samples" (`preserve_samples`): a linear-phase design at cutoff
+  1.0 made into an exact Nyquist filter, 1 at the centre and 0 at every
+  `ratio`-th tap.
+- FFT-based (zero-stuff, then FFT-convolve), because direct polyphase with 100k
+  taps at 16× would cost about 9 GMAC/s. `resample::Upsampler` convolves the
+  `ratio` branches with non-uniform partitions on `dsp_core::nupc`: stage 0
+  uniform at the input block, later taps in stages of 4x larger blocks, each with
+  one forward transform and one delay line shared by every branch, time-sliced so
+  the heaviest callback stays near the mean. `nupc::polyphase_plan` merges a stage
+  into the one before while that is cheaper; about 20 base blocks per branch keeps
+  one stage, bit for bit. 8M taps x16 at 44.1 kHz on 512-frame blocks costs about
+  6 % of a core per channel instead of 110 %.
+- Kernels reach 8M taps (`design::budget::MAX_KERNEL_TAPS`), built within at most a
+  quarter of the total RAM; latency grows with length, which is why minimum phase
+  is offered.
 
 ### Rational resampling
 
-Any output rate, not just integer multiples: 44.1 → 48 kHz, 44.1 → 192 kHz,
-or decimation (96 → 48 kHz) for a DAC that plays fewer rates than the
-sources use.
+Any output rate: 44.1 → 48 kHz, 44.1 → 192 kHz, or decimation (96 → 48 kHz) for a
+DAC that plays fewer rates than the sources use.
 
 - The ratio is `out / in = L/M`, reduced (`RateRatio`,
-  `crates/protocol/src/ratio.rs`). Integer upsampling (`M = 1`) keeps the
-  FFT polyphase engine; everything else runs
-  on `crates/dsp-core/src/rational.rs`, a direct polyphase resampler: the
-  kernel lives on the intermediate grid at `in × L`, and output `m` is one
-  dot product of branch `(m M) mod L` (T taps) with the newest T input
-  frames ending at `floor(m M / L)`. AVX2+FMA dot products are picked at
-  run time, with a fused stereo path. About 7-10 G multiply-adds per second
-  on one core, e.g. 44.1 → 48 kHz with 511 taps per branch, stereo: real-time
-  factor 0.006.
-- A block of `n` input frames gives a varying number of output frames:
-  `ceil((pos + n) L / M) - ceil(pos L / M)`, which depends only on the input
-  position `pos` (mod M). Every stage, chain and driver counts the same way
-  (`RateRatio::frames_out`), buffers are sized from the maximum per call
-  (`ceil(n L / M)`), and the processor keeps every chain it runs (active,
-  warming, crossfading, A/B) on the same grid: a chain installed mid-stream
-  is moved onto it (`reset_to(pos)`) so its counts and samples line up with
-  the one it replaces.
-- The RT driver plans each ALSA period from the input position: the fewest
-  input frames that fill it, carrying the few extra frames (fewer than
-  `ceil(L / M)`) into the next period. The prefill before `start()`
-  (auto-start is off, so nothing frees room) writes as many whole periods
-  as the negotiated buffer holds, at least one (one ×64 period of 65 536
-  frames into a 98 304-frame buffer, three 512-frame periods into 1536),
-  and within those only what the buffer takes. A prime with no source data
-  yet writes the planned frames as silence (never more than the buffer
-  takes) and credits the planner like audio, so the primes after it fit; the frames past it wait in a preallocated carry (allocated before
-  the thread turns real-time, bounded for every ratio) and go out ahead of
-  every later write, the tail drain on stop included. A short write leaves
-  the rest carried and holds the next block back; an underrun leaves it for
-  the prefill that follows, which writes it first.
-- Latency is the exact sum of the stages' delays in output frames, rounded
-  once to the nearest frame (halves up).
+  `crates/protocol/src/ratio.rs`). Integer upsampling keeps the FFT engine;
+  everything else runs on `crates/dsp-core/src/rational.rs`, direct polyphase:
+  output `m` is one dot product of branch `(m M) mod L` (T taps) with the newest T
+  input frames ending at `floor(m M / L)`. AVX2+FMA dot products are picked at run
+  time; 44.1 → 48 kHz with 511 taps per branch, stereo, runs at a real-time factor
+  of 0.006.
+- A block of `n` input frames yields `ceil((pos + n) L / M) - ceil(pos L / M)`
+  output frames, depending only on `pos` (mod M). Every stage, chain and driver
+  counts that way (`RateRatio::frames_out`), buffers are sized from the per-call
+  maximum, and every chain the processor runs sits on the same grid, a chain
+  moved onto it (`reset_to(pos)`) when installed mid-stream.
+- The RT driver plans each period from the input position: the fewest input frames
+  that fill it, carrying fewer than `ceil(L / M)` into the next. A prime with no
+  source data writes silence and credits the planner like audio; the rest waits in
+  a preallocated carry ahead of every later write, so the output is never
+  zero-filled.
+- Latency is the exact sum of the stages' delays in output frames, rounded once
+  (halves up).
 - Cost is `output rate × taps per branch` per channel, capped at 800 M
-  multiply-adds per second per channel over every rational pipeline that
-  can run at once (a swap runs two chains, A/B doubles that), and kernels
-  are capped at 8 MiB of coefficients each (past the caches the runtime is
-  memory-bound; an A/B swap holds four kernels, so up to 32 MiB in all).
-  A design over either limit never runs late: validation rejects it for a
-  fixed output rate (`rate`) at the rates the policy allows, the ratio
-  ladders skip it for `max_rate_any`, and the chain build refuses it,
-  counting the pipelines the config runs.
-- Manual designs place their band edge at the lower of the two Nyquists;
-  presets follow their rate rules
-  (decimation scales the cutoff by out/in and lengthens the kernel by
-  in/out).
-- `max_rate_any` stays in the source's family (highest playable integer
-  multiple under the cap) and crosses to the other family only when no
-  integer multiple above ×1 plays, or when the other family's best rate is
-  at least twice as high; `rate` fixes one output rate. The driver's ratio
-  ladders only offer rate pairs every configured chain (A and, with A/B, B)
-  can be built for: a mask the daemon computes from the upsampler designs
-  over every rate the driver probes, so a device's rate list can never pick
-  an unbuildable ratio. A config change that alters the mask reopens the
-  device when the running pair is no longer buildable or a fresh open would
-  pick another ratio. The reopen checks predict a fresh open from what the
-  last one found (see "Playback modes and reopens" below), so DSP on/off,
-  Direct/DSP switches and edits end where a fresh open would, and never
-  reopen into the same result. If a chain
-  still fails to build at a fractional ratio, the upsampler on both A/B
-  sides (always equal) is replaced by a safe design (256 taps per sample at
-  the lower of the two rates, flat to about 0.93 of the lower Nyquist); EQ,
-  convolution and A/B keep running, and status says so. The last resort plays chain A's upsampler with
-  its limiter (a safety stage, always kept) and pitch, stereo image and
-  harmonics where they build, and says what was dropped (EQ, convolution,
-  A/B, and any of those stages that did not build).
+  multiply-adds per second per channel over every rational pipeline that can run
+  at once (A/B doubles that), and kernels at 8 MiB each (past the caches the
+  runtime is memory-bound). Over either limit validation rejects a fixed `rate`,
+  the ratio ladders skip it, and the chain build refuses it.
+- Presets follow their rate rules; manual designs put their band edge at the lower
+  Nyquist (decimation scales the cutoff by out/in and lengthens the kernel).
+- `max_rate_any` stays in the source's family and crosses only when none above ×1
+  plays or the other family's best rate is at least twice as high; `rate` fixes one
+  rate. The ratio ladders offer only pairs every configured chain can build, from a
+  mask computed over every probed rate, so a device's list never picks an
+  unbuildable ratio; a mask change reopens when the running pair stops building. A
+  chain that still fails at a fractional ratio gets a safe upsampler on both A/B
+  sides (256 taps per sample at the lower rate, flat to about 0.93 of the lower
+  Nyquist) with EQ, convolution and A/B intact; the last resort is chain A's
+  upsampler and limiter plus the stages that build, and status says what was
+  dropped.
 
 ### Playback modes and reopens
 
-The DAC plays Audivane Direct while a running client feeds it, otherwise
-the DSP sink while its node streams. A paused client that stays linked to
-Direct counts for nothing: not for the sink choice, the rate arbitration,
-the recovery after a failed open or the playback sessions, so it never
-keeps a client playing on the DSP sink silent.
-
-What a sink plays follows from the sink, DSP on/off and the device ratio:
+The DAC plays Audivane Direct while a running client feeds it, otherwise the DSP
+sink while its node streams. A paused client still linked to Direct counts for
+nothing, so it never keeps a client on the DSP sink silent.
 
 | Mode | When | Chain |
 |---|---|---|
 | Bypass ×1 | Direct, or DSP off, the DAC plays the graph rate | none: the samples unchanged (volume aside) |
-| Resample-only L/M | Direct, or DSP off, `bypass_resampler: "engine"`, the graph rate not native, the pair builds | the engine bypass resampler's chain (`ActiveChain::Resample`): the fixed recommended upsampler design alone, digital volume, dither to the output word length |
+| Resample-only L/M | Direct, or DSP off, `bypass_resampler: "engine"`, the graph rate not native, the pair builds | the bypass resampler's chain (`ActiveChain::Resample`): the recommended upsampler design alone, digital volume, dither |
 | Full L/M | the DSP sink with DSP on, at any ratio (×1, integer or rational) | the configured chain |
 
-The processor's `PlayMode` follows from the sink, DSP on/off and the
-device ratio alone. Direct and DSP off open `[O/G, ×1]` (the bypass
-resampler's ratio when it applies, then ×1), and bypass never runs away
-from ×1 (repeating samples is not resampling): away from ×1 they play only
-the resample-only chain, and the DSP sink never plays it.
+`PlayMode` follows from the sink, DSP on/off and the device ratio. Direct and DSP
+off open `[O/G, ×1]` and never run away from ×1 (repeating samples is not
+resampling): away from ×1 they play only the resample-only chain, which the DSP
+sink never plays.
 
-- The daemon builds the chain for the input rate and ratio the device was
-  negotiated at, also for an edit while a graph-rate change waits for its
-  reopen or while the negotiated chain still waits for room in the RT
-  queue (so an edit that supersedes it satisfies the same resume gate). While Direct plays, the chain kept warm is the DSP sink's, built
-  for where a switch to it would land (`open_landing`, as the RT thread
-  predicts it).
-- The processor plays the active chain only if it was built for the input
-  rate and ratio the device runs at (both are the chain's identity);
-  anything else is silence. Direct or DSP off away from ×1 without the
-  resample-only chain (after a switch from the DSP sink, or DSP turned
-  off in PipeWire mode, until the ×1 reopen) is silence too, reported
-  while playing. A DSP toggle at the same ratio with the other chain on
-  its way keeps the outgoing chain audible (on the same input) while the
-  incoming one warms up, then crossfades, or fades through silence when
-  their delays differ. The resume gate after a reopen uses the same check:
-  Direct and DSP off at ×1 never wait for a chain, and away from ×1 they
-  wait for the resample-only chain as the DSP sink waits for its chain.
-  The daemon builds that chain on every negotiation there, and on an edit
-  only when its inputs change (the output section, DSP on/off: turning DSP
-  off at the ratio the DSP chain runs swaps the chains with no reopen).
-  The chains are designed and built on the engine's design thread, off the
-  builder lock (one built chain per pair kept ready); an open whose chain
-  failed or is still being built makes the driver hold the pair back and
-  open again into the PipeWire path before resuming, and a pair whose
-  chain is then built comes back. The design thread builds the pairs an
-  open or an edit waits for first (never dropped for room), then spare
-  refills, then builds ahead of time, in a bounded queue; an edit of the
-  output section or quantum drops queued work for the old ones, and a
-  device or bypass mode change drops all queued work but what the edit
-  itself waits for. A design answers only the negotiation and edit that
-  asked for it: an edit's chain is published only in that negotiation, and a
-  design from an older epoch (bumped by an edit of the device, the capped
-  output section, the quantum or the bypass mode) is not reported; the
-  driver hears of the new epoch and releases the pairs it held. An edit
-  waiting for its chain (a DSP toggle at the same ratio) carries over a
-  volume change; if the design fails or the edit is superseded, the
-  outgoing chain's hold ends (silence until the reopen). Only the chain the
-  toggle waits for ends the hold when it installs: an older swap of the
-  outgoing kind (an edit just before the toggle) does not.
-- A sink switch or an edit reopens the device when a fresh open would land
-  on another ratio (`decide_rt_reopen`), and never into the same result.
-  A switch to a sink that has no chain for the running ratio (none
-  installed or on its way in) reopens too, so a negotiation builds it: a
-  switch never waits for a chain nobody builds.
+- The daemon builds the chain for the negotiated input rate and ratio, also for an
+  edit waiting on a reopen or RT-queue room; while Direct plays, the warm chain is
+  the DSP sink's. The processor plays a chain only if it was built for the device's
+  input rate and ratio: anything else, and bypass away from ×1 without the
+  resample-only chain, is silence. A DSP toggle crossfades to the incoming chain,
+  or fades through silence when delays differ; at ×1 Direct and DSP off never wait
+  for a chain.
+- Chains are designed on the design thread, off the builder lock; a design answers
+  only the negotiation that asked, never one from an older epoch, and a failed or
+  superseded design ends the outgoing hold (silence until the reopen).
+- A sink switch or an edit reopens when a fresh open would land on another ratio
+  (`decide_rt_reopen`), never into the same result; a sink with no chain for the
+  running ratio reopens to build one.
 
-The device ratio is where a fresh open lands
-(`DesiredDspConfig::open_landing`, `crates/io-pw/src/lifecycle.rs`): the
-first ladder entry the device plays in a configured format and the last
-open did not see refused. Refusals:
+The device ratio is where a fresh open lands (`DesiredDspConfig::open_landing`):
+the first ladder entry the device plays that the last open did not see refused.
+Only a confirmed capability rejection is *refused* (`EINVAL`, or a rate the device
+rounds away); busy, hot-plug, I/O and timeouts are *transient*, skipped until an
+edit changes what steers negotiation or reopens anyway. Both are dropped with a new
+playback session, to which an open's findings belong.
 
-- Only a confirmed capability rejection is *refused*: `EINVAL` from a
-  parameter setter or the install, or a rate the device rounds away. Any
-  other error (busy, a hot-plug, I/O, a timeout) is *transient*.
-- Transient entries are skipped until an edit changes what steers
-  negotiation (DSP on/off, the target, the ratio limit, the buildable
-  pairs) or reopens anyway. A volume or EQ edit keeps them skipped.
-- Both are dropped when a new playback session starts: a stream starting
-  on either sink (its node streams and a running client feeds it; the
-  node's flag alone is set for both sinks while either drives the group,
-  and a paused client stays linked). An open's
-  findings belong to the session it started in, so a stream that starts
-  while the device opens and the chain builds retries them. The RT thread
-  publishes the session and the daemon predicts with it, so both see the
-  same open.
+The graph rate is the policy's (`plan_graph_rate`): Direct and DSP off need a
+native rate, the DSP sink any rate it plays at some ratio.
 
-The graph rate is the rate policy's (`plan_graph_rate`,
-`crates/io-pw/src/rate_caps.rs`): Direct and DSP off need a rate the DAC
-plays natively, the DSP sink with DSP on any rate it plays at some ratio.
-The states, as the control and RT threads see them:
-
-1. **Playing.** The device is open for the graph rate and the RT thread
-   writes. A graph-rate change, a sink switch or an edit that changes the
-   landing → **Reopening**, after a short fade-out. Across a graph-rate
-   change the fade carries only what the chain already holds for the old
-   open: input at the new rate is discarded and the chain gets silence,
-   never new-rate samples played at the old rate.
-2. **Reopening.** Control plans the open:
-   - the rate plays for the sink → **Playing** at its landing;
-   - it does not, and the policy has a native rate → control asks PipeWire
-     to move the graph there and opens for it → **Playing** (the RT thread
-     reopens again as soon as it sees the graph still at the old rate);
-   - Direct with no native rate at all, no playable landing, or a move
-     PipeWire has not followed 3 s after its first attempt (`MoveAttempts`:
-     one deadline per unresolved move, however often it reopens; only a
-     landing the RT thread observes, or another requested move, starts a
-     new one) → **Failed**. A move slower than that fails briefly, and its
-     landing (a graph-rate change) brings it back.
-3. **Failed.** The engine reports the error and writes nothing; status
-   says no output is playing (never "Playing" with silence). The RT thread
-   retries only when the graph rate or the route changes → **Reopening**.
-   The DSP path keeps working.
-4. **Waiting for the device.** The device failed in a way a stream restart
-   cannot fix (usually unplugged: `prepare` or `start` fails), or a reopen
-   found it gone, or it was missing at start-up, or the control thread's
-   presence watch (`/proc/asound` every 500 ms while it holds the device)
-   saw it go while nothing played (ALSA reports nothing then); the idle
-   output is handed back like a failed one. The output is closed and
-   the card's reservation released; the RT thread drives the graph on its
-   own clock (`advance_and_trigger` at the rate and quantum PipeWire asks
-   for, paced by a timed `ppoll`) and drains the sink rings, so streams stay
-   on Audivane's sinks and keep progressing into silence. The control
-   thread looks for the device in `/proc/asound` every 500 ms and, once it
-   is there, asks the RT thread for a reopen (`device_retry`) →
-   **Reopening** → **Playing**, faded in, with the mixer written by the
-   negotiation first. A device that is there but keeps failing is retried
-   after 1 s, doubling up to 30 s. An explicit release ends the wait (a
-   later acquire opens from scratch), as does a successful acquire. The
-   daemon may pause the players whose streams go through Audivane over
-   MPRIS when the device goes (`device_lost`, see control-plane.md).
+1. **Playing.** Open at the graph rate, RT thread writing. A graph-rate change, a
+   sink switch or a landing edit moves to **Reopening** after a short fade that
+   carries only what the chain holds for the old open: new-rate input is discarded.
+2. **Reopening.** **Playing** at the landing when the rate plays for the sink; when
+   it does not and a native rate exists, control moves the graph there and opens
+   (**Playing**); otherwise, or when a move is not followed within 3 s of its first
+   attempt, **Failed**, which the landing brings back.
+3. **Failed.** The engine reports the error and writes nothing; status never says
+   "Playing" while silent. Retried on a graph-rate or route change. The DSP path
+   keeps working.
+4. **Waiting for the device.** Unplugged, gone at a reopen or start-up, or seen
+   missing by the `/proc/asound` watch. The output is closed and the reservation
+   released; the RT thread drives the graph on its own clock
+   (`advance_and_trigger`, paced by a timed `ppoll`) and drains the sink rings, so
+   streams progress into silence. The control thread reopens once the device
+   appears, faded in; failures are retried after 1 s,
+   doubling to 30 s, and an explicit release ends the wait. It may pause the
+   players that go through Audivane over MPRIS (`device_lost`).
 
 ### Channel workers
 
-With `channel_workers` on (the default), the main output's DSP chains run
-their per-channel stages on one thread per channel (`dsp_core::workers`,
-`dsp_core::chain` "Channel workers"). The split point is the stereo image: DC
-block, pitch (phase-coherent across channels) and the stereo image run whole
-on the audio thread; then each channel's EQ → convolution → upsampler →
-harmonics → output headroom runs as its own single-channel copy of each
-stage (kernel spectra, IR spectra and FFT tables shared, read-only; scratch
-and per-channel state per thread), channel 0 on the
-audio thread and channel 1 on a worker; then everything that couples the
-channels runs on the audio thread (A/B delay, meter, mix and
-level, volume and balance, the limiter's one gain, quantizer and dither,
-peaks and clip counts). Each copy computes its channel exactly as the
-whole stage does, so the output is bit for bit the single-threaded one. A
-convolution filter matrix (`dsp_core::matrix`) couples the channels too:
-with one, the EQ and the matrix also run whole on the audio thread, and
-the lanes start at the upsampler.
+With `channel_workers` on (default), per-channel stages run on one thread per
+channel (`dsp_core::workers`). The split is the stereo image: DC block, pitch and
+the stereo image run whole on the audio thread; each channel's EQ → convolution
+→ upsampler → eligible Harmonics stages then run as single-channel copies
+(spectra shared read-only, state per thread), channel 1 on a worker; the coupling
+stages (A/B, meter, volume and balance, the limiter gain, quantizer and dither)
+run on the audio thread. Each copy matches the whole stage, so the output is bit
+for bit the single-threaded one. A convolution matrix (`dsp_core::matrix`) puts
+EQ and the matrix back on the audio thread, with the lanes starting at the
+upsampler. Shared-rail Harmonics runs on the audio thread after the workers
+return both channels. Virtual DAC headroom acts at the Harmonics Source
+point, or before the output limiter when the chain has no Harmonics path.
 
-- Handoff: per block the audio thread copies each channel in, stores
-  the lane into the worker's slot (an `Arc` clone and one futex wake), runs
-  its own lane, then waits: a 20 µs spin, then a futex wait on the slot
-  with a timeout. The worker sleeps on a futex between blocks. No locks, no
-  allocation. A worker takes lanes only once its start (the rtkit call)
-  has returned; until then the audio thread runs them. The worker drops
-  its reference to a lane before it hands it back, and a chain dropped
-  while a worker still holds one of its lanes waits for it (off the audio
-  thread, up to 10 s, then leaks it), so a lane's memory is always freed
-  where the chain is dropped, never on a worker.
-- Deadline: two block durations (at least 2 ms) from the handoff. Up to
-  one block late the stream underruns as an overloaded single-threaded
-  chain would, and the overload fallback sees it. Past the deadline the
-  worker still holds that lane's state, so the chain plays digital silence,
-  block by block with its frame grid advancing, until the lane is back,
-  then resets (as `reset_to` at its grid position) and plays on. A worker
-  still busy when a block starts gets no lane: the audio thread runs it.
-  A panic on a worker poisons the chain: from that block on it plays
-  silence (never the lane's half-written buffers) until it is rebuilt.
-  Volume, balance and mute ramps keep moving through silent blocks, so a
-  mute set during a stall is done when sound comes back. The pool counts
-  late blocks, inline lanes and panics; the daemon logs them every
-  overload tick (100 ms).
-- Priority: the pool (one worker for the engine's two channels, none on
-  a single core) starts with the first chain that wants it; each worker
-  asks rtkit for real time at the audio thread's priority, best effort, as
-  the audio thread does. A worker is under the audio loop's overload guard
-  (see "Overload"): it registers as a helper of the audio thread, so the
-  `SIGXCPU` handler demotes it by id whichever thread takes the signal,
-  and it runs a `RunGuard` between jobs (a 100 µs nap after 50 ms without
-  a sleep). Its priority follows the audio thread's: every overload tick
-  the daemon demotes a real-time worker while the audio thread is demoted,
-  and promotes it again (through rtkit, retried every 30 s when refused)
-  once the audio thread is real-time again.
-- Measuring: `cargo run --profile fastrel -p audivane-dsp-core
-  --example bench_channel_workers -- 16 8388608` times a block with and
-  without the worker and checks the two outputs are identical. On one
-  test machine, 44.1 kHz ×16 with an 8 Mi-tap kernel goes from 94 %
-  of a block to 49 % (1.9×); light chains lose about 0.1 ms per block to
-  the handoff.
+- Handoff: lanes go to the worker's slot (an `Arc` clone and one futex wake); the
+  audio thread waits with a 20 µs spin then a futex timeout. No locks, no
+  allocation, a worker takes lanes only after its rtkit start, and a lane is freed
+  where its chain is dropped, never on a worker.
+- Deadline: two block durations (at least 2 ms). Up to one block late the stream
+  underruns as an overloaded chain would; past it the chain plays digital silence
+  with its grid advancing until the lane returns, then resets and plays on. A busy
+  worker gets no lane and the audio thread runs it. A panic poisons the chain into
+  silence until rebuilt, and ramps keep moving through silent blocks.
+- Priority: one worker per channel after the first (one for stereo, none on a
+  single core), at the audio thread's priority via rtkit, registered as its
+  helper so `SIGXCPU` can demote it, demoted and promoted with the audio thread.
+  `bench_channel_workers` checks both outputs are identical.
+
+### Stage overlap
+
+The main stereo DSP chain can use two dedicated upsampling workers while
+the audio thread and the existing right-channel worker render independent
+Harmonics channels. Shared-rail Harmonics renders both channels on the
+audio thread while the upsampling workers run.
+`stage_overlap_frames` sets both the maximum input chunk and the fixed
+interstage delay, capped at the chain's build block size. The engine
+splits larger callbacks and uses the same
+output frame counts and rational phase as the ordinary path. The delay is
+the maximum output frames a chunk can produce, rounded up on that rate
+grid. For example, 256 frames at 48 kHz adds 5.33 ms at 4× or 16×. The
+setting is off by default. It requires channel workers, four available CPU
+threads, split stereo upsampling and an active Harmonics stage in the main
+chain. Direct, DSP off, A/B, and followers use their ordinary paths.
+
+Each callback takes the next output frames from two preallocated channel
+rings before saving the newly upsampled frames in their place. Harmonics
+renders those samples in order. The knob takes the callback's master
+volume when those samples play. The live Harmonics input and output use
+the delayed stream and retain the stage's own input alignment. A missed
+worker deadline silences both channels and breaks the live analysis
+span. When all jobs are back, the chain resets and primes the rings
+again. Compatible upstream edits transfer the rings and Harmonics state
+together. Other edits between DSP chains involving overlap use a serial
+fade. At its silent boundary, unchanged pitch, room convolution and
+upsampler state move to the incoming chain. Compatible Harmonics supply
+state moves when overlap is enabled, disabled, or resized. An equal-delay
+queue also transfers when the upsampler is unchanged. Fresh processing
+and unprimed queue frames determine the warm-up before the fade in.
+
+The original callback deadline bounds all waits, including the added
+workers' waits. Auto's stage counters measure each branch independently
+with its dispatch and exposed waits. The branches can share wall time.
+Use the full callback wall time to assess playback headroom.
 
 ### Overload
 
-A chain that costs more than real time must never take the engine down.
-rtkit grants real-time scheduling (`SCHED_RR`; the guard below counts it
-and `SCHED_FIFO` alike) only with `RLIMIT_RTTIME` set (hard limit
-`RTTimeUSecMax`, 200 ms). The kernel counts the CPU time a real-time thread
-uses without sleeping (reset only when it wakes from a sleep), sends
-`SIGXCPU` at the soft limit (then raises the soft limit by 1 s), and
-`SIGKILL`s the process at the hard one. An overloaded audio thread never
-sleeps (the device buffer is always short), so with soft = hard the process
-would be killed 200 ms in, restarted with the same config by systemd, and
-killed again until the unit's start limit stopped it.
+A chain that costs more than real time must never take the engine down. rtkit
+grants real-time scheduling only with `RLIMIT_RTTIME` (hard limit 200 ms); the
+kernel sends `SIGXCPU` at the soft limit and `SIGKILL`s at the hard one. An
+overloaded audio thread never sleeps, so with soft = hard it would be killed
+200 ms in and restarted into the same failure.
 
-- Prevention (`io_alsa::RunGuard`, in the RT loop and after its wait):
-  the thread's voluntary context switch count tells when it last really
-  slept. After 50 ms without one, and only while the thread is real-time,
-  it sleeps 100 µs, which resets the kernel's count (any sleep that blocks
-  does, and a real-time thread has no timer slack; the RT test checks that
-  every nap blocks and that 400 ms of spinning with them never reaches a
-  30 ms soft limit): an overloaded thread stays real-time and keeps playing
-  (with underruns) for 0.2 % less work. 50 ms is half the soft limit and
-  counts work only (a period that waits for the device sleeps in it).
-- Backstop (`io_alsa::rt`): the soft limit is half the hard one
-  (100 ms), with a `SIGXCPU` handler. The kernel sends the signal to the
-  process and delivers it to the thread that ran over, or to any other
-  thread when that one blocks it, so the handler demotes the thread it runs
-  on when that one is real-time, the registered audio thread by its id
-  (`register_audio_thread`), and every registered helper by its id
-  (`register_helper_thread`: the channel workers), each with one
-  `sched_setscheduler` call
-  keeping `SCHED_RESET_ON_FORK` (an unprivileged thread cannot clear it).
-  It counts the signal and, separately, each demotion of the audio thread
-  the kernel accepted. Signal masks are left alone: blocking `SIGXCPU`
-  everywhere but on the audio thread would route it there even when a
-  PipeWire data thread ran over, and that one would reach the kill. One
-  very long `process` call is demoted at 100 ms, 100 ms before the kill; a
-  `SCHED_OTHER` thread is not counted. The RT loop then makes sure it is
-  demoted, keeping three counts apart up to the control plane: signals,
-  real real-time to normal transitions (the only overloads), and
-  demotions the kernel refused; a signal that finds the thread at normal
-  priority already is no demotion. It restores the soft limit the kernel
-  raised; the driver's control thread keeps the soft limit at half and promotes the
-  thread again through rtkit after 2 s under 80 % load with no xrun.
-- PipeWire contexts (`io_pw::rt_context`): PipeWire's RT module, which
-  the default `client.conf` loads for client contexts from PipeWire 1.4.0
-  on (1.0.5 and 1.2.8 do not; 1.0.5 loads it in `client-rt.conf` only),
-  sets `RLIMIT_RTTIME` for the whole process, through rtkit to soft =
-  hard. Every context the engine and the daemon create names a one-section
-  override config (`config.override.prefix` and `config.override.name`, a
-  file in `$XDG_RUNTIME_DIR/audivane-dsp/pipewire/`) with `module.rt.args =
-  { rt.time.soft = <hard/2> rt.time.hard = <hard> }`, so the module sets
-  the engine's own limits and the data threads stay real-time.
-  (`rlimits.enabled = false` would not help: the rtkit path sets the limits
-  regardless.) The periodic repair stays as the second line.
-- Fallback (`daemon::control::overload`): a second of load at or above
-  real time, underruns in 10 % of the processed periods, or a latched
-  demotion makes the engine run, as staged steps committed only once the
-  engine accepts them and only where the device can play them: while
-  varispeed's stage runs, first its steps (the budget pinned at half the
-  period, the speed held at 1×, the stage retired; a hold the engine takes
-  through `Engine::set_varispeed_hold`, with no config change, so the
-  attempt is the running chain's generation under the hold's sequence,
-  which lands once the audio thread acknowledges it, and later steps keep
-  the stage off), then A/B off (keeping chain A), then the last upsampler
-  that ran in this daemon run, then the upsampler off, then bypass (through
-  the engine bypass resampler's resample-only chain where the DAC lacks the
-  graph rate), and only when bypass does not land (every DAC rate above the
-  graph rates) the bypass resampler's design at the requested rate. Nothing
-  is judged until the step's chain runs (or ten seconds pass). Each config
-  accepted for the step in effect, and each new DAC behind the same name, is
-  an attempt with its own readiness, timeout and confirmation: an `Error`
-  fails it only after the device answered a probe during it (the driver
-  re-probes after a failed open and drops stale capabilities), and ten
-  seconds in `Switching` with a client streaming fails it. A failed attempt,
-  a refusal or a lost landing moves to the next step that plays (lighter
-  first, then from the top, each once per device and policy); when none is
-  left the fallback ends, retried while the engine refuses. The startup
-  config is judged like an edit, so it can be the one step 1 goes back to. A
-  demotion is published with the generation that ran on the audio thread
-  (`EngineAudioProcessor::running_generation`: the active chain or one
-  warming up next to it) and counts against that chain only. The notice
-  names the cause (load, underruns, demotion). The `SIGXCPU` handler is
-  installed when the process starts, before any filter design. The saved
-  config is never touched, so a restart with the same config falls back the
-  same way.
-- Admission (`daemon::control::cpu_budget`): a new upsampler is
-  estimated per runtime path (the design's `Plan::callback`,
-  `design::budget::Callback`) where the driver would land it (its rate
-  policy and ratio ladder, `engine::predicted_landings`; integer FFT
-  polyphase: blocks of partitions × branches × bins plus `1 + r`
-  transforms, and with non-uniform partitions the heaviest callback: each
-  tail stage's period sliced as the runtime slices it, its jobs priced per
-  kind at the measured FFT and spectral rates, the heaviest callback-long
-  window anywhere in the period plus a 15 % margin; rational: output rate × taps per output frame; cascades,
-  interpolators and block FFT from their structure) against kernel rates
-  measured at engine start (`dsp_core::cpu_bench`, ~0.2 s; measured again
-  when under a conservative floor, then floored), and refused above 90 % of
-  a core (`RT_BUDGET`, published as `status.limits.cpu_share`
-  with the tap limits and the design workspace cap). Measured against real callbacks (stereo, 1024-frame
-  blocks, optimised build): 0.9 to 1.2x for the FFT engine, cascades, table
-  sinc and block FFT, about 2x (on the safe side) for the rational runtime,
-  the recursive cascades and the polynomial interpolators. On non-uniform
-  partitions (1M to 8M taps, 44.1 to 192 kHz) the estimate is 1.4 to 1.6x the
-  measured mean and 1.15 to 1.4x the 99th percentile of a callback (held to
-  at least 1x).
+- Prevention (`io_alsa::RunGuard`): after 50 ms without a voluntary context
+  switch, and only while real-time, the thread sleeps 100 µs, resetting the count,
+  so it stays real-time and keeps playing (with underruns) for 0.2 % less work.
+- Backstop (`io_alsa::rt`): the soft limit is half the hard one, with a `SIGXCPU`
+  handler that demotes the thread it runs on, the audio thread by id and every
+  registered helper (the channel workers). Masks are left alone: blocking `SIGXCPU`
+  elsewhere would route a PipeWire data thread's signal to us and it would reach
+  the kill. The control thread restores the soft limit and promotes the thread
+  again via rtkit after 2 s under 80 % load with no xrun.
+- PipeWire contexts (`io_pw::rt_context`): the RT module (default from 1.4.0 on)
+  sets `RLIMIT_RTTIME` through rtkit to soft = hard, and every context names a
+  one-section override with `rt.time.soft = <hard/2>` and the hard limit, so the
+  data threads stay real-time.
+- Fallback (`daemon::control::overload`): a second at or above real time, underruns
+  in 10 % of periods, or a latched demotion triggers staged steps, committed only
+  where the device can play them: varispeed's steps (budget halved, speed at 1×,
+  stage retired), A/B off (chain A kept), the last upsampler, upsampler off,
+  bypass (through the resample-only chain), then the bypass resampler's design.
+  Nothing is judged until the step's chain runs or ten seconds pass; a step's
+  `Error` fails it only after the device answered a probe, and ten seconds in
+  `Switching` with a client streaming fails it. A failed attempt or lost landing
+  moves to the next step that plays (each once per device and policy), retried
+  while the engine refuses. The startup config is judged like an edit, a demotion
+  counts only against the generation that ran, and the saved config is never
+  touched.
+- Admission (`daemon::control::cpu_budget`): a new upsampler is estimated where the
+  driver would land it, and refused above 90 % of a core (`RT_BUDGET`,
+  `status.limits.cpu_share`).
 
 ### Known limitations
 
-Rare timing cases the driver does not handle yet:
+Rare timing cases the driver does not handle yet: an underrun during the carry's
+room check can lose the carried frames to the prepared device; and a missing
+clock read counts as a landing, so an unstable clock can restart the 3 s give-up
+of a pinned graph more than once.
 
-- An underrun during the carry's room check: if ALSA reports an underrun
-  while the driver asks how much room there is (`avail()` recovers by
-  preparing the device), the carried frames go into the prepared device and
-  the following prefill discards them.
-- A missing clock read counts as a landing: when the PipeWire clock cannot be
-  read, the driver assumes the graph runs at the opened rate, which counts as
-  the graph having followed a move. An unstable clock can so restart the 3 s
-  give-up of a pinned graph more than once.
+A DSP rebuild that cannot warm up in parallel can briefly go silent
+while the incoming chain warms after the outgoing chain fades out.
 
 ### Volume
 
-- Master volume in hardware (the DAC's mixer), in `f64` before the quantizer,
-  or both (`hybrid`: hardware at its best-sounding level, digital for the
-  rest), with a hard ceiling applied in the engine (within 0.02 dB of
-  mixer rounding). The digital part applies
-  on the Direct and bypass paths too, so Direct is bit-perfect only while it
-  is unity (below it, they are dithered to the DAC's depth). A hardware
-  raise waits until audio rendered at a louder digital gain has played
-  out. When the engine lets go of the DAC (release, a ReserveDevice1
-  request, stop, or `ExecStopPost=` after a crash) it brings the card down
-  to the heard level before handing it over (below the card's floor it
-  mutes the playback switch, in every mode), and it never writes the mixer
-  while the DAC is not held. Until the first open the audio thread holds
-  the whole stored level as digital gain, never unity.
+- Master volume in software, always: `f64` before the quantizer, on DSP,
+  Direct and bypass, ramped over 10 ms, with a hard ceiling. Without
+  Harmonics it sits at the end of the chain; with a playing Harmonics path it
+  sits where the path's `volume_position` puts it (its Source point by
+  default, a passive pot, a device's own pot or after the path). Turning up
+  drives the devices after the knob harder.
+- The engine never writes a DAC's hardware mixer or playback switch: the
+  DAC stays at whatever level the system left it. It only reads the master
+  DAC's switch at each open, so status can say when it is off. Direct is
+  bit-perfect at unity volume.
+- An amp's gain switch (`amp_gain`: 0, +3, +6 dB) adds gain in the
+  amplifier path, after the Source's clip. More gain makes the amp louder
+  at the same knob position and moves its clip point down.
+- Amp protection is off or a limiter before the amp at its clip point; it
+  never touches the master volume. The volume slider marks where the
+  playing amp clips (measured in the background), informational only. One
+  volume value for every part of the engine (headroom, A/B, Harmonics
+  Live, followers).
 - The desktop's volume for *Audivane DSP* can drive the engine volume
-  (`sink_volume: follow`): PipeWire passes the samples at unity (its
-  `channelmix.max-volume` held at 1.0) and the engine applies the level
-  once; *Audivane Direct* shows 100 %.
-- A guard reverts (`lock`) or caps and slows down (`limit`) volume rises of
-  app streams and the sink. Details: [control-plane.md](control-plane.md).
+  (`sink_volume: follow`): PipeWire passes samples at unity and the engine applies
+  the level once; *Audivane Direct* shows 100 %.
+- A guard reverts (`lock`) or caps (`limit`) volume rises
+  ([control-plane.md](control-plane.md#volume-balance-and-mute)).
 
 ### Dither
 
@@ -963,18 +616,18 @@ Rare timing cases the driver does not handle yet:
 
 - Both chains run in parallel all the time, so switching is a ~10 ms crossfade
   with no gap (a 5 ms fade out then in when their delays differ).
-- Level matching is static per comparison, never a moving AGC (which would
-  pump). It never boosts: for B's offset `o`, A plays at `min(0, −o)` dB and
-  B at that plus `o`. A shared headroom (`auto` from each side's predicted
-  peak gain, or fixed) then cuts both sides equally, so B's own boosts do
-  not clip and the comparison stays fair.
-- Default (analytic): integrate |H_A(f)|² and |H_B(f)|² over a 20 Hz–20 kHz
-  pink reference, K-weighted (BS.1770, as LUFS; A-weighting optional). The
-  terms: DC block, EQ, stereo image at correlation 0.5, the IRs' magnitude,
-  and the upsamplers' when their designs differ. It matches LUFS on that
-  reference to about 0.01 dB.
-- Alternative (measured): live track matching via `ab_measure`, or offline
-  via `avdsp levelmatch --measure` over a file.
+- Level matching is static per comparison, never a moving AGC (which would pump),
+  and never boosts: for B's offset `o`, A plays at `min(0, −o)` dB and B at that
+  plus `o`. The level gain acts at a Harmonics volume point when the knob
+  sits inside the path. Auto headroom shares the output's learned cut
+  across both sides. Fixed headroom applies a chosen cut to both.
+- Default (analytic): integrate |H_A(f)|² and |H_B(f)|² over a 20 Hz–20 kHz pink
+  reference, K-weighted (BS.1770, as LUFS), over the DC block, EQ, stereo image at
+  correlation 0.5, the IRs' magnitude and the upsamplers' when their designs
+  differ; it matches LUFS there to about 0.01 dB.
+- Measured matching (`ab_measure`) meters both paths on the current track
+  and locks an offset when the measurement is ready. A run with output
+  limiting cannot lock ([control-plane.md](control-plane.md#ab-self-test-and-device-release)).
 
 ## Stack and libraries
 
@@ -1004,19 +657,12 @@ table, build profiles and test suite.
 
 ## Measured automatic filter length
 
-`dsp-core::design::auto` runs during chain construction, before audio
-processing. An automatic-length design (`length: { rule: "auto", budget }` in
-`FilterDesign`, including the `"recommended"` preset) searches centred
-windowed-sinc lengths and measures the final phase-converted response, with
-32x FFT sampling and exact band edges. The search starts near the
-window-formula length estimate and brackets and bisects from there (a few
-dozen measurements at most); configs whose estimate is past the length
-limits are rejected in validation, which designs every ratio the engine
-can build the config at (clamped by `engine::engine_ratio`) and every output
-word length. Results are cached per process, keyed
-by everything the design depends on but not the sample rate, so builds at
-the same ratio (A/B sides, fallback rebuilds, rate changes that keep the
-ratio) do not repeat a search. The
-runtime still receives an ordinary prebuilt FIR and reports its actual
-latency. Output-dependent budgets resolve before construction and before
-caching response measurements.
+`dsp-core::design::auto` runs during chain construction, before audio processing.
+An automatic-length design (`length: { rule: "auto", budget }` in `FilterDesign`,
+including the `"recommended"` preset) searches centred windowed-sinc lengths from
+the window-formula estimate, bracketing and bisecting, and measures the final
+phase-converted response. Configs past the length limits are rejected in
+validation. Results are cached per process, keyed by everything but the sample
+rate, so builds at the same ratio do not repeat a search. The runtime still
+receives an ordinary prebuilt FIR and reports its latency; output-dependent
+budgets resolve before construction and before caching response measurements.

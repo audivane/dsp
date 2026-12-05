@@ -14,11 +14,7 @@ const FS: u32 = 44_100;
 const MAX_BLOCK: usize = 1024;
 
 fn output(bits: u32, dither: DitherKind) -> OutputConfig {
-    OutputConfig {
-        bits,
-        dither,
-        headroom_db: 0.0,
-    }
+    OutputConfig { bits, dither }
 }
 
 /// A with a small EQ boost at x2; B without the EQ. Both with the
@@ -189,7 +185,7 @@ fn same_output_settings_are_bit_identical_to_one_quantizer() {
             output(16, DitherKind::Resonant5),
             LimiterMode::AutoHeadroom,
             &[1024],
-            0xcebe_32d7_8ac8_c19e,
+            0xdcbc_3147_2b0f_d0b7,
         ),
         (
             output(20, DitherKind::None),

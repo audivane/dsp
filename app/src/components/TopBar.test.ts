@@ -58,16 +58,13 @@ it("after a reconnect, volume, balance and mute wait for the new daemon's status
   expect(d.mute).not.toContain("disabled");
 });
 
-it("the hardware badge claims bit-perfect only while nothing is applied digitally", () => {
+it("the DIG badge shows while the engine scales the signal", () => {
   const base = fixture.state.status!.volume!;
-  fixture.state.status = { ...fixture.state.status!, volume: { ...base, hardware: true, volume_db: -20, hardware_db: -20, software_db: 0 } };
+  fixture.state.status = { ...fixture.state.status!, volume: { ...base, volume_db: 0, balance_db: 0, muted: false, software_db: 0 } };
   let html = renderToStaticMarkup(createElement(VolumeControls));
-  expect(html).toContain("stays bit-perfect");
-  // -90 dB on a card that stops at -64 dB: -26 dB is digital.
-  fixture.state.status = { ...fixture.state.status!, volume: { ...base, hardware: true, volume_db: -90, hardware_db: -64, software_db: -26, min_db: -120 } };
+  expect(html).not.toContain(">DIG<");
+  fixture.state.status = { ...fixture.state.status!, volume: { ...base, volume_db: -20, software_db: -20 } };
   html = renderToStaticMarkup(createElement(VolumeControls));
-  expect(html).not.toContain("stays bit-perfect");
-  expect(html).toContain("not bit-perfect");
-  expect(html).toMatch(/[-\u2212]26\.0 dB digitally/);
+  expect(html).toContain(">DIG<");
 });
 

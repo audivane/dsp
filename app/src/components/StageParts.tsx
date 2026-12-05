@@ -4,6 +4,9 @@
 
 import { useRef, useState, type ReactNode } from "react";
 import { parseNumber } from "../lib/format";
+import { nudge } from "../lib/numberStep";
+import { NUDGE_HINT, useWheelNudge } from "./NumberInput";
+import { WHEEL_IDLE_MS } from "./sliderWheel";
 import { STAGE_NAME, store, useApp, type ErrorSlot, type StageId } from "../store/store";
 import { Close, Power } from "./Icons";
 import { PresetControl } from "./PresetMenu";
@@ -79,11 +82,36 @@ export function NumField({
   const [problem, setProblem] = useState<string | null>(null);
   const cancelled = useRef(false);
   const shown = text ?? (value === null ? "" : String(Number(value.toFixed(digits))));
+  const input = useRef<HTMLInputElement>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Arrow keys and the wheel nudge the shown value (0.5 at one digit, 0.05 at two, 1 for whole numbers; Shift a tenth of it); a run commits after a pause.
+  const nudged = (t: string) => {
+    const v = t.trim() === "" ? null : parseNumber(t);
+    if (v === null && t.trim() !== "") return setText(null);
+    const why = check?.(v) ?? null;
+    setProblem(why);
+    if (why) return;
+    setText(null);
+    if (v !== value) onCommit(v);
+  };
+  const step = (dir: 1 | -1, fine: boolean, times = 1) => {
+    let v = parseNumber(input.current?.value ?? "") ?? value ?? 0;
+    for (let i = 0; i < times; i++) v = nudge(v, dir, fine, { step: digits > 0 ? 5 * 10 ** -digits : 1 });
+    const t = String(Number(v.toFixed(digits + 1)));
+    setText(t);
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = setTimeout(() => {
+      timer.current = null;
+      nudged(t);
+    }, WHEEL_IDLE_MS);
+  };
+  useWheelNudge(input, step, () => !!disabled);
   return (
-    <span className="numfield" title={title}>
+    <span className="numfield" title={title ? `${title}. ${NUDGE_HINT}` : NUDGE_HINT}>
       <input
+        ref={input}
         id={id}
-        className="num-input"
+        className="num-input nudge"
         inputMode="decimal"
         aria-label={label}
         aria-invalid={problem ? true : undefined}
@@ -93,6 +121,8 @@ export function NumField({
         onChange={(e) => setText(e.target.value)}
         onFocus={(e) => e.currentTarget.select()}
         onBlur={() => {
+          if (timer.current) clearTimeout(timer.current);
+          timer.current = null;
           const t = cancelled.current ? null : text;
           cancelled.current = false;
           if (t === null) {
@@ -110,8 +140,13 @@ export function NumField({
           if (v !== value) onCommit(v);
         }}
         onKeyDown={(e) => {
-          if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+          if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+            e.preventDefault();
+            step(e.key === "ArrowUp" ? 1 : -1, e.shiftKey);
+          } else if (e.key === "Enter") (e.target as HTMLInputElement).blur();
           else if (e.key === "Escape") {
+            if (timer.current) clearTimeout(timer.current);
+            timer.current = null;
             cancelled.current = true;
             (e.target as HTMLInputElement).blur();
           }

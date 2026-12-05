@@ -11,7 +11,6 @@ export const HARM_Y_FLOOR_DB: Record<HarmUnit, number> = { db: -140, pct: -120 }
 
 export const HARM_UNIT_KEY = "avdsp-harm-unit";
 export const HARM_PLOT_HEIGHT_KEY = "avdsp-height-harm-plot";
-export const HARM_SPLIT_KEY = "avdsp-width-harm-editor";
 export const HARM_PLOT_DEFAULT_HEIGHT = 340;
 export const HARM_PLOT_MIN_HEIGHT = 160;
 export const HARM_PLOT_MAX_HEIGHT = 1200;

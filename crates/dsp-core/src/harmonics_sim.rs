@@ -3,18 +3,12 @@
 //!
 //! # Separable tones
 //!
-//! The stage is a parallel sum: its output is the bank's (plus the flux
-//! layers', all with a closed-form steady state) plus `s ×` each slow
-//! layer's path, and each path sees only the clamped input. So a steady tone
-//! is the closed form of the rest ([`crate::harmonics::Harmonics::steady_tone`],
-//! at the real rate) plus `s ×` the coherent DFT of each slow **unit**'s path
-//! simulated alone ([`SimUnit`]): one tape (hysteresis) layer, with its path
-//! clamps, or the whole sag/bias supply (its layers share one drive, so they
-//! are simulated together). The DFT is linear, so the sum is the whole
-//! stage's tone up to rounding and the closed form's exactness (checked
-//! against simulating the whole stage within 0.001 dB). A stage whose layers
-//! are not a parallel sum (series layers) is not separable: it is simulated
-//! whole, as one unit with no closed-form part.
+//! Within a single layer, the bank and the layer's slow paths can be
+//! evaluated separately. The readout takes the bank's closed form at the
+//! output rate and adds the coherent DFT of each slow path ([`SimUnit`]):
+//! tape, sag/bias, or crossover. A chain of layers is simulated whole.
+//! A load core with crossover also runs whole for its tones, so folds
+//! from both paths are measured together at the output rate.
 //!
 //! The A/B level change ([`crate::harmonics::Harmonics::loudness_change_db`])
 //! separates the same way: the reference through the stage without its slow
@@ -24,37 +18,55 @@
 //! # Cache
 //!
 //! A unit's tones and level-change path depend only on its own layers' parameters,
-//! the stage's `dc_block`, the simulation rate and the tone, so they are
-//! cached process-wide by those ([`unit_key`] plus the rate bits); editing
-//! another layer then costs closed-form time. Each slow layer's built core
+//! the stage's `dc_block`, the drive follow that moves them, the simulation
+//! rate and the tone, so they are cached process-wide by those
+//! ([`unit_key`] plus the rate bits). Each slow layer's built core
 //! (its calibration and probes, ~80 ms for a tape layer) is cached the same
 //! way ([`cached_core`]). A tape layer's `amount` is not a pure gain on its
 //! path (the `|x_c + p| <= Q` clamp does not scale with it), so it is part of
 //! the key like every other parameter. Memory is bounded: at most
-//! [`TONE_UNITS`] units' tones (each at most a few hundred tones of 200
-//! bytes: under 2 MB in all), [`LEVEL_UNITS`] level-change paths (4.5 s at
+//! [`TONE_UNITS`] units' tones, with row and size limits (about 15 MiB
+//! for the cached rows and their folded bins),
+//! [`LEVEL_UNITS`] level-change paths (4.5 s at
 //! 48 kHz, 1.7 MB each: 10.4 MB) and [`CORE_ENTRIES`] built cores (under
 //! 1 KB each); the least recently used entry goes first.
 //!
 //! # Threads
 //!
-//! A readout uses at most [`MAX_THREADS`] scoped threads, its caller's
+//! A readout uses at most [`max_threads`] scoped threads, its caller's
 //! included (playback keeps its cores; the daemon runs one readout at a
 //! time, latest wins): first for the slow layers' cores at the readout's
-//! three rates, then one runs the level change (its paths one after the
-//! other) while the others simulate the tones.
+//! three rates, then one measures the aliasing and one runs the level
+//! change (its paths one after the other) while the others simulate the
+//! tones.
 
-use crate::harmonics::ToneSpectrum;
+use crate::harmonics::HarmonicsAnalysisConfig;
+use crate::harmonics::{
+    READOUT_FREQS_HZ, READOUT_LEVELS_DBFS, READOUT_SWEEP_FREQS_HZ, SWEEP_STEPS, SimTone,
+};
 use crate::harmonics_layer::{LayerGroup, SlowCore};
-use audivane_protocol::{HarmonicsConfig, HarmonicsLayer};
-use std::collections::HashMap;
+use audivane_protocol::HarmonicsLayer;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-/// Most worker threads a readout uses.
-pub(crate) const MAX_THREADS: usize = 4;
+/// Most worker threads a readout uses: half the machine's cores, at least
+/// 4 (a tape layer's oversampled tones cost 4 to 16 times a plain step).
+pub(crate) fn max_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get() / 2)
+            .max(4)
+    })
+}
 /// Units whose tones the cache keeps.
 pub(crate) const TONE_UNITS: usize = 32;
+/// Room for two complete sets of fixed tones, level and frequency sweeps.
+const TONE_ROWS: usize = 2
+    * (READOUT_FREQS_HZ.len() * READOUT_LEVELS_DBFS.len()
+        + (*SWEEP_STEPS.end() - *SWEEP_STEPS.start() + 1) as usize
+        + READOUT_SWEEP_FREQS_HZ.len());
+const TONE_ROW_BYTES: usize = (15 * 1024 * 1024) / (TONE_UNITS * TONE_ROWS);
 /// Units whose level-change path the cache keeps.
 pub(crate) const LEVEL_UNITS: usize = 6;
 /// Built slow-layer cores the cache keeps.
@@ -69,16 +81,40 @@ pub(crate) struct SimUnit {
     pub(crate) group: LayerGroup,
 }
 
+impl SimUnit {
+    /// Its cache key: [`unit_key`] and its kind (a layer's crossover runs
+    /// as a unit of its own beside its sag/bias or load core).
+    pub(crate) fn key(&self, config: &HarmonicsAnalysisConfig) -> String {
+        let kind = match &self.group {
+            LayerGroup::Clip(_) => " clip",
+            _ => "",
+        };
+        format!("{}{kind}", unit_key(config, &self.indices))
+    }
+}
+
 /// The cache key of the unit made of `config.layers[i]` for `indices`: the
 /// layers' parameters (without their preset label, which changes nothing)
 /// and the stage's `dc_block`.
-pub(crate) fn unit_key(config: &HarmonicsConfig, indices: &[usize]) -> String {
+pub(crate) fn unit_key(config: &HarmonicsAnalysisConfig, indices: &[usize]) -> String {
     let layers: Vec<HarmonicsLayer> = indices
         .iter()
         .filter_map(|&i| config.layers.get(i))
         .map(unlabeled)
         .collect();
-    format!("{layers:?} dc_block={}", config.dc_block)
+    // The drive follow moves the layers: its reference and the volume the
+    // stage is built at, its pinned top and which layers it moves (the
+    // volume position).
+    let follow = crate::harmonics::follow::cache_key(config);
+    if crate::harmonics_load::any_applies(config, indices) {
+        // A load-following layer's emphasis comes from the output stage.
+        return format!(
+            "{layers:?} dc_block={} output={} {follow}",
+            config.dc_block,
+            crate::output_stage::config_key(config)
+        );
+    }
+    format!("{layers:?} dc_block={} {follow}", config.dc_block)
 }
 
 /// `layer` without its preset label.
@@ -88,6 +124,7 @@ pub(crate) fn unlabeled(layer: &HarmonicsLayer) -> HarmonicsLayer {
         HarmonicsLayer::Chebyshev(c) => c.preset = None,
         HarmonicsLayer::Flux(f) => f.preset = None,
         HarmonicsLayer::Hysteresis(h) => h.preset = None,
+        HarmonicsLayer::RectifiedSet(_) => {}
     }
     l
 }
@@ -169,7 +206,7 @@ impl<K: PartialEq, V> Lru<K, V> {
 /// Simulated readout results by unit: tones and level-change paths.
 #[derive(Debug)]
 pub(crate) struct ReadoutCache {
-    tones: Mutex<Lru<UnitKey, HashMap<ToneKey, ToneSpectrum>>>,
+    tones: Mutex<Lru<UnitKey, Lru<ToneKey, SimTone>>>,
     levels: Mutex<Lru<UnitKey, Arc<Vec<f64>>>>,
     /// Tones and paths found / simulated (for tests).
     hits: AtomicUsize,
@@ -205,16 +242,18 @@ impl ReadoutCache {
         rate: f64,
         threads: usize,
         requests: &[(usize, ToneKey)],
-        simulate: impl Fn(usize, ToneKey) -> ToneSpectrum + Sync,
-    ) -> Vec<ToneSpectrum> {
+        simulate: impl Fn(usize, ToneKey) -> SimTone + Sync,
+    ) -> Vec<SimTone> {
         let rate_bits = rate.to_bits();
         let unit = |u: usize| (keys[u].clone(), rate_bits);
-        let mut out: Vec<Option<ToneSpectrum>> = vec![None; requests.len()];
+        let mut out: Vec<Option<SimTone>> = vec![None; requests.len()];
         let mut missing: Vec<(usize, ToneKey)> = Vec::new();
         {
             let mut cache = lock(&self.tones);
             for (slot, &(u, tone)) in out.iter_mut().zip(requests) {
-                *slot = cache.get_mut(&unit(u)).and_then(|m| m.get(&tone).copied());
+                *slot = cache
+                    .get_mut(&unit(u))
+                    .and_then(|m| m.get_mut(&tone).cloned());
                 if slot.is_none() && !missing.contains(&(u, tone)) {
                     missing.push((u, tone));
                 }
@@ -226,16 +265,22 @@ impl ReadoutCache {
         let simulated = par_map(&missing, threads, |&(u, tone)| simulate(u, tone));
         let mut cache = lock(&self.tones);
         for (&(u, tone), h) in missing.iter().zip(&simulated) {
-            cache
-                .get_or_insert_with(unit(u), HashMap::new)
-                .insert(tone, *h);
+            let bytes = size_of::<(ToneKey, SimTone, u64)>()
+                + h.extra.len() * size_of::<crate::harmonics_load::ExtraAlias>();
+            // Large results are still returned. Avoid retaining every bin
+            // of a dense spectrum while the user moves the sweep.
+            if bytes <= TONE_ROW_BYTES {
+                cache
+                    .get_or_insert_with(unit(u), || Lru::new(TONE_ROWS))
+                    .get_or_insert_with(tone, || h.clone());
+            }
         }
         out.into_iter()
             .zip(requests)
             .map(|(slot, req)| {
                 slot.unwrap_or_else(|| {
                     let i = missing.iter().position(|m| m == req).expect("simulated");
-                    simulated[i]
+                    simulated[i].clone()
                 })
             })
             .collect()
@@ -288,7 +333,23 @@ pub(crate) fn cached_core<E>(
     dc_block: bool,
     build: impl FnOnce() -> Result<SlowCore, E>,
 ) -> Result<SlowCore, E> {
-    let key = (format!("{:?}", unlabeled(layer)), rate.to_bits(), dc_block);
+    cached_scaled_core(layer, 1.0, rate, dc_block, build)
+}
+
+/// [`cached_core`] for a core built at `scale` times its drive (the drive
+/// follow's top, [`crate::harmonics::follow`]; 1: as configured).
+pub(crate) fn cached_scaled_core<E>(
+    layer: &HarmonicsLayer,
+    scale: f64,
+    rate: f64,
+    dc_block: bool,
+    build: impl FnOnce() -> Result<SlowCore, E>,
+) -> Result<SlowCore, E> {
+    let key = (
+        format!("{:?} scale={:?}", unlabeled(layer), scale),
+        rate.to_bits(),
+        dc_block,
+    );
     if let Some(core) = lock(&CORES).get_mut(&key) {
         return Ok(core.clone());
     }
@@ -303,6 +364,10 @@ pub fn clear_readout_caches() {
     READOUT_CACHE.clear();
     crate::harmonics_alias::clear_cache();
     crate::harmonics_spectrum::clear_cache();
+    crate::output_stage::clear_cache();
+    crate::harmonics::follow::clear_cache();
+    crate::harmonics_load::clear_cache();
+    crate::flux_transformer::clear_cache();
     lock(&CORES).clear();
 }
 
@@ -354,4 +419,49 @@ pub(crate) fn par_map<T: Sync, R: Send>(
     out.into_iter()
         .map(|r| r.expect("every item is mapped"))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Complex64;
+
+    #[test]
+    fn a_unit_cache_caps_tones_and_skips_oversize_rows() {
+        let cache = ReadoutCache::new();
+        let keys = ["unit".into()];
+        let tone = |i| [i as u64, 0, 0, 0];
+        let requests: Vec<_> = (0..=TONE_ROWS).map(|i| (0, tone(i))).collect();
+        let simulate = |_, _| SimTone {
+            h: Default::default(),
+            extra: Vec::new(),
+        };
+        cache.tones(&keys, 48_000.0, 1, &requests, simulate);
+        let unit = (keys[0].clone(), 48_000.0_f64.to_bits());
+        assert_eq!(lock(&cache.tones).get_mut(&unit).unwrap().len(), TONE_ROWS);
+        cache.tones(&keys, 48_000.0, 1, &[(0, tone(TONE_ROWS))], |_, _| {
+            panic!("the most recent tone must be cached")
+        });
+        assert!(
+            lock(&cache.tones)
+                .get_mut(&unit)
+                .unwrap()
+                .get_mut(&tone(0))
+                .is_none()
+        );
+        let key = tone(TONE_ROWS + 1);
+        let aliases = 1_000;
+        let got = cache.tones(&keys, 48_000.0, 1, &[(0, key)], |_, _| SimTone {
+            h: Default::default(),
+            extra: vec![(69, 9_000.0, Complex64::new(0.1, 0.0)); aliases],
+        });
+        assert_eq!(got[0].extra.len(), aliases);
+        assert!(
+            lock(&cache.tones)
+                .get_mut(&unit)
+                .unwrap()
+                .get_mut(&key)
+                .is_none()
+        );
+    }
 }

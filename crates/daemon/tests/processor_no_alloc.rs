@@ -560,6 +560,39 @@ fn rt_spectrum_taps_never_allocate_and_drop_when_full() {
 }
 
 #[test]
+fn rt_harmonics_tap_with_applied_config_never_allocates() {
+    use audivane_dsp_daemon::engine::harmonics_live;
+    use std::time::{Duration, Instant};
+
+    let (mut live, worker) = harmonics_live::create().unwrap();
+    worker.poll();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !live.is_enabled() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(live.is_enabled());
+
+    let mut chain = Chain::new(ChainSpec {
+        config: ChainConfig {
+            harmonics: audivane_protocol::HarmonicsConfig::from_preset("se_triode_high_mu"),
+            ..ChainConfig::neutral()
+        },
+        sample_rate: 96_000,
+        channels: 2,
+        max_block: 256,
+        irs: None,
+    });
+    chain.set_harmonics_tap(true);
+    assert_no_alloc("Harmonics tap and applied config reference", || {
+        chain.process_f32(&[0.25; 512], &mut [0; 512]);
+        let tap = chain.harmonics_tap().expect("a rendered Harmonics block");
+        assert!(tap.dc.is_some());
+        live.push(Some(tap), true, 96_000, Some(chain.harmonics_tap_config()));
+        live.push(None, false, 96_000, None);
+    });
+}
+
+#[test]
 fn rt_volume_balance_and_mute_updates_never_allocate() {
     use audivane_dsp_daemon::engine::processor::VolumeTarget;
 
@@ -592,22 +625,19 @@ fn rt_volume_balance_and_mute_updates_never_allocate() {
             volume_db: -12.0,
             balance_db: -3.5,
             muted: false,
-            hardware_volume: false,
-            hardware_mute: false,
+            knob_db: -12.0,
         },
         VolumeTarget {
             volume_db: -12.0,
             balance_db: 4.0,
             muted: true,
-            hardware_volume: false,
-            hardware_mute: false,
+            knob_db: -12.0,
         },
         VolumeTarget {
             volume_db: -6.0,
             balance_db: 0.0,
             muted: false,
-            hardware_volume: true,
-            hardware_mute: true,
+            knob_db: -6.0,
         },
         VolumeTarget::default(),
     ];
@@ -1434,8 +1464,8 @@ fn rt_tee_position_log_and_alignment_never_allocate() {
 fn rt_follower_period_never_allocates() {
     use audivane_dsp_core::varispeed::{Varispeed, VarispeedSpec};
     use audivane_dsp_daemon::engine::follower::{
-        FollowerControls, FollowerParams, FollowerPcm, FollowerRt, FollowerStatus, PcmFault,
-        RunExit, chain_swaps, prime_device, step_device,
+        FollowerControls, FollowerParams, FollowerPcm, FollowerRt, FollowerStatus, OfferedChain,
+        PcmFault, RunExit, chain_swaps, prime_device, step_device,
     };
     use audivane_dsp_daemon::engine::tee::TeeHost;
     use audivane_dsp_daemon::engine::varispeed::VarispeedRtCmd;
@@ -1664,7 +1694,12 @@ fn rt_follower_period_never_allocates() {
             }
             if i == 300 || i == 1000 {
                 let c = edits[usize::from(i == 1000)].take().unwrap();
-                assert!(swap_host.incoming.push(c).is_ok());
+                assert!(
+                    swap_host
+                        .incoming
+                        .push(OfferedChain::new(c, Default::default()))
+                        .is_ok()
+                );
             }
             assert!(step_device(&mut pcm, &mut rt, &controls).is_none());
         }

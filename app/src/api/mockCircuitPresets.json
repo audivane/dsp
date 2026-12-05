@@ -1,0 +1,794 @@
+[
+ {
+  "circuit": {
+   "model": {
+    "bias": "fixed",
+    "drive_v": 39.0,
+    "driver": {
+     "bias_v": -6.0,
+     "plate_v": 200.0,
+     "tube": "medium_mu"
+    },
+    "driver_load": {
+     "kind": "current_source"
+    },
+    "grid": {
+     "cap_uf": 0.47,
+     "coupling": "capacitor",
+     "grid_current": true,
+     "leak_kohm": 100.0,
+     "stopper_ohm": 1000.0
+    },
+    "kind": "se_triode",
+    "power": {
+     "bias_v": -72.0,
+     "plate_v": 340.0,
+     "tube": "low_mu_power"
+    },
+    "supply": {
+     "choke_h": 10.0,
+     "choke_ohm": 82.0,
+     "filter": "capacitor_input",
+     "filter_uf": 100.0,
+     "kind": "regulated",
+     "reservoir_uf": 33.0,
+     "winding_ohm": 50.0
+    },
+    "transformer": {
+     "dc_flux": 0.45,
+     "gap_share": 0.8,
+     "leakage_mh": 4.6,
+     "nominal_ohm": 8.0,
+     "plate_load_ohm": 3000.0,
+     "primary_h": 46.0,
+     "primary_ohm": 164.0,
+     "secondary_ohm": 0.5,
+     "winding_nf": 0.47
+    }
+   }
+  },
+  "description": "A medium-mu driver feeds a fixed-bias power triode and a gapped output transformer. The stages share a regulated plate supply.",
+  "id": "se_triode_reference",
+  "name": "Single-ended triode amp"
+ },
+ {
+  "circuit": {
+   "model": {
+    "bias": "fixed",
+    "drive_v": 39.0,
+    "driver": {
+     "bias_v": -6.0,
+     "plate_v": 200.0,
+     "tube": "medium_mu"
+    },
+    "driver_load": {
+     "kind": "current_source"
+    },
+    "grid": {
+     "cap_uf": 0.47,
+     "coupling": "capacitor",
+     "grid_current": true,
+     "leak_kohm": 100.0,
+     "stopper_ohm": 1000.0
+    },
+    "kind": "se_triode",
+    "power": {
+     "bias_v": -72.0,
+     "plate_v": 340.0,
+     "tube": "low_mu_power"
+    },
+    "supply": {
+     "choke_h": 10.0,
+     "choke_ohm": 82.0,
+     "filter": "capacitor_input",
+     "filter_uf": 100.0,
+     "kind": "tube_rectifier",
+     "mains_hz": 60.0,
+     "reservoir_uf": 33.0,
+     "winding_ohm": 50.0
+    },
+    "transformer": {
+     "dc_flux": 0.45,
+     "gap_share": 0.8,
+     "leakage_mh": 4.6,
+     "nominal_ohm": 8.0,
+     "plate_load_ohm": 3000.0,
+     "primary_h": 46.0,
+     "primary_ohm": 164.0,
+     "secondary_ohm": 0.5,
+     "winding_nf": 0.47
+    }
+   }
+  },
+  "description": "A fixed-bias triode amp powered by a tube rectifier, reservoir capacitor, filter choke and second capacitor.",
+  "id": "se_triode_tube_clc",
+  "name": "Single-ended triode amp, tube rectifier"
+ },
+ {
+  "circuit": {
+   "model": {
+    "bias": "cathode",
+    "cathode": {
+     "driver_bypass_uf": 100.0,
+     "driver_ohm": 1500.0,
+     "power_bypass_uf": 220.0,
+     "power_ohm": 1200.0
+    },
+    "drive_v": 39.0,
+    "driver": {
+     "bias_v": -6.0,
+     "plate_v": 200.0,
+     "tube": "medium_mu"
+    },
+    "driver_load": {
+     "kind": "current_source"
+    },
+    "grid": {
+     "cap_uf": 0.47,
+     "coupling": "capacitor",
+     "grid_current": true,
+     "leak_kohm": 100.0,
+     "stopper_ohm": 1000.0
+    },
+    "kind": "se_triode",
+    "power": {
+     "bias_v": -66.73,
+     "plate_v": 320.0,
+     "tube": "low_mu_power"
+    },
+    "supply": {
+     "choke_h": 10.0,
+     "choke_ohm": 82.0,
+     "filter": "capacitor_input",
+     "filter_uf": 100.0,
+     "kind": "tube_rectifier",
+     "mains_hz": 60.0,
+     "reservoir_uf": 33.0,
+     "winding_ohm": 50.0
+    },
+    "transformer": {
+     "dc_flux": 0.45,
+     "gap_share": 0.8,
+     "leakage_mh": 4.6,
+     "nominal_ohm": 8.0,
+     "plate_load_ohm": 3000.0,
+     "primary_h": 46.0,
+     "primary_ohm": 164.0,
+     "secondary_ohm": 0.5,
+     "winding_nf": 0.47
+    }
+   }
+  },
+  "description": "A current-source driver and power triode on bypassed cathode resistors and a vacuum-rectified CLC supply.",
+  "id": "se_triode_cathode_bias",
+  "name": "SE triode, current-source driver and cathode bias"
+ },
+ {
+  "circuit": {
+   "model": {
+    "bias": "fixed",
+    "drive_v": 39.0,
+    "driver": {
+     "bias_v": -6.0,
+     "plate_v": 200.0,
+     "tube": "medium_mu"
+    },
+    "driver_load": {
+     "kind": "current_source"
+    },
+    "grid": {
+     "cap_uf": 0.47,
+     "coupling": "capacitor",
+     "grid_current": true,
+     "leak_kohm": 100.0,
+     "stopper_ohm": 1000.0
+    },
+    "kind": "se_triode",
+    "power": {
+     "bias_v": -72.0,
+     "plate_v": 340.0,
+     "tube": "low_mu_power"
+    },
+    "supply": {
+     "choke_h": 10.0,
+     "choke_ohm": 82.0,
+     "filter": "choke_input",
+     "filter_uf": 100.0,
+     "kind": "silicon_rectifier",
+     "mains_hz": 60.0,
+     "reservoir_uf": 33.0,
+     "winding_ohm": 50.0
+    },
+    "transformer": {
+     "dc_flux": 0.45,
+     "gap_share": 0.8,
+     "leakage_mh": 4.6,
+     "nominal_ohm": 8.0,
+     "plate_load_ohm": 3000.0,
+     "primary_h": 46.0,
+     "primary_ohm": 164.0,
+     "secondary_ohm": 0.5,
+     "winding_nf": 0.47
+    }
+   }
+  },
+  "description": "Fixed-bias triodes on silicon diodes into a choke-input filter from 60 Hz mains.",
+  "id": "se_triode_choke_input",
+  "name": "SE triode, choke input, 60 Hz"
+ },
+ {
+  "circuit": {
+   "model": {
+    "bias": "cathode",
+    "cathode": {
+     "driver_bypass_uf": 100.0,
+     "driver_ohm": 1500.0,
+     "power_bypass_uf": 220.0,
+     "power_ohm": 1200.0
+    },
+    "drive_v": 39.0,
+    "driver": {
+     "bias_v": -7.35,
+     "plate_v": 185.0,
+     "tube": "medium_mu"
+    },
+    "driver_load": {
+     "kind": "resistor",
+     "ohm": 22000.0,
+     "rail_v": 300.0
+    },
+    "grid": {
+     "cap_uf": 0.47,
+     "coupling": "capacitor",
+     "grid_current": true,
+     "leak_kohm": 100.0,
+     "stopper_ohm": 1000.0
+    },
+    "kind": "se_triode",
+    "power": {
+     "bias_v": -66.73,
+     "plate_v": 320.0,
+     "tube": "low_mu_power"
+    },
+    "supply": {
+     "choke_h": 10.0,
+     "choke_ohm": 82.0,
+     "filter": "capacitor_input",
+     "filter_uf": 100.0,
+     "kind": "tube_rectifier",
+     "mains_hz": 60.0,
+     "reservoir_uf": 33.0,
+     "winding_ohm": 50.0
+    },
+    "transformer": {
+     "dc_flux": 0.45,
+     "gap_share": 0.8,
+     "leakage_mh": 4.6,
+     "nominal_ohm": 8.0,
+     "plate_load_ohm": 3000.0,
+     "primary_h": 46.0,
+     "primary_ohm": 164.0,
+     "secondary_ohm": 0.5,
+     "winding_nf": 0.47
+    }
+   }
+  },
+  "description": "A resistor-loaded driver feeds a power triode biased by a bypassed cathode resistor. A tube rectifier feeds the capacitor-choke-capacitor filter.",
+  "id": "se_triode_cathode_bias_resistor",
+  "name": "Single-ended triode amp, cathode bias"
+ },
+ {
+  "circuit": {
+   "model": {
+    "bias": "fixed",
+    "drive_v": 39.0,
+    "driver": {
+     "bias_v": -1.5,
+     "plate_v": 200.0,
+     "tube": "high_mu"
+    },
+    "driver_load": {
+     "kind": "resistor",
+     "ohm": 100000.0,
+     "rail_v": 300.0
+    },
+    "grid": {
+     "cap_uf": 0.47,
+     "coupling": "direct",
+     "grid_current": true,
+     "leak_kohm": 100.0,
+     "stopper_ohm": 1000.0
+    },
+    "kind": "se_triode",
+    "power": {
+     "bias_v": -72.0,
+     "plate_v": 340.0,
+     "tube": "low_mu_power"
+    },
+    "supply": {
+     "choke_h": 10.0,
+     "choke_ohm": 82.0,
+     "filter": "capacitor_input",
+     "filter_uf": 100.0,
+     "kind": "regulated",
+     "reservoir_uf": 33.0,
+     "winding_ohm": 50.0
+    },
+    "transformer": {
+     "dc_flux": 0.45,
+     "gap_share": 0.8,
+     "leakage_mh": 4.6,
+     "nominal_ohm": 8.0,
+     "plate_load_ohm": 3000.0,
+     "primary_h": 46.0,
+     "primary_ohm": 164.0,
+     "secondary_ohm": 0.5,
+     "winding_nf": 0.47
+    }
+   }
+  },
+  "description": "A high-mu driver plate is directly coupled to the power grid with an elevated cathode reference on the power tube.",
+  "id": "se_triode_cancel",
+  "name": "Single-ended triode amp, direct coupled"
+ },
+ {
+  "circuit": {
+   "model": {
+    "bias_v": -73.0,
+    "drive_v": 45.0,
+    "kind": "pp_triode",
+    "mismatch_db": 0.0,
+    "supply": {
+     "choke_h": 5.0,
+     "choke_ohm": 57.0,
+     "filter_uf": 100.0,
+     "mains_hz": 60.0,
+     "rectifier": "silicon",
+     "reservoir_uf": 100.0,
+     "secondary_v_rms": 275.0,
+     "winding_ohm": 50.0
+    },
+    "transformer": {
+     "leakage_mh": 7.2,
+     "left_winding_ohm": 37.19,
+     "nominal_ohm": 8.0,
+     "primary_h": 85.5,
+     "primary_ohm": 4300.0,
+     "right_winding_ohm": 42.17,
+     "saturation_vs": 6.0,
+     "secondary_ohm": 0.377,
+     "winding_nf": 0.47
+    }
+   }
+  },
+  "description": "A resistor-tail phase splitter drives a matched pair of fixed-bias power triodes into a centre-tapped transformer.",
+  "id": "pp_triode_reference",
+  "name": "Push-pull triode amp"
+ },
+ {
+  "circuit": {
+   "model": {
+    "bias_v": -73.0,
+    "drive_v": 45.0,
+    "kind": "pp_triode",
+    "mismatch_db": 1.0,
+    "supply": {
+     "choke_h": 5.0,
+     "choke_ohm": 57.0,
+     "filter_uf": 100.0,
+     "mains_hz": 60.0,
+     "rectifier": "silicon",
+     "reservoir_uf": 100.0,
+     "secondary_v_rms": 275.0,
+     "winding_ohm": 50.0
+    },
+    "transformer": {
+     "leakage_mh": 7.2,
+     "left_winding_ohm": 37.19,
+     "nominal_ohm": 8.0,
+     "primary_h": 85.5,
+     "primary_ohm": 4300.0,
+     "right_winding_ohm": 42.17,
+     "saturation_vs": 6.0,
+     "secondary_ohm": 0.377,
+     "winding_nf": 0.47
+    }
+   }
+  },
+  "description": "The fixed-bias push-pull triodes differ in current strength, feeding the same centre-tapped transformer.",
+  "id": "pp_triode_mismatched",
+  "name": "Push-pull triode amp, mismatched tubes"
+ },
+ {
+  "circuit": {
+   "model": {
+    "kind": "pp_pentode",
+    "screen_feed_ohm": 2200.0,
+    "supply": {
+     "choke_h": 5.0,
+     "choke_ohm": 57.0,
+     "filter_uf": 100.0,
+     "mains_hz": 60.0,
+     "rectifier": "silicon",
+     "reservoir_uf": 100.0,
+     "secondary_v_rms": 300.0,
+     "winding_ohm": 50.0
+    },
+    "transformer": {
+     "leakage_mh": 7.2,
+     "left_winding_ohm": 37.19,
+     "nominal_ohm": 8.0,
+     "primary_h": 85.5,
+     "primary_ohm": 4300.0,
+     "right_winding_ohm": 42.17,
+     "saturation_vs": 6.0,
+     "secondary_ohm": 0.377,
+     "winding_nf": 0.47
+    }
+   }
+  },
+  "description": "A class-AB pentode pair uses global feedback and a silicon-rectified supply with a reservoir, choke and filter capacitor.",
+  "id": "pp_pentode_silicon",
+  "name": "Push-pull tube power amp"
+ },
+ {
+  "circuit": {
+   "model": {
+    "kind": "pp_pentode",
+    "screen_feed_ohm": 2200.0,
+    "supply": {
+     "choke_h": 5.0,
+     "choke_ohm": 57.0,
+     "filter_uf": 100.0,
+     "mains_hz": 60.0,
+     "rectifier": "tube",
+     "reservoir_uf": 33.0,
+     "secondary_v_rms": 350.0,
+     "winding_ohm": 50.0
+    },
+    "transformer": {
+     "leakage_mh": 7.2,
+     "left_winding_ohm": 37.19,
+     "nominal_ohm": 8.0,
+     "primary_h": 85.5,
+     "primary_ohm": 4300.0,
+     "right_winding_ohm": 42.17,
+     "saturation_vs": 6.0,
+     "secondary_ohm": 0.377,
+     "winding_nf": 0.47
+    }
+   }
+  },
+  "description": "A class-AB pentode pair uses a vacuum rectifier and CLC filter. The output transformer feeds the speaker from the push-pull plates.",
+  "id": "pp_pentode_tube",
+  "name": "Push-pull tube power amp, tube rectifier"
+ },
+ {
+  "circuit": {
+   "model": {
+    "cap_mf": 10.0,
+    "drive_v": 2.8331,
+    "gate_zener_v": 15.0,
+    "iq": 2.0,
+    "jfet_bv": 50.0,
+    "kind": "mosfet_follower",
+    "lambda": 0.002,
+    "mismatch_db": 0.5,
+    "output_coupling": "servo",
+    "rail": 20.0,
+    "servo_tau": 1.0,
+    "sink_ohm": 2000.0,
+    "source_ohm": 0.27,
+    "source_resistor_ohm": 0.1,
+    "supply": {
+     "filter_uf": 22000.0,
+     "regulated": true,
+     "reservoir_uf": 22000.0,
+     "series_ohm": 0.1,
+     "winding_ohm": 0.1
+    },
+    "topology": "single_ended"
+   }
+  },
+  "description": "One 2 A N-channel follower on +-20 V with a current sink, a JFET front end with local degeneration and a DC servo. This setup uses the standalone full-swing drive reference.",
+  "id": "mosfet_class_a_se",
+  "name": "Class A follower, regulated, servo"
+ },
+ {
+  "circuit": {
+   "model": {
+    "cap_mf": 10.0,
+    "drive_v": 1.7,
+    "gate_zener_v": 15.0,
+    "iq": 2.0,
+    "jfet_bv": 50.0,
+    "kind": "mosfet_follower",
+    "lambda": 0.002,
+    "mismatch_db": 0.5,
+    "output_coupling": "servo",
+    "rail": 20.0,
+    "servo_tau": 1.0,
+    "sink_ohm": 2000.0,
+    "source_ohm": 0.27,
+    "source_resistor_ohm": 0.1,
+    "supply": {
+     "filter_uf": 22000.0,
+     "regulated": true,
+     "reservoir_uf": 22000.0,
+     "series_ohm": 0.1,
+     "winding_ohm": 0.1
+    },
+    "topology": "single_ended"
+   }
+  },
+  "description": "A JFET voltage stage drives a single-ended class A MOSFET source follower with a constant-current sink and DC servo.",
+  "id": "mosfet_class_a_se_system",
+  "name": "Zero-feedback class A solid-state amp"
+ },
+ {
+  "circuit": {
+   "model": {
+    "cap_mf": 10.0,
+    "drive_v": 2.8331,
+    "gate_zener_v": 15.0,
+    "iq": 2.0,
+    "jfet_bv": 50.0,
+    "kind": "mosfet_follower",
+    "lambda": 0.002,
+    "mismatch_db": 0.5,
+    "output_coupling": "servo",
+    "rail": 20.0,
+    "servo_tau": 1.0,
+    "sink_ohm": 2000.0,
+    "source_ohm": 0.27,
+    "source_resistor_ohm": 0.1,
+    "supply": {
+     "filter_uf": 22000.0,
+     "mains_hz": 50.0,
+     "regulated": false,
+     "reservoir_uf": 22000.0,
+     "series_ohm": 0.1,
+     "winding_ohm": 0.1
+    },
+    "topology": "single_ended"
+   }
+  },
+  "description": "The reference amp on a transformer and bridge from 50 Hz mains into 22 mF, 0.1 ohm, 22 mF per rail: the class A current makes the rails sag under load and the reservoir's ripple reaches the output.",
+  "id": "mosfet_class_a_unregulated",
+  "name": "Class A follower, unregulated"
+ },
+ {
+  "circuit": {
+   "model": {
+    "cap_mf": 10.0,
+    "drive_v": 2.8331,
+    "gate_zener_v": 15.0,
+    "iq": 2.0,
+    "jfet_bv": 50.0,
+    "kind": "mosfet_follower",
+    "lambda": 0.002,
+    "mismatch_db": 0.5,
+    "output_coupling": "capacitor",
+    "rail": 20.0,
+    "servo_tau": 1.0,
+    "sink_ohm": 2000.0,
+    "source_ohm": 0.27,
+    "source_resistor_ohm": 0.1,
+    "supply": {
+     "filter_uf": 22000.0,
+     "mains_hz": 50.0,
+     "regulated": false,
+     "reservoir_uf": 22000.0,
+     "series_ohm": 0.1,
+     "winding_ohm": 0.1
+    },
+    "topology": "single_ended"
+   }
+  },
+  "description": "The unregulated amp with a 10 mF output capacitor (a single-supply build) instead of the servo: its DC is set once, so the load never sees the follower's offset, and the capacitor's charge moves the level after an overload.",
+  "id": "mosfet_class_a_cap",
+  "name": "Class A follower, capacitor coupled"
+ },
+ {
+  "circuit": {
+   "model": {
+    "cap_mf": 10.0,
+    "drive_v": 2.8331,
+    "gate_zener_v": 15.0,
+    "iq": 1.0,
+    "jfet_bv": 50.0,
+    "kind": "mosfet_follower",
+    "lambda": 0.002,
+    "mismatch_db": 0.5,
+    "output_coupling": "servo",
+    "rail": 20.0,
+    "servo_tau": 1.0,
+    "sink_ohm": 2000.0,
+    "source_ohm": 0.27,
+    "source_resistor_ohm": 0.1,
+    "supply": {
+     "filter_uf": 22000.0,
+     "regulated": true,
+     "reservoir_uf": 22000.0,
+     "series_ohm": 0.1,
+     "winding_ohm": 0.1
+    },
+    "topology": "push_pull"
+   }
+  },
+  "description": "A complementary pair on a shared output node, 1 A each (the same 1.6 A rated peak as the single-ended stage), each through a 0.1 ohm source resistor, the P device 0.5 dB above the N: the even orders largely cancel, the odd ones and the drive's own distortion remain.",
+  "id": "mosfet_class_a_pp",
+  "name": "Complementary follower in class A"
+ },
+ {
+  "circuit": {
+   "model": {
+    "bplus_v": 250.0,
+    "cathode_ohm": 1500.0,
+    "coupling_uf": 2.2,
+    "drive_v": 2.8284271247461903,
+    "grid_current": true,
+    "kind": "line_stage",
+    "load": {
+     "kind": "resistor",
+     "ohm": 100000.0
+    },
+    "plate_ohm": 22000.0,
+    "supply": {
+     "choke_h": 10.0,
+     "choke_ohm": 82.0,
+     "filter": "capacitor_input",
+     "filter_uf": 100.0,
+     "kind": "regulated",
+     "reservoir_uf": 33.0,
+     "winding_ohm": 50.0
+    },
+    "tube": "medium_mu"
+   }
+  },
+  "description": "A single medium-mu voltage stage with an unbypassed cathode resistor feeds a line termination.",
+  "id": "line_stage",
+  "name": "Tube output stage"
+ },
+ {
+  "circuit": {
+   "model": {
+    "bplus_v": 250.0,
+    "cathode_ohm": 1500.0,
+    "coupling_uf": 2.2,
+    "drive_v": 2.8284271247461903,
+    "grid_current": true,
+    "kind": "line_stage",
+    "load": {
+     "kind": "resistor",
+     "ohm": 100000.0
+    },
+    "plate_ohm": 22000.0,
+    "supply": {
+     "choke_h": 10.0,
+     "choke_ohm": 82.0,
+     "filter": "capacitor_input",
+     "filter_uf": 100.0,
+     "kind": "tube_rectifier",
+     "mains_hz": 60.0,
+     "reservoir_uf": 33.0,
+     "winding_ohm": 50.0
+    },
+    "tube": "medium_mu"
+   }
+  },
+  "description": "The line stage on a vacuum rectifier into a CLC filter from 50 Hz mains: B+ sags a little with the signal and carries ripple hum, which a cathode follower would pass and a plate output inverts.",
+  "id": "line_stage_tube_clc",
+  "name": "Tube line stage, tube rectifier"
+ },
+ {
+  "circuit": {
+   "model": {
+    "bplus_v": 200.0,
+    "cathode_ohm": 1500.0,
+    "coupling_uf": 220.0,
+    "drive_v": 7.5,
+    "follower": {
+     "bias_v": -38.5,
+     "cathode_ohm": 3300.0,
+     "plate_v": 100.0
+    },
+    "grid_current": true,
+    "kind": "line_stage",
+    "load": {
+     "kind": "output_stage"
+    },
+    "plate_ohm": 100000.0,
+    "supply": {
+     "choke_h": 10.0,
+     "choke_ohm": 82.0,
+     "filter": "capacitor_input",
+     "filter_uf": 100.0,
+     "kind": "regulated",
+     "reservoir_uf": 33.0,
+     "winding_ohm": 50.0
+    },
+    "tube": "high_mu"
+   }
+  },
+  "description": "A high-mu voltage stage is directly coupled to a cathode follower. The follower drives dynamic headphones through an output capacitor.",
+  "id": "otl_headphone",
+  "name": "Tube OTL headphone amp"
+ },
+ {
+  "circuit": {
+   "model": {
+    "bplus_v": 200.0,
+    "cathode_ohm": 1500.0,
+    "coupling_uf": 220.0,
+    "drive_v": 7.5,
+    "follower": {
+     "bias_v": -38.5,
+     "cathode_ohm": 3300.0,
+     "plate_v": 100.0
+    },
+    "grid_current": true,
+    "kind": "line_stage",
+    "load": {
+     "kind": "output_stage"
+    },
+    "plate_ohm": 100000.0,
+    "supply": {
+     "choke_h": 10.0,
+     "choke_ohm": 82.0,
+     "filter": "capacitor_input",
+     "filter_uf": 100.0,
+     "kind": "tube_rectifier",
+     "mains_hz": 60.0,
+     "reservoir_uf": 33.0,
+     "winding_ohm": 50.0
+    },
+    "tube": "high_mu"
+   }
+  },
+  "description": "The OTL on a vacuum rectifier into a CLC filter from 50 Hz mains: the follower's current swings with the music, so B+ sags under loud passages and its ripple reaches the headphones.",
+  "id": "otl_tube_clc",
+  "name": "OTL headphone amp, tube rectifier"
+ },
+  {
+    "id": "ss_feedback_reference",
+    "name": "Class AB solid-state power amp",
+    "description": "A differential input, Miller-compensated voltage amplifier and complementary emitter followers on a split transformer supply.",
+    "circuit": {
+      "solver_rate": "low",
+      "model": {
+        "kind": "ss_feedback",
+        "input_cap_uf": 10,
+        "input_bias_ohm": 10000,
+        "input_emitter_ohm": 100,
+        "tail_ma": 4,
+        "vas_ma": 6,
+        "miller_pf": 100,
+        "bias_trim_ohm": 121,
+        "emitter_ohm": 0.22,
+        "driver_base_ohm": 100,
+        "driver_bridge_ohm": 220,
+        "driver_speedup_uf": 1,
+        "bias_top_ohm": 1000,
+        "bias_bottom_ohm": 220,
+        "bias_compensation_ohm": 16,
+        "bias_bypass_uf": 47,
+        "feedback_ohm": 10000,
+        "feedback_ground_ohm": 560,
+        "feedback_cap_uf": 220,
+        "zobel_ohm": 10,
+        "zobel_nf": 100,
+        "output_coil_uh": 0.7,
+        "coil_damping_ohm": 10,
+        "supply": {
+          "secondary_rms_v": 27,
+          "mains_hz": 50,
+          "winding_ohm": 0.12,
+          "reservoir_mf": 15,
+          "diode_v": 0.8,
+          "diode_ohm": 0.03
+        }
+      }
+    }
+  }
+]

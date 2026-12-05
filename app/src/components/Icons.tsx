@@ -14,10 +14,12 @@ export const Trash = (p: P) => <I {...p} d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l
 export const Chevron = (p: P) => <I {...p} d="m9 6 6 6-6 6" />;
 export const ChevronDown = (p: P) => <I {...p} d="m6 9 6 6 6-6" />;
 export const Close = (p: P) => <I {...p} d="M6 6l12 12M18 6 6 18" />;
+export const Info = (p: P) => <I {...p} d={["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z", "M12 11v5M12 8h.01"]} />;
 export const Undo = (p: P) => <I {...p} d={["M9 14 4 9l5-5", "M4 9h10a6 6 0 0 1 0 12h-3"]} />;
 export const Redo = (p: P) => <I {...p} d={["m15 14 5-5-5-5", "M20 9H10a6 6 0 0 0 0 12h3"]} />;
 export const Download = (p: P) => <I {...p} d="M12 3v12M7 10l5 5 5-5M5 21h14" />;
 export const Plus = (p: P) => <I {...p} d="M12 5v14M5 12h14" />;
+export const Knob = (p: P) => <I {...p} d={["M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16z", "M12 12 8.5 7.5"]} />;
 export const Arrow = (p: P) => <I {...p} d="M4 12h16M14 6l6 6-6 6" />;
 export const Device = (p: P) => (
   <svg className={"i" + (p.className ? " " + p.className : "")} viewBox="0 0 24 24" aria-hidden="true">

@@ -443,15 +443,6 @@ pub fn engine_block(max_block: usize) -> usize {
     }
 }
 
-/// Stages of the FFT polyphase engine for `taps` at the output rate at
-/// integer ratio `ratio`, with chain blocks of `max_block`: 1 is the
-/// uniformly partitioned engine; more, non-uniform partitions
-/// (`crate::nupc::polyphase_plan`).
-pub fn polyphase_stages(taps: usize, ratio: usize, max_block: usize) -> usize {
-    let r = ratio.max(1);
-    crate::nupc::polyphase_plan(engine_block(max_block), r, taps.div_ceil(r)).len()
-}
-
 /// What an `n`-tap kernel's runtime keeps in `cx` (an estimate): the FFT
 /// polyphase engine's partition spectra and per-channel delay lines and
 /// FIFOs, or the rational runtime's coefficient rows and histories.

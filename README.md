@@ -5,10 +5,10 @@
   </picture>
 </p>
 
-<h3 align="center">High-performance upsampling with inspectable filters, and realistic harmonic distortion modelling.</h3>
+<h3 align="center">Upsampling with inspectable filters, and harmonic distortion modelled on audio circuits.</h3>
 
 <p align="center">
-  Measured harmonics, EQ and convolution too, system-wide in 64-bit float, on Linux with PipeWire.
+  EQ, room correction and measured headphone crossfeed, system-wide in 64-bit float on Linux with PipeWire.
 </p>
 
 <p align="center">
@@ -21,35 +21,33 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/app-dark.webp">
-    <img src="docs/images/app-light.webp" alt="The Audivane DSP app on its Parametric EQ page: the signal path on the left, left and right EQ curves over a live spectrum, Bass and Treble sliders, tilt, band cards, and a status bar with the rate path, DSP load and meters" width="860">
+    <img src="docs/images/app-light.webp" alt="Parametric EQ in the mock app, with left and right EQ curves over the simulated spectrum, tone and tilt controls, bands and a playback status bar; the signal path has the class AB solid-state power amp on in Harmonics" width="860">
   </picture>
 </p>
 
-Version 0.11.2. Packages for Arch, Debian / Ubuntu and Fedora, and an
-AppImage. Free and open source.
+Version 0.12.0. Packages for Arch, Debian, Ubuntu and Fedora, plus an
+AppImage. See [what changed in 0.12.0](CHANGELOG.md#0120). Audivane DSP is
+developed in a private repository, 1,705 commits so far, and each public
+release lands here as one squashed commit. The screenshots use the browser
+mock with simulated playback.
 
 ## Upsampling
 
 Integer ratios up to ×64, fractional (44.1 to 48 kHz) and decimating (192 to
 48 kHz), up to 3.072 MHz, with filters of 1 to 8.4M taps.
 
-Long filters are cheap to run. 8M taps at ×16 from 44.1 kHz takes about 6 % of
-a core on our test machine, down from 110 % in 0.10, and 44.1 kHz music costs
-about the same as 48 kHz.
+Long filters use partitioned FFTs to spread the work across playback blocks.
+The app shows each filter's estimated cost, memory and delay.
 
-- **Recommended** upsamples to the highest rate in your music's family, up to
-  768 kHz. The filter is flat to 20 kHz and fully stops at Nyquist.
-- **Presets:** 68 of them, from Gaussian, flat-top, Chebyshev and Kaiser
-  windowed sincs to half-band, ×2/×3 cascades, short interpolators, block FFT
-  and NOS. You can pick linear, minimum or intermediate phase.
-- **Custom:** design your own filter or start from a preset, and hear changes
-  as you edit. Pick a window (Kaiser, DPSS and more), or an equiripple or
-  least-squares design, and set where the passband ends in Hz or stop it at
-  Nyquist.
-- **Inspectable filters:** you can inspect the filter response, the transition
-  band, impulse, and hardware usage at each source rate.
-- **Per-rate fallback:** if a filter is too heavy for one sample rate, music at
-  that rate gets a lighter one. The app tells you why and offers a fix.
+- **Recommended** picks the highest power-of-two multiple of the source rate
+  the device supports, up to 768 kHz, flat to 20 kHz and stopped at Nyquist.
+- **Presets** come in linear, minimum or intermediate phase.
+- **Custom:** design your own filter or start from a preset, with a window,
+  equiripple or least-squares design, and hear changes as you edit.
+- **Inspect** the response, transition band, impulse and cost at each source
+  rate.
+- **Per-rate fallback** gives music at a rate that is too heavy a lighter
+  filter, and the app tells you why.
 
 The preset families:
 
@@ -69,47 +67,67 @@ The preset families:
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/upsampling-dark.webp">
-    <img src="docs/images/upsampling-light.webp" alt="The Upsampling page: a Custom Kaiser windowed sinc of 65,536 taps at x4, its cutoff set to Stop at Nyquist, a cost table per source rate, and the measured Nyquist transition, flat to about 22.03 kHz and down to -120 dB by the 22.05 kHz Nyquist" width="860">
+    <img src="docs/images/upsampling-light.webp" alt="Upsampling with a 65,536-tap linear-phase Kaiser filter at ×4, Stop at Nyquist selected, with cost by source rate and the transition and impulse plots" width="860">
   </picture>
 </p>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/upsampling-plots-dark.webp">
-    <img src="docs/images/upsampling-plots-light.webp" alt="The Upsampling page's plots: the Nyquist transition from 44.1 to 176.4 kHz of a 65,536-tap Kaiser filter stopped at Nyquist, flat to 22,031.673 Hz and down to -120 dB at 22,048.490 Hz, with its crossing table, and the impulse response" width="860">
-  </picture><br><sub>The measured transition and impulse of the filter above.</sub>
+    <img src="docs/images/upsampling-plots-light.webp" alt="Nyquist transition and impulse response for 44.1 to 176.4 kHz, with the −120 dB crossing at 22,048.490 Hz" width="860">
+  </picture><br><sub>Transition and impulse of the filter above.</sub>
 </p>
 
 ## Harmonics
 
-Harmonic distortion modelled on tubes, transformers and tape. Chain layers in
-series, the way stages follow each other in an amplifier, or mix them in
-parallel, and edit each one.
+Build a path from a virtual DAC through tape and amps to a speaker or
+headphone load, from a stock system or from Blank. Each device drives the
+impedance of the next. Playback supports one series path ending at one load.
 
-- **Harmonic layers:** set H2 to H9 in each layer, each with its own level and
-  sign, and flip all the even orders at once. Drive sets how hard the signal
-  hits the curve; amount scales the layer.
-- **Against frequency:** make the harmonics rise toward the bass or the
-  treble. By default only odd orders rise in the bass, like a saturating core.
-  You can also set each order by hand to match a measured device.
-- **Under load:** sag lowers the drive on loud passages, and bias shift moves
-  the even/odd balance. Both have attack, release and depth.
-- **Transformer and tape:** a transformer layer saturates more in the bass, and
-  tape hysteresis comes with presets fitted to measured tape machines.
-- **Presets:** 15 layer presets and 9 full systems, from a single-ended triode
-  amp to tape played back on tubes, and you can edit any of them.
-- **Graphs and readouts:** the spectrum, and THD and each harmonic against
-  level and frequency, with THD+N and the GedLee metric. Harmonics that fold
-  back above Nyquist show as aliasing, not THD. The graphs can follow the
-  music.
-- **On the music:** you can also see what harmonics are added to the music and
-  how, including the even/odd split and the sag over time. That's rarely the
-  1 kHz THD a spec sheet gives.
+- **Circuit** solves the amp in double precision as the music plays:
+  single-ended and push-pull triodes, a push-pull pentode, a tube line stage
+  and OTL headphone amp, a class A MOSFET follower and a class AB feedback
+  amp. Edit any part beside the circuit diagram.
+- **Approximation** is a lighter model fitted to the circuit, with editable
+  harmonic curves, sag, a transformer or tape core and an output network.
+  Every stock circuit carries one. **Refit from circuit** measures the
+  circuit with test tones and fits it in the background.
+- **Every stock fit is trained on music** with an in-house method that
+  scores the error by how far it rises above what the music masks, at 75
+  to 105 dB SPL. The method is not part of this repository.
+- **Solver rate** runs from 88.2 to 768 kHz, or Auto, which steps down under
+  sustained load. The class AB amp needs Standard or higher.
+- **Load:** nine built-in loads, or an impedance curve from REW, ZMA or CSV.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/harmonics-dark.webp">
-    <img src="docs/images/harmonics-light.webp" alt="The Harmonics page started from the Single-ended triode amp system, in series: the low-mu triode layer open with H2 to H8 levels and signs, polarity, drive and amount, the high-mu triode and output transformer collapsed; beside it the readouts on the music and on test signals and the live spectrum" width="860">
+    <img src="docs/images/harmonics-light.webp" alt="Single-ended triode amp system with the digital volume before the virtual DAC, the power amp selected in Circuit mode at Standard, and the circuit diagram and parts below" width="860">
+  </picture>
+</p>
+
+### Volume and amp protection
+
+Volume is software throughout and leaves the DAC's mixer alone. Direct can
+play bit-perfect at unity with a compatible format and rate. With Harmonics,
+the knob can sit at the virtual DAC, a passive pot, an amp's input pot or
+after the path, so turning up drives what follows harder. The slider marks
+where the amp clips, and amp protection can limit peaks before it.
+
+A final true-peak limiter runs during DSP playback, and auto headroom learns
+one cut per output for peaks from EQ, convolution and upsampling.
+
+### Analysis
+
+The nonlinear residual shows what the path adds to the music, with its
+small-signal response removed. Test signals add THD, THD+N, the GedLee
+metric, the harmonic spectrum, sweeps and gain into the load. Aliasing is
+counted separately.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/harm-analysis-dark.webp">
+    <img src="docs/images/harm-analysis-light.webp" alt="Analysis for the fitted push-pull tube power amp, with simulated music readings on the left and test-signal readings on the right" width="860">
   </picture>
 </p>
 
@@ -117,160 +135,172 @@ parallel, and edit each one.
 <tr>
 <td width="50%" align="center"><picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/harm-live-dark.webp">
-    <img src="docs/images/harm-live-light.webp" alt="Live spectrum, 20 Hz to 20 kHz: the music as a grey curve and what the harmonics add as a blue line about 50 dB lower" width="420">
-  </picture><br><sub>What the harmonics add to the music.</sub></td>
+    <img src="docs/images/harm-live-light.webp" alt="Live spectrum of the simulated music and nonlinear residual" width="420">
+  </picture></td>
 <td width="50%" align="center"><picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/harm-history-dark.webp">
-    <img src="docs/images/harm-history-light.webp" alt="The added level over 30 seconds, about 40 to 60 dB below the music, with strips for the music's level and the sag" width="420">
-  </picture><br><sub>Added level over the last 30 seconds.</sub></td>
+    <img src="docs/images/harm-history-light.webp" alt="Live history with traces for the nonlinear residual, music level and sag" width="420">
+  </picture></td>
 </tr>
 </table>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/harm-spectrum-dark.webp">
-    <img src="docs/images/harm-spectrum-light.webp" alt="The distortion spectrum of a test tone that follows the music, on the three-layer series chain, with a dot for each harmonic after each layer" width="860">
-  </picture><br><sub>Spectrum of a test tone that follows the music, after each layer.</sub>
+    <img src="docs/images/harm-spectrum-light.webp" alt="Distortion spectrum of a test sine through the fitted push-pull tube power amp, with tone controls and harmonic peaks" width="860">
+  </picture>
 </p>
 
-<p align="center">
-  <picture>
+<table>
+<tr>
+<td width="50%" align="center"><picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/harm-level-dark.webp">
-    <img src="docs/images/harm-level-light.webp" alt="Each harmonic, H2 to H15, against the level of a test tone from -40 to 0 dBFS, with a marker at the music's level now" width="860">
-  </picture><br><sub>Each harmonic against level, at the music's level now.</sub>
-</p>
+    <img src="docs/images/harm-level-light.webp" alt="Harmonic levels as the test sine's input level changes" width="420">
+  </picture></td>
+<td width="50%" align="center"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/harm-freq-dark.webp">
+    <img src="docs/images/harm-freq-light.webp" alt="THD and harmonic levels as the test sine's frequency changes" width="420">
+  </picture></td>
+</tr>
+</table>
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/harm-freq-dark.webp">
-    <img src="docs/images/harm-freq-light.webp" alt="THD and each harmonic against frequency from 20 Hz to 20 kHz at the music's level, with shaded bands where the music is now" width="860">
-  </picture><br><sub>THD and each harmonic against frequency, where the music is now.</sub>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/harm-output-dark.webp">
+    <img src="docs/images/harm-output-light.webp" alt="Loaded gain and impedance plots for the push-pull tube power amp into an 8 ohm ported two-way speaker load" width="860">
+  </picture>
 </p>
 
-Each layer can also show what it does to a sine. These are from the triode amp and a tape layer:
+The editors show the circuit's transformer settings and what fitted curves,
+sag and tape do to a test signal.
 
 <table>
 <tr>
 <td width="50%" align="center"><picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/harm-transfer-dark.webp">
-    <img src="docs/images/harm-transfer-light.webp" alt="A triode layer's curve, its bend shown ten times deeper, bowing away from a dashed straight line" width="300">
-  </picture><br><sub>The layer's curve, bend shown 10× deeper.</sub></td>
+    <img src="docs/images/harm-transfer-light.webp" alt="Transfer curve for the single-ended triode approximation against a dashed straight line, with the bend magnified tenfold" width="420">
+  </picture></td>
 <td width="50%" align="center"><picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/harm-flux-dark.webp">
-    <img src="docs/images/harm-flux-light.webp" alt="The output transformer's curve: a soft S at 20 Hz, almost straight above the corner" width="300">
-  </picture><br><sub>Transformer curve in the bass and above.</sub></td>
+    <img src="docs/images/harm-flux-light.webp" alt="Gapped output transformer settings for the direct-coupled single-ended triode circuit" width="420">
+  </picture></td>
 </tr>
 <tr>
 <td width="50%" align="center"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/harm-tape-dark.webp">
-    <img src="docs/images/harm-tape-light.webp" alt="The tape layer's hysteresis loop for one cycle, the up and down paths apart around a dashed straight line" width="300">
-  </picture><br><sub>Tape hysteresis loop.</sub></td>
-<td width="50%" align="center"><picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/harm-sag-dark.webp">
-    <img src="docs/images/harm-sag-light.webp" alt="Input level and drive over a four-second test signal of soft and loud parts; the drive dips below the input on the loud parts" width="300">
-  </picture><br><sub>Sag lowers the drive on loud passages.</sub></td>
+    <img src="docs/images/harm-sag-light.webp" alt="Push-pull approximation with the test signal's input level and the level seen by the curve as the supply sags" width="420">
+  </picture></td>
+<td width="50%" align="center"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/harm-tape-dark.webp">
+    <img src="docs/images/harm-tape-light.webp" alt="One cycle through the Mastering tape approximation, showing a hysteresis loop with rising and falling directions marked" width="420">
+  </picture></td>
 </tr>
 </table>
 
 ## Stereo image
 
-- **Crossfeed** sends some of each channel to the other ear in the bass, like
-  speakers in a room. Pick one of four published designs or set your own
-  cutoff and level. It keeps typical stereo at the same loudness.
-- **Width** narrows the image down to mono or makes it up to twice as wide,
-  everywhere or only above the bass. It never changes mono music, and it isn't
-  level-compensated: one step wider is 0.6 dB louder.
+- **Crossfeed:** four published designs or your own cutoff and level, at the
+  same loudness.
+- **Binaural (measured)** uses speaker-to-ear responses from a SOFA file or a
+  HeSuVi or Impulcifer WAV, with a trim per ear.
+- **Width** goes from mono to twice as wide, everywhere or above the bass.
+  One step wider raises typical stereo by about 0.6 dB.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/stereo-image-dark.webp">
-    <img src="docs/images/stereo-image-light.webp" alt="The Stereo image page: the default crossfeed (700 Hz, 4.5 dB), width one step wider, readouts of level, peak, loudness and bass separation, and the response for each ear" width="760">
+    <img src="docs/images/stereo-image-light.webp" alt="Stereo image with Binaural (measured) selected, an example SOFA file, speaker angles, stereo width and separate left and right ear trims" width="760">
   </picture>
 </p>
 
 ## Pitch, speed and tempo
 
-- **Pitch shift** changes the pitch without changing the tempo, up to an octave
-  either way, in cents, semitones or from one tuning to another (440 to
-  432 Hz). Quality Low, High (120 ms delay) or Max (240 ms); at high sample
-  rates the app steps down a level to keep up.
-- **Varispeed** changes speed and pitch together, like a turntable's speed
-  control, from half to double speed. Keep pitch changes only the tempo, with
-  about 135 ms of delay, up to 96 kHz.
+- **Pitch shift** up to an octave either way, in cents, semitones or from one
+  tuning to another (440 to 432 Hz), with 120 or 240 ms of delay.
+- **Varispeed** from 0.5× to 1.5×, like a turntable. Keep pitch changes only
+  the tempo, up to 96 kHz.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/pitch-dark.webp">
-    <img src="docs/images/pitch-light.webp" alt="The Pitch page: a +1 semitone shift with step buttons, quality Low, High (selected) or Max, and the Varispeed panel at 1.000×" width="760">
+    <img src="docs/images/pitch-light.webp" alt="Pitch shifted up one semitone at High quality, with Varispeed at 1.000×" width="760">
   </picture>
 </p>
 
 ## A/B and blind tests
 
-Compare any two settings at matched loudness, then run a blind ABX, A/B or
-preference test. Level matching is K-weighted and never boosts. The number of
-trials is fixed before you start, and the result comes with a p-value and a
-commitment you can verify afterwards.
+Compare a stage or build a side B with its own settings. Levels match with a
+K-weighted reference, or **Match to this track** measures both sides on the
+music playing now. Run a blind ABX, A/B or preference test from the
+comparison, with a p-value and a commitment you can verify afterwards.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/blind-test-dark.webp">
-    <img src="docs/images/blind-test-light.webp" alt="The A/B page's Level and Blind test panels: B matched 6.10 dB down to A, and a 16-trial ABX test that needs 12 correct to pass" width="760">
+    <img src="docs/images/blind-test-light.webp" alt="A/B comparison with EQ on in A and off in B, a 6.10 dB analytic cut on B, Auto headroom and a 16-trial ABX setup" width="760">
   </picture>
 </p>
 
 ## One processor for the whole system
 
 The engine opens your DAC directly over ALSA and runs PipeWire on its clock,
-in 64-bit float, so nothing resamples behind your back. It follows the rate of
-what you play, and you can change every stage live in the app.
+in 64-bit float. It follows the source rate where the hardware supports it.
+The status bar shows the rate path, including conversion, and you can edit
+the DSP stages live.
 
 | | |
 | --- | --- |
 | **Two outputs** | A DSP sink for the whole system (or only the apps you pick), and *Audivane Direct*, a bit-perfect sink for your music player |
 | **Parametric EQ** | L+R, L and R sections; peaking, shelf, pass, band-pass, notch and all-pass bands; bass, treble and tilt; AutoEQ and Equalizer APO import; target and measurement overlays |
 | **Convolution** | WAV impulse responses for room correction or crossfeed, or a FIR matrix (each output a sum of filtered inputs); response plot, boost cap and clip warnings |
-| **A/B and blind tests** | Compare any two settings at matched loudness (K-weighted, never boosts), or run blind ABX, blind A/B and preference tests with a p-value and a verifiable commitment |
-| **Output** | Headroom against inter-sample overs, a true-peak limiter, 11 dither modes (TPDF and noise-shaped), S16/S24/S32 |
+| **Output** | True-peak limiting, TPDF and noise-shaped dither, S16/S24/S32 |
 | **More stages** | DC blocker, stereo image, pitch and varispeed |
-| **Also play on** | Up to three more DACs in sync, even identical models |
+| **Also play on** | Up to three follower DACs with drift correction and their own filter and volume settings |
 | **Presets** | Whole-chain presets, and presets for each page |
-| **Volume and desktop** | Software, hardware or hybrid volume; tray, volume keys, start at login |
-| **Under load** | If the chain can't keep up, it switches to a lighter one instead of crackling |
+| **Volume and desktop** | Software volume, tray, volume keys and start at login |
+| **Under load** | The engine can pick a lighter playback plan under sustained load and reports the change |
 | **Monitoring** | Level meters, pre/post spectrum, streams and DSP load in the status bar |
+
+### Room correction and followers
+
+Load a WAV impulse response or a FIR matrix on the Convolution page. A room
+calibration bundle can install mains and subwoofer filters and alignment
+together. Turning the bundle off lets the mains play without the calibration
+and mutes the followers it calibrates. Loading a chain preset keeps the room
+calibration. A/B compares the main output while the followers keep playing
+their loaded calibration.
 
 ## Install
 
-64-bit Linux with PipeWire and WirePlumber. Everything is on
+x86-64 Linux with PipeWire and WirePlumber. Everything is on
 [Releases](https://github.com/audivane/dsp/releases/latest) with SHA-256 checksums.
 
-The AppImage runs on any distribution, without root (it needs WebKitGTK 4.1
-from your distribution, which most desktops already have):
+The AppImage installs for your user without root. It needs glibc 2.39 or
+newer and the host's GTK 3, WebKitGTK 4.1, ALSA, PipeWire and D-Bus libraries.
 
 ```sh
-curl -fLO https://github.com/audivane/dsp/releases/download/0.11.2/Audivane-DSP-0.11.2-x86_64.AppImage
-chmod +x Audivane-DSP-0.11.2-x86_64.AppImage && ./Audivane-DSP-0.11.2-x86_64.AppImage
+curl -fLO https://github.com/audivane/dsp/releases/download/0.12.0/Audivane-DSP-0.12.0-x86_64.AppImage
+chmod +x Audivane-DSP-0.12.0-x86_64.AppImage && ./Audivane-DSP-0.12.0-x86_64.AppImage
 ```
 
 The app opens and offers **Set up and start**: it installs the engine, the app
-and `avdsp` for your user under `~/.local` (with the engine's user service and
-a menu entry) and starts the engine. Opening a newer AppImage later updates
-that install the same way a package upgrade does; `--uninstall` (add `--purge`
-to delete the settings too) removes it.
+and `avdsp` for your user under `~/.local`, adds a menu entry and starts the
+engine's user service. Use `--uninstall` to remove the install. Add
+`--purge` to delete its settings too.
 
 Or install the package for your distribution:
 
 ```sh
 # Arch Linux
-curl -fLO https://github.com/audivane/dsp/releases/download/0.11.2/audivane-dsp-0.11.2-1-x86_64.pkg.tar.zst
-sudo pacman -U ./audivane-dsp-0.11.2-1-x86_64.pkg.tar.zst
+curl -fLO https://github.com/audivane/dsp/releases/download/0.12.0/audivane-dsp-0.12.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./audivane-dsp-0.12.0-1-x86_64.pkg.tar.zst
 
 # Ubuntu 24.04+ / Debian 13+
-curl -fLO https://github.com/audivane/dsp/releases/download/0.11.2/audivane-dsp_0.11.2-1_amd64.deb
-sudo apt install ./audivane-dsp_0.11.2-1_amd64.deb
+curl -fLO https://github.com/audivane/dsp/releases/download/0.12.0/audivane-dsp_0.12.0-1_amd64.deb
+sudo apt install ./audivane-dsp_0.12.0-1_amd64.deb
 
 # Fedora 40+
-sudo dnf install https://github.com/audivane/dsp/releases/download/0.11.2/audivane-dsp-0.11.2-1.x86_64.rpm
+sudo dnf install https://github.com/audivane/dsp/releases/download/0.12.0/audivane-dsp-0.12.0-1.x86_64.rpm
 ```
 
 With a package, start the engine for your user and open **Audivane DSP** from your app menu:
@@ -280,8 +310,8 @@ systemctl --user daemon-reload
 systemctl --user enable --now audivane-dsp
 ```
 
-While it runs, the engine uses your DAC exclusively;
-`systemctl --user disable --now audivane-dsp` hands it back. The
+While it runs, the engine uses your DAC exclusively. Run
+`systemctl --user disable --now audivane-dsp` to hand it back. The
 [setup guide](https://audivane.app/docs/dsp/) covers choosing the DAC,
 routing and troubleshooting.
 
@@ -292,37 +322,27 @@ avdsp upgrade            # shows the installed and latest versions and the relea
 avdsp upgrade --check    # only report: exit 0 when up to date, 10 when an update exists
 ```
 
-Run it as your normal user: it downloads the package for your distribution
-into `~/.cache/audivane-dsp/upgrade`, checks its SHA-256 against the release's
-`SHA256SUMS`, installs it with `sudo pacman -U` / `sudo apt install` /
-`sudo dnf install`, restarts the engine if it was running and confirms the new
-version. `--yes` skips the question; `--version <tag>` installs a given release
-(also to reinstall or go back). Installing a newer package by hand works too:
-the package restarts every running engine, and a running app restarts itself
-into its new version (if it cannot, its window and tray offer a **Restart**).
+For a packaged install, run it as your normal user. It downloads the package
+into `~/.cache/audivane-dsp/upgrade`, verifies it against the release's
+`SHA256SUMS` and uses your package manager through sudo. It checks the new
+version after installation. Pass `--yes` to skip the question or
+`--version <tag>` to install a particular release. Package upgrades restart
+running engine services. The app relaunches into the new version or offers
+**Restart** if it needs you to do it.
 
-Development runs on Arch with PipeWire 1.6; the
-Ubuntu and Fedora packages and the AppImage are built and install-tested on
-every release but get less day-to-day use. Bug reports are very welcome.
+To update an AppImage install, open the newer AppImage. An older AppImage
+opens the installed version unless you pass `--install`.
 
 ## Build from source
 
-Rust (stable), Node 22+, clang, and the development packages for PipeWire
-(1.0+), ALSA, GTK 3, WebKitGTK 4.1 and D-Bus. The exact
-package list is in [DEV.md](DEV.md#build-from-source).
-
-```sh
-git clone https://github.com/audivane/dsp.git && cd dsp
-(cd app && npm ci && npm run build)
-cargo build --release -p audivane-dsp-daemon -p audivane-dsp-cli
-cargo build --profile release-ui -p audivane-dsp-ui --features custom-protocol
-```
+Follow the [build instructions](DEV.md#build-from-source) for the
+system dependencies and commands to build the engine, CLI and desktop app.
 
 ## Repository
 
 | Path | What |
 | --- | --- |
-| `crates/` | `protocol`, `dsp-core`, `io-alsa`, `io-pw`, `daemon` (`audivane-dsp`), `cli` (`avdsp`) |
+| `crates/` | Engine, DSP, I/O, protocol and CLI ([crate map](DEV.md#layout)) |
 | `app/` | Desktop app (Tauri 2 + React) |
 | `packaging/` | systemd user unit, release pipeline (`.deb`, `.rpm`, Arch, AppImage) and `PKGBUILD` |
 | `docs/` | [Architecture](docs/architecture.md), [control plane](docs/control-plane.md), [PipeWire driver](docs/pipewire-driver.md) |

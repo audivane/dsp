@@ -112,13 +112,13 @@ cmd_ns_exec() {
     PATH=/opt/rust/bin:/opt/node/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     CARGO_HOME=/cache/cargo npm_config_cache=/cache/npm \
     CARGO_TARGET_DIR=/cache/target CARGO_BUILD_JOBS="$(nproc)" \
-    SKIP_TESTS="${SKIP_TESTS:-0}" "$@"
+    SKIP_TESTS="${SKIP_TESTS:-0}" FAST="${FAST:-0}" "$@"
 }
 
 in_root() {
   [ -f "$STAMP" ] || die "run '$0 setup' first"
   mkdir -p "$CACHE/cache/home" "$CACHE/cache/cargo" "$CACHE/cache/npm" "$CACHE/cache/target"
-  WORK_DIR=${WORK_DIR:-} TOOLCHAIN=$TOOLCHAIN NODE_DIR=$NODE_DIR SKIP_TESTS=${SKIP_TESTS:-0} \
+  WORK_DIR=${WORK_DIR:-} TOOLCHAIN=$TOOLCHAIN NODE_DIR=$NODE_DIR SKIP_TESTS=${SKIP_TESTS:-0} FAST=${FAST:-0} \
     unshare -r -m -p -f "$SCRIPT" _ns_exec "$ROOT" "$@"
 }
 

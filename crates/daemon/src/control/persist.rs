@@ -23,7 +23,6 @@
 
 use crate::control::config::ConfigStore;
 use audivane_protocol::ipc::EngineConfig;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -48,7 +47,6 @@ pub struct Persister {
     /// Serializes the actual disk writes (writer thread and `flush`).
     write_lock: Mutex<()>,
     worker: Mutex<Option<JoinHandle<()>>>,
-    writes: AtomicU64,
 }
 
 impl Persister {
@@ -66,7 +64,6 @@ impl Persister {
             cv: Condvar::new(),
             write_lock: Mutex::new(()),
             worker: Mutex::new(None),
-            writes: AtomicU64::new(0),
         });
         let worker = Arc::clone(&persister);
         match thread::Builder::new()
@@ -97,11 +94,6 @@ impl Persister {
         }
         state.pending = Some(cfg.clone());
         self.cv.notify_all();
-    }
-
-    /// Number of successful writes (used by tests and diagnostics).
-    pub fn writes(&self) -> u64 {
-        self.writes.load(Ordering::Relaxed)
     }
 
     /// Last write failure, cleared by the next successful write.
@@ -141,11 +133,8 @@ impl Persister {
         })
     }
 
-    /// Update counters/error state after a write; the caller holds `write_lock`.
+    /// Record the write time and error state while holding `write_lock`.
     fn record(&self, error: Option<&std::io::Error>) {
-        if error.is_none() {
-            self.writes.fetch_add(1, Ordering::Relaxed);
-        }
         let mut state = self.lock();
         state.last_write = Some(Instant::now());
         match error {

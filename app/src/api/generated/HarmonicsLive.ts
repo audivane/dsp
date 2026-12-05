@@ -7,19 +7,26 @@ import type { HarmonicsLiveState } from "./HarmonicsLiveState";
 /**
  * The result of [`Call::HarmonicsLive`]: one analysis of the harmonics
  * stage on the music playing (the A/B side playing, the mono sum of its
- * channels, at the output rate, the stage alone: before the output
- * headroom, volume and limiter).
+ * channels at the output rate, from the device path input through its
+ * loaded output, before output headroom, volume and limiting).
  *
  * The stage's output `y` is split as `y = g·x + a`: `x` its input, `g` the
- * least-squares gain of `y` on `x` (the stage has no delay), `a` the
- * **added content** left over (its DC removed). `g` against the stage's
- * linear part `G` (its small-signal gain; DC blockers and tilt filters
- * shape only the distortion, so they are not in it) is the **level
- * change**: sag's turn-down and the curve's compression, kept out of the
- * added content. The headline numbers (`added_db`, `added_pct`,
+ * fitted gain of `y` on the latency-aligned input `x`, and `a` the
+ * output difference with DC removed. It includes frequency-dependent
+ * magnitude and phase, hum and nonlinear effects. The headline numbers
+ * (`added_db`, `added_pct`,
  * `added_peak_db`, `level_change_db`, `parts`) cover about the last
  * second of music, one fit over it. Gain changes faster than that (sag
  * attack, envelope ripple) stay in `a` as the sidebands they make.
+ *
+ * The tap's output includes every gain inside the path: the Source
+ * voltage and its clip, the learned Source cut, device trims, the knob
+ * where it sits in the path (with an A/B side's level offset when that
+ * side carries the knob) and, on a single chain, the load calibration.
+ * An A/B pair applies its load calibration at the mix, after the tap.
+ * The quiet reference is built at the tapped volume and Source cut and
+ * scaled by the tapped load calibration, so none of them reads as
+ * nonlinear.
  */
 export type HarmonicsLive = { state: HarmonicsLiveState, 
 /**
@@ -57,19 +64,45 @@ added: Array<number>,
  */
 added_db: number, added_pct: number, 
 /**
+ * RMS residual relative to the quiet linear prediction, dB. Uses the
+ * applied path's measured small-signal magnitude and phase over a
+ * Hann window, at the tapped volume and Source cut and scaled by the
+ * tapped load calibration. Includes level-dependent gain, distortion
+ * and hum. Missing while the matching reference or a window wholly at
+ * settled levels (no knob, Source cut or calibration ramp in it) is
+ * unavailable.
+ */
+nonlinear_db?: number, 
+/**
+ * The same quiet-reference residual by frequency bin, on the music's
+ * log grid and absolute band-power scale (dBFS).
+ */
+nonlinear_spectrum?: Array<number>, 
+/**
  * The loudest stretch of 1/8 window of that second's added content,
  * relative to the music there, dB: the peak behind `added_db`.
  */
 added_peak_db: number, 
 /**
- * Level change `20 log10(g / G)` over that second (`g` its RMS over
- * the music), dB (sag and compression).
+ * Level change over the quiet linear prediction, dB: the output's
+ * gain fitted on the input, over the prediction's fitted the same
+ * way (same windows and estimator), through about the last second.
+ * A linear path reads 0 dB at any volume; compression and sag read
+ * below. Missing when the newest window has no prediction (as
+ * `nonlinear_db`).
  */
-level_change_db: number, 
+level_change_db?: number, 
 /**
- * The linear part `G`, dB.
+ * The stage's nominal small-signal gain `G` (its layers'), dB.
  */
 linear_gain_db: number, 
+/**
+ * The tapped path's drive against the readout sweeps', dB: an A/B
+ * side's level offset where it sits in the path, less the learned
+ * Source cut (the sweeps play at the master knob without either). 0:
+ * a live estimate read off the sweeps (Gm) uses the playing drive.
+ */
+drive_vs_sweep_db: number, 
 /**
  * The music's level: RMS dBFS (a full-scale sine reads −3.01), its
  * sine-equivalent level (RMS + 3.01, the scale of the readout

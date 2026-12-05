@@ -271,13 +271,23 @@ fn bad_specs_and_commands_are_refused() {
 /// predicted gain flat to 1e-4 dB inside `0.907 G/2 min(1, s)`.
 #[test]
 fn constant_speed_matches_the_stages_own_transfer_function() {
+    // Keep twelve full callbacks beyond the oracle's startup exclusion.
+    assert_constant_speed_matches_transfer_function(16_384);
+}
+
+#[cfg(feature = "qualification")]
+#[test]
+fn qualification_constant_speed_matches_the_long_transfer_record() {
+    assert_constant_speed_matches_transfer_function(60_000);
+}
+
+fn assert_constant_speed_matches_transfer_function(total: usize) {
     let model = Model::of(&stage(G, 1, 1.0));
     let freqs = [997.0, 15_003.0, 19_997.0, 21_500.0];
     let multi = [101.0, 997.0, 4_999.0, 10_007.0, 17_011.0];
     let gc: Vec<f64> = freqs.iter().map(|&f| model.core_gain(f)).collect();
     let gm: Vec<f64> = multi.iter().map(|&f| model.core_gain(f)).collect();
     let edge = STEEP_PASSBAND * f64::from(G) / 2.0;
-    let total = 60_000usize;
     let ph = 0.3;
     let mut worst_pass = f64::NEG_INFINITY;
     for &s in &SPEEDS {

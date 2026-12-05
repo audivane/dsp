@@ -72,6 +72,8 @@ pub struct Measurement {
     /// `(counted, offset)` after each block, over the last window of
     /// counted blocks; `counted` increases along it.
     history: VecDeque<(u64, f64)>,
+    /// The output limiter reduced the level during a hop.
+    limited: bool,
 }
 
 impl Measurement {
@@ -87,6 +89,7 @@ impl Measurement {
             offset_db: None,
             counted: 0,
             history: VecDeque::new(),
+            limited: false,
         }
     }
 
@@ -100,6 +103,7 @@ impl Measurement {
         if hop.epoch != self.epoch {
             return;
         }
+        self.limited |= hop.limited;
         if !(hop.a.is_finite() && hop.b.is_finite()) || hop.a < 0.0 || hop.b < 0.0 {
             self.hops.clear();
             return;
@@ -192,6 +196,13 @@ impl Measurement {
 
     /// The offset to lock now, if the rule says so: stable, or at
     /// `max_seconds` with an offset.
+    /// The output limiter reduced the level while this measured: the
+    /// level heard is then not the side's level, and no offset matches a
+    /// limited side.
+    pub fn limited(&self) -> bool {
+        self.limited
+    }
+
     pub fn lock(&self) -> Option<f64> {
         match self.outcome() {
             Some(Outcome::Lock(o)) => Some(o),
@@ -239,6 +250,7 @@ mod tests {
             epoch: 1,
             a,
             b: a * 10f64.powf(b_db / 10.0),
+            limited: false,
         }
     }
 
@@ -262,6 +274,27 @@ mod tests {
         assert!((m.lock().unwrap() + 3.0).abs() < 1e-9);
     }
 
+    /// A hop that heard the output limiter at work marks the measurement:
+    /// the service then refuses to lock it.
+    #[test]
+    fn a_limited_hop_marks_the_measurement() {
+        let mut m = Measurement::new(1, 10.0);
+        feed(&mut m, 3.0, -20.0, 1.0);
+        assert!(!m.limited());
+        m.push(AbHop {
+            limited: true,
+            ..hop(-20.0, 1.0)
+        });
+        assert!(m.limited());
+        // Another measurement's hop does not count.
+        let mut other = Measurement::new(2, 10.0);
+        other.push(AbHop {
+            limited: true,
+            ..hop(-20.0, 1.0)
+        });
+        assert!(!other.limited());
+    }
+
     #[test]
     fn a_silent_b_gives_no_offset() {
         let mut m = Measurement::new(1, 10.0);
@@ -270,6 +303,7 @@ mod tests {
                 epoch: 1,
                 a: energy(-20.0),
                 b: 0.0,
+                limited: false,
             });
         }
         assert_eq!(m.offset_db(), None);

@@ -26,10 +26,10 @@ Flags:
 
 - `/usr/bin/audivane-dsp`: the DSP engine daemon
 - `/usr/bin/avdsp`: CLI (offline processing + `avdsp ctl` daemon control)
-- `/usr/bin/audivane-dsp-ui`: desktop app (only once `app/src-tauri` builds)
+- `/usr/bin/audivane-dsp-ui`: desktop app
 - `/usr/lib/systemd/user/audivane-dsp.service`: user service
   (`ExecStart=/usr/bin/audivane-dsp --foreground`)
-- `/usr/share/applications/audivane-dsp-ui.desktop` (named after the UI binary, which is also its Wayland app ID)
+- `/usr/share/applications/audivane-dsp-ui.desktop` (when the desktop app is packaged)
 - icons in `/usr/share/icons/hicolor/` (`audivane-dsp.svg` scalable plus the
   pre-rendered PNGs from `assets/brand/icons/`)
 - `/usr/share/licenses/audivane-dsp/LICENSE`

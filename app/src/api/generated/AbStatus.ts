@@ -28,9 +28,19 @@ gain_a_db: number,
  */
 gain_b_db: number, 
 /**
- * Shared headroom cut from both sides (dB, >= 0).
+ * Shared headroom cut now (dB, >= 0), the same on both sides: the
+ * fixed cut, or for `auto` the virtual DAC headroom the pair learnt
+ * from the music on either side (at a Harmonics side's Source point,
+ * at a plain side's end), after the volume gave back what it could.
  */
-headroom_db: number, overs: AbOvers, 
+headroom_db: number, 
+/**
+ * The cut each side's predicted worst-case peak gain (sine worst case
+ * through its chain) would ask for at full volume (dB, >= 0).
+ * Diagnostics only: no mode applies it. `None` when not computed (a
+ * built pair with a fixed offset and a fixed headroom).
+ */
+headroom_bound_db: number | null, overs: AbOvers, 
 /**
  * The level mode in force (`measured` once a measurement locked).
  */

@@ -22,7 +22,7 @@ pub use pcm::{
 };
 pub use reserve::{
     DEFAULT_RESERVE_PRIORITY, DeviceReservation, card_index_from_device, device_present,
-    device_present_gated_in, device_present_in,
+    device_present_gated_in,
 };
 pub use rt::{
     Demotion, MAX_HELPER_THREADS, RunGuard, alsa_lib_errors, audio_thread_demotion_failures,

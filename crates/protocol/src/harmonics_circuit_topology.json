@@ -1,0 +1,159 @@
+{
+  "se_triode": {
+    "base": [
+      {"from":"input","to":"driver","kind":"signal"},
+      {"from":"driver","to":"coupling","kind":"signal"},
+      {"from":"coupling","to":"power","kind":"signal"},
+      {"from":"power","to":"transformer","kind":"signal"},
+      {"from":"transformer","to":"output","kind":"signal"},
+      {"from":"supply","to":"driver_load","kind":"supply"},
+      {"from":"driver_load","to":"driver","kind":"supply"},
+      {"from":"supply","to":"transformer","kind":"supply"}
+    ],
+    "cathode": [
+      {"from":"input","to":"driver","kind":"signal"},
+      {"from":"driver","to":"coupling","kind":"signal"},
+      {"from":"coupling","to":"power","kind":"signal"},
+      {"from":"power","to":"transformer","kind":"signal"},
+      {"from":"transformer","to":"output","kind":"signal"},
+      {"from":"supply","to":"driver_load","kind":"supply"},
+      {"from":"driver_load","to":"driver","kind":"supply"},
+      {"from":"supply","to":"transformer","kind":"supply"},
+      {"from":"driver","to":"driver_cathode","kind":"supply"},
+      {"from":"driver","to":"driver_bypass","kind":"supply"},
+      {"from":"power","to":"power_cathode","kind":"supply"},
+      {"from":"power","to":"power_bypass","kind":"supply"}
+    ]
+  },
+  "pp_triode": {
+    "base": [
+      {"from":"input","to":"driver","kind":"signal"},
+      {"from":"driver","to":"phase_splitter","kind":"signal"},
+      {"from":"phase_splitter","to":"coupling_left","kind":"signal"},
+      {"from":"coupling_left","to":"power_left","kind":"signal"},
+      {"from":"power_left","to":"transformer","kind":"signal"},
+      {"from":"transformer","to":"output","kind":"signal"},
+      {"from":"phase_splitter","to":"coupling_right","kind":"signal"},
+      {"from":"coupling_right","to":"power_right","kind":"signal"},
+      {"from":"power_right","to":"transformer","kind":"signal"},
+      {"from":"mains_transformer","to":"rectifier","kind":"supply"},
+      {"from":"rectifier","to":"reservoir","kind":"supply"},
+      {"from":"rectifier","to":"choke","kind":"supply"},
+      {"from":"choke","to":"filter","kind":"supply"},
+      {"from":"choke","to":"transformer","kind":"supply"},
+      {"from":"choke","to":"phase_splitter","kind":"supply"},
+      {"from":"choke","to":"driver","kind":"supply"}
+    ]
+  },
+  "pp_pentode": {
+    "base": [
+      {"from":"input","to":"phase_splitter","kind":"signal"},
+      {"from":"phase_splitter","to":"power_left","kind":"signal"},
+      {"from":"power_left","to":"transformer","kind":"signal"},
+      {"from":"transformer","to":"output","kind":"signal"},
+      {"from":"phase_splitter","to":"power_right","kind":"signal"},
+      {"from":"power_right","to":"transformer","kind":"signal"},
+      {"from":"transformer","to":"feedback","kind":"signal"},
+      {"from":"feedback","to":"phase_splitter","kind":"signal"},
+      {"from":"screen_feed","to":"power_left","kind":"supply"},
+      {"from":"screen_feed","to":"power_right","kind":"supply"},
+      {"from":"mains_transformer","to":"rectifier","kind":"supply"},
+      {"from":"rectifier","to":"reservoir","kind":"supply"},
+      {"from":"rectifier","to":"choke","kind":"supply"},
+      {"from":"choke","to":"filter","kind":"supply"},
+      {"from":"choke","to":"transformer","kind":"supply"},
+      {"from":"choke","to":"phase_splitter","kind":"supply"},
+      {"from":"choke","to":"screen_feed","kind":"supply"}
+    ]
+  },
+  "ss_feedback": {
+    "base": [
+      {"from":"input","to":"input_coupling","kind":"signal"},
+      {"from":"input_coupling","to":"input_bias","kind":"signal"},
+      {"from":"input_coupling","to":"differential","kind":"signal"},
+      {"from":"differential","to":"vas","kind":"signal"},
+      {"from":"vas","to":"miller","kind":"signal"},
+      {"from":"miller","to":"differential","kind":"signal"},
+      {"from":"vas","to":"bias","kind":"signal"},
+      {"from":"bias","to":"drivers","kind":"signal"},
+      {"from":"drivers","to":"emitters","kind":"signal"},
+      {"from":"emitters","to":"emitter_resistors","kind":"signal"},
+      {"from":"emitter_resistors","to":"output_coil","kind":"signal"},
+      {"from":"output_coil","to":"output","kind":"signal"},
+      {"from":"emitter_resistors","to":"zobel","kind":"signal"},
+      {"from":"emitter_resistors","to":"feedback","kind":"signal"},
+      {"from":"feedback","to":"differential","kind":"signal"},
+      {"from":"mains_transformer","to":"rectifier","kind":"supply"},
+      {"from":"rectifier","to":"reservoir","kind":"supply"},
+      {"from":"reservoir","to":"tail_source","kind":"supply"},
+      {"from":"tail_source","to":"differential","kind":"supply"},
+      {"from":"reservoir","to":"vas_source","kind":"supply"},
+      {"from":"vas_source","to":"vas","kind":"supply"},
+      {"from":"reservoir","to":"drivers","kind":"supply"},
+      {"from":"reservoir","to":"emitters","kind":"supply"}
+    ]
+  },
+  "mosfet_follower": {
+    "base": [
+      {"from":"input","to":"jfet","kind":"signal"},
+      {"from":"jfet","to":"mosfet","kind":"signal"},
+      {"from":"mosfet","to":"output","kind":"signal"},
+      {"from":"mosfet","to":"coupling","kind":"signal"},
+      {"from":"coupling","to":"jfet","kind":"signal"},
+      {"from":"mosfet","to":"gate_protection","kind":"signal"},
+      {"from":"jfet_supply","to":"jfet","kind":"supply"},
+      {"from":"supply","to":"mosfet","kind":"supply"}
+    ],
+    "capacitor": [
+      {"from":"input","to":"jfet","kind":"signal"},
+      {"from":"jfet","to":"mosfet","kind":"signal"},
+      {"from":"mosfet","to":"coupling","kind":"signal"},
+      {"from":"coupling","to":"output","kind":"signal"},
+      {"from":"mosfet","to":"gate_protection","kind":"signal"},
+      {"from":"jfet_supply","to":"jfet","kind":"supply"},
+      {"from":"supply","to":"mosfet","kind":"supply"}
+    ]
+  },
+  "line_stage": {
+    "base": [
+      {"from":"input","to":"gain","kind":"signal"},
+      {"from":"gain","to":"coupling","kind":"signal"},
+      {"from":"coupling","to":"output","kind":"signal"},
+      {"from":"supply","to":"plate","kind":"supply"},
+      {"from":"plate","to":"gain","kind":"supply"},
+      {"from":"gain","to":"cathode","kind":"supply"}
+    ],
+    "follower": [
+      {"from":"input","to":"gain","kind":"signal"},
+      {"from":"gain","to":"follower","kind":"signal"},
+      {"from":"follower","to":"coupling","kind":"signal"},
+      {"from":"coupling","to":"output","kind":"signal"},
+      {"from":"supply","to":"plate","kind":"supply"},
+      {"from":"plate","to":"gain","kind":"supply"},
+      {"from":"gain","to":"cathode","kind":"supply"},
+      {"from":"supply","to":"follower","kind":"supply"},
+      {"from":"follower","to":"follower_cathode","kind":"supply"}
+    ],
+    "bypass": [
+      {"from":"input","to":"gain","kind":"signal"},
+      {"from":"gain","to":"coupling","kind":"signal"},
+      {"from":"coupling","to":"output","kind":"signal"},
+      {"from":"supply","to":"plate","kind":"supply"},
+      {"from":"plate","to":"gain","kind":"supply"},
+      {"from":"gain","to":"cathode","kind":"supply"},
+      {"from":"gain","to":"bypass","kind":"supply"}
+    ],
+    "follower_bypass": [
+      {"from":"input","to":"gain","kind":"signal"},
+      {"from":"gain","to":"follower","kind":"signal"},
+      {"from":"follower","to":"coupling","kind":"signal"},
+      {"from":"coupling","to":"output","kind":"signal"},
+      {"from":"supply","to":"plate","kind":"supply"},
+      {"from":"plate","to":"gain","kind":"supply"},
+      {"from":"gain","to":"cathode","kind":"supply"},
+      {"from":"supply","to":"follower","kind":"supply"},
+      {"from":"gain","to":"bypass","kind":"supply"},
+      {"from":"follower","to":"follower_cathode","kind":"supply"}
+    ]
+  }
+}

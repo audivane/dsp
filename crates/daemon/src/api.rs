@@ -64,6 +64,10 @@ pub struct EngineSnapshot {
     pub dsp_active: bool,
     pub active_sink: Option<SinkChoice>,
     pub ab: Option<AbStatus>,
+    /// Each Harmonics side's load calibration (A, B): the gain, dB, and
+    /// whether its measurement is pending.
+    pub load_calibration: [Option<(f64, bool)>; 2],
+    pub load_calibration_held_generation: Option<u64>,
     pub volume: Option<VolumeStatus>,
     /// PipeWire node ids of our two sinks, when registered.
     pub dsp_node: Option<u32>,
@@ -72,6 +76,8 @@ pub struct EngineSnapshot {
     pub frames_out: u64,
     /// Config generation currently active on the RT DSP chain.
     pub chain_generation: u64,
+    /// Swap sequence of the installed chain, including same-format reopens.
+    pub chain_swap_seq: u64,
     /// Cumulative gap/glitch telemetry from the driver.
     pub gaps: DriverGapCounters,
     /// Probed capabilities of the open device.
@@ -94,6 +100,14 @@ pub struct EngineSnapshot {
     /// The configured device is not there; the sinks run on the engine's
     /// own clock until it is back.
     pub waiting_for_device: bool,
+}
+
+/// Measured wall time of each stage as a fraction of a playback period.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StageLoad {
+    pub upsampler: f64,
+    pub circuit: f64,
+    pub class_ab: f64,
 }
 
 /// Varispeed as the overload fallback sees it ([`Engine::varispeed_request`]).
@@ -129,22 +143,85 @@ impl Default for VarispeedRequest {
     }
 }
 
+/// Who asks the engine for a config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplyKind {
+    /// A user edit, refused when it brings in a floor-bound circuit this
+    /// machine timed too slow.
+    Edit,
+    /// The service rebuilding what it already plays or falls back to (an
+    /// overload step, its end, a rate plan, a device rename): never refused
+    /// for that timing; a slow circuit keeps or raises the status warning.
+    Internal,
+}
+
 /// Implemented by `engine::RealEngine`; all methods are called from
 /// non-real-time threads and may block briefly (never for audio-cycle work).
 pub trait Engine: Send + Sync + 'static {
     /// Apply a new configuration: rebuild what changed off the RT thread and
     /// swap it in without a gap (EQ/A-B changes) or with a short mute ramp
-    /// (device/rate/ratio changes).
+    /// (device/rate/ratio changes). A user edit ([`ApplyKind::Edit`]).
     fn apply(&self, cfg: &EngineConfig) -> Result<(), EngineError>;
+    /// [`Self::apply`] for an [`ApplyKind::Internal`] rebuild.
+    fn apply_internal(&self, cfg: &EngineConfig) -> Result<(), EngineError> {
+        self.apply(cfg)
+    }
+    /// Apply a transient chain edit only at the observed source and DAC
+    /// rate: an overload step, so an [`ApplyKind::Internal`] rebuild.
+    fn apply_at_dac_rate(
+        &self,
+        cfg: &EngineConfig,
+        _source: u32,
+        _output: u32,
+    ) -> Result<(), EngineError> {
+        self.apply(cfg)
+    }
     fn ab_select(&self, side: AbSide, crossfade_ms: f64) -> Result<AbStatus, EngineError>;
+    /// The requested and the fully audible A/B path identities, respectively.
+    /// Hops are tagged with the latter. Engines that swap paths override this.
+    fn ab_measure_pair(&self) -> (Option<u64>, Option<u64>) {
+        let snap = self.snapshot();
+        (
+            Some(
+                snap.load_calibration_held_generation
+                    .unwrap_or(snap.chain_generation),
+            ),
+            Some(snap.chain_generation),
+        )
+    }
+
     /// Measured A/B level matching: meter both sides of the running pair
     /// for the measurement `epoch` (0 stops). The audio thread picks it up
     /// on its next block; nothing runs without a pair. No-op by default.
     fn set_ab_measure(&self, _epoch: u32) {}
     /// Append the measurement hops the audio thread completed since the
     /// last call to `out`. Nothing by default.
-    fn take_ab_hops(&self, _out: &mut Vec<audivane_dsp_core::ab_measure::AbHop>) {}
+    fn take_ab_hops(&self, _out: &mut Vec<(u64, audivane_dsp_core::ab_measure::AbHop)>) {}
     fn snapshot(&self) -> EngineSnapshot;
+    /// Consume the latest stage timing for this installed chain.
+    fn take_stage_load(&self, _chain_swap_seq: u64) -> Option<StageLoad> {
+        None
+    }
+    fn class_ab_cap_feedback(
+        &self,
+        _landing: crate::control::overload::class_ab::CapLanding,
+    ) -> Option<crate::control::overload::class_ab::CapFeedback> {
+        None
+    }
+    fn class_ab_work_cap(
+        &self,
+        _landing: crate::control::overload::class_ab::CapLanding,
+    ) -> Option<audivane_protocol::ipc::ClassAbWorkCap> {
+        None
+    }
+    fn set_class_ab_work_cap(
+        &self,
+        _landing: crate::control::overload::class_ab::CapLanding,
+        _mode: audivane_protocol::ipc::ClassAbWorkCap,
+    ) {
+    }
+    /// Sample and adapt followers at their own playback deadlines.
+    fn govern_follower_solver_rates(&self, _graph_rate: u32) {}
     /// The volume as applied (as in [`EngineSnapshot::volume`]) and a counter
     /// that moves whenever it changes, also without a config change (a staged
     /// hardware raise landing, a mixer readback on an open). The control plane's
@@ -152,10 +229,22 @@ pub trait Engine: Send + Sync + 'static {
     fn volume_state(&self) -> (Option<VolumeStatus>, u64) {
         (self.snapshot().volume, 0)
     }
+    /// The level the playing chain A's output calibration moves `config`
+    /// by for the load in use, dB, when `config` is that side's system and
+    /// load (edited or not): what a readout of it applies to match what is
+    /// heard. None by default.
+    fn load_level_db(&self, _config: &audivane_protocol::HarmonicsConfig) -> Option<f64> {
+        None
+    }
     /// The convolution guards' warnings of the config applied last
     /// ([`audivane_protocol::ipc::Status::conv_warnings`]). None by default.
     fn conv_warnings(&self) -> Vec<audivane_protocol::ipc::ConvWarning> {
         Vec::new()
+    }
+    /// A floor-bound circuit the last chain landing timed above real time
+    /// ([`audivane_protocol::ipc::Status::circuit_floor`]). None by default.
+    fn circuit_floor_warning(&self) -> Option<audivane_protocol::ipc::OverloadReport> {
+        None
     }
     /// The enabled convolution items of `convs`, loaded at `rate` as a
     /// chain build loads them (through the engine's IR cache, resampled,
@@ -173,6 +262,11 @@ pub trait Engine: Send + Sync + 'static {
     /// reported, 0 when it is not in the path. Does not reset the meters.
     fn limiter_held_db(&self) -> f64 {
         0.0
+    }
+    /// Extra delay applied by stage overlap on the running main route,
+    /// in output frames. 0 when that route uses the ordinary path.
+    fn stage_overlap_delay_out_frames(&self) -> u32 {
+        0
     }
     /// Latest live spectrum frame, if any has been analysed.
     fn spectrum(&self) -> Option<Spectrum> {

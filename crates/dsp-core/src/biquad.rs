@@ -471,6 +471,16 @@ impl Eq {
     /// what they would hold had the new preamp played all along, so they
     /// carry over scaled (the EQ is not whole: the preamp moved).
     pub fn inherit_state_decay(&mut self, from: &Eq) -> (bool, f64) {
+        self.inherit_state_decay_scaled(from, &[])
+    }
+
+    /// Also account for a gain change at the EQ's input, by stream channel
+    /// (including when this EQ lives on a single worker lane).
+    pub(crate) fn inherit_state_decay_scaled(
+        &mut self,
+        from: &Eq,
+        input_gain_ratio: &[f64],
+    ) -> (bool, f64) {
         if self.channels != from.channels
             || self.first_channel != from.first_channel
             || self.states.len() != from.states.len()
@@ -487,15 +497,18 @@ impl Eq {
                 filter_at(&self.left, &self.right, &self.linked, idx),
                 filter_at(&from.left, &from.right, &from.linked, idx),
             );
-            let k = df.preamp / sf.preamp;
-            if df.preamp != sf.preamp {
+            let k = if df.preamp == sf.preamp {
+                1.0
+            } else {
                 all = false;
-                if !k.is_finite() || k == 0.0 {
-                    decay = decay.max(channel_decay(df, 0, &self.tilt, true));
-                    continue;
-                }
+                df.preamp / sf.preamp
+            };
+            let k = k * input_gain_ratio.get(idx).copied().unwrap_or(1.0);
+            if !k.is_finite() || k == 0.0 {
+                all = false;
+                decay = decay.max(channel_decay(df, 0, &self.tilt, true));
+                continue;
             }
-            let k = if df.preamp == sf.preamp { 1.0 } else { k };
             let (dst, src) = (&mut self.states[ch], &from.states[ch]);
             let mut whole = df.bands.len() == sf.bands.len() && dst.len() == src.len();
             let mut taken = 0;

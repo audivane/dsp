@@ -298,7 +298,6 @@ mod tests {
                 &OutputConfig {
                     bits,
                     dither: DitherKind::None,
-                    headroom_db: 0.0,
                 },
                 1,
                 42,
@@ -316,11 +315,7 @@ mod tests {
                 ]
             );
             for kind in KINDS {
-                let cfg = OutputConfig {
-                    bits,
-                    dither: kind,
-                    headroom_db: 0.0,
-                };
+                let cfg = OutputConfig { bits, dither: kind };
                 let mut a = Quantizer::new(&cfg, 1, 42);
                 let mut b = Quantizer::new(&cfg, 1, 42);
                 let x = [1.0, -1.0, 0.25];
@@ -351,7 +346,6 @@ mod tests {
                     &OutputConfig {
                         bits,
                         dither: DitherKind::Feedback5,
-                        headroom_db: 0.0,
                     },
                     1,
                     seed,
@@ -384,11 +378,20 @@ mod tests {
 
     #[test]
     fn production_quantizer_rails_noise_and_sines_never_wrap() {
+        assert_packed_output_never_wraps(1 << 13);
+    }
+
+    #[cfg(feature = "qualification")]
+    #[test]
+    fn qualification_production_quantizer_never_wraps_over_long_records() {
+        assert_packed_output_never_wraps(1 << 18);
+    }
+
+    fn assert_packed_output_never_wraps(n: usize) {
         let mut kinds = KINDS.to_vec();
         kinds.extend([DitherKind::None, DitherKind::Tpdf, DitherKind::Shaped]);
-        // More than a quarter million frames for EACH independent waveform,
-        // bit depth, mode and seed; use odd blocks to cross state boundaries.
-        let n = 1 << 18;
+        // Odd blocks cross feedback and dither state boundaries for each
+        // waveform, word size, mode and seed.
         let mut input = [0.0; 257];
         let mut out = [0; 257];
         for kind in kinds {
@@ -397,15 +400,7 @@ mod tests {
                     let mut worst = 0.0f64;
                     let mut clips = 0;
                     for waveform in 0..6 {
-                        let mut q = Quantizer::new(
-                            &OutputConfig {
-                                bits,
-                                dither: kind,
-                                headroom_db: 0.0,
-                            },
-                            1,
-                            seed,
-                        );
+                        let mut q = Quantizer::new(&OutputConfig { bits, dither: kind }, 1, seed);
                         let mut signal = Kiss::new(123, 0);
                         let scale = 2f64.powi(bits as i32 - 1);
                         let v_scale = if kind.enables_processing() {

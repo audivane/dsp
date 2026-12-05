@@ -128,13 +128,30 @@ pub fn eq_resolved(profile: &EqProfile) -> bool {
 /// response there (a stage changed whose response is not kept). Writes
 /// `channels x BANDS` values into `out`. Real-time safe.
 pub fn edit_size(old: &[Vec<Complex64>], new: &[Vec<Complex64>], flat: f64, out: &mut [f64]) {
-    for ((o, n), dst) in old.iter().zip(new).zip(out.as_chunks_mut::<BANDS>().0) {
+    weighted_edit_size(old, new, |_| (1.0, flat), out);
+}
+
+/// As in [`edit_size`], with a per-channel scale for the EQ difference
+/// and a per-channel flat term for the stages feeding it.
+pub(crate) fn weighted_edit_size(
+    old: &[Vec<Complex64>],
+    new: &[Vec<Complex64>],
+    weights: impl Fn(usize) -> (f64, f64),
+    out: &mut [f64],
+) {
+    for (ch, ((o, n), dst)) in old
+        .iter()
+        .zip(new)
+        .zip(out.as_chunks_mut::<BANDS>().0)
+        .enumerate()
+    {
+        let (eq_gain, flat) = weights(ch);
         for (b, d) in dst.iter_mut().enumerate() {
             let lo = (b * BAND_FINE).saturating_sub(1);
             let hi = ((b + 1) * BAND_FINE + 1).min(FINE_POINTS);
             let mut m = 0.0f64;
             for p in lo..hi {
-                let v = (n[p] - o[p]).norm() + flat * n[p].norm().max(o[p].norm());
+                let v = eq_gain * (n[p] - o[p]).norm() + flat * n[p].norm().max(o[p].norm());
                 // A NaN (a response that is not finite) refuses below.
                 m = if v.is_nan() { f64::NAN } else { m.max(v) };
                 if m.is_nan() {

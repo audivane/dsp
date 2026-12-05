@@ -80,7 +80,9 @@ minus_3_db_hz: number,
  * First frequency at or above the source Nyquist after which every
  * response point stays at or below the design's target attenuation
  * (derived from `kaiser_beta`). The transition band between Nyquist and
- * this point may be above that level.
+ * this point may be above that level. A `block_fft*` preset fixes it at
+ * 1.1x the source Nyquist: its brick wall keeps that bin, so the
+ * passband's own edge is not the stopband.
  */
 stopband_start_hz: number, 
 /**

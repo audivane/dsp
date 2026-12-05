@@ -33,10 +33,7 @@ export function patchError(patch: unknown): string | null {
     if (!isObject(patch.output)) return "ab.b.patch.output must be an object (side B may set its own bits and dither)";
     const bad = Object.keys(patch.output).find((k) => k !== "bits" && k !== "dither");
     if (bad) {
-      const why =
-        bad === "headroom_db"
-          ? "both sides take the same output headroom before the mix"
-          : "side B may set only its own bits and dither; the device, its format and the rate are shared";
+      const why = "side B may set only its own bits and dither; the device, its format and the rate are shared";
       return `ab.b.patch.output.${bad} may not differ from chain A (${why})`;
     }
   }
@@ -79,10 +76,3 @@ export function chainB(ab: AbConfig, a: ChainConfig): ChainConfig {
 
 /** The "Flat" side B: chain A without EQ and convolution. */
 export const FLAT_PATCH = { eq: null, convolution: [] };
-
-/** What side B is called: its label, else a preset's EQ name, else a generic name. */
-export function abLabel(ab: AbConfig): string {
-  if (ab.label) return ab.label;
-  if ("chain" in ab.b) return ab.b.chain.eq?.name || "Preset";
-  return JSON.stringify(ab.b.patch) === JSON.stringify(FLAT_PATCH) ? "Flat" : "Changed";
-}

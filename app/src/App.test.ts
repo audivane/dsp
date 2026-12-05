@@ -1,0 +1,28 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { expect, it, vi } from "vitest";
+import { App } from "./App";
+import { MockTransport } from "./api/mock";
+import type { HarmonicsConfig } from "./api/types";
+import { AppStore, type AppState } from "./store/store";
+
+const fixture = vi.hoisted(() => ({ store: null as AppStore | null }));
+vi.mock("./store/store", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./store/store")>()),
+  store: () => fixture.store,
+  useApp: (select: (s: AppState) => unknown) => select(fixture.store!.getState()),
+}));
+vi.mock("./components/TopBar", () => ({ TopBar: () => null, DevicePicker: () => null }));
+
+it("shows upgrade instructions when a legacy Harmonics config arrives before status", () => {
+  const transport = new MockTransport();
+  const app = fixture.store = new AppStore(transport);
+  app.set({ conn: "up", appImage: { systemPackage: true, installed: null } });
+  const config = transport.daemon.config;
+  config.chain.harmonics = { enabled: true, layers: [] } as unknown as HarmonicsConfig;
+  app.applyConfig(config);
+
+  const html = renderToStaticMarkup(createElement(App));
+  expect(html).toContain("Update the Audivane DSP engine");
+  expect(html).toContain("avdsp upgrade");
+});

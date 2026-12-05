@@ -216,20 +216,22 @@ fn graph_it_default_sink_snapshot_restore() {
         env_logger::Env::default().default_filter_or("avdsp_it=debug,audivane_dsp_daemon=debug"),
     )
     .try_init();
-    for tool in ["pactl", "pw-play", "pw-dump", "pw-metadata"] {
-        if !have(tool) {
-            eprintln!("skipping graph test: {tool} not available");
-            return;
-        }
-    }
-    if run("pactl", &["info"]).status.code() != Some(0) {
-        eprintln!("skipping graph test: no PipeWire/PulseAudio session");
-        return;
-    }
     if skip_default_tests() {
         eprintln!("skipping (set AUDIVANE_IT_DEFAULT_SINK=1 to run it)");
         return;
     }
+    // Asked for: a missing tool or session fails, never a green skip.
+    for tool in ["pactl", "pw-play", "pw-dump", "pw-metadata"] {
+        assert!(
+            have(tool),
+            "AUDIVANE_IT_DEFAULT_SINK is set: {tool} not available"
+        );
+    }
+    assert_eq!(
+        run("pactl", &["info"]).status.code(),
+        Some(0),
+        "AUDIVANE_IT_DEFAULT_SINK is set: no PipeWire/PulseAudio session"
+    );
 
     let guard = DefaultGuard::capture();
     guard.restore();

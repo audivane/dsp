@@ -43,7 +43,7 @@ import { aboveDeviceBlock,
   unreachableNote,
   unreachableSources,
 } from "../lib/upsamplerRate";
-import { isRecommendedUpsampler, RECOMMENDED_BLURB, RECOMMENDED_DETAIL, RECOMMENDED_LABEL, RECOMMENDED_TIP } from "../lib/upsamplerRecommended";
+import { isRecommendedUpsampler, RECOMMENDED_BLURB, RECOMMENDED_DETAIL, RECOMMENDED_LABEL, RECOMMENDED_SUMMARY, RECOMMENDED_TIP } from "../lib/upsamplerRecommended";
 import { designKey, RECOMMENDED_PRESET, refusalField } from "../lib/filterDesign";
 import { AdvancedDesign, BasisNote, CustomDesignControls, useDesignCheck } from "./CustomDesign";
 import { store, useApp } from "../store/store";
@@ -288,7 +288,7 @@ export function RateControls({ u, set, live, notes, allowedRates, pipelines }: {
       )}
       {offer && (
         <div className="notice warn ups-offer" role="alert">
-          <span>Not sent: the custom design does not run at this rate setting. {offer.text} Use a preset, or change the design (a length per input sample suits fractional ratios).</span>
+          <span title="A length per input sample suits fractional ratios">Not sent: the custom design does not run at this rate. {offer.text} Use a preset or change the design.</span>
           <button type="button" className="btn small" onClick={() => setOffer(null)}>
             Cancel
           </button>
@@ -373,7 +373,7 @@ export function FilterControls(props: FilterProps) {
       <BuildingNotice />
       {liveDraft && (
         <div className="notice warn ups-draft" role="status">
-          <span>Not applied: {errors.length > 0 ? "fix the marked fields." : "the engine refused it."} The design that plays now stays until then.</span>
+          <span>Not applied: {errors.length > 0 ? "fix the marked fields." : "the engine refused it."} The current design keeps playing.</span>
           <button type="button" className="btn small" title="Go back to the design that plays now" onClick={() => st.discardUpsDraft()}>
             Discard changes
           </button>
@@ -423,13 +423,10 @@ function BuildingNotice() {
   // Quick builds finish before anything shows.
   if (secs < 1) return null;
   return (
-    <div className="notice ups-building" role="status" aria-live="polite">
+    <div className="notice ups-building" role="status" aria-live="polite" title="The current filter plays until the new one is built. A newer edit runs after it.">
       <span className="ups-building-dot" aria-hidden="true" />
       <span>
-        Building filter… {secs} s.{" "}
-        {building.waiting
-          ? "Taking longer than usual: still waiting for the engine."
-          : "Long filters take a while; the one that plays now stays until it is done. A newer edit runs after it."}
+        Building filter… {secs} s. {building.waiting ? "Still waiting for the engine." : "The current filter plays until then."}
       </span>
     </div>
   );
@@ -536,7 +533,7 @@ function PresetControls({ u, set, blocked }: { u: UpsamplerConfig; set: Set; blo
       <>
         {grid}
         <div className="ups-preset-detail">
-          <span>{RECOMMENDED_DETAIL}</span>
+          <span title={RECOMMENDED_DETAIL}>{RECOMMENDED_SUMMARY}</span>
           <EditAsCustom name={RECOMMENDED_PRESET} off={off} />
         </div>
       </>
@@ -547,8 +544,8 @@ function PresetControls({ u, set, blocked }: { u: UpsamplerConfig; set: Set; blo
       <>
         {grid}
         <Row label="Preset">
-          <span className="hint">
-            {u.preset} (this app does not know this preset yet: update the app). It runs as the engine defines it.
+          <span className="hint" title="This app version does not know this preset. It runs as the engine defines it.">
+            {u.preset}: unknown to this app version
           </span>
         </Row>
       </>

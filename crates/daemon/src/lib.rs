@@ -7,3 +7,6 @@
 pub mod api;
 pub mod control;
 pub mod engine;
+
+#[cfg(test)]
+mod harmonics_test_wiring;

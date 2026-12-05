@@ -10,20 +10,16 @@
 
 import type { HarmonicsLive } from "../api/types";
 
-/** One history point (a frame of music). `null` levels: a gap (silence, idle, off). */
+/** One history point. A missing measurement leaves a gap in its own trace. */
 export interface LivePoint {
   /** Wall clock, ms. */
   t: number;
-  /** Added content, dBc (relative to the music out). */
-  added: number | null;
-  /** The loudest stretch of the frame's last second, dBc. */
-  peak: number | null;
-  /** The deepest sag's turn-down now, dB (≥ 0; 0 without sag). */
+  /** The nonlinear residual, dB relative to the quiet linear prediction. */
+  residual: number | null;
+  /** The deepest rail sag now, dB (≥ 0; 0 without sag). */
   sag: number | null;
   /** The music's level, dBFS (sine-equivalent). */
   music: number | null;
-  /** Each part's level, dBc, by key (`h2`.., `even`, `odd`). */
-  parts: Record<string, number>;
 }
 
 /** History length: ten minutes. */
@@ -37,16 +33,12 @@ export type HistoryRange = (typeof HISTORY_RANGES)[number];
 
 /** A frame as a history point (a gap unless it is music). */
 export function pointOf(f: HarmonicsLive, t: number): LivePoint {
-  if (f.state !== "playing") return { t, added: null, peak: null, sag: null, music: null, parts: {} };
-  const parts: Record<string, number> = {};
-  for (const p of f.parts) parts[p.key] = p.level_db;
+  if (f.state !== "playing") return { t, residual: null, sag: null, music: null };
   return {
     t,
-    added: f.added_db,
-    peak: f.added_peak_db,
+    residual: f.nonlinear_db != null && Number.isFinite(f.nonlinear_db) ? f.nonlinear_db : null,
     sag: f.layers.reduce((m, l) => Math.max(m, l.sag_db), 0),
     music: f.music_level_dbfs,
-    parts,
   };
 }
 
@@ -83,16 +75,14 @@ export class LiveHistory {
 /** The session's history (survives leaving the page). */
 export const liveHistory = new LiveHistory();
 
-/** One bucket of the history chart: power means (dB) and maxima; `null` when it holds no music. */
+/** One bucket of the history chart, with measurements independent of one another. */
 export interface LiveBucket {
   t0: number;
   t1: number;
-  added: number | null;
-  peak: number | null;
+  residual: number | null;
   sag: number | null;
   music: number | null;
-  parts: Record<string, number>;
-  /** Points inside it. */
+  /** Playing frames inside it. */
   n: number;
 }
 
@@ -100,37 +90,40 @@ const toPow = (db: number) => Math.pow(10, db / 10);
 const toDb = (p: number) => (p > 0 ? 10 * Math.log10(p) : -160);
 
 /**
- * `points` in `[t1 − span, t1]` as `n` equal buckets: the added level and
- * each part as the mean power of its frames, the peak band and the sag as
- * their maxima, the music as its mean power.
+ * Bucket the residual and music independently in power, and retain the deepest
+ * sag. A bucket with a missing residual breaks the line even if music continues.
  */
 export function bucketHistory(points: readonly LivePoint[], t1: number, span: number, n: number): LiveBucket[] {
   const t0 = t1 - span;
   const w = span / n;
-  const acc = Array.from({ length: n }, (_, i) => ({ t0: t0 + i * w, t1: t0 + (i + 1) * w, a: 0, pk: -Infinity, sg: -Infinity, m: 0, parts: {} as Record<string, number>, n: 0 }));
+  const acc = Array.from({ length: n }, (_, i) => ({
+    t0: t0 + i * w,
+    t1: t0 + (i + 1) * w,
+    residualPower: 0,
+    residualGap: false,
+    musicPower: 0,
+    sag: null as number | null,
+    n: 0,
+  }));
   for (const p of points) {
-    if (p.t < t0 || p.t > t1 || p.added === null) continue;
+    if (p.t < t0 || p.t > t1) continue;
     const i = Math.min(n - 1, Math.floor((p.t - t0) / w));
     const b = acc[i];
-    b.a += toPow(p.added);
-    b.pk = Math.max(b.pk, p.peak ?? p.added);
-    b.sg = Math.max(b.sg, p.sag ?? 0);
-    b.m += toPow(p.music ?? -160);
-    for (const [k, v] of Object.entries(p.parts)) b.parts[k] = (b.parts[k] ?? 0) + toPow(v);
+    if (p.residual === null) b.residualGap = true;
+    if (p.music === null) continue;
+    if (p.residual !== null) b.residualPower += toPow(p.residual);
+    if (p.sag !== null) b.sag = Math.max(b.sag ?? 0, p.sag);
+    b.musicPower += toPow(p.music);
     b.n++;
   }
-  return acc.map((b) => {
-    if (!b.n) return { t0: b.t0, t1: b.t1, added: null, peak: null, sag: null, music: null, parts: {}, n: 0 };
-    const parts: Record<string, number> = {};
-    for (const [k, v] of Object.entries(b.parts)) parts[k] = toDb(v / b.n);
-    return { t0: b.t0, t1: b.t1, added: toDb(b.a / b.n), peak: b.pk, sag: b.sg, music: toDb(b.m / b.n), parts, n: b.n };
-  });
-}
-
-/** The newest point with music in `points`, if any. */
-export function lastMusic(points: readonly LivePoint[]): LivePoint | null {
-  for (let i = points.length - 1; i >= 0; i--) if (points[i].added !== null) return points[i];
-  return null;
+  return acc.map((b) => ({
+    t0: b.t0,
+    t1: b.t1,
+    residual: b.n && !b.residualGap ? toDb(b.residualPower / b.n) : null,
+    sag: b.sag,
+    music: b.n ? toDb(b.musicPower / b.n) : null,
+    n: b.n,
+  }));
 }
 
 /** A peak-hold spectrum: the larger of `held` and `next` per bin (a fresh copy of `next` when the grids differ). */
@@ -151,34 +144,6 @@ export function musicWeights(music: readonly number[], freqs: readonly number[],
     if (freqs[i] >= 20 && freqs[i] <= 20000) top = Math.max(top, v);
   });
   return music.map((v, i) => (freqs[i] < 20 || freqs[i] > 20000 || !Number.isFinite(top) ? 0 : Math.max(0, Math.min(1, 1 - (top - v) / range))));
-}
-
-/** A level in dB as text with a real minus: "−38 dB". */
-export const fmtLiveDb = (db: number, digits = 0) => (db < 0 ? "−" : "") + Math.abs(db).toFixed(digits);
-
-/** The legend label of a part key. */
-export function partLabel(key: string): string {
-  if (key === "even") return "Even orders";
-  if (key === "odd") return "Odd orders";
-  const k = Number(key.slice(1));
-  return Number.isFinite(k) ? `H${k}` : key;
-}
-
-/** The tooltip of a part key: what the line is. */
-export function partTitle(key: string): string {
-  if (key === "even") return "The even part of the stage's curve, (f(x) + f(−x)) / 2: every even order's harmonics of each note and the intermodulation between them.";
-  if (key === "odd") return "The odd part of the stage's curve, (f(x) − f(−x)) / 2, less what follows the music's level.";
-  const k = Number(key.slice(1));
-  const nth = ["", "", "2nd", "3rd", "4th", "5th", "6th", "7th", "8th", "9th"][k] ?? `${k}th`;
-  return `${nth}-order products: H${k} of every note plus the intermodulation this order makes between notes (on music they cannot be told apart; together they are exact).`;
-}
-
-/** A stable numeric key for the shared hide set (`H k` → k, even → 100, odd → 101, the total → 1). */
-export function partHideKey(key: string): number {
-  if (key === "even") return 100;
-  if (key === "odd") return 101;
-  const k = Number(key.slice(1));
-  return Number.isFinite(k) ? k : 0;
 }
 
 /**

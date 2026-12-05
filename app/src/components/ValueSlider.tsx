@@ -39,6 +39,8 @@ export interface ValueSliderProps {
    *  `snap` of one lands on it, and clicking a name sets it. */
   detents?: { value: number; label: string }[];
   snap?: number;
+  /** Use the exact typed value and let the caller report validation errors. */
+  onType?: (text: string) => void;
   onChange: (v: number, mode: "drag" | "commit") => void;
   /** Ends a drag, arrow-key or wheel gesture: flush any pending write and
    *  settle the draft without replaying the edit. */
@@ -146,11 +148,14 @@ export function ValueSlider(p: ValueSliderProps) {
     const t = typing;
     setTyping(null);
     if (t === null) return;
+    if (p.onType) { p.onType(t); return; }
     const v = parseNumber(t);
     if (v === null) return;
     const q = quant(v);
     if (q !== p.value) p.onChange(q, "commit");
   };
+
+  const editText = () => String(p.onType ? p.value : Number(p.value.toFixed(3)));
 
   return (
     <div className={"vslider" + (p.wide ? " wide" : "")}>
@@ -217,11 +222,11 @@ export function ValueSlider(p: ValueSliderProps) {
           htmlFor={p.id}
           tabIndex={p.disabled ? -1 : 0}
           title={p.disabled ? p.title : "Double-click (or Enter) to type a value"}
-          onDoubleClick={() => !p.disabled && setTyping(String(Number(p.value.toFixed(3))))}
+          onDoubleClick={() => !p.disabled && setTyping(editText())}
           onKeyDown={(e) => {
             if (!p.disabled && e.key === "Enter") {
               e.preventDefault();
-              setTyping(String(Number(p.value.toFixed(3))));
+              setTyping(editText());
             }
           }}
         >

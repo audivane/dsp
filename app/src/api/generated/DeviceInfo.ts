@@ -14,6 +14,11 @@ id: string,
  */
 card: string, 
 /**
+ * The card's index now (`/proc/asound`), how `hw:2,0` and `hw:2` name
+ * it. Absent from daemons that predate it.
+ */
+index?: number, 
+/**
  * PCM device name (e.g. `HDMI 0`), with the card name as a fallback.
  */
 name: string, hdmi: boolean, loopback: boolean, 

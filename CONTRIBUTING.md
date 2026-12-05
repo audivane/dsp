@@ -27,7 +27,7 @@ Security problems: see [SECURITY.md](SECURITY.md) instead of opening an issue.
    cargo fmt --check
    cargo clippy --all-targets
    cargo test                 # or cargo nextest run
-   (cd app && npm ci && npm run typecheck && npm test)
+   (cd app && npm ci && npm run typecheck && npm test && npm run build)
    ```
 
    [DEV.md](DEV.md) covers building, the headless test rig and running the

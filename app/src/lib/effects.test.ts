@@ -1,17 +1,20 @@
 import { describe, expect, it } from "vitest";
-import { crossfeedLevelDb, crossfeedLoudnessDb, crossfeedPeakDb, defaultHarmonics, HARMONIC_DEFAULT_SIGNS, harmonicsPeakDb, pitchActive, pitchCents } from "./effects";
-import type { ChebyshevLayer, CrossfeedConfig, HarmonicsConfig, PitchConfig } from "../api/types";
+import {
+  sameJson, crossfeedLevelDb, crossfeedLoudnessDb, crossfeedPeakDb,
+  defaultCrossfeed, defaultHarmonics, HARMONIC_DEFAULT_SIGNS, harmonicsPeakDb, layerDiffers,
+  layerSagDepth, loadLawOn, matchLoadLawProfile, moveLayer, pitchActive, pitchCents,
+  removeLayer, withLayer,
+} from "./effects";
+import type { ChebyshevLayer, CrossfeedConfig, PitchConfig } from "../api/types";
+import { activeLayers, type LayerSettings } from "./harmonicsDevices";
 
 const xf = (mode: CrossfeedConfig["mode"], cutoff_hz = 700, feed_db = 4.5): CrossfeedConfig => ({
-  enabled: true,
+  ...defaultCrossfeed(),
   mode,
   cutoff_hz,
   feed_db,
-  width: 1,
-  width_shape: "flat",
-  width_corner_hz: 700,
 });
-const harm = (p: Partial<HarmonicsConfig>): HarmonicsConfig => ({ ...defaultHarmonics(), ...p });
+const harm = (p: Partial<LayerSettings>): LayerSettings => ({ dc_block: true, layers: activeLayers(defaultHarmonics()), ...p });
 const pitch = (p: Partial<PitchConfig> = {}): PitchConfig => ({ enabled: true, cents: 0, quality: "high", ...p });
 
 describe("stereo width", () => {
@@ -42,7 +45,7 @@ describe("stereo width", () => {
 
 describe("harmonics", () => {
   /** One custom layer with levels H2..H9 (missing = off). */
-  const custom = (levels: (number | null)[], signs: ChebyshevLayer["signs"] = [...HARMONIC_DEFAULT_SIGNS]): HarmonicsConfig =>
+  const custom = (levels: (number | null)[], signs: ChebyshevLayer["signs"] = [...HARMONIC_DEFAULT_SIGNS]): LayerSettings =>
     harm({
       layers: [{ kind: "chebyshev", enabled: true, levels_db: Array.from({ length: 8 }, (_, i) => levels[i] ?? null) as ChebyshevLayer["levels_db"], signs, drive_db: 0, amount: 1 }],
     });
@@ -54,6 +57,33 @@ describe("harmonics", () => {
     // H3 positive instead of negative: expands, so the peak changes.
     const plus = custom([-20, -20, -20, -20, -20, -20, -20, -20], ["+", "+", "+", "+", "+", "+", "+", "+"]);
     expect(harmonicsPeakDb(plus)).not.toBeCloseTo(harmonicsPeakDb(all), 2);
+  });
+  it("normalizes asymmetric load laws and matches stage profiles", () => {
+    expect(loadLawOn(null)).toBe(false);
+    expect(loadLawOn({ exponent: 0 })).toBe(false);
+    expect(loadLawOn({ exponent: 0, low_exponent: 0.7 })).toBe(true);
+    expect(matchLoadLawProfile({ exponent: 0.45, low_exponent: 0.7 })).toBe("se_triode");
+    expect(matchLoadLawProfile({ exponent: 1, low_exponent: 1 })).toBe("class_a_mosfet");
+    expect(matchLoadLawProfile({ exponent: 0.3, low_exponent: 0.8 })).toBe("");
+    const base = custom([-30]).layers[0] as { kind: "chebyshev" } & ChebyshevLayer;
+    expect(layerDiffers({ ...base, load_law: { exponent: 0.5 } }, { ...base, load_law: { exponent: 0.5, low_exponent: 0.5 } })).toBe(false);
+    expect(layerDiffers({ ...base, load_law: { exponent: 0.45, low_exponent: 0.7 } }, { ...base, load_law: { exponent: 0.45 } })).toBe(true);
+    expect(layerDiffers({ ...base, load_law: { exponent: 0 } }, base)).toBe(false);
+  });
+  it("keeps a plate tap on the same donor through edits", () => {
+    const base = custom([-30]).layers[0] as { kind: "chebyshev" } & ChebyshevLayer;
+    const receiver = { ...base, preset: "driver", shared_supply: { donor_layer: 2, rc_ms: 150 }, sag: { depth_db: 1, attack_ms: 20, release_ms: 100 } };
+    const donor = { ...base, preset: "power", sag: { depth_db: 2, attack_ms: 20, release_ms: 100 } };
+    const config = harm({ layers: [receiver, base, donor] });
+    const moved = moveLayer(config, 2, 0);
+    const movedReceiver = { ...receiver, shared_supply: { donor_layer: 0, rc_ms: 150 } };
+    expect(moved.layers[1]).toEqual(movedReceiver);
+    expect(layerSagDepth(movedReceiver, moved.layers)).toBe(2);
+    const disabled = withLayer(moved, 0, (l) => ({ ...l, enabled: false }));
+    expect(disabled.layers[1]).toEqual(movedReceiver);
+    expect(layerSagDepth(movedReceiver, disabled.layers)).toBe(1);
+    expect(removeLayer(moved, 0).layers[0]).toEqual({ ...movedReceiver, shared_supply: undefined });
+    expect(removeLayer(config, 1).layers[0]).toEqual({ ...receiver, shared_supply: { donor_layer: 1, rc_ms: 150 } });
   });
 });
 
@@ -67,3 +97,12 @@ describe("pitch", () => {
   });
 });
 
+
+describe("sameJson", () => {
+  it("ignores key order and absent keys", () => {
+    expect(sameJson({ a: 1, b: { c: [1, { d: 2 }] } }, { b: { c: [1, { d: 2 }] }, a: 1 })).toBe(true);
+    expect(sameJson({ a: 1, x: undefined }, { a: 1 })).toBe(true);
+    expect(sameJson({ a: 1 }, { a: 2 })).toBe(false);
+    expect(sameJson([1, 2], [2, 1])).toBe(false);
+  });
+});

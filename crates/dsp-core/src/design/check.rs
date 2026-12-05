@@ -54,8 +54,7 @@ pub const BLOCK_OUTPUT_MAX_INPUT: usize = 1 << 19;
 
 /// The deepest automatic budget of an optimal design, dB: where f64
 /// still resolves its error (the equiripple exchange places its extremals
-/// to about 1e-10 of the gain; a least-squares solve floors near 150 dB),
-/// measured by `paths::optimal::tests::measure_limits`.
+/// to about 1e-10 of the gain and a least-squares solve floors near 150 dB).
 pub fn optimal_max_db(method: super::OptimalMethod) -> f64 {
     match method {
         super::OptimalMethod::Equiripple => super::paths::optimal::EQUIRIPPLE_MAX_DB,
@@ -71,9 +70,6 @@ pub const REFLECT_MAX_BAND_DB: f64 = 190.0;
 
 /// The output-span lengths: powers of two in this range.
 pub const SPAN_RANGE: (usize, usize) = (1 << 12, 1 << 22);
-
-/// The headroom range, dB.
-pub const HEADROOM_RANGE_DB: (f64, f64) = (0.0, 12.0);
 
 struct Checker {
     errors: Vec<FieldError>,
@@ -189,19 +185,6 @@ pub fn refusal(e: &super::DesignError, d: &FilterDesign) -> FieldError {
     FieldError {
         path: path.into(),
         message: e.to_string(),
-    }
-}
-
-/// The headroom bound (it sits beside the design).
-pub fn check_headroom(db: f64) -> Result<(), FieldError> {
-    let mut c = Checker { errors: Vec::new() };
-    c.range("headroom_db", db, HEADROOM_RANGE_DB);
-    match c.errors.pop() {
-        Some(mut e) => {
-            e.path = "headroom_db".into();
-            Err(e)
-        }
-        None => Ok(()),
     }
 }
 

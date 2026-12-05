@@ -92,7 +92,6 @@ fn measurement_config(mut config: ChainConfig) -> ChainConfig {
     config.output = OutputConfig {
         bits: 32,
         dither: DitherKind::None,
-        headroom_db: 0.0,
     };
     config
 }

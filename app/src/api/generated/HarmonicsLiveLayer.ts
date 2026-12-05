@@ -9,7 +9,7 @@ export type HarmonicsLiveLayer = {
  */
 layer: number, 
 /**
- * How far its sag turns the drive down now, dB (0 at rest; the deeper
+ * How far its supply rail has sagged now, dB (0 at rest; the deeper
  * channel).
  */
 sag_db: number, 

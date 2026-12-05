@@ -149,7 +149,12 @@ pub fn timeout_for(method: &str) -> Duration {
         "set_upsampler" | "check_design" | "set_config" | "load_preset" | "set_ab" => {
             BUILD_CALL_TIMEOUT
         }
-        "self_test" | "acquire_device" | "release_device" => SLOW_CALL_TIMEOUT,
+        "self_test"
+        | "acquire_device"
+        | "release_device"
+        | "harmonics_readout"
+        | "harmonics_spectrum"
+        | "harmonics_fit_apply" => SLOW_CALL_TIMEOUT,
         _ => CALL_TIMEOUT,
     }
 }

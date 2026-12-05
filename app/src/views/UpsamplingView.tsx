@@ -646,22 +646,24 @@ export function UpsamplingView() {
                   <span className="crossings-title" title="First frequency where the measured response falls to each level, refined to under 0.001 Hz. Click one to zoom to it.">
                     Crossings
                   </span>
-                  {r.crossings.map((c, i) => (
-                    <button
-                      key={c.level_db}
-                      type="button"
-                      className="crossing"
-                      aria-pressed={selected === i}
-                      title={`Zoom to the ${minus(String(c.level_db))} dB crossing`}
-                      onClick={() => {
-                        setSelected(i);
-                        setViews((prev) => ({ ...prev, trans: viewForCrossing(r.crossings, i, frames.trans.limits) }));
-                      }}
-                    >
-                      <span className="lvl">{minus(String(c.level_db))}</span>
-                      <span className="hz">{fmtHzStat(c.freq_hz, 3)}</span>
-                    </button>
-                  ))}
+                  <div className="crossings-list">
+                    {r.crossings.map((c, i) => (
+                      <button
+                        key={c.level_db}
+                        type="button"
+                        className="crossing"
+                        aria-pressed={selected === i}
+                        title={`Zoom to the ${minus(String(c.level_db))} dB crossing`}
+                        onClick={() => {
+                          setSelected(i);
+                          setViews((prev) => ({ ...prev, trans: viewForCrossing(r.crossings, i, frames.trans.limits) }));
+                        }}
+                      >
+                        <span className="lvl">{minus(String(c.level_db))}</span>
+                        <span className="hz">{fmtHzStat(c.freq_hz, 3)}</span>
+                      </button>
+                    ))}
+                  </div>
                 </div>
               )}
               <ResizeHandle
@@ -723,7 +725,7 @@ export function UpsamplingView() {
             </div>
           </div>
 
-          <div className="facts" aria-label="Measured filter statistics">
+          <div className="facts ups-facts" aria-label="Measured filter statistics">
             <div className="fact">
               <div className="k">Output rate</div>
               <div className="v">{ratioOff ? `Off · ${fmtRate(r.output_rate)}` : `${rateRatioText(r.rate_ratio)} · ${fmtRate(r.output_rate)}`}</div>
@@ -746,11 +748,13 @@ export function UpsamplingView() {
             </div>
           </div>
 
-          <p className="ups-caption">Measured by feeding a full-scale unit impulse through the engine&apos;s own upsampler filter.</p>
+          <p className="ups-caption">Measured with a full-scale impulse through the engine&apos;s own filter.</p>
           {r.design?.kind === "block_fft" && (
-            <p className="ups-caption">
-              Block FFT is not time-invariant: these curves are its response at one block position (an impulse at the start of a block), so they show how much it changes across a block, not
-              how a steady tone images. A steady tone&apos;s images come out far lower.
+            <p
+              className="ups-caption"
+              title="Block FFT is not time-invariant: these curves are its response to an impulse at the start of a block, so they show how much it changes across a block, not how a steady tone images. Its brick wall sits at the source Nyquist, so the stopband starts a tenth above it, where the images are."
+            >
+              Block FFT: response at one block position. A steady tone&apos;s images come out far lower.
             </p>
           )}
         </>

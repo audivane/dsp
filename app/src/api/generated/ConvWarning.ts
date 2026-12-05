@@ -16,12 +16,13 @@ side: AbSide,
  */
 device?: string, 
 /**
- * The output channel (0 = L, 1 = R).
+ * The output channel (0 = L, 1 = R; 0 for a `balance` warning, which
+ * is about the two ears rather than one output).
  */
 output: number, kind: ConvWarningKind, 
 /**
  * `subsonic`: the largest gain below the limit; `clip_risk`: the
- * row's peak gain. dB.
+ * row's peak gain; `balance`: how much louder the left ear is, dB.
  */
 gain_db: number, 
 /**
@@ -33,10 +34,7 @@ freq_hz: number | null,
  */
 limit_hz: number | null, 
 /**
- * `clip_risk`: the output headroom (`chain.output.headroom_db`), dB.
- */
-headroom_db: number | null, 
-/**
- * A one-line description, e.g. "Below 20 Hz: +4.2 dB on L".
+ * A one-line description, e.g. "The convolution: below 20 Hz, +4.2 dB
+ * on L".
  */
 message: string, };

@@ -1,7 +1,4 @@
-use audivane_dsp_core::{
-    Stage, db_to_lin,
-    limiter::{Limiter, MAX_HEADROOM_DB},
-};
+use audivane_dsp_core::{Stage, db_to_lin, limiter::Limiter};
 use audivane_protocol::{LimiterConfig, LimiterMode};
 use std::f64::consts::PI;
 
@@ -123,9 +120,9 @@ fn unity_is_exact_delay_and_reset_restores_it() {
     let mut limiter = Limiter::new(&config(LimiterMode::AutoHeadroom), 48_000, 1).unwrap();
     let mut loud = vec![4.0; 1000];
     limiter.process(&mut [&mut loud]);
-    assert!(limiter.take_status().headroom_db > 0.0);
+    assert!(limiter.take_status().gain_reduction_db > 0.0);
     limiter.reset();
-    assert_eq!(limiter.take_status().headroom_db, 0.0);
+    assert_eq!(limiter.take_status().gain_reduction_db, 0.0);
     let mut impulse = vec![0.0; 500];
     impulse[0] = 0.25;
     limiter.process(&mut [&mut impulse]);
@@ -201,11 +198,8 @@ fn block_geometry_is_irrelevant_and_headroom_holds() {
             let (b, sb) = run(&input, ratio, &[0, 257, 17, 1, 63], mode);
             assert_eq!(a, b);
             assert_eq!(sa, sb);
-            if mode == LimiterMode::AutoHeadroom {
-                assert!(sa.headroom_db >= 1.0);
-                assert!(sa.events > 0);
-                assert_eq!(sa.headroom_db % 0.5, 0.0);
-            }
+            // A limiter only: the virtual DAC headroom is the chain's.
+            assert_eq!(sa.headroom_db, 0.0);
         }
     }
 }
@@ -263,10 +257,11 @@ fn chain_limits_after_volume_and_ab_level_match() {
     gain.set_targets([1.0; 3], true);
     chain.process_f32_with_gain_tapped(&input, &mut out, &mut gain, Some(&mut tap));
     let stats = chain.process_f32_with_gain_tapped(&input, &mut out, &mut gain, Some(&mut tap));
-    // The material's need (1.25 + 0.7 dB reserve: 3.0 dB) was learnt under
-    // the volume; unity applies it at once. Only decisions that pull the
-    // level down count as events, and -10 dB covered this one.
-    assert_eq!(stats.limiter.headroom_db, 3.0);
+    // The material's need (1.25, with the step's overshoot between the
+    // samples at its onset, over the -0.7 dBFS detector ceiling: 4.0 dB)
+    // was learnt before the volume; unity applies it at once. Only steps
+    // that pull the level down count as events, and -10 dB covered this one.
+    assert_eq!(stats.limiter.headroom_db, 4.0);
     assert_eq!(stats.limiter.events, 0);
     assert_eq!(stats.clipped, 0);
     assert!(
@@ -301,108 +296,250 @@ fn chain_limits_after_volume_and_ab_level_match() {
     .unwrap();
     ab.select(Side::B, 0);
     assert_eq!(ab.latency_out_frames(), 240);
-    let stats = ab.process_f32_with_gain(&input, &mut out, &mut gain);
-    // +12 dB on 1.25 would need 15 dB; held headroom stops at the cap.
-    assert_eq!(stats.limiter.headroom_db, MAX_HEADROOM_DB);
+    let stats = ab.process_f32_with_gain_tapped(&input, &mut out, &mut gain, Some(&mut tap));
+    // A fixed (0 dB) shared headroom learns nothing: the limiter alone
+    // keeps +12 dB on 1.25 under the ceiling.
+    assert_eq!(stats.limiter.headroom_db, 0.0);
+    assert!(stats.limiter.gain_reduction_db > 10.0);
     assert!(ab.limiter().is_some() && chain.limiter().is_some());
     assert_eq!(stats.clipped, 0);
+    assert!(
+        tap.iter()
+            .all(|&x| f64::from(x.abs()) <= db_to_lin(-0.5) + 1e-7)
+    );
 }
 
-fn sine(seconds: f64, amplitude: f64) -> Vec<f64> {
-    (0..(seconds * 48_000.0) as usize)
-        .map(|i| amplitude * (2.0 * PI * 1000.0 * i as f64 / 48_000.0).sin())
-        .collect()
-}
-
-fn auto() -> LimiterConfig {
-    config(LimiterMode::AutoHeadroom)
-}
-
+/// The 80 Hz square is the historical failure of the sine-only amp bound.
+/// The clipped midband tone excites a different part of the amp and load.
 #[test]
-fn one_huge_sample_holds_at_most_the_cap() {
-    let mut input = vec![0.0; 1000];
-    input[500] = 1e6;
-    input.extend(sine(10.0, 0.5));
-    let (output, status) = run_at(&input, 48_000, &[4800], &auto());
-    // Exactly the capped held gain for the rest of the stream, not 120 dB.
-    for seconds in [3, 9] {
-        let i = seconds * 48_000;
-        assert_eq!(output[i + 240], input[i] * db_to_lin(-MAX_HEADROOM_DB));
-    }
-    assert_eq!(status.headroom_db, MAX_HEADROOM_DB);
-    assert_eq!(status.events, 1);
-}
-
-#[test]
-fn volume_changes_move_the_applied_headroom_at_once_both_ways() {
-    let mut limiter = Limiter::new(&auto(), 48_000, 1).unwrap();
-    let mut events = 0;
-    // `volume` is the digital gain ahead of the stage; feed what it outputs.
-    let mut feed = |limiter: &mut Limiter, seconds, volume: f64| {
-        limiter.set_volume_gain(volume);
-        let input: Vec<_> = sine(seconds, 1.2).iter().map(|x| x * volume).collect();
-        let mut output = input.clone();
-        for block in output.chunks_mut(512) {
-            limiter.process(&mut [block]);
-            events += limiter.take_status().events;
-        }
-        (input, output)
+fn a_hot_amp_side_respects_the_final_dac_ceiling() {
+    use audivane_dsp_core::{
+        ab_level::AbLevel,
+        chain::{AbChain, ChainSpec},
+        gain::StereoGainRamp,
     };
-    // Material at 1.2 needs 2.5 dB at unity volume.
-    feed(&mut limiter, 1.0, 1.0);
-    assert_eq!(limiter.headroom_db(), 2.5);
-    // -3 dB of volume covers it: no held attenuation, immediately, and
-    // exact pass-through once the release has finished.
-    limiter.set_volume_gain(db_to_lin(-3.0));
-    assert_eq!(limiter.headroom_db(), 0.0);
-    let (input, output) = feed(&mut limiter, 4.0, db_to_lin(-3.0));
-    let tail = input.len() - 24_000;
-    assert_eq!(&output[tail..], &input[tail - 240..input.len() - 240]);
-    // -1 dB covers 1 dB of it; back to unity needs all 2.5 dB again.
-    limiter.set_volume_gain(db_to_lin(-1.0));
-    assert!((limiter.headroom_db() - 1.5).abs() < 1e-12);
-    let (_, output) = feed(&mut limiter, 1.0, db_to_lin(-1.0));
-    assert!(output.iter().all(|x| x.abs() <= db_to_lin(-0.5)));
-    limiter.set_volume_gain(1.0);
-    assert_eq!(limiter.headroom_db(), 2.5);
-    // Mute: nothing to protect, and silence decides nothing.
-    limiter.set_volume_gain(0.0);
-    assert_eq!(limiter.headroom_db(), 0.0);
-    feed(&mut limiter, 1.0, 0.0);
-    limiter.set_volume_gain(1.0);
-    assert_eq!(limiter.headroom_db(), 2.5);
-    // One material decision in all of that.
-    assert_eq!(events, 1);
-}
+    use audivane_protocol::{
+        AmpGain, AmpProtection, ChainConfig, DitherKind, HarmonicsDeviceKind, harmonics_system,
+        ipc::AbHeadroom,
+    };
 
-/// Feed `seconds` of a 1 kHz sine per channel (`material[c]` before the
-/// gain) through the limiter at per-channel gains `gains`; returns events.
-fn feed_stereo(limiter: &mut Limiter, seconds: f64, material: [f64; 2], gains: [f64; 2]) -> u64 {
-    limiter.set_channel_gains(|c| gains[c]);
-    let unit = sine(seconds, 1.0);
-    let mut left: Vec<_> = unit.iter().map(|x| x * material[0] * gains[0]).collect();
-    let mut right: Vec<_> = unit.iter().map(|x| x * material[1] * gains[1]).collect();
-    let mut events = 0;
-    for (l, r) in left.chunks_mut(512).zip(right.chunks_mut(512)) {
-        limiter.process(&mut [l, r]);
-        events += limiter.take_status().events;
+    const RATE: u32 = 48_000;
+    const BLOCK: usize = 512;
+
+    let build = |mode| {
+        let mut plain = ChainConfig::neutral();
+        plain.limiter = config(mode);
+        plain.output.dither = DitherKind::None;
+        let mut amp = plain.clone();
+        let mut h = harmonics_system("set_amp").unwrap().to_config();
+        h.enabled = true;
+        h.amp_gain = AmpGain::Plus6;
+        h.amp_protection = AmpProtection::Off;
+        // The load's smaller full-scale voltage makes the drive over the
+        // DAC ceiling observable even after the stock fit's soft clipping.
+        for d in &mut h.devices {
+            if matches!(d.kind, HarmonicsDeviceKind::Load { .. }) {
+                d.inputs.iter_mut().for_each(|i| i.nominal_peak_v *= 0.5);
+                d.outputs.iter_mut().for_each(|o| o.nominal_peak_v *= 0.5);
+            }
+        }
+        amp.harmonics = Some(h);
+        let spec = |config| ChainSpec {
+            config,
+            sample_rate: RATE,
+            channels: 2,
+            max_block: BLOCK,
+            irs: None,
+        };
+        AbChain::new(
+            spec(amp),
+            spec(plain),
+            AbLevel {
+                headroom: AbHeadroom::Auto,
+                ..AbLevel::fixed(0.0)
+            },
+        )
+        .unwrap()
+    };
+
+    let mut limited = build(LimiterMode::Limit);
+    let mut bypassed = build(LimiterMode::Off);
+    assert_eq!(
+        limited.latency_out_frames(),
+        bypassed.latency_out_frames() + 240
+    );
+    let gain = &mut StereoGainRamp::unity(RATE);
+    let bypass_gain = &mut StereoGainRamp::unity(RATE);
+    let mut pcm = [0; BLOCK * 2];
+    let mut tap = [0.0; BLOCK * 2];
+    let mut rendered = Vec::new();
+    let mut at = 0;
+    for (name, frames, knob, stimulus) in [
+        ("cold square", 6_000, 0.0, 80),
+        ("attenuated square", 6_000, -20.0, 80),
+        ("hot square with master rise", 6_000, 0.0, 80),
+        ("hot clipped sine", 2_400, 0.0, 440),
+        ("drain", 4_096, 0.0, 0),
+    ] {
+        for (chain, gain) in [
+            (&mut limited, &mut *gain),
+            (&mut bypassed, &mut *bypass_gain),
+        ] {
+            chain.set_harmonics_master_volume(knob);
+            gain.set_volume_targets(knob, 0.0, false, false, false, at != 0);
+        }
+        let mut bypass_peak = 0.0_f64;
+        let mut bypass_clips = 0;
+        let mut reduction = 0.0_f64;
+        let end = at + frames;
+        while at < end {
+            let n = BLOCK.min(end - at);
+            let input: Vec<f32> = (at..at + n)
+                .flat_map(|frame| {
+                    let x = match stimulus {
+                        80 => {
+                            if frame % 600 < 300 {
+                                0.99
+                            } else {
+                                -0.99
+                            }
+                        }
+                        440 => (2.0 * (2.0 * PI * 440.0 * frame as f64 / f64::from(RATE)).sin())
+                            .clamp(-0.99, 0.99),
+                        _ => 0.0,
+                    } as f32;
+                    [x, x]
+                })
+                .collect();
+            let tap = &mut tap[..2 * n];
+            let dry = bypassed.process_f32_with_gain_tapped(
+                &input,
+                &mut pcm[..2 * n],
+                bypass_gain,
+                Some(tap),
+            );
+            bypass_peak = tap
+                .iter()
+                .fold(bypass_peak, |peak, x| peak.max(f64::from(x.abs())));
+            bypass_clips += dry.clipped;
+            let wet =
+                limited.process_f32_with_gain_tapped(&input, &mut pcm[..2 * n], gain, Some(tap));
+            assert_eq!(wet.clipped, 0, "{name}");
+            assert!(
+                pcm[..2 * n].iter().all(|&x| x != i32::MIN && x != i32::MAX),
+                "{name}"
+            );
+            reduction = reduction.max(wet.limiter.gain_reduction_db);
+            for (frame, pcm) in tap
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(pcm[..2 * n].as_chunks::<2>().0)
+            {
+                assert_eq!(pcm[0], pcm[1], "{name}: stereo limiter");
+                assert!(
+                    frame
+                        .iter()
+                        .all(|x| f64::from(x.abs()) <= db_to_lin(-0.5) + 1e-7),
+                    "{name}: pre-quantizer ceiling"
+                );
+                rendered.push(f64::from(pcm[0]) / 2_147_483_648.0);
+            }
+            at += n;
+        }
+        if matches!(
+            name,
+            "cold square" | "hot square with master rise" | "hot clipped sine"
+        ) {
+            assert!(
+                bypass_peak > 1.0 && bypass_clips > 0,
+                "{name}: bypass peak {bypass_peak}"
+            );
+            assert!(reduction > 0.0, "{name}: no DAC limiter reduction");
+        }
     }
-    events
+    let peak = reconstructed_peak(&rendered, 16);
+    assert!(peak <= db_to_lin(-0.5), "{} dBFS", dbfs(peak));
 }
 
 #[test]
-fn a_boosting_gain_does_not_panic_and_needs_more() {
-    // A digital boost ahead of the stage (the daemon never does this, the
-    // API allows it): no panic, and the need is measured after the boost.
-    let mut limiter = Limiter::new(&auto(), 48_000, 2).unwrap();
-    feed_stereo(&mut limiter, 0.5, [1.0, 1.0], [5.0, 5.0]);
-    assert_eq!(limiter.headroom_db(), MAX_HEADROOM_DB);
-    // Measured after the boost: 0.5 x 1.5 = 0.75 needs nothing, 0.8 x 1.5
-    // = 1.2 needs 2.5 dB.
-    let mut limiter = Limiter::new(&auto(), 48_000, 2).unwrap();
-    feed_stereo(&mut limiter, 0.5, [0.5, 0.5], [1.5, 1.5]);
-    assert_eq!(limiter.headroom_db(), 0.0);
-    let mut limiter = Limiter::new(&auto(), 48_000, 2).unwrap();
-    feed_stereo(&mut limiter, 0.5, [0.8, 0.8], [1.5, 1.5]);
-    assert_eq!(limiter.headroom_db(), 2.5);
+fn post_harmonics_master_cut_stays_after_the_amp_at_x2() {
+    use audivane_dsp_core::{
+        chain::{Chain, ChainSpec},
+        gain::StereoGainRamp,
+        resample::ManualConfig,
+    };
+    use audivane_protocol::{
+        ChainConfig, DitherKind, HarmonicsVolumePosition, RateTarget, harmonics_system,
+    };
+
+    const RATE: u32 = 48_000;
+    const BLOCK: usize = 480;
+    let mut h = harmonics_system("set_amp").unwrap().to_config();
+    h.enabled = true;
+    h.volume_position = HarmonicsVolumePosition::AfterHarmonics;
+    let mut config = ChainConfig::neutral();
+    config.output.dither = DitherKind::None;
+    config.harmonics = Some(h);
+    config.upsampler = ManualConfig {
+        target: RateTarget::Ratio(2),
+        taps: 256,
+        ..Default::default()
+    }
+    .into_upsampler_config()
+    .unwrap();
+
+    let mut chain = Chain::try_new(ChainSpec {
+        config,
+        sample_rate: RATE,
+        channels: 1,
+        max_block: BLOCK,
+        irs: None,
+    })
+    .unwrap();
+    assert_eq!(chain.output_rate(), 2 * RATE);
+    chain.set_harmonics_tap(true);
+    let input: [f32; BLOCK] =
+        std::array::from_fn(|i| (0.35 * (2.0 * PI * i as f64 / 48.0).sin()) as f32);
+    let mut render = |knob| {
+        chain.set_harmonics_master_volume(knob);
+        chain.reset();
+        let mut out = [0; 2 * BLOCK];
+        let mut quantizer_in = [0.0; 2 * BLOCK];
+        let mut gain = StereoGainRamp::unity(2 * RATE);
+        gain.set_volume_targets(knob, 0.0, false, false, false, false);
+        for _ in 0..12 {
+            let status = chain.process_f32_with_gain_tapped(
+                &input,
+                &mut out,
+                &mut gain,
+                Some(&mut quantizer_in),
+            );
+            assert_eq!(status.clipped, 0);
+        }
+        (chain.harmonics_tap().unwrap().output.to_vec(), quantizer_in)
+    };
+    let (amp_at_top, top) = render(0.0);
+    let (amp_at_cut, cut) = render(-6.0);
+    assert_eq!(
+        amp_at_top, amp_at_cut,
+        "the operating amp hears the same drive"
+    );
+    assert!(top.iter().any(|x| x.abs() > 0.1));
+    let projection = |k| {
+        amp_at_top
+            .iter()
+            .enumerate()
+            .fold([0.0; 2], |[re, im], (i, y)| {
+                let (sin, cos) = (2.0 * PI * k as f64 * i as f64 / 96.0).sin_cos();
+                [re + f64::from(*y) * cos, im + f64::from(*y) * sin]
+            })
+    };
+    let [re, im] = projection(2);
+    assert!(re.hypot(im) > 0.1, "the tap contains nonlinear amp output");
+    assert!(
+        top.iter()
+            .zip(cut)
+            .all(|(x, y)| (f64::from(*x) * db_to_lin(-6.0) - f64::from(y)).abs() < 1e-7)
+    );
 }

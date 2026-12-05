@@ -20,9 +20,8 @@
 //! file + fsync + rename + directory fsync) and synchronous, because saving a
 //! preset is an explicit user action.
 //!
-//! The chain is treated as an opaque value: this module serializes, compares
-//! and validates it but never interprets its stages (beyond counting EQ bands
-//! and convolution entries for `PresetInfo`).
+//! The preset store handles disk migrations before the chain is decoded.
+//! It counts EQ bands and convolution entries for `PresetInfo`.
 
 use crate::control::config::{self, ConfigStore, write_atomic};
 use audivane_protocol::ChainConfig;
@@ -306,6 +305,14 @@ impl PresetStore {
                     let mut value: serde_json::Value = serde_json::from_str(&text)
                         .map_err(|err| format!("{} is not a preset: {err}", path.display()))?;
                     let migrated = config::migrate_safety_modes(&mut value);
+                    let harmonics_migrated = match value.get_mut("chain") {
+                        Some(chain) => config::migrate_preset_harmonics(chain, "preset.chain")
+                            .map_err(|err| {
+                                format!("{}: cannot migrate Harmonics ({err})", path.display())
+                            })?,
+                        None => false,
+                    };
+                    let migrated = harmonics_migrated || migrated;
                     let preset = serde_json::from_value::<Preset>(value.clone())
                         .map_err(|err| format!("{} is not a preset: {err}", path.display()))?;
                     if migrated {
@@ -519,6 +526,93 @@ mod tests {
                 .contains(".tmp.")
         }));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An overwrite that fails before its rename, or a crash that leaves a
+    /// partial temp file, keeps the last good preset: it still lists and
+    /// loads, and the leftover is never read as a preset.
+    #[test]
+    fn an_interrupted_overwrite_keeps_the_last_good_preset() {
+        let dir = temp_dir("interrupted");
+        let store = PresetStore::new(&dir);
+        store.save(&Preset::new("Room", chain(2))).unwrap();
+        let path = dir.join("room.json");
+        let good_bytes = fs::read(&path).unwrap();
+        // `write_atomic`'s temp file beside it.
+        let tmp = dir.join(format!(".room.json.tmp.{}", std::process::id()));
+
+        fs::create_dir(&tmp).unwrap();
+        assert!(
+            store.save(&Preset::new("Room", chain(3))).is_err(),
+            "the injected failure took"
+        );
+        fs::remove_dir(&tmp).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), good_bytes);
+        assert_eq!(store.load("Room").unwrap().chain, chain(2));
+
+        fs::write(&tmp, &good_bytes[..good_bytes.len() / 2]).unwrap();
+        let names: Vec<String> = store.list().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, vec!["Room"]);
+        assert_eq!(store.load("Room").unwrap().chain, chain(2));
+        store.save(&Preset::new("Room", chain(3))).unwrap();
+        assert_eq!(store.load("Room").unwrap().chain, chain(3));
+        assert!(!tmp.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_harmonics_preset_is_written_back_and_bad_preset_is_left_alone() {
+        use serde_json::{Value, json};
+
+        let dir = temp_dir("harmonics-wiring");
+        let store = PresetStore::new(&dir).scoped(Some(PresetPart::Harmonics));
+        fs::create_dir_all(store.dir()).unwrap();
+        let path = store.dir().join("old-stack.json");
+        let old = json!({
+            "version": 1,
+            "name": "Old stack",
+            "chain": {"harmonics": {
+                "routing": "parallel",
+                "layers": [
+                    {"kind": "chebyshev", "levels_db": [-48, null, null, null, null, null, null, null]},
+                    {"kind": "chebyshev", "levels_db": [-55, null, null, null, null, null, null, null]}
+                ]
+            }},
+            "unchanged": {"data": true},
+        });
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let mut bad = old;
+        bad["name"] = json!("Bad stack");
+        bad["chain"]["harmonics"]["layers"] =
+            json!([{"kind": "rectified_set", "model": "unreadable"}]);
+        let bad_path = store.dir().join("bad-stack.json");
+        let bad_bytes = serde_json::to_vec(&bad).unwrap();
+        fs::write(&bad_path, &bad_bytes).unwrap();
+
+        assert_eq!(store.list()[0].name, "Old stack");
+        let preset = store.load("Old stack").unwrap();
+        assert_eq!(preset.part, Some(PresetPart::Harmonics));
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["unchanged"], json!({"data": true}));
+        let harmonics = preset.chain.harmonics.unwrap();
+        assert_eq!(saved["chain"]["harmonics"], json!(harmonics));
+        let fit = harmonics.devices[1].active_approximation().unwrap();
+        let levels: Vec<_> = fit
+            .layers
+            .iter()
+            .map(|layer| match layer {
+                audivane_protocol::HarmonicsLayer::Chebyshev(layer) => layer.levels_db[0],
+                _ => panic!("expected the saved Chebyshev layers"),
+            })
+            .collect();
+        assert_eq!(levels, vec![Some(-48.0), Some(-55.0)]);
+
+        let compact = serde_json::to_vec(&saved).unwrap();
+        fs::write(&path, &compact).unwrap();
+        assert_eq!(store.list().len(), 1);
+        assert_eq!(fs::read(path).unwrap(), compact);
+        assert_eq!(fs::read(bad_path).unwrap(), bad_bytes);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

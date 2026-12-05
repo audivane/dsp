@@ -112,13 +112,17 @@
 
 use crate::harmonics_layer::Split;
 use crate::harmonics_tilt::{TiltFilter, TiltState};
+use crate::hysteresis_machine::{
+    ALIGN_MAX, DOWN_MAX, GapState, Oversampler, Playback, RecordEq, ShortWave, ShortWaveState,
+    UP_MAX, biased_width, biquad_tick, dot, ring_push, ring_window,
+};
 use crate::{Complex64, db_to_lin, lin_to_db};
 pub use audivane_protocol::{
     HYSTERESIS_MAX_ASYMMETRY, HYSTERESIS_MAX_CALIBRATION_HZ, HYSTERESIS_MAX_EQ_DB,
     HYSTERESIS_MAX_EQ_HZ, HYSTERESIS_MAX_H3_DB, HYSTERESIS_MIN_CALIBRATION_HZ,
     HYSTERESIS_MIN_CLEAN_RATE_HZ, HYSTERESIS_MIN_EQ_HZ, HYSTERESIS_MIN_H3_DB,
 };
-use audivane_protocol::{HysteresisLayer, OrderTilt, TiltShelf};
+use audivane_protocol::{HysteresisLayer, OrderTilt, TapeMachine, TiltShelf};
 use std::f64::consts::PI;
 use std::fmt;
 
@@ -215,7 +219,7 @@ const EXPANSION_LEVELS_DB: [f64; 6] = [-40.0, -30.0, -20.0, -12.0, -6.0, 0.0];
 /// the probe runs on the layer calibrated there (the loop is rate
 /// independent; this keeps the build short and the clamps the same at
 /// every higher rate).
-const PATH_PROBE_MAX_RATE: f64 = 48_000.0;
+const PATH_PROBE_MAX_RATE: f64 = 96_000.0;
 
 /// Why a tape layer's core could not be built.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -267,6 +271,8 @@ pub struct HysteresisConfig {
     pub asymmetry: f64,
     /// Bass EQ pair `(corner Hz, boost dB)` around the core (`None`: off).
     pub bass_eq: Option<(f64, f64)>,
+    /// The tape machine (`None`: an ideal one; [`crate::hysteresis_machine`]).
+    pub machine: Option<TapeMachine>,
 }
 
 impl Default for HysteresisConfig {
@@ -280,6 +286,7 @@ impl Default for HysteresisConfig {
             calibration_hz: 1_000.0,
             asymmetry: 0.0,
             bass_eq: None,
+            machine: None,
         }
     }
 }
@@ -301,6 +308,7 @@ impl From<&HysteresisLayer> for HysteresisConfig {
             calibration_hz: l.calibration_hz,
             asymmetry: l.asymmetry(),
             bass_eq: l.active_bass_eq().map(|e| (e.hz, e.db)),
+            machine: l.active_machine(),
         }
     }
 }
@@ -545,33 +553,6 @@ impl JaParams {
         m + (k1 + 2.0 * (k2 + k3) + k4) * (1.0 / 6.0)
     }
 
-    /// Two-lane lockstep RK4 step on the hot path, falling back per-lane if
-    /// either channel takes a discontinuous jump `|dh| > max_step_dh`.
-    #[inline(always)]
-    fn step_rk4_pair(&self, h0: [f64; 2], h1: [f64; 2], m: [f64; 2], m_star: f64) -> [f64; 2] {
-        let dh = [h1[0] - h0[0], h1[1] - h0[1]];
-        if dh[0].abs() <= self.max_step_dh && dh[1].abs() <= self.max_step_dh {
-            let delta = [1.0_f64.copysign(dh[0]), 1.0_f64.copysign(dh[1])];
-            let h_mid = [h0[0] + 0.5 * dh[0], h0[1] + 0.5 * dh[1]];
-            let h_end = [h0[0] + dh[0], h0[1] + dh[1]];
-            let k1 = self.rhs_pair(h0, m, dh, delta);
-            let k2 = self.rhs_pair(h_mid, [m[0] + 0.5 * k1[0], m[1] + 0.5 * k1[1]], dh, delta);
-            let k3 = self.rhs_pair(h_mid, [m[0] + 0.5 * k2[0], m[1] + 0.5 * k2[1]], dh, delta);
-            let k4 = self.rhs_pair(h_end, [m[0] + k3[0], m[1] + k3[1]], dh, delta);
-            [
-                (m[0] + (k1[0] + 2.0 * (k2[0] + k3[0]) + k4[0]) * (1.0 / 6.0))
-                    .clamp(-m_star, m_star),
-                (m[1] + (k1[1] + 2.0 * (k2[1] + k3[1]) + k4[1]) * (1.0 / 6.0))
-                    .clamp(-m_star, m_star),
-            ]
-        } else {
-            [
-                self.step_rk4(h0[0], h1[0], m[0], m_star),
-                self.step_rk4(h0[1], h1[1], m[1], m_star),
-            ]
-        }
-    }
-
     /// Cold path for discontinuous jumps `|dh| > max_step_dh`:
     /// `ceil(|dh| / max_step_dh)` substeps, at most [`MAX_SUBSTEPS`] (then
     /// each is up to [`STEP_STRETCH`] times the step, still inside RK4's
@@ -593,6 +574,86 @@ impl JaParams {
             h += step_dh;
         }
         cur_m
+    }
+
+    /// [`Self::rk4_substep`] and the magnetization's mean over the step
+    /// (the cubic Hermite through the ends with the slopes `k1`, `k4`:
+    /// `(m0 + m1)/2 + (k1 − k4)/12`).
+    #[inline(always)]
+    fn rk4_substep_mean(&self, h0: f64, m: f64, dh: f64, delta: f64) -> (f64, f64) {
+        let h_mid = h0 + 0.5 * dh;
+        let h_end = h0 + dh;
+        let k1 = self.rhs(h0, m, dh, delta);
+        let k2 = self.rhs(h_mid, m + 0.5 * k1, dh, delta);
+        let k3 = self.rhs(h_mid, m + 0.5 * k2, dh, delta);
+        let k4 = self.rhs(h_end, m + k3, dh, delta);
+        let m1 = m + (k1 + 2.0 * (k2 + k3) + k4) * (1.0 / 6.0);
+        (m1, 0.5 * (m + m1) + (k1 - k4) * (1.0 / 12.0))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_rk4_subdivided_mean(&self, h0: f64, dh: f64, delta: f64, m: f64) -> (f64, f64) {
+        let n = ((dh.abs() / self.max_step_dh).ceil() as usize).min(MAX_SUBSTEPS);
+        let step_dh = dh / n as f64;
+        let mut h = h0;
+        let mut cur_m = m;
+        let mut sum = 0.0;
+        for _ in 0..n {
+            let (m1, mean) = self.rk4_substep_mean(h, cur_m, step_dh, delta);
+            cur_m = m1;
+            sum += mean;
+            h += step_dh;
+        }
+        (cur_m, sum / n as f64)
+    }
+
+    /// [`Self::step_rk4`] and the magnetization's mean over the step (the
+    /// runtime's antialiasing: each core sample is the residual's average
+    /// over its interval, a boxcar whose nulls sit where partials would fold
+    /// back onto the band).
+    #[inline(always)]
+    fn step_rk4_mean(&self, h0: f64, h1: f64, m: f64, m_star: f64) -> (f64, f64) {
+        let dh = h1 - h0;
+        let delta = 1.0_f64.copysign(dh);
+        let (m1, mean) = if dh.abs() <= self.max_step_dh {
+            self.rk4_substep_mean(h0, m, dh, delta)
+        } else {
+            self.step_rk4_subdivided_mean(h0, dh, delta, m)
+        };
+        (m1.clamp(-m_star, m_star), mean.clamp(-m_star, m_star))
+    }
+
+    /// [`Self::step_rk4_mean`] on two lanes in lockstep, bit-identical per
+    /// lane.
+    #[inline(always)]
+    fn step_rk4_pair_mean(
+        &self,
+        h0: [f64; 2],
+        h1: [f64; 2],
+        m: [f64; 2],
+        m_star: f64,
+    ) -> [(f64, f64); 2] {
+        let dh = [h1[0] - h0[0], h1[1] - h0[1]];
+        if dh[0].abs() <= self.max_step_dh && dh[1].abs() <= self.max_step_dh {
+            let delta = [1.0_f64.copysign(dh[0]), 1.0_f64.copysign(dh[1])];
+            let h_mid = [h0[0] + 0.5 * dh[0], h0[1] + 0.5 * dh[1]];
+            let h_end = [h0[0] + dh[0], h0[1] + dh[1]];
+            let k1 = self.rhs_pair(h0, m, dh, delta);
+            let k2 = self.rhs_pair(h_mid, [m[0] + 0.5 * k1[0], m[1] + 0.5 * k1[1]], dh, delta);
+            let k3 = self.rhs_pair(h_mid, [m[0] + 0.5 * k2[0], m[1] + 0.5 * k2[1]], dh, delta);
+            let k4 = self.rhs_pair(h_end, [m[0] + k3[0], m[1] + k3[1]], dh, delta);
+            std::array::from_fn(|i| {
+                let m1 = m[i] + (k1[i] + 2.0 * (k2[i] + k3[i]) + k4[i]) * (1.0 / 6.0);
+                let mean = 0.5 * (m[i] + m1) + (k1[i] - k4[i]) * (1.0 / 12.0);
+                (m1.clamp(-m_star, m_star), mean.clamp(-m_star, m_star))
+            })
+        } else {
+            [
+                self.step_rk4_mean(h0[0], h1[0], m[0], m_star),
+                self.step_rk4_mean(h0[1], h1[1], m[1], m_star),
+            ]
+        }
     }
 
     /// Advance magnetization `m` from `h0` to `h1` using one RK4 step on the hot
@@ -659,9 +720,6 @@ struct BassEq {
     /// `P⁻¹` (the shelf with its zeros and poles swapped and the inverse
     /// scale).
     post: TiltFilter,
-    /// Certified `‖p‖₁`: the core's input stays within `±‖p‖₁` for inputs
-    /// within full scale.
-    z_max: f64,
     /// Certified `‖p⁻¹‖₁`.
     post_l1: f64,
 }
@@ -677,7 +735,6 @@ impl BassEq {
         Some(Self {
             pre,
             post,
-            z_max: pre.l1_norm(),
             post_l1: post.l1_norm(),
         })
     }
@@ -685,6 +742,141 @@ impl BassEq {
     /// `|P(f)|`.
     fn gain(&self, freq: f64, rate: f64) -> f64 {
         self.pre.response(2.0 * PI * freq / rate).norm()
+    }
+}
+
+/// Everything linear around the core at one rate: the bass EQ pair, the
+/// tape machine's record EQ and playback response, and the oversampling
+/// ([`crate::hysteresis_machine`]).
+#[derive(Clone, Debug)]
+struct Emphasis {
+    bass: Option<BassEq>,
+    rec: Option<RecordEq>,
+    /// The short-wavelength saturation after the core.
+    sw: Option<ShortWave>,
+    play: Option<Playback>,
+    os: Oversampler,
+    /// Certified bounds of the core's input and of its step from one core
+    /// sample to the next, for inputs within full scale
+    /// ([`Self::bounds`]).
+    z_max: f64,
+    jump: f64,
+}
+
+impl Emphasis {
+    /// `config`'s at `rate`, with the short-wavelength ceiling `f0` (Hz
+    /// per ips; from the machine's formulation).
+    fn new(config: &HysteresisConfig, rate: f64, f0: Option<f64>) -> Self {
+        let m = config.machine.as_ref();
+        let mut e = Self {
+            bass: config.bass_eq.and_then(|e| BassEq::new(e, rate)),
+            rec: m.and_then(|m| RecordEq::new(m, rate)),
+            sw: m.zip(f0).and_then(|(m, f)| ShortWave::new(m, f, rate)),
+            play: m.and_then(|m| Playback::new(m, rate)),
+            os: Oversampler::new(rate, m.map(|m| (m.gap_um, m.speed_ips))),
+            z_max: 1.0,
+            jump: 2.0,
+        };
+        (e.z_max, e.jump) = e.bounds();
+        e
+    }
+
+    /// The exact worst cases of the core's input `z = U(P x)` over inputs
+    /// within full scale: `max Σ|c|` over the interpolator's phases, `c` the
+    /// coefficients of one core sample on the input (the impulse response
+    /// of `P` through that phase), and `max Σ|Δc|` between consecutive core
+    /// samples (a phase to the next, and the last to the next input's
+    /// first). `P`'s impulse response is run until it has decayed below
+    /// 1e-15 of its peak; the rest is covered by a 1e-9 margin.
+    fn bounds(&self) -> (f64, f64) {
+        let rate = self.os.rate;
+        let mut p = Vec::new();
+        if self.bass.is_none() && self.rec.is_none() {
+            p.push(1.0);
+        } else {
+            let mut st = ChannelState::default();
+            let cap = (2.0 * rate) as usize;
+            let mut quiet = 0;
+            let mut peak = 0.0_f64;
+            while p.len() < cap {
+                let v = self.front(&mut st, if p.is_empty() { 1.0 } else { 0.0 });
+                peak = peak.max(v.abs());
+                p.push(v);
+                quiet = if v.abs() < 1e-15 * peak { quiet + 1 } else { 0 };
+                if quiet > 64 {
+                    break;
+                }
+            }
+        }
+        let os = &self.os;
+        let (r, k) = (os.factor, os.up_taps);
+        // Phase `ph`'s coefficient on the input `t` samples back.
+        let coef: Vec<Vec<f64>> = (0..r)
+            .map(|ph| {
+                let a = &os.up[ph * k..(ph + 1) * k];
+                let mut c = vec![0.0; p.len() + k - 1];
+                for j in 0..k {
+                    let aj = a[k - 1 - j];
+                    if aj != 0.0 {
+                        for (i, &pi) in p.iter().enumerate() {
+                            c[i + j] += aj * pi;
+                        }
+                    }
+                }
+                c
+            })
+            .collect();
+        let z_max = coef
+            .iter()
+            .map(|c| c.iter().map(|v| v.abs()).sum::<f64>())
+            .fold(0.0, f64::max);
+        let mut jump = 0.0_f64;
+        for ph in 0..r {
+            let j: f64 = if ph + 1 < r {
+                coef[ph + 1]
+                    .iter()
+                    .zip(&coef[ph])
+                    .map(|(a, b)| (a - b).abs())
+                    .sum()
+            } else {
+                // Phase 0 of the next input reads one input later.
+                let (next, last) = (&coef[0], &coef[r - 1]);
+                (0..=next.len())
+                    .map(|u| {
+                        let a = next.get(u).copied().unwrap_or(0.0);
+                        let b = if u == 0 { 0.0 } else { last[u - 1] };
+                        (a - b).abs()
+                    })
+                    .sum()
+            };
+            jump = jump.max(j);
+        }
+        (z_max * (1.0 + 1e-9) + 1e-9, jump * (1.0 + 1e-9) + 1e-9)
+    }
+
+    /// The core input at the output rate, as [`HysteresisCore::front`].
+    fn front(&self, st: &mut ChannelState, x: f64) -> f64 {
+        let mut z = x;
+        if let Some(eq) = &self.bass {
+            z = eq.pre.tick(&mut st.pre, z);
+        }
+        if let Some(r) = &self.rec {
+            for (f, s) in r.pre.iter().zip(&mut st.rec) {
+                z = f.tick(s, z);
+            }
+        }
+        z
+    }
+
+    /// `|P(f)|` into the core.
+    fn pre_gain(&self, f: f64) -> f64 {
+        let rate = self.os.rate;
+        self.bass.map_or(1.0, |e| e.gain(f, rate)) * self.rec.map_or(1.0, |r| r.gain(f))
+    }
+
+    /// The playback response the whole output leaves through at `f`.
+    fn out_gain(&self, f: f64) -> f64 {
+        self.play.map_or(1.0, |p| p.response(f).norm()) * self.os.gap_gain(f)
     }
 }
 
@@ -718,11 +910,17 @@ struct PeriodicProbe {
     hpf_3: Complex64,
     /// Field offset `h_b`.
     h_bias: f64,
-    /// `|P(f)|` and `|P(3f)|` of the bass EQ pair (1 without one): the core
-    /// sees the tone at `|P(f)|` times its level, and its harmonic `k` leaves
-    /// through `P⁻¹(k f)`.
+    /// `|P(f)|` and `|P(3f)|` of the EQ into the core (bass pair and record
+    /// EQ; 1 without them): the core sees the tone at `|P(f)|` times its
+    /// level, and its harmonic `k` leaves through `P⁻¹(k f)`.
     eq_1: f64,
     eq_3: f64,
+    /// The playback response on the whole output at `f` and `3f`.
+    out_1: f64,
+    out_3: f64,
+    /// The short-wavelength saturation before the playback, and `f`.
+    sw: Option<ShortWave>,
+    freq: f64,
     cos1: Vec<f64>,
     sin1: Vec<f64>,
     cos3: Vec<f64>,
@@ -737,16 +935,39 @@ impl PeriodicProbe {
         freq_hz: f64,
         sample_rate: f64,
         h_bias: f64,
-        eq: Option<&BassEq>,
+        eq: &Emphasis,
+    ) -> Self {
+        Self::with_gains(
+            ja,
+            hpf_b0,
+            hpf_a1,
+            freq_hz,
+            sample_rate,
+            h_bias,
+            [eq.pre_gain(freq_hz), eq.pre_gain(3.0 * freq_hz)],
+            [eq.out_gain(freq_hz), eq.out_gain(3.0 * freq_hz)],
+            eq.sw,
+        )
+    }
+
+    /// [`Self::new`] with the EQ into the core `pre`, the playback `out`
+    /// at `f` and `3f` and the short-wavelength saturation given.
+    #[allow(clippy::too_many_arguments)]
+    fn with_gains(
+        ja: JaParams,
+        hpf_b0: f64,
+        hpf_a1: f64,
+        freq_hz: f64,
+        sample_rate: f64,
+        h_bias: f64,
+        pre: [f64; 2],
+        out: [f64; 2],
+        sw: Option<ShortWave>,
     ) -> Self {
         let hpf_1 = hpf_response(hpf_b0, hpf_a1, freq_hz, sample_rate);
         let hpf_3 = hpf_response(hpf_b0, hpf_a1, 3.0 * freq_hz, sample_rate);
-        let (eq_1, eq_3) = eq.map_or((1.0, 1.0), |e| {
-            (
-                e.gain(freq_hz, sample_rate),
-                e.gain(3.0 * freq_hz, sample_rate),
-            )
-        });
+        let [eq_1, eq_3] = pre;
+        let [out_1, out_3] = out;
         let period = sample_rate / freq_hz;
         let (cycles, n) = if period >= CAL_MIN_POINTS as f64 {
             (1usize, CAL_MIN_POINTS)
@@ -776,6 +997,10 @@ impl PeriodicProbe {
             h_bias,
             eq_1,
             eq_3,
+            out_1,
+            out_3,
+            sw,
+            freq: freq_hz,
             cos1,
             sin1,
             cos3,
@@ -849,7 +1074,7 @@ impl PeriodicProbe {
     /// The steady output's fundamental relative to the input's (1 for
     /// small signals: the residual has no linear part).
     fn fundamental_gain(&self, drive: f64, level: f64) -> f64 {
-        self.tone(drive, level, 1.0).0 / level
+        self.tone(drive, level, 1.0).0 / (level * self.out_1)
     }
 
     /// `(|H1|, |H3|)` of the steady output for the sine `level`.
@@ -893,9 +1118,16 @@ impl PeriodicProbe {
 
         // In the core input's phase: the input tone is `level` there up to
         // `P(f)`'s phase, and `P⁻¹(f)` times that phase is `1/|P(f)|`.
-        let y1 = Complex64::new(level, 0.0) + self.hpf_1 * (d1 * (amount / self.eq_1));
-        let y3 = self.hpf_3 * (d3 * (amount / self.eq_3));
-        (y1.norm(), y3.norm())
+        let mut y1 = Complex64::new(level, 0.0) + self.hpf_1 * (d1 * (amount / self.eq_1));
+        let mut y3 = self.hpf_3 * (d3 * (amount / self.eq_3));
+        // The short-wavelength saturation, steady at the fundamental's
+        // level (on the fundamental and H3 alike).
+        if let Some(sw) = &self.sw {
+            let u = sw.level_at(self.freq, y1.norm());
+            y1 *= sw.steady_at(self.freq, self.freq, u, amount);
+            y3 *= sw.steady_at(3.0 * self.freq, self.freq, u, amount);
+        }
+        (self.out_1 * y1.norm(), self.out_3 * y3.norm())
     }
 }
 
@@ -909,7 +1141,7 @@ fn solve_drive(
     hpf_b0: f64,
     hpf_a1: f64,
     config: &HysteresisConfig,
-    eq: Option<&BassEq>,
+    eq: &Emphasis,
     output_rate: f64,
 ) -> Result<f64, HysteresisError> {
     let target_h3_db = config.target_h3_db;
@@ -1101,40 +1333,242 @@ fn residual_probe(op: &Operating, z_max: f64) -> f64 {
     p
 }
 
+/// H3 at a tape's maximum output level (MOL): 3 %.
+const MOL_H3_DB: f64 = -30.46;
+/// Rate the formulation is fitted at (the loop is rate independent; this
+/// only places the DC blocker and the filters).
+const FIT_RATE: f64 = 192_000.0;
+/// The formulation fit's 10 kHz level sweep: from and step, dB re the
+/// probe's unit level.
+const FIT_SWEEP_DB: (f64, f64) = (-24.0, 0.25);
+/// How far above MOL the sweep runs, dB: the SOL is the most a 10 kHz tone
+/// plays back below this.
+const FIT_ABOVE_MOL_DB: f64 = 8.0;
+/// The ceilings the fit searches, Hz per ips.
+const FIT_F0: (f64, f64) = (1.0, 1e5);
+
+/// The short-wavelength ceiling `f_0` (Hz per ips; [`ShortWave`]) of `m`'s
+/// formulation for the loop `ja` (without the bias's width): datasheets give
+/// the 1 kHz MOL (3 % H3) and the 10 kHz SOL (the most a 10 kHz tone plays
+/// back, the peak of its level sweep), here at 15 ips IEC (datasheets quote
+/// 15 ips NAB, 2.5 dB less gap; [`audivane_protocol::TAPE_FORMULATIONS`]
+/// holds them converted), and the core's field at MOL (its level unit:
+/// the detector's levels are relative to MOL). Cached by loop and gap.
+fn formulation_f0(ja: JaParams, m: &TapeMachine) -> (f64, f64) {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    type Fits = HashMap<[u64; 4], (f64, f64)>;
+    static CACHE: Mutex<Option<Fits>> = Mutex::new(None);
+    let key = [
+        ja.inv_k.to_bits(),
+        ja.c.to_bits(),
+        ja.max_step_dh.to_bits(),
+        m.sol_gap_db.to_bits(),
+    ];
+    if let Some(v) = CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|c| c.get(&key))
+    {
+        return *v;
+    }
+    let f0 = fit_formulation(ja, m.sol_gap_db);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let c = cache.get_or_insert_with(HashMap::new);
+    if c.len() > 256 {
+        c.clear();
+    }
+    c.insert(key, f0);
+    f0
+}
+
+/// [`formulation_f0`] uncached. The datasheet's machine (15 ips IEC,
+/// aligned, no bump or gap): MOL where the steady 1 kHz tone's H3 reaches
+/// 3 % (the short-wavelength loss is under 0.01 dB there), and the 10 kHz
+/// level sweep in closed form: the core is rate independent and the
+/// treble reaches it at its reproduced level, so its 10 kHz output is the
+/// 1 kHz one's, then the loss steady at that level. `f_0` (the sweep's peak
+/// falls with it) solved by bisection for the peak `gap` dB under MOL.
+fn fit_formulation(ja: JaParams, sol_gap_db: f64) -> (f64, f64) {
+    let datasheet = TapeMachine {
+        enabled: true,
+        speed_ips: 15.0,
+        eq: audivane_protocol::TapeEq::Iec,
+        sol_gap_db,
+        bias_db: 0.0,
+        head_bump_db: 0.0,
+        head_bump_hz: None,
+        gap_um: 0.0,
+    };
+    let (b0, a1) = design_dc_blocker(FIT_RATE);
+    let probe =
+        PeriodicProbe::with_gains(ja, b0, a1, 1_000.0, FIT_RATE, 0.0, [1.0; 2], [1.0; 2], None);
+    let Some(a_mol) = mol_level(&probe) else {
+        return (FIT_F0.1, 1.0);
+    };
+    let target = probe.tone(1.0, a_mol, 1.0).0 * db_to_lin(-sol_gap_db);
+    // The sweep from well below MOL to FIT_ABOVE_MOL_DB over it (the range
+    // of a datasheet's sweep): its largest output, which grows with `f0` at
+    // every level (parabolic between the grid's points around it).
+    let (from, step) = FIT_SWEEP_DB;
+    let top_db = lin_to_db(a_mol) + FIT_ABOVE_MOL_DB;
+    let core: Vec<f64> = (0..=((top_db - from) / step).ceil() as usize)
+        .map(|k| {
+            probe
+                .tone(1.0, db_to_lin((from + step * k as f64).min(top_db)), 1.0)
+                .0
+        })
+        .collect();
+    let peak = |f0: f64| -> f64 {
+        let Some(sw) = ShortWave::new(&datasheet, f0, FIT_RATE).map(|s| s.scaled(1.0 / a_mol))
+        else {
+            return f64::INFINITY;
+        };
+        let out: Vec<f64> = core
+            .iter()
+            .map(|&c| lin_to_db(c * sw.steady(10_000.0, c, 1.0).norm()))
+            .collect();
+        let (k, &top) = out
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap_or((0, &f64::NEG_INFINITY));
+        if k == 0 || k + 1 >= out.len() {
+            return top;
+        }
+        let (l, r) = (out[k - 1], out[k + 1]);
+        let den = l - 2.0 * top + r;
+        if den >= 0.0 {
+            return top;
+        }
+        top - 0.125 * (r - l).powi(2) / den
+    };
+    let target = lin_to_db(target);
+    let (mut lo, mut hi) = (FIT_F0.0.ln(), FIT_F0.1.ln());
+    if peak(hi.exp()) < target {
+        return (FIT_F0.1, a_mol);
+    }
+    if peak(lo.exp()) > target {
+        return (FIT_F0.0, a_mol);
+    }
+    for _ in 0..50 {
+        let mid = 0.5 * (lo + hi);
+        if peak(mid.exp()) < target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    ((0.5 * (lo + hi)).exp(), a_mol)
+}
+
+/// The level at which `probe`'s H3 reaches [`MOL_H3_DB`] (field per unit
+/// level 1): `None` if it never does.
+fn mol_level(probe: &PeriodicProbe) -> Option<f64> {
+    let h3 = |a: f64| probe.h3_dbc(1.0, a, 1.0);
+    // Bracket MOL from below (H3 rises with level up to there).
+    let mut hi = 1e-3_f64;
+    while h3(hi) < MOL_H3_DB {
+        hi *= 2.0;
+        if hi > 1e4 {
+            return None;
+        }
+    }
+    let mut lo = hi * 0.5;
+    while h3(lo) > MOL_H3_DB {
+        lo *= 0.5;
+        if lo < 1e-9 {
+            return None;
+        }
+    }
+    let (mut lo, mut hi) = (lo.ln(), hi.ln());
+    for _ in 0..30 {
+        let mid = 0.5 * (lo + hi);
+        if h3(mid.exp()) < MOL_H3_DB {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some((0.5 * (lo + hi)).exp())
+}
+
 /// A layer calibrated and checked at one rate, before the probes.
 struct Calibrated {
+    /// The loop as it runs (its width moved by the record bias).
     ja: JaParams,
     hpf_b0: f64,
     hpf_a1: f64,
-    eq: Option<BassEq>,
+    eq: Emphasis,
     drive: f64,
     h_bias: f64,
     m_bias: f64,
     chi_b: f64,
-    /// Bound of the core's input: 1, or `‖p‖₁` with the EQ.
+    /// Bound of the core's input: 1, or the EQ's and interpolator's gain.
     z_max: f64,
     m_star: f64,
 }
 
 impl Calibrated {
     /// Validate `config`, solve the drive on the symmetric core (the H3
-    /// target holds without the offset), add the field offset, and refuse
-    /// what the runtime could not run well: a full-scale jump needing more
-    /// than [`MAX_SUBSTEPS`] stretched steps, or a layer that expands.
+    /// target holds without the offset, at the standard bias), add the
+    /// field offset and the bias's loop width, and refuse what the runtime
+    /// could not run well: a full-scale jump needing more than
+    /// [`MAX_SUBSTEPS`] stretched steps, or a layer that expands.
     fn new(config: &HysteresisConfig, rate: f64) -> Result<Self, HysteresisError> {
+        Self::new_scaled(config, rate, 1.0).map(|(c, _)| c)
+    }
+
+    /// [`Self::new`] with the solved drive times `scale` (at most what the
+    /// loop runs stably: the scale used is returned). The expansion check
+    /// runs at the solved drive. A scaled layer is the harmonics stage's
+    /// drive follow at the top of its range ([`crate::harmonics::follow`]).
+    fn new_scaled(
+        config: &HysteresisConfig,
+        rate: f64,
+        scale: f64,
+    ) -> Result<(Self, f64), HysteresisError> {
         if !rate.is_finite() || rate <= 0.0 {
             return Err(HysteresisError::InvalidSampleRate);
         }
         validate_config(config)?;
-        let ja = JaParams::from_config(config);
+        let ja_cal = JaParams::from_config(config);
         let (hpf_b0, hpf_a1) = design_dc_blocker(rate);
-        let eq = config.bass_eq.and_then(|e| BassEq::new(e, rate));
-        let drive = solve_drive(ja, hpf_b0, hpf_a1, config, eq.as_ref(), rate)?;
+        // The formulation's treble saturation: its 10 kHz SOL the
+        // datasheet's gap below its 1 kHz MOL ([`formulation_f0`]).
+        let fit = config.machine.map(|m| formulation_f0(ja_cal, &m));
+        let mut eq = Emphasis::new(config, rate, fit.map(|f| f.0));
+        // Its detector in units of MOL (the drive over the field there):
+        // solved without it, then again with it (it moves 1 kHz a little
+        // at low speeds).
+        let sw = eq.sw.take();
+        let mut solved = solve_drive(ja_cal, hpf_b0, hpf_a1, config, &eq, rate)?;
+        if let (Some(sw), Some((_, a_mol))) = (sw, fit) {
+            eq.sw = Some(sw.scaled(solved / a_mol));
+            solved = solve_drive(ja_cal, hpf_b0, hpf_a1, config, &eq, rate)?;
+            eq.sw = Some(sw.scaled(solved / a_mol));
+        }
+        let ja = match config.machine {
+            Some(m) if m.bias_db != 0.0 => JaParams::from_config(&HysteresisConfig {
+                width: biased_width(config.width, m.bias_db),
+                ..config.clone()
+            }),
+            _ => ja_cal,
+        };
+        let (z_max, jump) = (eq.z_max, eq.jump);
+        // The hottest drive a full-scale jump still integrates stably.
+        let hottest = STEP_STRETCH * MAX_SUBSTEPS as f64 * ja.max_step_dh / jump;
+        let scale = if scale > 1.0 && solved > 0.0 {
+            scale.min((hottest / solved).max(1.0))
+        } else {
+            scale
+        };
+        let drive = solved * scale;
         let h_bias = config.asymmetry * ASYMMETRY_FIELD;
         let (m_bias, chi_b) = rest_point(ja, h_bias);
-        let z_max = eq.map_or(1.0, |e| e.z_max);
         let m_star = saturation_fixed_point(drive * z_max + h_bias.abs());
-        let steps = 2.0 * drive * z_max / ja.max_step_dh;
+        let steps = drive * jump / ja.max_step_dh;
         if steps > STEP_STRETCH * MAX_SUBSTEPS as f64 {
             return Err(HysteresisError::InvalidParameter(format!(
                 "too hot for the loop: a full-scale jump needs {steps:.0} integration steps (at most {:.0}); lower target_h3_db or the bass EQ boost, or raise saturation",
@@ -1142,10 +1576,12 @@ impl Calibrated {
             )));
         }
         if h_bias != 0.0 {
+            // At the standard alignment: an under-biased (wider) loop's gain
+            // does grow with level, as real under-biased tape's does.
             let probe_hz = config.calibration_hz.min(CAL_MAX_PROBE * rate);
-            let probe = PeriodicProbe::new(ja, hpf_b0, hpf_a1, probe_hz, rate, h_bias, eq.as_ref());
+            let probe = PeriodicProbe::new(ja_cal, hpf_b0, hpf_a1, probe_hz, rate, h_bias, &eq);
             for level_db in EXPANSION_LEVELS_DB {
-                let gain = lin_to_db(probe.fundamental_gain(drive, db_to_lin(level_db)));
+                let gain = lin_to_db(probe.fundamental_gain(solved, db_to_lin(level_db)));
                 if !gain.is_finite() || gain > MAX_EXPANSION_DB {
                     return Err(HysteresisError::InvalidParameter(format!(
                         "asymmetry {} makes the loop expand ({gain:+.1} dB at {level_db} dBFS); lower it or target_h3_db",
@@ -1154,18 +1590,21 @@ impl Calibrated {
                 }
             }
         }
-        Ok(Self {
-            ja,
-            hpf_b0,
-            hpf_a1,
-            eq,
-            drive,
-            h_bias,
-            m_bias,
-            chi_b,
-            z_max,
-            m_star,
-        })
+        Ok((
+            Self {
+                ja,
+                hpf_b0,
+                hpf_a1,
+                eq,
+                drive,
+                h_bias,
+                m_bias,
+                chi_b,
+                z_max,
+                m_star,
+            },
+            scale,
+        ))
     }
 
     fn operating(&self) -> Operating {
@@ -1186,6 +1625,7 @@ impl Calibrated {
             drive: self.drive,
             m_star: self.m_star,
             inv_chi0_g: 1.0 / (self.chi_b * self.drive),
+            inv_drive: 1.0 / self.drive,
             amount,
             hpf_b0: self.hpf_b0,
             hpf_a1: self.hpf_a1,
@@ -1198,9 +1638,49 @@ impl Calibrated {
             d_probe: 0.0,
             h_bias: self.h_bias,
             m_bias: self.m_bias,
-            eq: self.eq,
+            eq: self.eq.bass,
+            rec: self.eq.rec,
+            sw: self.eq.sw,
+            play: self.eq.play,
+            os: self.eq.os.clone(),
+            drive_scale: 1.0,
+            max_input: STEP_STRETCH * MAX_SUBSTEPS as f64 * self.ja.max_step_dh
+                / (self.drive * self.eq.jump),
+            series_input: false,
         }
     }
+}
+
+/// The largest `|p|` and `|x_d + p|` over inputs within full scale of
+/// `core`'s path in its linear limit (no residual: the playback's gap loss,
+/// bias and head bump on the music): the L1 norms of its impulse response
+/// at the core's own rate, which is what a linear path's worst case is
+/// (exact, so without [`WORST_CASE_MARGIN`]). Run for 32 time constants of
+/// the slowest playback pole past the latency, then the tail past that
+/// bounded by the last sample's size over `1 − r` (`r` that pole's radius).
+fn linear_path_l1(core: &HysteresisCore) -> (f64, f64) {
+    let mut st = ChannelState::default();
+    let tau: f64 = core.play.map_or(0.0, |pb| {
+        pb.sections[..pb.n]
+            .iter()
+            .map(crate::biquad::Coeffs::decay_frames)
+            .fold(0.0, f64::max)
+    });
+    let tau = if tau.is_finite() { tau } else { 0.0 };
+    let n = core.latency() + core.os.gap_delay + 2 + (32.0 * tau).ceil() as usize;
+    let (mut y, mut q, mut last) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for i in 0..n {
+        let (p, xd) = core.back(&mut st, 0.0, if i == 0 { 1.0 } else { 0.0 }, 0.0);
+        y += p.abs();
+        q += (xd + p).abs();
+        last = p.abs();
+    }
+    let tail = if tau > 0.0 {
+        last / (1.0 - (-1.0 / tau).exp())
+    } else {
+        0.0
+    };
+    ((y + tail) * (1.0 + 1e-9), (q + tail) * (1.0 + 1e-9))
 }
 
 /// The largest `|p|` and `|x_c + WORST_CASE_MARGIN · p|` of a layer's whole
@@ -1217,72 +1697,98 @@ impl Calibrated {
 /// probe only decides whether real signals could ever touch the clamps
 /// (tested: never).
 fn path_probe(core: &HysteresisCore, rate: f64) -> (f64, f64) {
-    let mut worst = (0.0_f64, 0.0_f64);
-    // Runs `x` from `st`; returns the largest `|x_c + p|` on the way.
-    let mut run = |st: &mut ChannelState, x: &mut dyn Iterator<Item = f64>| -> f64 {
-        let mut out = 0.0_f64;
-        for xc in x {
-            let p = core.tick(st, xc);
-            worst.0 = worst.0.max(p.abs());
-            worst.1 = worst.1.max((xc + WORST_CASE_MARGIN * p).abs());
-            out = out.max((xc + p).abs());
+    use crate::harmonics_sim::par_map;
+    /// The worst `|p|`, `|x_d + margin p|` and `|x_d + p|` of a run.
+    #[derive(Clone, Copy, Default)]
+    struct Worst(f64, f64, f64);
+    impl Worst {
+        fn max(self, o: Self) -> Self {
+            Self(self.0.max(o.0), self.1.max(o.1), self.2.max(o.2))
         }
-        out
+    }
+    // Runs `x` from `st`. The path answers the input `latency` samples back.
+    let run = |st: &mut ChannelState, x: &mut dyn Iterator<Item = f64>| -> Worst {
+        let mut w = Worst::default();
+        for xc in x {
+            let (p, xd) = core.tick_parts(st, xc);
+            w = w.max(Worst(
+                p.abs(),
+                (xd + WORST_CASE_MARGIN * p).abs(),
+                (xd + p).abs(),
+            ));
+        }
+        w
     };
+    // Every independent run on its own core (each a few hundred thousand
+    // oversampled steps at 44.1 kHz).
+    let threads = usize::MAX;
     let rest = ChannelState::default;
     let n = (0.12 * rate) as usize;
     let w = |f: f64| 2.0 * PI * f / rate;
-    for f in [
+    /// One run from rest.
+    #[derive(Clone, Copy)]
+    enum Run {
+        Sine(f64, f64),
+        Square(f64),
+        Hold,
+        Random,
+    }
+    let mut runs: Vec<Run> = [
         20.0, 31.5, 40.0, 63.0, 100.0, 160.0, 250.0, 500.0, 1e3, 2e3, 5e3, 1e4, 2e4,
-    ] {
-        if f < 0.45 * rate {
-            run(&mut rest(), &mut (0..n).map(|i| (w(f) * i as f64).sin()));
-        }
-    }
-    for f in [20.0, 40.0, 100.0] {
-        run(
+    ]
+    .into_iter()
+    .filter(|&f| f < 0.45 * rate)
+    .map(|f| Run::Sine(f, 1.0))
+    .collect();
+    runs.extend([20.0, 40.0, 100.0].map(|f| Run::Sine(f, 0.5)));
+    runs.extend([20.0, 40.0, 100.0, 1e3].map(Run::Square));
+    runs.extend([Run::Hold, Run::Random]);
+    let hold = n / 2;
+    let mut worst = par_map(&runs, threads, |&r| match r {
+        Run::Sine(f, a) => run(
             &mut rest(),
-            &mut (0..n).map(|i| 0.5 * (w(f) * i as f64).sin()),
-        );
-    }
-    for f in [20.0, 40.0, 100.0, 1e3] {
-        run(
+            &mut (0..n).map(|i| a * (w(f) * i as f64).sin()),
+        ),
+        Run::Square(f) => run(
             &mut rest(),
             &mut (0..n).map(|i| (w(f) * i as f64).sin().signum()),
-        );
-    }
-    let hold = n / 2;
-    run(
-        &mut rest(),
-        &mut std::iter::repeat_n(1.0, hold)
-            .chain(std::iter::repeat_n(-1.0, hold))
-            .chain(std::iter::repeat_n(1.0, hold))
-            .chain(std::iter::repeat_n(0.0, hold)),
-    );
-    let mut seed: u64 = 0x7A9E_5EED;
-    let mut rnd = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        (seed >> 11) as f64 / (1u64 << 53) as f64
-    };
-    let mut x = Vec::with_capacity(4 * n);
-    let mut at = 0.0_f64;
-    while x.len() < 4 * n {
-        let to = if rnd() < 0.3 {
-            (rnd() - 0.5).signum()
-        } else {
-            2.0 * rnd() - 1.0
-        };
-        let len = 1 + (rnd() * 0.005 * rate) as usize;
-        match (rnd() * 3.0) as u32 {
-            0 => x.extend((1..=len).map(|i| at + (to - at) * i as f64 / len as f64)),
-            1 => x.push(to),
-            _ => x.extend(std::iter::repeat_n(to, len)),
+        ),
+        Run::Hold => run(
+            &mut rest(),
+            &mut std::iter::repeat_n(1.0, hold)
+                .chain(std::iter::repeat_n(-1.0, hold))
+                .chain(std::iter::repeat_n(1.0, hold))
+                .chain(std::iter::repeat_n(0.0, hold)),
+        ),
+        Run::Random => {
+            let mut seed: u64 = 0x7A9E_5EED;
+            let mut rnd = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 11) as f64 / (1u64 << 53) as f64
+            };
+            let mut x = Vec::with_capacity(4 * n);
+            let mut at = 0.0_f64;
+            while x.len() < 4 * n {
+                let to = if rnd() < 0.3 {
+                    (rnd() - 0.5).signum()
+                } else {
+                    2.0 * rnd() - 1.0
+                };
+                let len = 1 + (rnd() * 0.005 * rate) as usize;
+                match (rnd() * 3.0) as u32 {
+                    0 => x.extend((1..=len).map(|i| at + (to - at) * i as f64 / len as f64)),
+                    1 => x.push(to),
+                    _ => x.extend(std::iter::repeat_n(to, len)),
+                }
+                at = to;
+            }
+            run(&mut rest(), &mut x.into_iter())
         }
-        at = to;
-    }
-    run(&mut rest(), &mut x.into_iter());
+    })
+    .into_iter()
+    .fold(Worst::default(), Worst::max);
 
     // The path's worst case: held at an extreme `x0` (the blocker adapted),
     // a jump a fraction `out` of the way to the other, a jump or a ramp of
@@ -1294,11 +1800,12 @@ fn path_probe(core: &HysteresisCore, rate: f64) -> (f64, f64) {
     for x0 in [-1.0, 1.0] {
         // On the major loop: from the other extreme.
         let mut held = rest();
-        run(
+        worst = worst.max(run(
             &mut held,
             &mut std::iter::repeat_n(-x0, ms(30.0)).chain(std::iter::repeat_n(x0, ms(400.0))),
-        );
-        let mut swing = |out: f64, back: f64, len: usize| -> f64 {
+        ));
+        let held = &held;
+        let swing = |&(out, back, len): &(f64, f64, usize)| -> Worst {
             let a = x0 - 2.0 * x0 * out;
             let b = a + (x0 - a) * back;
             run(
@@ -1309,37 +1816,48 @@ fn path_probe(core: &HysteresisCore, rate: f64) -> (f64, f64) {
                     .chain(std::iter::repeat_n(x0, ms(1.5).max(1))),
             )
         };
-        let mut best = (f64::NEG_INFINITY, 1.0, 0.5, 0);
+        let mut grid = Vec::new();
         for out in [0.2, 0.4, 0.6, 0.8, 1.0] {
             for back in (1..=10).map(|k| 0.1 * f64::from(k)) {
                 for len in [0.0, 1.0, 2.0, 3.0, 4.0, 6.0].map(ms) {
-                    let v = swing(out, back, len);
-                    if v > best.0 {
-                        best = (v, out, back, len);
-                    }
+                    grid.push((out, back, len));
                 }
             }
         }
-        let (_, out0, back0, len0) = best;
+        let done = par_map(&grid, threads, swing);
+        // The first largest `|x_d + p|`, as a sequential search finds.
+        let mut best = (f64::NEG_INFINITY, grid[0]);
+        for (&point, &v) in grid.iter().zip(&done) {
+            if v.2 > best.0 {
+                best = (v.2, point);
+            }
+            worst = worst.max(v);
+        }
+        let (_, (out0, back0, len0)) = best;
+        let mut fine = Vec::new();
         for d_out in [-0.1, -0.05, 0.0, 0.05, 0.1] {
             for d_back in [-0.05, -0.025, 0.0, 0.025, 0.05] {
                 for d_len in [-1.0, -0.5, 0.0, 0.5, 1.0] {
                     let out = (out0 + d_out).clamp(0.05, 1.0);
                     let back = (back0 + d_back).clamp(0.025, 1.0);
                     let len = (len0 as f64 + d_len * 1e-3 * rate).max(0.0) as usize;
-                    swing(out, back, len);
+                    fine.push((out, back, len));
                 }
             }
         }
+        worst = par_map(&fine, threads, swing)
+            .into_iter()
+            .fold(worst, Worst::max);
     }
-    worst
+    (worst.0, worst.1)
 }
 
 /// Per-channel processing state, relative to the core's rest point (all
 /// zero at rest, so silence stays exactly zero with a field offset too).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ChannelState {
-    /// Previous field relative to the offset, `g · z[n-1]`.
+    /// Previous field relative to the offset, `g · z[n-1]` (at the core's
+    /// rate).
     h_prev: f64,
     /// Magnetization relative to the rest point, `m[n-1] − m_b`.
     m: f64,
@@ -1350,26 +1868,101 @@ pub(crate) struct ChannelState {
     /// The bass EQ pair's states (unused without one).
     pre: TiltState,
     post: TiltState,
+    /// The record EQ's section and its inverse.
+    rec: [f64; 1],
+    inv: [f64; 1],
+    /// The short-wavelength saturation.
+    sw: ShortWaveState,
+    /// The playback sections.
+    play: [[f64; 2]; 4],
+    /// The interpolator's input, the decimator's input and the music's
+    /// input (double-written rings, [`ring_push`]).
+    up: [f64; 2 * UP_MAX],
+    up_pos: usize,
+    down: [f64; 2 * DOWN_MAX],
+    down_pos: usize,
+    x: [f64; 2 * ALIGN_MAX],
+    x_pos: usize,
+    /// The playback gap's input ring and running sum.
+    gap: GapState,
+    /// The drive follow's makeup gains of the last `align` samples (a
+    /// plain ring; `makeup_len` of them written since rest).
+    makeup: [f64; ALIGN_MAX],
+    makeup_pos: usize,
+    makeup_len: usize,
 }
 
-/// The distortion path of a tape hysteresis layer,
-/// `amount · P⁻¹ HPF₅Hz(clamp((m − m_b)/(χ_b g) − z))` with `z = P x_c`
-/// (`P = 1` without the bass EQ, `m_b = 0` and `χ_b = χ₀` without an
-/// offset), without the direct path or output scale, as
-/// [`crate::harmonics::Harmonics`] runs it.
-#[derive(Clone, Copy, Debug)]
+impl Default for ChannelState {
+    fn default() -> Self {
+        Self {
+            h_prev: 0.0,
+            m: 0.0,
+            dc_x1: 0.0,
+            dc_y1: 0.0,
+            pre: TiltState::default(),
+            post: TiltState::default(),
+            rec: [0.0; 1],
+            inv: [0.0; 1],
+            sw: ShortWaveState::default(),
+            play: [[0.0; 2]; 4],
+            up: [0.0; 2 * UP_MAX],
+            up_pos: 0,
+            down: [0.0; 2 * DOWN_MAX],
+            down_pos: 0,
+            x: [0.0; 2 * ALIGN_MAX],
+            x_pos: 0,
+            gap: GapState::default(),
+            makeup: [0.0; ALIGN_MAX],
+            makeup_pos: 0,
+            makeup_len: 0,
+        }
+    }
+}
+
+/// `v`, or 0 below [`FLUSH_BELOW`].
+#[inline(always)]
+fn flushed(v: f64) -> f64 {
+    if v.abs() < FLUSH_BELOW { 0.0 } else { v }
+}
+
+/// A biquad's state, zero once both lie below [`FLUSH_BELOW`] (only a
+/// subnormal alone before that). Its two states nearly cancel near a
+/// low-frequency pole pair: flushing one alone at a zero crossing breaks
+/// that and keeps the section ringing near the threshold for good.
+#[inline(always)]
+fn flushed_pair(s: [f64; 2]) -> [f64; 2] {
+    if s[0].abs() < FLUSH_BELOW && s[1].abs() < FLUSH_BELOW {
+        [0.0; 2]
+    } else {
+        s.map(|v| if v.abs() < f64::MIN_POSITIVE { 0.0 } else { v })
+    }
+}
+
+/// The distortion path of a tape hysteresis layer as
+/// [`crate::harmonics::Harmonics`] runs it, without the direct path or
+/// output scale: the core input `z = U(P x_c)` (`P` the bass pair and the
+/// record EQ, `U` the interpolator to the core's rate), the residual
+/// `clamp((m − m_b)/(χ_b g) − z)` decimated (`D`), its DC blocker, the
+/// inverse EQ and `amount`, plus the music, through the short-wavelength
+/// saturation `S`, the gap loss `G` and the playback response `H`, less the
+/// input `latency` samples back: `p = H G S(x_a + amount · P⁻¹ HPF(D(d))) −
+/// x_d`. Without a
+/// machine and below 705.6 kHz only the oversampling is added; without
+/// either it is the old `amount · P⁻¹ HPF(d)`.
+#[derive(Clone, Debug)]
 pub(crate) struct HysteresisCore {
     ja: JaParams,
     drive: f64,
     m_star: f64,
-    /// `1 / (χ_b g)`.
+    /// `1 / (χ_b g)` and `1 / g`.
     inv_chi0_g: f64,
+    inv_drive: f64,
     amount: f64,
     hpf_b0: f64,
     hpf_a1: f64,
     /// The residual's clamp.
     d_max: f64,
-    /// The path's clamps and bounds: `|p| <= Y`, `|x_c + p| <= Q`.
+    /// The path's clamps and bounds: `|p| <= Y`, `|x_d + p| <= Q`.
     y_max: f64,
     q_max: f64,
     /// The analytic residual bound and the probed largest residual (for
@@ -1383,6 +1976,17 @@ pub(crate) struct HysteresisCore {
     h_bias: f64,
     m_bias: f64,
     eq: Option<BassEq>,
+    rec: Option<RecordEq>,
+    sw: Option<ShortWave>,
+    play: Option<Playback>,
+    os: Oversampler,
+    /// The solved drive's scale this core runs at (1 but for the drive
+    /// follow's top, [`Self::try_new_scaled`]).
+    pub(crate) drive_scale: f64,
+    /// External input amplitude the installed drive can integrate within
+    /// its existing RK4 step budget, including the record EQ and upsampler.
+    max_input: f64,
+    series_input: bool,
 }
 
 impl HysteresisCore {
@@ -1394,6 +1998,7 @@ impl HysteresisCore {
             drive: 0.0,
             m_star: 0.0,
             inv_chi0_g: 0.0,
+            inv_drive: 0.0,
             amount: 0.0,
             hpf_b0,
             hpf_a1,
@@ -1405,17 +2010,38 @@ impl HysteresisCore {
             h_bias: 0.0,
             m_bias: 0.0,
             eq: None,
+            rec: None,
+            sw: None,
+            play: None,
+            os: Oversampler::identity(48_000.0),
+            drive_scale: 1.0,
+            max_input: 1.0,
+            series_input: false,
         }
     }
 
     /// Calibrate a hysteresis layer at `output_rate` (validated; off the audio
     /// thread). Always validates and solves the drive at `amount = 1`, even
     /// when `config.amount == 0`, so unreachable targets fail at build time.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn try_new(
         config: &HysteresisConfig,
         output_rate: f64,
     ) -> Result<Self, HysteresisError> {
-        let cal = Calibrated::new(config, output_rate)?;
+        Self::try_new_scaled(config, output_rate, 1.0).map(|(c, _)| c)
+    }
+
+    /// [`Self::try_new`] with the solved drive times `scale`, capped where
+    /// the loop stops integrating stably; returns the scale used. Probed at
+    /// that drive, so its bound holds for every input within full scale
+    /// there (and, through a gain `r <= 1` in front and `1/r` after with
+    /// the path held to the same bound, at every drive below it).
+    pub(crate) fn try_new_scaled(
+        config: &HysteresisConfig,
+        output_rate: f64,
+        scale: f64,
+    ) -> Result<(Self, f64), HysteresisError> {
+        let (cal, scale) = Calibrated::new_scaled(config, output_rate, scale)?;
         let mut core = cal.core_unprobed(config.amount);
         let op = cal.operating();
         // The residual: its analytic bound, tightened by the probe.
@@ -1437,21 +2063,54 @@ impl HysteresisCore {
         // The path: probed through the whole layer (EQ, blocker, inverse) at
         // up to PATH_PROBE_MAX_RATE.
         let probe_rate = output_rate.min(PATH_PROBE_MAX_RATE);
-        let (p_max, xp_max) = if probe_rate == output_rate {
-            path_probe(&core, probe_rate)
-        } else {
-            let mut at = Calibrated::new(config, probe_rate)?.core_unprobed(config.amount);
-            at.d_max = core.d_max;
-            path_probe(&at, probe_rate)
+        // The machine's playback response carries the music too, and a hot
+        // core's saturation takes some of its overshoot away (a full-scale
+        // 20 Hz square through the head bump's fall reaches less at the
+        // drive follow's top than nearly linear, at low volume): the linear
+        // limit's exact bound as well, the L1 norms of its impulse response
+        // at the output rate (on its own thread while the probe runs).
+        let linear = || -> Result<(f64, f64), HysteresisError> {
+            if cal.eq.play.is_none() && !cal.eq.os.has_gap() {
+                return Ok((0.0, 0.0));
+            }
+            Ok(linear_path_l1(&core))
         };
+        let probe = || -> Result<(f64, f64), HysteresisError> {
+            if probe_rate == output_rate {
+                return Ok(path_probe(&core, probe_rate));
+            }
+            let mut at = Calibrated::new_scaled(config, probe_rate, scale)?
+                .0
+                .core_unprobed(config.amount);
+            at.d_max = core.d_max;
+            Ok(path_probe(&at, probe_rate))
+        };
+        let (probed, lin) = std::thread::scope(|s| {
+            let lin = s.spawn(linear);
+            let probed = probe();
+            (
+                probed,
+                lin.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            )
+        });
+        let ((p_max, xp_max), (y_lin, q_lin)) = (probed?, lin?);
         // Or, where tighter, the path's certified bound from the residual's
         // clamp: the blocker's estimate is a convex mix of past residuals,
-        // so `|HPF(d)| <= 2 b0 D`, and the inverse EQ adds its `‖p⁻¹‖₁`.
-        let y_an =
-            config.amount * cal.eq.map_or(1.0, |e| e.post_l1) * 2.0 * cal.hpf_b0 * core.d_max;
-        core.y_max = (PROBE_MARGIN * p_max).min(y_an);
-        core.q_max = xp_max.max(1.0);
-        Ok(core)
+        // so `|HPF(D(d))| <= 2 b0 ‖D‖₁ D`, and the inverse EQ adds its
+        // `‖p⁻¹‖₁` (without a playback response or gap loss: they carry
+        // the music too, so the probe alone bounds them).
+        let y_an = if cal.eq.play.is_none() && !cal.eq.os.has_gap() {
+            let post =
+                cal.eq.bass.map_or(1.0, |e| e.post_l1) * cal.eq.rec.map_or(1.0, |r| r.post_l1);
+            config.amount * post * cal.eq.os.down_l1 * 2.0 * cal.hpf_b0 * core.d_max
+        } else {
+            f64::INFINITY
+        };
+        core.y_max = (PROBE_MARGIN * p_max).max(y_lin).min(y_an);
+        core.q_max = xp_max.max(q_lin).max(1.0);
+        core.drive_scale = scale;
+        Ok((core, scale))
     }
 
     /// Validate `config` and calibrate it at `output_rate` without the
@@ -1491,25 +2150,51 @@ impl HysteresisCore {
         }
     }
 
-    /// Mean RK4 substeps per sample over the harmonics readout's tones
-    /// simulated at `rate` (1: one step per sample; big jumps take
-    /// `ceil(|Δh| / max_step_dh)`): its readout cost in tape layers. A sine
-    /// `A cos(wn)` (at the core: `|P(f)| A`) jumps
-    /// `|Δh| = 2 g |P(f)| A sin(w/2) |sin φ|` per sample at an even spread of
-    /// phases `φ`.
+    /// Samples from its input to the path's answer ([`Self::tick`]): the
+    /// oversampling's and the gap loss's linear-phase filters.
+    pub(crate) fn latency(&self) -> usize {
+        self.os.latency
+    }
+
+    /// Keep the existing guards and accept the series input only where
+    /// every field step still fits the calibrated integration budget.
+    pub(crate) fn enable_series_input(&mut self, edge: f64) -> Option<f64> {
+        self.series_input = self.max_input >= (1.0 + edge) * (1.0 + 1e-9);
+        self.series_growth()
+    }
+
+    pub(crate) fn series_growth(&self) -> Option<f64> {
+        self.series_input.then_some(0.0)
+    }
+
+    /// Mean RK4 substeps per core sample over the harmonics readout's
+    /// tones simulated at `rate` (1: one step per sample; big jumps take
+    /// `ceil(|Δh| / max_step_dh)`), as the readout cost in tape layers: the
+    /// oversampling's steps and its filters (counted as steps of about the
+    /// same cost) over those of a layer that never substeps, so a tape layer
+    /// at any rate counts about 1 and the plan stays the one it had before
+    /// the oversampling (it costs 4 to 16 times as much: the readout takes
+    /// that much longer, rather than losing points). A sine `A cos(wn)` (at
+    /// the core: `|P(f)| A`) jumps `|Δh| = 2 g |P(f)| A sin(w/2) |sin φ|`
+    /// per core sample at an even spread of phases `φ`.
     pub(crate) fn readout_substeps(&self, rate: f64) -> f64 {
         use crate::harmonics::{READOUT_FREQS_HZ, READOUT_LEVELS_DBFS, READOUT_SWEEP_FREQS_HZ};
         if self.drive <= 0.0 || rate.is_nan() || rate <= 0.0 {
             return 1.0;
         }
         const PHASES: usize = 256;
+        // One RK4 step is about 100 multiply-adds.
+        let r = self.os.factor as f64;
+        let filters = (self.os.up.len() + self.os.down.len()) as f64 / 100.0;
+        let core_rate = rate * r;
         let tone = |freq: f64, level_db: f64| -> f64 {
-            let eq = self.eq.map_or(1.0, |e| e.gain(freq, rate));
+            let eq = self.eq.map_or(1.0, |e| e.gain(freq, rate))
+                * self.rec.map_or(1.0, |e| e.gain(freq));
             let jump = 2.0
                 * self.drive
                 * eq
                 * crate::db_to_lin(level_db)
-                * (std::f64::consts::PI * freq / rate).sin().abs();
+                * (std::f64::consts::PI * freq / core_rate).sin().abs();
             (0..PHASES)
                 .map(|i| {
                     let phi = std::f64::consts::PI * (i as f64 + 0.5) / PHASES as f64;
@@ -1532,7 +2217,8 @@ impl HysteresisCore {
                 tones += 1;
             }
         }
-        sum / tones as f64
+        let filters = if self.os.is_identity() { 0.0 } else { filters };
+        (r * sum / tones as f64 + filters) / (r + filters)
     }
 
     /// The residual clamped to `|d| <= D`.
@@ -1557,46 +2243,154 @@ impl HysteresisCore {
         self.hpf_b0 * (d - x1) - self.hpf_a1 * y1
     }
 
-    /// One sample of the distortion path for clamped input `xc ∈ [-1, 1]`.
+    /// The core input `P x_c` at the output rate (bass pair, record EQ).
     #[inline(always)]
-    pub(crate) fn tick(&self, st: &mut ChannelState, xc: f64) -> f64 {
-        let z = match &self.eq {
-            Some(eq) => {
-                let z = eq.pre.tick(&mut st.pre, xc);
-                st.pre.flush();
-                z
+    fn front(&self, st: &mut ChannelState, xc: f64) -> f64 {
+        let mut z = xc;
+        if let Some(eq) = &self.eq {
+            z = eq.pre.tick(&mut st.pre, z);
+            st.pre.flush();
+        }
+        if let Some(r) = &self.rec {
+            for (f, s) in r.pre.iter().zip(&mut st.rec) {
+                z = f.tick(s, z);
             }
-            None => xc,
-        };
+            st.rec = st.rec.map(flushed);
+        }
+        z
+    }
+
+    /// The clamped residual after the core moves to input `z` (at the
+    /// core's rate).
+    #[inline(always)]
+    fn core_step(&self, st: &mut ChannelState, z: f64) -> f64 {
         let h = self.drive * z;
-        let mut m = self.ja.step_rk4(
+        let (m, mean) = self.ja.step_rk4_mean(
             st.h_prev + self.h_bias,
             h + self.h_bias,
             st.m + self.m_bias,
             self.m_star,
-        ) - self.m_bias;
-        let h_store = if h.abs() < FLUSH_BELOW { 0.0 } else { h };
-        if m.abs() < FLUSH_BELOW {
-            m = 0.0;
-        }
-        st.h_prev = h_store;
-        st.m = m;
+        );
+        self.finish_step(st, h, m - self.m_bias, mean - self.m_bias)
+    }
 
+    /// Store the core's new state; the clamped residual of the step's mean
+    /// against the input's mean (a linear ramp: the ends' mean), so it
+    /// keeps no linear part. It answers half a core sample late; the
+    /// decimator's half-sample delay is one short to make up for it.
+    #[inline(always)]
+    fn finish_step(&self, st: &mut ChannelState, h: f64, m: f64, mean: f64) -> f64 {
+        let z_mean = 0.5 * (st.h_prev + h) * self.inv_drive;
+        st.h_prev = flushed(h);
+        st.m = flushed(m);
         // Distortion-only residual against the core's own input, clamped to
-        // its bounds, through the 5 Hz Direct Form I DC blocker (the direct
+        // its bound.
+        self.clamp_residual(mean * self.inv_chi0_g - z_mean)
+    }
+
+    /// The decimated residual: the core over this output sample's core
+    /// samples (one, without oversampling), the decimator's answer.
+    #[inline(always)]
+    fn residual(&self, st: &mut ChannelState, z: f64) -> f64 {
+        let os = &self.os;
+        if os.factor == 1 {
+            let d = self.core_step(st, z);
+            if os.is_identity() {
+                return d;
+            }
+            let n = os.down.len();
+            ring_push(&mut st.down, &mut st.down_pos, n, d);
+            return dot(&os.down, ring_window(&st.down, st.down_pos, n));
+        }
+        let k = os.up_taps;
+        let n = os.down.len();
+        ring_push(&mut st.up, &mut st.up_pos, k, z);
+        let mut out = 0.0;
+        for ph in 0..os.factor {
+            let zs = dot(
+                &os.up[ph * k..(ph + 1) * k],
+                ring_window(&st.up, st.up_pos, k),
+            );
+            let d = self.core_step(st, zs);
+            ring_push(&mut st.down, &mut st.down_pos, n, d);
+            if ph == 0 {
+                // Centred on this output sample, `latency` back.
+                out = dot(&os.down, ring_window(&st.down, st.down_pos, n));
+            }
+        }
+        out
+    }
+
+    /// [`Self::residual`] for two channels, their cores in lockstep.
+    #[inline(always)]
+    fn residual_pair(&self, st: [&mut ChannelState; 2], z: [f64; 2]) -> [f64; 2] {
+        let [s0, s1] = st;
+        let os = &self.os;
+        let step = |s0: &mut ChannelState, s1: &mut ChannelState, z0: f64, z1: f64| {
+            let h = [self.drive * z0, self.drive * z1];
+            let [(m0, a0), (m1, a1)] = self.ja.step_rk4_pair_mean(
+                [s0.h_prev + self.h_bias, s1.h_prev + self.h_bias],
+                [h[0] + self.h_bias, h[1] + self.h_bias],
+                [s0.m + self.m_bias, s1.m + self.m_bias],
+                self.m_star,
+            );
+            [
+                self.finish_step(s0, h[0], m0 - self.m_bias, a0 - self.m_bias),
+                self.finish_step(s1, h[1], m1 - self.m_bias, a1 - self.m_bias),
+            ]
+        };
+        if os.factor == 1 {
+            let d = step(s0, s1, z[0], z[1]);
+            if os.is_identity() {
+                return d;
+            }
+            let n = os.down.len();
+            let mut out = [0.0; 2];
+            for (s, (d, o)) in [s0, s1].into_iter().zip(d.into_iter().zip(&mut out)) {
+                ring_push(&mut s.down, &mut s.down_pos, n, d);
+                *o = dot(&os.down, ring_window(&s.down, s.down_pos, n));
+            }
+            return out;
+        }
+        let k = os.up_taps;
+        let n = os.down.len();
+        ring_push(&mut s0.up, &mut s0.up_pos, k, z[0]);
+        ring_push(&mut s1.up, &mut s1.up_pos, k, z[1]);
+        let mut out = [0.0; 2];
+        for ph in 0..os.factor {
+            let c = &os.up[ph * k..(ph + 1) * k];
+            let z0 = dot(c, ring_window(&s0.up, s0.up_pos, k));
+            let z1 = dot(c, ring_window(&s1.up, s1.up_pos, k));
+            let [d0, d1] = step(s0, s1, z0, z1);
+            ring_push(&mut s0.down, &mut s0.down_pos, n, d0);
+            ring_push(&mut s1.down, &mut s1.down_pos, n, d1);
+            if ph == 0 {
+                out = [
+                    dot(&os.down, ring_window(&s0.down, s0.down_pos, n)),
+                    dot(&os.down, ring_window(&s1.down, s1.down_pos, n)),
+                ];
+            }
+        }
+        out
+    }
+
+    /// The path from the decimated residual `dd` and the input `xc` (now):
+    /// `(p, x_d)`, `x_d` the input `latency` samples back, `p` clamped
+    /// against it. The short-wavelength saturation senses its level at
+    /// `det` times what it plays (0: off, the linear limit).
+    #[inline(always)]
+    fn back(&self, st: &mut ChannelState, dd: f64, xc: f64, det: f64) -> (f64, f64) {
+        // The 5 Hz Direct Form I DC blocker on the residual (the direct
         // path stays unfiltered).
-        let d = self.clamp_residual(m * self.inv_chi0_g - z);
-        let d_store = if d.abs() < FLUSH_BELOW { 0.0 } else { d };
-        let mut d_hp = self.dc_block(d, st.dc_x1, st.dc_y1);
-        st.dc_x1 = d_store;
+        let mut d_hp = self.dc_block(dd, st.dc_x1, st.dc_y1);
+        st.dc_x1 = flushed(dd);
         if d_hp.abs() < FLUSH_BELOW && st.dc_y1.abs() < FLUSH_BELOW {
             d_hp = 0.0;
             st.dc_y1 = 0.0;
         } else {
             st.dc_y1 = d_hp;
         }
-
-        let y = match &self.eq {
+        let mut y = match &self.eq {
             Some(eq) => {
                 let y = eq.post.tick(&mut st.post, d_hp);
                 st.post.flush();
@@ -1604,7 +2398,93 @@ impl HysteresisCore {
             }
             None => d_hp,
         };
-        self.clamp_path(self.amount * y, xc)
+        if let Some(r) = &self.rec {
+            for (f, s) in r.post.iter().zip(&mut st.inv).rev() {
+                y = f.tick(s, y);
+            }
+            st.inv = st.inv.map(flushed);
+        }
+        let e = self.amount * y;
+        // The music the residual lines up with (`align` back) and the input
+        // the output answers (`latency` back); then the playback head, on
+        // both: its gap loss, its bias and head bump.
+        let os = &self.os;
+        let (xa, xd) = if os.latency == 0 {
+            (xc, xc)
+        } else {
+            let len = os.latency + 1;
+            ring_push(&mut st.x, &mut st.x_pos, len, xc);
+            let win = ring_window(&st.x, st.x_pos, len);
+            (win[len - 1 - os.align], win[0])
+        };
+        let mut w = xa + e;
+        if let Some(sw) = &self.sw {
+            w = sw.tick(&mut st.sw, w, det, self.amount);
+        }
+        let mut w = os.gap_tick(&mut st.gap, w);
+        if let Some(pb) = &self.play {
+            for (c, s) in pb.sections[..pb.n].iter().zip(&mut st.play) {
+                w = biquad_tick(c, s, w);
+                *s = flushed_pair(*s);
+            }
+        }
+        // The playback filters and subtraction both use the extended dry
+        // input at their existing taps. Certify the correction against the
+        // bank's nominal part, so the delayed unity over still bounds the
+        // rest of the output even when the tape's filters carry overload.
+        (self.clamp_path(w - xd, xd.clamp(-1.0, 1.0)), xd)
+    }
+
+    /// One sample: the path for the clamped input `xc ∈ [-1, 1]` now, and
+    /// the input it answers ([`Self::latency`] samples back).
+    #[inline(always)]
+    pub(crate) fn tick_parts(&self, st: &mut ChannelState, xc: f64) -> (f64, f64) {
+        let z = self.front(st, xc);
+        let dd = self.residual(st, z);
+        self.back(st, dd, xc, 1.0)
+    }
+
+    /// One sample of the path (it answers the input [`Self::latency`]
+    /// samples back).
+    #[inline(always)]
+    pub(crate) fn tick(&self, st: &mut ChannelState, xc: f64) -> f64 {
+        self.tick_parts(st, xc).0
+    }
+
+    /// [`Self::tick`] with the core driven at `gin · xc` and its residual
+    /// made up by `gout` (the drive follow): the makeup gain is the one the
+    /// residual's own input had ([`Oversampler::align`] samples back), and
+    /// the music and the playback response stay at the stage's own input,
+    /// so a volume change never scales what the playback filters hold.
+    #[inline(always)]
+    pub(crate) fn tick_held(&self, st: &mut ChannelState, xc: f64, gin: f64, gout: f64) -> f64 {
+        let z = self.front(st, gin * xc);
+        let dd = self.residual(st, z);
+        let g = self.makeup(st, gout);
+        self.back(st, dd * g, xc, gin * self.drive_scale).0
+    }
+
+    /// `gout` [`Oversampler::align`] samples back.
+    #[inline(always)]
+    fn makeup(&self, st: &mut ChannelState, gout: f64) -> f64 {
+        let l = self.os.align;
+        if l == 0 {
+            return gout;
+        }
+        let old = if st.makeup_len < l {
+            // Not filled since rest: the current gain.
+            st.makeup_len += 1;
+            gout
+        } else {
+            st.makeup[st.makeup_pos]
+        };
+        st.makeup[st.makeup_pos] = gout;
+        st.makeup_pos = if st.makeup_pos + 1 >= l {
+            0
+        } else {
+            st.makeup_pos + 1
+        };
+        old
     }
 
     /// Two-lane lockstep evaluation of [`Self::tick`] for two independent
@@ -1617,74 +2497,41 @@ impl HysteresisCore {
         xc0: f64,
         xc1: f64,
     ) -> (f64, f64) {
-        let (z0, z1) = match &self.eq {
-            Some(eq) => {
-                let z0 = eq.pre.tick(&mut st0.pre, xc0);
-                let z1 = eq.pre.tick(&mut st1.pre, xc1);
-                st0.pre.flush();
-                st1.pre.flush();
-                (z0, z1)
-            }
-            None => (xc0, xc1),
-        };
-        let h0 = self.drive * z0;
-        let h1 = self.drive * z1;
-        let [m0, m1] = self.ja.step_rk4_pair(
-            [st0.h_prev + self.h_bias, st1.h_prev + self.h_bias],
-            [h0 + self.h_bias, h1 + self.h_bias],
-            [st0.m + self.m_bias, st1.m + self.m_bias],
-            self.m_star,
-        );
-        let mut m0 = m0 - self.m_bias;
-        let mut m1 = m1 - self.m_bias;
-        st0.h_prev = if h0.abs() < FLUSH_BELOW { 0.0 } else { h0 };
-        st1.h_prev = if h1.abs() < FLUSH_BELOW { 0.0 } else { h1 };
-        if m0.abs() < FLUSH_BELOW {
-            m0 = 0.0;
-        }
-        if m1.abs() < FLUSH_BELOW {
-            m1 = 0.0;
-        }
-        st0.m = m0;
-        st1.m = m1;
-
-        let d0 = self.clamp_residual(m0 * self.inv_chi0_g - z0);
-        let d1 = self.clamp_residual(m1 * self.inv_chi0_g - z1);
-        let mut d_hp0 = self.dc_block(d0, st0.dc_x1, st0.dc_y1);
-        let mut d_hp1 = self.dc_block(d1, st1.dc_x1, st1.dc_y1);
-        st0.dc_x1 = if d0.abs() < FLUSH_BELOW { 0.0 } else { d0 };
-        st1.dc_x1 = if d1.abs() < FLUSH_BELOW { 0.0 } else { d1 };
-        if d_hp0.abs() < FLUSH_BELOW && st0.dc_y1.abs() < FLUSH_BELOW {
-            d_hp0 = 0.0;
-            st0.dc_y1 = 0.0;
-        } else {
-            st0.dc_y1 = d_hp0;
-        }
-        if d_hp1.abs() < FLUSH_BELOW && st1.dc_y1.abs() < FLUSH_BELOW {
-            d_hp1 = 0.0;
-            st1.dc_y1 = 0.0;
-        } else {
-            st1.dc_y1 = d_hp1;
-        }
-
-        let (y0, y1) = match &self.eq {
-            Some(eq) => {
-                let y0 = eq.post.tick(&mut st0.post, d_hp0);
-                let y1 = eq.post.tick(&mut st1.post, d_hp1);
-                st0.post.flush();
-                st1.post.flush();
-                (y0, y1)
-            }
-            None => (d_hp0, d_hp1),
-        };
+        let z0 = self.front(st0, xc0);
+        let z1 = self.front(st1, xc1);
+        let [d0, d1] = self.residual_pair([&mut *st0, &mut *st1], [z0, z1]);
         (
-            self.clamp_path(self.amount * y0, xc0),
-            self.clamp_path(self.amount * y1, xc1),
+            self.back(st0, d0, xc0, 1.0).0,
+            self.back(st1, d1, xc1, 1.0).0,
+        )
+    }
+
+    /// [`Self::tick_held`] for two channels in lockstep.
+    #[inline(always)]
+    pub(crate) fn tick_pair_held(
+        &self,
+        st: [&mut ChannelState; 2],
+        xc: [f64; 2],
+        gin: f64,
+        gout: f64,
+    ) -> (f64, f64) {
+        let [st0, st1] = st;
+        let z0 = self.front(st0, gin * xc[0]);
+        let z1 = self.front(st1, gin * xc[1]);
+        let [d0, d1] = self.residual_pair([&mut *st0, &mut *st1], [z0, z1]);
+        let g0 = self.makeup(st0, gout);
+        let g1 = self.makeup(st1, gout);
+        (
+            self.back(st0, d0 * g0, xc[0], gin * self.drive_scale).0,
+            self.back(st1, d1 * g1, xc[1], gin * self.drive_scale).0,
         )
     }
 }
 
 fn validate_config(config: &HysteresisConfig) -> Result<(), HysteresisError> {
+    if let Some(m) = &config.machine {
+        m.validate().map_err(HysteresisError::InvalidParameter)?;
+    }
     if !config.saturation.is_finite() || !(0.0..=1.0).contains(&config.saturation) {
         return Err(HysteresisError::InvalidParameter(format!(
             "saturation must be in 0..=1 (got {})",
@@ -1746,6 +2593,7 @@ mod tests {
     use super::tests_support::Lone;
     use super::*;
 
+    #[cfg(feature = "qualification")]
     const ALL_RATES: [f64; 6] = [
         44_100.0, 48_000.0, 96_000.0, 192_000.0, 384_000.0, 768_000.0,
     ];
@@ -1990,6 +2838,7 @@ mod tests {
                 calibration_hz,
                 asymmetry: 0.0,
                 bass_eq: None,
+                machine: None,
             };
             let m = measure_sine(&cfg, rate, calibration_hz, 1.0, 0.5);
             let h3 = m.dbc(3);
@@ -2013,7 +2862,17 @@ mod tests {
     }
 
     #[test]
-    fn stable_and_finite_across_all_rates_and_extreme_inputs() {
+    fn stable_and_finite_at_native_and_highest_rates_with_extreme_inputs() {
+        assert_finite_with_extreme_input(&[48_000.0, 768_000.0]);
+    }
+
+    #[cfg(feature = "qualification")]
+    #[test]
+    fn qualification_stable_and_finite_across_all_rates_and_extreme_inputs() {
+        assert_finite_with_extreme_input(&ALL_RATES);
+    }
+
+    fn assert_finite_with_extreme_input(rates: &[f64]) {
         let cfg = HysteresisConfig {
             saturation: 1.0,
             width: 1.0,
@@ -2022,9 +2881,10 @@ mod tests {
             calibration_hz: 1_000.0,
             asymmetry: 0.0,
             bass_eq: None,
+            machine: None,
             enabled: true,
         };
-        for rate in ALL_RATES {
+        for &rate in rates {
             let mut st = Lone::try_new(&cfg, rate, 2).unwrap();
             let mut l = vec![0.0; 2048];
             let mut r = vec![0.0; 2048];
@@ -2128,6 +2988,8 @@ mod tape_tests {
     use super::tests_support::Lone;
     use super::*;
 
+    const OFFSET_AND_EQ: &str = "wide loop, offset -0.5, EQ 200 Hz 8 dB";
+
     /// The tape presets and generic corners of the parameter space, with
     /// and without the bass EQ and the field offset.
     pub(super) fn configs() -> Vec<(String, HysteresisConfig)> {
@@ -2160,7 +3022,7 @@ mod tape_tests {
                 },
             ),
             (
-                "wide loop, offset -0.5, EQ 200 Hz 8 dB".into(),
+                OFFSET_AND_EQ.into(),
                 plain(0.1, 0.5, -15.0, -0.5, Some((200.0, 8.0))),
             ),
             (
@@ -2177,47 +3039,72 @@ mod tape_tests {
 
     #[test]
     fn bound_holds_on_hold_and_jump_paths_with_offset_and_eq() {
-        // The ascending branch up to `x*`, a hold, then a jump, for every
-        // config: the output stays within the bound.
+        let (name, cfg) = configs()
+            .into_iter()
+            .find(|(name, _)| name == OFFSET_AND_EQ)
+            .expect("offset and EQ corner");
+        assert_hold_and_jump_bounds(&name, &cfg, 44_100.0, &[1.0], &[-1.0], &[20.0]);
+    }
+
+    #[cfg(feature = "qualification")]
+    #[test]
+    fn qualification_hold_and_jump_bounds_across_tape_configs() {
         for (name, cfg) in configs() {
             for rate in [44_100.0, 192_000.0] {
-                let mut st = Lone::try_new(&cfg, rate, 1).unwrap();
-                let b = db_to_lin(st.peak_gain_db());
-                let hold = (0.25 * rate) as usize;
-                for x_star in [0.3, 0.7, 1.0] {
-                    for to in [-1.0, 0.0, 1.0] {
-                        st.reset();
-                        let ramp = (0.01 * rate) as usize;
-                        let mut buf: Vec<f64> = (0..ramp)
-                            .map(|i| -1.0 + (1.0 + x_star) * i as f64 / ramp as f64)
-                            .collect();
-                        buf.extend(std::iter::repeat_n(x_star, hold));
-                        buf.extend(std::iter::repeat_n(to, 2048));
-                        st.process(&mut [&mut buf]);
-                        let peak = buf.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-                        assert!(
-                            peak <= b,
-                            "{name} {rate}: ramp to {x_star}, hold, jump to {to}: {peak}"
-                        );
-                    }
-                }
-                // Full-scale squares and sines through the EQ'd bass.
-                for f in [20.0, 40.0, 100.0] {
-                    let n = (0.3 * rate) as usize;
-                    for square in [false, true] {
-                        st.reset();
-                        let mut buf: Vec<f64> = (0..n)
-                            .map(|i| {
-                                let v = (2.0 * PI * f * i as f64 / rate).sin();
-                                if square { v.signum() } else { v }
-                            })
-                            .collect();
-                        st.process(&mut [&mut buf]);
-                        let peak = buf.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-                        assert!(peak <= b, "{name} {rate}: {f} Hz square={square}: {peak}");
-                    }
-                }
+                assert_hold_and_jump_bounds(
+                    &name,
+                    &cfg,
+                    rate,
+                    &[0.3, 0.7, 1.0],
+                    &[-1.0, 0.0, 1.0],
+                    &[20.0, 40.0, 100.0],
+                );
             }
+        }
+    }
+
+    fn assert_hold_and_jump_bounds(
+        name: &str,
+        cfg: &HysteresisConfig,
+        rate: f64,
+        plateaus: &[f64],
+        targets: &[f64],
+        frequencies: &[f64],
+    ) {
+        let mut st = Lone::try_new(cfg, rate, 1).unwrap();
+        let bound = db_to_lin(st.peak_gain_db());
+        // The ascending branch reaches the plateau, then holds for many bass
+        // EQ time constants before jumping to its opposite rail.
+        let ramp = (0.01 * rate) as usize;
+        let hold = (0.1 * rate) as usize;
+        for &x_star in plateaus {
+            for &to in targets {
+                st.reset();
+                let mut buf: Vec<f64> = (0..ramp)
+                    .map(|i| -1.0 + (1.0 + x_star) * i as f64 / ramp as f64)
+                    .collect();
+                buf.extend(std::iter::repeat_n(x_star, hold));
+                buf.extend(std::iter::repeat_n(to, 2048));
+                st.process(&mut [&mut buf]);
+                assert!(
+                    buf.iter().all(|v| v.is_finite() && v.abs() <= bound),
+                    "{name} {rate}: ramp to {x_star}, hold, jump to {to}"
+                );
+            }
+        }
+        // Full-scale squares through the EQ'd bass put more stress on the
+        // bound than sines do.
+        for &hz in frequencies {
+            let n = (0.2 * rate) as usize;
+            st.reset();
+            let mut buf: Vec<f64> = (0..n)
+                .map(|i| (2.0 * PI * hz * i as f64 / rate).sin().signum())
+                .collect();
+            st.process(&mut [&mut buf]);
+            assert!(
+                buf.iter().all(|v| v.is_finite() && v.abs() <= bound),
+                "{name} {rate}: {hz} Hz square"
+            );
         }
     }
 }
@@ -2226,12 +3113,12 @@ mod tape_tests {
 mod tests_support {
     use super::*;
     use crate::Stage;
-    use crate::harmonics::{Harmonics, HarmonicsError};
-    use audivane_protocol::{HarmonicsConfig, HarmonicsLayer, HysteresisBassEq};
+    use crate::harmonics::{Harmonics, HarmonicsAnalysisConfig, HarmonicsError};
+    use audivane_protocol::{HarmonicsLayer, HysteresisBassEq};
 
     /// The harmonics config with `cfg` as its only layer.
-    pub(super) fn lone_config(cfg: &HysteresisConfig) -> HarmonicsConfig {
-        HarmonicsConfig {
+    pub(super) fn lone_config(cfg: &HysteresisConfig) -> HarmonicsAnalysisConfig {
+        HarmonicsAnalysisConfig {
             enabled: true,
             layers: vec![HarmonicsLayer::Hysteresis(HysteresisLayer {
                 enabled: cfg.enabled,
@@ -2247,6 +3134,7 @@ mod tests_support {
                     db,
                 }),
                 asymmetry: (cfg.asymmetry != 0.0).then_some(cfg.asymmetry),
+                machine: cfg.machine,
             })],
             ..Default::default()
         }
@@ -2270,7 +3158,7 @@ mod tests_support {
             rate: f64,
             channels: usize,
         ) -> Result<Self, HarmonicsError> {
-            let stage = Harmonics::try_new(&lone_config(cfg), rate, channels)?;
+            let stage = Harmonics::try_analysis(&lone_config(cfg), rate, channels)?;
             let active = cfg.is_active();
             let core = if active {
                 HysteresisCore::try_new(cfg, rate).map_err(|e| HarmonicsError::Hysteresis(0, e))?
@@ -2308,7 +3196,416 @@ mod tests_support {
         }
 
         pub(super) fn loudness_change_db(cfg: &HysteresisConfig) -> Result<f64, HarmonicsError> {
-            Harmonics::loudness_change_db(&lone_config(cfg))
+            Harmonics::analysis_loudness_change_db(&lone_config(cfg))
+        }
+    }
+}
+
+#[cfg(test)]
+mod machine_tests {
+    //! The tape machine against its physics: the playback gap at every
+    //! rate, the drive follow's makeup, and the formulation's datasheet
+    //! figures.
+    use super::*;
+    use std::f64::consts::TAU;
+
+    /// A machine at `ips` with `gap_um`, flat otherwise.
+    fn machine(ips: f64, gap_um: f64) -> TapeMachine {
+        TapeMachine {
+            speed_ips: ips,
+            eq: if ips == 30.0 {
+                audivane_protocol::TapeEq::Aes
+            } else {
+                audivane_protocol::TapeEq::Iec
+            },
+            gap_um,
+            ..TapeMachine::default()
+        }
+    }
+
+    fn preset(id: &str) -> HysteresisConfig {
+        let p = audivane_protocol::harmonics_preset(id).unwrap();
+        let audivane_protocol::HarmonicsLayer::Hysteresis(l) = &p.layer else {
+            panic!("{id} is a tape preset")
+        };
+        HysteresisConfig::from(l)
+    }
+
+    #[test]
+    fn tape_series_edge_follows_the_model_through_overload() {
+        let rate = 48_000.0;
+        let edge = 0.125;
+        let core = HysteresisCore::try_new(&preset("tape_master"), rate).unwrap();
+        let mut extended = core.clone();
+        assert_eq!(extended.enable_series_input(edge), Some(0.0));
+        // The same calibrated Jiles-Atherton machine with the numerical
+        // guards widened to expose its reference response above 0 dBFS.
+        let mut reference = core;
+        reference.m_star = 1.0;
+        reference.d_max = f64::INFINITY;
+        reference.y_max = f64::INFINITY;
+        reference.q_max = f64::INFINITY;
+        for hz in [40.0, 1_000.0, 10_000.0] {
+            let mut actual = ChannelState::default();
+            let mut expected = ChannelState::default();
+            let mut err = 0.0_f64;
+            for i in 0..12_000 {
+                let x = if i < 9_600 {
+                    (1.0 + edge) * (TAU * hz * i as f64 / rate).sin()
+                } else {
+                    0.0
+                };
+                let p = extended.tick(&mut actual, x);
+                let q = reference.tick(&mut expected, x);
+                err = err.max((p - q).abs());
+            }
+            assert!(err < 1e-8, "{hz} Hz: guard changed the response by {err}");
+        }
+    }
+
+    /// Amplitude of the `f` Hz component of `y` (least squares over the
+    /// whole of it).
+    fn amplitude(y: &[f64], f: f64, rate: f64) -> f64 {
+        let w = 2.0 * PI * f / rate;
+        let (mut cc, mut ss, mut cs, mut yc, mut ys) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for (i, &v) in y.iter().enumerate() {
+            let (s, c) = (w * i as f64).sin_cos();
+            cc += c * c;
+            ss += s * s;
+            cs += c * s;
+            yc += v * c;
+            ys += v * s;
+        }
+        let det = cc * ss - cs * cs;
+        let a = (yc * ss - ys * cs) / det;
+        let b = (ys * cc - yc * cs) / det;
+        a.hypot(b)
+    }
+
+    /// The layer's small-signal gain at `f` (a -60 dBFS tone through the
+    /// whole path, its output `x_d + p`).
+    fn small_signal_gain(core: &HysteresisCore, f: f64, rate: f64) -> f64 {
+        let amp = 1e-3;
+        let settle = core.latency() + (0.01 * rate) as usize;
+        let n = (0.02 * rate) as usize;
+        let mut st = ChannelState::default();
+        let mut out = Vec::with_capacity(n);
+        for i in 0..settle + n {
+            let x = amp * (2.0 * PI * f * i as f64 / rate).sin();
+            let (p, xd) = core.tick_parts(&mut st, x);
+            if i >= settle {
+                out.push(xd + p);
+            }
+        }
+        amplitude(&out, f, rate) / amp
+    }
+
+    #[test]
+    fn the_playback_gap_loss_holds_at_every_rate() {
+        // 3.75 ips, 10 um: the first null at 9.525 kHz, the aperture 4.6
+        // samples at 44.1 kHz and 81 at 768 kHz.
+        let (ips, gap) = (3.75, 10.0);
+        let cfg = HysteresisConfig {
+            machine: Some(machine(ips, gap)),
+            ..preset("tape_slow")
+        };
+        let null = ips * 0.0254 / (gap * 1e-6);
+        for rate in [44_100.0, 96_000.0, 192_000.0, 384_000.0, 768_000.0] {
+            let core = HysteresisCore::try_new(&cfg, rate).unwrap();
+            let depth = lin_to_db(small_signal_gain(&core, null, rate));
+            assert!(
+                depth < -35.0,
+                "{rate}: the null at {null:.0} Hz is only {depth:.1} dB"
+            );
+            // The main lobe closely; the second lobe (15 dB down) loosely.
+            for (f, tol) in [
+                (1_000.0, 0.15),
+                (4_000.0, 0.15),
+                (7_000.0, 0.15),
+                (12_000.0, 1.5),
+                (16_000.0, 3.0),
+            ] {
+                let x = PI * gap * 1e-6 * f / (ips * 0.0254);
+                let want = lin_to_db((x.sin() / x).abs());
+                let got = lin_to_db(small_signal_gain(&core, f, rate));
+                assert!(
+                    (got - want).abs() < tol,
+                    "{rate}: {f} Hz {got:.2} dB, the gap gives {want:.2}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_volume_drop_does_not_lift_the_playback_tail() {
+        // tape_slow after the pot: -40 dBFS 20 Hz, then silence with the
+        // volume 80 dB down (the core driven 80 dB softer, its residual made
+        // up by 80 dB). The playback's head-bump high-pass still rings: its
+        // tail is the same as held at unity (it was lifted by the makeup).
+        // The core's own memory (its remanence relaxing once the tone stops)
+        // is made up with the residual, so the whole layer's tail is only
+        // bounded.
+        let rate = 96_000.0;
+        let tail = |cfg: &HysteresisConfig, drop: f64| {
+            let core = HysteresisCore::try_new(cfg, rate).unwrap();
+            let mut st = ChannelState::default();
+            let on = (0.5 * rate) as usize;
+            let mut peak = 0.0_f64;
+            for i in 0..on + (0.15 * rate) as usize {
+                let (x, g) = if i < on {
+                    (0.01 * (2.0 * PI * 20.0 * i as f64 / rate).sin(), 1.0)
+                } else {
+                    (0.0, drop)
+                };
+                let y = core.tick_held(&mut st, x, g, 1.0 / g);
+                if i >= on + (0.1 * rate) as usize {
+                    peak = peak.max(y.abs());
+                }
+            }
+            lin_to_db(peak)
+        };
+        let playback = HysteresisConfig {
+            amount: 0.0,
+            ..preset("tape_slow")
+        };
+        let (held, dropped) = (tail(&playback, 1.0), tail(&playback, 1e-4));
+        assert!(
+            held > -120.0 && (dropped - held).abs() < 0.1,
+            "the playback's tail 100-150 ms after the drop peaks at {dropped:.1} dBFS against {held:.1} held"
+        );
+        let whole = tail(&preset("tape_slow"), 1e-4);
+        assert!(
+            whole < -50.0,
+            "the layer's tail after the drop: {whole:.1} dBFS"
+        );
+    }
+
+    /// Steady output of `core` at `f`, level `db`: `(fundamental dB, H3
+    /// dBc)`.
+    fn tone(core: &HysteresisCore, f: f64, db: f64, rate: f64) -> (f64, f64) {
+        let amp = db_to_lin(db);
+        let settle = (0.05 * rate) as usize;
+        let n = (rate / f * (0.02 * f).round()) as usize;
+        let mut st = ChannelState::default();
+        let mut out = Vec::with_capacity(n);
+        for i in 0..settle + n {
+            let x = amp * (2.0 * PI * f * i as f64 / rate).sin();
+            let (p, xd) = core.tick_parts(&mut st, x);
+            if i >= settle {
+                out.push(xd + p);
+            }
+        }
+        let h1 = amplitude(&out, f, rate);
+        (
+            lin_to_db(h1),
+            lin_to_db(amplitude(&out, 3.0 * f, rate) / h1),
+        )
+    }
+
+    #[test]
+    fn a_tape_tail_settles_to_exact_zero() {
+        // Loud noise, then silence: every tape preset's output reaches
+        // exact zero once its slowest pole has decayed (about 2 s; 4 s with
+        // the 3.75 ips bump's 3 Hz high-pass), with no floor: neither the
+        // gap's running sum nor the playback sections' flush may hold one.
+        let cases: Vec<(&str, f64)> = ["tape_master", "tape_studio", "tape_vintage", "tape_slow"]
+            .iter()
+            .flat_map(|&id| [(id, 44_100.0), (id, 96_000.0)])
+            .collect();
+        let tails = crate::harmonics_sim::par_map(&cases, usize::MAX, |&(id, rate)| {
+            let core = HysteresisCore::try_new(&preset(id), rate).unwrap();
+            let mut st = ChannelState::default();
+            let mut r: u64 = 12_345;
+            let (loud, quiet) = ((0.25 * rate) as usize, (8.0 * rate) as usize);
+            let mut last = 0;
+            for i in 0..loud + quiet {
+                let x = if i < loud {
+                    r = r
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    ((r >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 1.6
+                } else {
+                    0.0
+                };
+                let y = core.tick(&mut st, x);
+                if y != 0.0 {
+                    last = i;
+                }
+            }
+            (last.saturating_sub(loud)) as f64 / rate
+        });
+        for (&(id, rate), tail) in cases.iter().zip(tails) {
+            assert!(tail < 5.0, "{id} at {rate}: the tail lasts {tail:.2} s");
+        }
+    }
+
+    /// How far a level sweep's 10 kHz peak (SOL) sits under the 1 kHz MOL
+    /// (3 % H3), dB, on `core` driven so both lie inside full scale.
+    fn sol_gap(core: &HysteresisCore, rate: f64) -> f64 {
+        let (mut lo, mut hi) = (-40.0, 0.0);
+        for _ in 0..30 {
+            let mid = 0.5 * (lo + hi);
+            if tone(core, 1_000.0, mid, rate).1 < MOL_H3_DB {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let mol = tone(core, 1_000.0, 0.5 * (lo + hi), rate).0;
+        let mut peak = f64::NEG_INFINITY;
+        for k in 0..=160 {
+            let y = tone(core, 10_000.0, -40.0 + 0.25 * f64::from(k), rate).0;
+            if y < peak {
+                break;
+            }
+            peak = y;
+        }
+        mol - peak
+    }
+
+    #[test]
+    fn the_formulation_meets_its_datasheet_mol_and_sol() {
+        // Level sweeps of steady tones through the layer as it runs, on an
+        // aligned machine without bump or gap, driven so MOL sits about
+        // 11 dB under full scale: at 15 ips IEC the fit's gap; the
+        // mastering formulation at 15 and 7.5 ips NAB as its datasheet has
+        // it (MOL 12.5 / 10 dB, SOL 10.5 / 0.5 dB re 320 nWb/m), studio
+        // tape's (12 / 7.5 and 12 / 1), and mastering at 30 ips AES. The
+        // fit's single tone sits about half a dB off the running layer (the
+        // core's harmonics lift the frequency the loss's band follows).
+        use audivane_protocol::TapeEq::{Aes, Iec, Nab};
+        let rate = 96_000.0;
+        let cases = [
+            ("tape_master", 4.5, 15.0, Iec, 4.5, 0.75),
+            ("tape_studio", 2.5, 15.0, Iec, 2.5, 0.75),
+            ("tape_vintage", -2.0, 15.0, Iec, -2.0, 0.75),
+            ("tape_master", 4.5, 15.0, Nab, 2.0, 1.0),
+            // 7.5 ips mastering: about 1.5 dB less gap than its sheet.
+            ("tape_master", 4.5, 7.5, Nab, 9.5, 2.0),
+            ("tape_studio", 2.5, 15.0, Nab, 0.0, 1.0),
+            ("tape_studio", 2.5, 7.5, Nab, 6.5, 1.0),
+            // 30 ips AES peaks a little over MOL, about 2 dB short of its
+            // datasheet (a known limitation: less saturation, not more).
+            ("tape_master", 4.5, 30.0, Aes, 1.5, 2.5),
+        ];
+        let got = crate::harmonics_sim::par_map(&cases, usize::MAX, |&(id, gap, ips, eq, _, _)| {
+            let cfg = HysteresisConfig {
+                target_h3_db: -16.0,
+                asymmetry: 0.0,
+                bass_eq: None,
+                machine: Some(TapeMachine {
+                    speed_ips: ips,
+                    eq,
+                    sol_gap_db: gap,
+                    head_bump_db: 0.0,
+                    gap_um: 0.0,
+                    bias_db: 0.0,
+                    ..TapeMachine::default()
+                }),
+                ..preset(id)
+            };
+            sol_gap(&HysteresisCore::try_new(&cfg, rate).unwrap(), rate)
+        });
+        for (&(id, gap, ips, eq, want, tol), got) in cases.iter().zip(got) {
+            assert!(
+                (got - want).abs() < tol,
+                "{id} loop, gap {gap} at {ips} ips {eq:?}: SOL {got:.2} dB under MOL, the datasheet {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_treble_compresses_as_real_tape_does() {
+        // At 44.1 and 96 kHz: mastering tape's 10 kHz at MOL compresses
+        // about 4.5 to 5 dB (its manufacturer's 15 ips sweep, at IEC), and
+        // driven to 3 % H3 at 1 kHz the measured decks' 4 kHz H3 (7.5 ips
+        // -33.7 dBc, 3.75 ips -30.4), H3 about flat with frequency.
+        let rates = [44_100.0, 96_000.0];
+        let comp = crate::harmonics_sim::par_map(&rates, usize::MAX, |&rate| {
+            let core = HysteresisCore::try_new(&preset("tape_master"), rate).unwrap();
+            tone(&core, 10_000.0, -20.0, rate).0 + 20.0 - tone(&core, 10_000.0, 0.0, rate).0
+        });
+        for (rate, c) in rates.iter().zip(comp) {
+            assert!(
+                (3.5..=6.0).contains(&c),
+                "{rate}: tape_master's 10 kHz compresses {c:.2} dB at MOL"
+            );
+        }
+        // The measured decks (Aalto: 7.5 ips Maxell, 3.75 ips Scotch) driven
+        // to 3 % H3 at 1 kHz, a full-scale tone against -20 dBFS: 1 and
+        // 2 kHz within 1.5 dB of theirs, 4 and 6.3 kHz in their measured
+        // range (3 to 10 dB, a dB either side), the loss rising with
+        // frequency; H3 at 4 kHz near the 1 kHz level (the deck's 4 kHz
+        // figure carries its EQ and the study's 1.5 dB error bar).
+        let decks = [
+            ("tape_vintage", 44_100.0, [0.2, 1.4, 3.0, 3.1], -33.7),
+            ("tape_vintage", 96_000.0, [0.2, 1.4, 3.0, 3.1], -33.7),
+            ("tape_slow", 44_100.0, [0.8, 1.4, 4.9, 10.0], -30.4),
+            ("tape_slow", 96_000.0, [0.8, 1.4, 4.9, 10.0], -30.4),
+        ];
+        let freqs = [1_000.0, 2_000.0, 4_000.0, 6_300.0];
+        let got = crate::harmonics_sim::par_map(&decks, usize::MAX, |&(id, rate, _, _)| {
+            let cfg = HysteresisConfig {
+                target_h3_db: MOL_H3_DB,
+                ..preset(id)
+            };
+            let core = HysteresisCore::try_new(&cfg, rate).unwrap();
+            let comp =
+                freqs.map(|f| tone(&core, f, -20.0, rate).0 + 20.0 - tone(&core, f, 0.0, rate).0);
+            let h3 = (
+                tone(&core, 4_000.0, 0.0, rate).1,
+                tone(&core, 1_000.0, 0.0, rate).1,
+            );
+            (comp, h3)
+        });
+        for (&(id, rate, deck, deck_h3), (comp, (h4k, h1k))) in decks.iter().zip(got) {
+            let what = format!("{id} at {rate}: {comp:.2?} dB at {freqs:?} Hz, the deck {deck:?}");
+            assert!((0..2).all(|i| (comp[i] - deck[i]).abs() <= 1.5), "{what}");
+            assert!((2..4).all(|i| (2.0..=11.0).contains(&comp[i])), "{what}");
+            assert!(
+                comp[0] < comp[1] && comp[1] < comp[2] && comp[2] < comp[3] + 0.5,
+                "{what}"
+            );
+            assert!(
+                (h4k - deck_h3).abs() < 3.5 && (h4k - h1k).abs() < 2.0,
+                "{id} at {rate}: 4 kHz H3 {h4k:.1} dBc (1 kHz {h1k:.1}), the deck's {deck_h3}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_loud_treble_tone_leaves_the_mids() {
+        // Self-erasure is per wavelength: a -2 dBFS 10 kHz tone takes at
+        // most about a dB from a -14 dBFS tone at 1 or 2 kHz (the core's
+        // own share included), at 15, 7.5 and 3.75 ips.
+        let cases: Vec<(&str, f64)> = ["tape_master", "tape_vintage", "tape_slow"]
+            .iter()
+            .flat_map(|&id| [(id, 1_000.0), (id, 2_000.0)])
+            .collect();
+        let rate = 96_000.0;
+        let dips = crate::harmonics_sim::par_map(&cases, usize::MAX, |&(id, f)| {
+            let core = HysteresisCore::try_new(&preset(id), rate).unwrap();
+            let run = |loud: f64| {
+                let mut st = ChannelState::default();
+                let n = (0.3 * rate) as usize;
+                let out: Vec<f64> = (0..n)
+                    .map(|i| {
+                        let t = i as f64 / rate;
+                        let x =
+                            0.2 * (2.0 * PI * f * t).sin() + loud * (2.0 * PI * 10_000.0 * t).sin();
+                        let (p, xd) = core.tick_parts(&mut st, x);
+                        xd + p
+                    })
+                    .collect();
+                amplitude(&out[n / 3..], f, rate)
+            };
+            lin_to_db(run(0.79) / run(0.0))
+        });
+        for (&(id, f), dip) in cases.iter().zip(dips) {
+            assert!(
+                dip > -1.0,
+                "{id}: a loud 10 kHz takes {dip:.2} dB from {f} Hz"
+            );
         }
     }
 }

@@ -9,9 +9,4 @@ export type HarmonicsSpectrumWord = {
 /**
  * Bit depth the dither targets.
  */
-bits: number, dither: DitherKind, 
-/**
- * The fixed output headroom taken off after the stage, dB (volume at
- * 0 dB assumed).
- */
-headroom_db: number, };
+bits: number, dither: DitherKind, };

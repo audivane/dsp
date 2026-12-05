@@ -2,38 +2,44 @@
 import type { BlockedVolumeChange } from "./BlockedVolumeChange";
 import type { GuardMode } from "./GuardMode";
 import type { SinkVolumePolicy } from "./SinkVolumePolicy";
-import type { VolumeMode } from "./VolumeMode";
 
 export type VolumeStatus = { 
 /**
- * Effective master volume (after the ceiling and hardware quantization).
+ * Effective master volume, the knob (after the ceiling), dB. Always
+ * software.
  */
-volume_db: number, balance_db: number, muted: boolean, 
+volume_db: number, balance_db: number, muted: boolean, min_db: number, max_db: number, 
 /**
- * True when the DAC's ALSA hardware mixer controls playback volume.
+ * The master DAC's own playback switch is off (an older Audivane
+ * may have left it so): nothing plays until it is turned on in the
+ * system mixer. Audivane never writes the DAC's mixer; it only reads
+ * the switch when it opens the DAC.
  */
-hardware: boolean, min_db: number, max_db: number, 
+hardware_muted?: boolean, 
 /**
- * Configured mode.
- */
-mode: VolumeMode, 
-/**
- * Level the hardware mixer is at, when the engine set it.
- */
-hardware_db: number | null, 
-/**
- * Master gain applied digitally on the DSP path, dB (0 = unity).
+ * Gain applied digitally on the Direct path and at the end of a chain
+ * without Harmonics: the volume, dB (0 = unity).
  */
 software_db: number, 
 /**
- * `mode: hardware` (or `hybrid`) was asked for but the card has no usable
- * hardware volume control; digital volume is used instead.
- */
-hardware_unavailable: boolean, 
-/**
  * The ceiling in force, if any.
  */
-ceiling_db: number | null, sink_volume: SinkVolumePolicy, guard: GuardMode, 
+ceiling_db: number | null, 
+/**
+ * The master volume at which the playing chain's Harmonics amp starts
+ * to clip, dB: where a full-scale source reaches its clip with its Gain
+ * (see `HarmonicsReadout::amp_clip_db`), the selected side's with A/B
+ * on, its level gain counted (a side cut 3 dB at its volume point
+ * clips 3 dB higher), and moved up by the learned virtual DAC
+ * headroom: with the volume digital only when it sits in the top
+ * that-many dB of travel (where the knob cannot cover it), and always
+ * with the volume at a pot or a device's pot (where the headroom is a
+ * cut that stays). Informational: nothing stops
+ * the volume there. Left out without such an amp, with the volume
+ * after the Harmonics path, while it is measured (shortly after a
+ * chain change), at or above `max_db`, and during a blind test.
+ */
+amp_clip_db?: number, sink_volume: SinkVolumePolicy, guard: GuardMode, 
 /**
  * Volume changes the guard or ceiling blocked or reduced since start.
  */
@@ -49,10 +55,8 @@ last_blocked: BlockedVolumeChange | null,
 instance?: string, 
 /**
  * Increases on every change of the level state (`volume_db`,
- * `balance_db`, `muted`, effective after the ceiling), from any source,
- * and of what this status reports as applied (a staged hardware raise
- * landing, a mixer readback): one revision goes with one reported
- * level. With `instance`, what `set_volume_guarded`'s
+ * `balance_db`, `muted`, effective after the ceiling), from any source:
+ * one revision goes with one reported level. With `instance`, what `set_volume_guarded`'s
  * `if_instance`/`if_revision` compare against. Daemons that predate it omit the field.
  */
 revision?: number, };

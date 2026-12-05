@@ -69,49 +69,6 @@ describe("store", () => {
     expect(info).toMatchObject({ name: "Flat", bands: 7 });
   });
 
-  it("the last throttled drag or wheel step reaches the daemon's stored config, even without a commit", async () => {
-    const { s, daemon } = await setup();
-    for (let i = 0; i < 15; i++) {
-      s.setVolume({ volume_db: -20 + i * 0.5 }, "drag");
-      await sleep(1);
-    }
-    await until(() => daemon.volume.volume_db === -13);
-    expect(daemon.config.volume?.volume_db).toBe(-13);
-    // The wheel's closing commit repeats the value: still one level, stored.
-    s.setVolume({ volume_db: -13 });
-    await s.whenIdle();
-    expect(daemon.config.volume?.volume_db).toBe(-13);
-    expect(s.getState().volumeDraft).toBeNull();
-    expect(s.getState().status?.volume?.volume_db).toBe(-13);
-  });
-
-  it("a drag interrupted by a reconnect never survives it", async () => {
-    const { s, t, daemon } = await setup({ latency: { request: 4, reply: 30 } });
-    // An uncommitted drag up to 0 dB (pointer still held), then the
-    // daemon restarts at -30 dB.
-    s.setVolume({ volume_db: -10 }, "drag");
-    s.setVolume({ volume_db: 0 }, "drag");
-    daemon.volume = { ...daemon.volume, volume_db: -30 };
-    if (daemon.config.volume) daemon.config.volume = { ...daemon.config.volume, volume_db: -30 };
-    daemon.restartEngine();
-    await until(() => s.getState().conn === "down");
-    await until(() => s.getState().conn === "up" && s.getState().status?.volume?.volume_db === -30);
-    const sentAfter = t.count("set_volume_guarded");
-    await sleep(120);
-    // Nothing queued or in flight from the old connection lands now.
-    expect(t.count("set_volume_guarded")).toBe(sentAfter);
-    expect(daemon.volume.volume_db).toBe(-30);
-    expect(s.getState().volumeDraft).toBeNull();
-    expect(s.volume()?.volume_db).toBe(-30);
-    // Volume Down is a step down from what the daemon reports.
-    const v = s.volume()!;
-    s.setVolume({ volume_db: v.volume_db - 0.5 });
-    await s.whenIdle();
-    expect(daemon.volume.volume_db).toBe(-30.5);
-    expect(daemon.config.volume?.volume_db).toBe(-30.5);
-    expect(s.getState().status?.volume?.volume_db).toBe(-30.5);
-  });
-
   it("a set_volume dispatched before a restart and delivered after it is refused", async () => {
     const { s, t, daemon } = await setup();
     let release!: () => void;

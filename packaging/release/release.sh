@@ -6,21 +6,25 @@
 # dist/release/<version>/, built from the committed tree on the Ubuntu 24.04
 # baseline (see baseline.sh), then smoke-tested.
 #
-# Usage: packaging/release/release.sh [--worktree] [--clean] [--skip-smoke]
+# Usage: packaging/release/release.sh [--worktree] [--clean] [--skip-smoke] [--fast]
 #   --worktree    build the working tree, uncommitted changes included
 #   --clean       drop the cached cargo target dir first (a cold build)
 #   --skip-smoke  skip the install tests (Arch root, Ubuntu root, AppImage)
+#   --fast        test packages: the engine with thin LTO and 16 codegen
+#                 units instead of fat LTO and one (a much shorter link,
+#                 slightly slower code), in dist/release/<version>-fast/
 set -euo pipefail
 
 repo=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 here=$repo/packaging/release
-worktree=0 clean=0 smoke=1
+worktree=0 clean=0 smoke=1 fast=0
 for arg in "$@"; do
   case $arg in
     --worktree) worktree=1 ;;
     --clean) clean=1 ;;
     --skip-smoke) smoke=0 ;;
-    *) sed -n '3,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    --fast) fast=1 ;;
+    *) sed -n '3,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
   esac
 done
 
@@ -28,6 +32,9 @@ version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1
 [ -n "$version" ] || { echo "error: no [workspace.package] version" >&2; exit 1; }
 work=$repo/target/release-build
 out=$repo/dist/release/$version
+if [ $fast = 1 ]; then
+    out=$out-fast
+fi
 cache=${AUDIVANE_UBUNTU_ROOT:-$HOME/.cache/audivane-ubuntu-root}
 
 t_all=$(date +%s)
@@ -58,7 +65,7 @@ step "baseline root (Ubuntu 24.04)"
 done_step
 
 step "compile on the baseline"
-"$here/baseline.sh" build "$work/src" "$work/stage"
+FAST=$fast "$here/baseline.sh" build "$work/src" "$work/stage"
 done_step
 
 step "package .deb .rpm .pkg.tar.zst"

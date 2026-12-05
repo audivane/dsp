@@ -44,10 +44,6 @@ export function shellTransport(): Transport | null {
   return transport;
 }
 
-export function shellState(): ShellState {
-  return state;
-}
-
 export function useShell<T>(select: (s: ShellState) => T): T {
   return useSyncExternalStore(
     (fn) => {

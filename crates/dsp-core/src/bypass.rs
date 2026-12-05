@@ -29,37 +29,6 @@ pub fn i32_to_f32(input: &[i32], out: &mut [f32]) {
     }
 }
 
-/// Bit depth actually needed to represent `x` exactly (0..=32; 0 for 0.0).
-///
-/// Defined as the smallest `b` such that `x * 2^(b-1)` is an integer, i.e. the
-/// number of bits in `x` when written as `n / 2^(b-1)` (two's-complement
-/// fractional form).  A 24-bit sample such as `1/2^23` or `(2^23-1)/2^23`
-/// reports 24.  Values that would need more than 32 bits (tiny denormals) and
-/// non-finite values report 32.
-pub fn significant_bits(x: f32) -> u32 {
-    let bits = x.to_bits();
-    let exponent = ((bits >> 23) & 0xff) as i32;
-    let mantissa = bits & 0x007f_ffff;
-
-    if exponent == 0xff {
-        // NaN or infinity.
-        return 32;
-    }
-    if exponent == 0 {
-        // Zero or subnormal: value = mantissa * 2^-149.
-        if mantissa == 0 {
-            return 0;
-        }
-        let e = -149 + mantissa.trailing_zeros() as i32;
-        return (1 - e).clamp(1, 32) as u32;
-    }
-
-    // Normal: value = (2^23 + mantissa) * 2^(exponent - 150).
-    let significand = mantissa | 0x0080_0000;
-    let e = exponent - 150 + significand.trailing_zeros() as i32;
-    (1 - e).clamp(1, 32) as u32
-}
-
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -72,7 +41,7 @@ fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
-/// 64-bit FNV-1a over the little-endian bytes of `samples`, for self-tests.
+/// 64-bit FNV-1a over the little-endian bytes of `samples`, for bypass checks.
 pub fn hash_i32(samples: &[i32]) -> u64 {
     samples
         .iter()
@@ -80,8 +49,8 @@ pub fn hash_i32(samples: &[i32]) -> u64 {
 }
 
 /// [`hash_i32`] for 64-bit words: FNV-1a 64 over the little-endian bytes
-/// of `words`. Hash an `f64` sequence by its bits (`v.to_bits()`); the
-/// filter fingerprint tests do.
+/// of `words`. Filter fingerprints hash `f64` sequences by their bits
+/// (`v.to_bits()`).
 pub fn hash_u64(words: impl IntoIterator<Item = u64>) -> u64 {
     words
         .into_iter()

@@ -8,6 +8,7 @@
 
 import { useEffect, useRef } from "react";
 import { fmtDb } from "../lib/format";
+import { clipMarks } from "../lib/volumeSettings";
 import { verdict } from "../lib/passthrough";
 import { useVolumeModel, VolumeModeTag } from "../components/TopBar";
 import { HeldHeadroomTag } from "../components/HeldHeadroom";
@@ -80,6 +81,7 @@ export function TrayPopup({ transport }: { transport: Transport }) {
               disabled={off}
               text={volText}
               title={off ? title : hint}
+              marks={clipMarks(vs)}
               onBegin={begin}
               onChange={(db, mode, g) => st.setVolume({ volume_db: db }, mode, g as VolumeGesture | null)}
             />

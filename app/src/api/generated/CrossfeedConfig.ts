@@ -23,4 +23,27 @@ width_shape: StereoWidthShape,
 /**
  * Corner of the `above_bass` shape in Hz (200..=2000).
  */
-width_corner_hz: number, };
+width_corner_hz: number, 
+/**
+ * The SOFA or HeSuVi/Impulcifer WAV file the `binaural` mode loads.
+ */
+binaural_path?: string, 
+/**
+ * The `binaural` mode's speaker azimuth, each side of the centre (5..=90
+ * degrees; the left speaker is at +, the right at −). Ignored by the
+ * other modes.
+ */
+speaker_azimuth_deg: number, 
+/**
+ * The `binaural` mode's speaker elevation (−30..=30 degrees). Ignored
+ * by the other modes.
+ */
+speaker_elevation_deg: number, 
+/**
+ * Left ear output trim in dB (-12..=12), after width in binaural mode.
+ */
+binaural_left_trim_db: number, 
+/**
+ * Right ear output trim in dB (-12..=12), after width in binaural mode.
+ */
+binaural_right_trim_db: number, };

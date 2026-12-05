@@ -146,8 +146,6 @@ export const DEFAULT_ALPHA = 0.125;
 export const DEFAULT_MIX = 0.75;
 /** 2^-32: −192.7 dB sidelobes, the Chebyshev presets'. */
 export const DEFAULT_SIDELOBE_RATIO = 2 ** -32;
-/** The deepest Chebyshev sidelobes a reflected phase takes. */
-export const REFLECT_MAX_SIDELOBE_DB = 190;
 export const DEFAULT_FIXED_TAPS = 65536;
 export const DEFAULT_PER_INPUT_TAPS = 511;
 export const DEFAULT_LOBES = 23;
@@ -796,25 +794,22 @@ export function fallbackNowNote(row: RateAdmission | null | undefined): string |
   return `Playing ${what} at ${fmtRate(row.source_rate)}: ${why}.`;
 }
 
-/**
- * The engine's graph block at `rate` (`scaled_quantum` in io-pw): the
- * 48 kHz quantum scaled to the rate, 32 ..= 8192 frames, floored to a
- * power of two when the quantum is one.
- */
+/** The nearest graph quantum to the 48 kHz target duration. Ties round up. */
 export function scaledQuantum(quantum: number, rate: number): number {
-  const q = Math.max(32, quantum);
-  const raw = Math.min(8192, Math.max(32, Math.floor((q * Math.max(8000, rate)) / 48000)));
-  return Number.isInteger(Math.log2(q)) ? Math.max(32, 2 ** Math.floor(Math.log2(raw))) : raw;
+  const referenceRate = 48000;
+  const scaled = Math.min(8192 * referenceRate, Math.max(32 * referenceRate, Math.max(32, quantum) * Math.max(8000, rate)));
+  const lower = 2 ** Math.floor(Math.log2(Math.floor(scaled / referenceRate)));
+  return 2 * scaled >= 3 * lower * referenceRate ? 2 * lower : lower;
 }
 
-/**
- * The input block the upsampler's partitioned convolution runs at `rate`
- * (`engine_block` in dsp-core): the chain block, `scaledQuantum` clamped
- * to 512 ..= 8192, rounded up to a power of two and capped at 1024.
- */
+/** The chain block supplied to the engine at this graph rate. */
+export function chainMaxBlock(quantum: number, rate: number): number {
+  return Math.max(512, scaledQuantum(quantum, rate));
+}
+
+/** The input block used by the upsampler's FFT polyphase engine. */
 export function upsamplerEngineBlock(quantum: number, rate: number): number {
-  const chain = Math.min(8192, Math.max(512, scaledQuantum(quantum, rate)));
-  return Math.min(1024, 2 ** Math.ceil(Math.log2(chain)));
+  return Math.min(1024, chainMaxBlock(quantum, rate));
 }
 
 /**

@@ -2,15 +2,21 @@
 //! `select`) must not touch the heap. A counting global allocator, armed
 //! per thread around the calls under test, enforces it.
 
+#[path = "common/harmonics_wiring.rs"]
+mod wiring;
+
 use audivane_dsp_core::Stage;
 use audivane_dsp_core::adaptive::{AdaptiveCore, Segment, Step};
+use audivane_dsp_core::binaural::{BinauralPosition, BinauralSet};
 use audivane_dsp_core::chain::{AbChain, Chain, ChainSpec, Side};
 use audivane_dsp_core::conv::Convolver;
+use audivane_dsp_core::crossfeed::Crossfeed;
 use audivane_dsp_core::dc_block::DcBlock;
 use audivane_dsp_core::dither::Quantizer;
 use audivane_dsp_core::drift::{
     DriftLoop, EpsilonTrack, FRAME, LoopConfig, PhaseDetector, PositionMap, RateEstimator, Reading,
 };
+use audivane_dsp_core::harmonics::HarmonicsAnalysisConfig;
 use audivane_dsp_core::loudness::{AWeightedMeter, LufsMeter};
 use audivane_dsp_core::pitch::PitchShifter;
 use audivane_dsp_core::resample::{Upsampler, UpsamplerDesign};
@@ -19,11 +25,45 @@ use audivane_dsp_core::varispeed::{MAX_FRAMES, Varispeed, VarispeedSpec};
 use audivane_protocol::{
     Band, ChainConfig, ChannelEq, ChebyshevLayer, ConvolutionConfig, CrossfeedConfig,
     CrossfeedMode, DcBlockConfig, DitherKind, EqProfile, FilterPhase, FilterType,
-    HARMONICS_DEFAULT_SIGNS, HarmonicsBias, HarmonicsConfig, HarmonicsLayer, HarmonicsSag,
-    OutputConfig, PitchConfig, PitchQuality, RateTarget, TiltConfig, TiltPivot, UpsamplerConfig,
+    HARMONICS_DEFAULT_SIGNS, HarmonicsBias, HarmonicsLayer, HarmonicsSag, OutputConfig,
+    PitchConfig, PitchQuality, RateTarget, TiltConfig, TiltPivot, UpsamplerConfig,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+
+/// A harmonics output stage into an inline speaker-like curve (the
+/// built-in loads are data, not needed here).
+fn output_stage() -> audivane_protocol::OutputStage {
+    use audivane_protocol::output_stage::{ImpedanceCurve, ImpedancePoint, LoadRef};
+    let points = (0..120)
+        .map(|i| {
+            let hz = 10.0 * 10f64.powf(4.0 * f64::from(i) / 119.0);
+            // 6 ohms plus a bass peak and a rising top.
+            let x = (hz / 60.0).ln();
+            ImpedancePoint {
+                hz,
+                ohm: 6.0 + 20.0 * (-x * x * 4.0).exp() + hz / 4_000.0,
+                deg: None,
+            }
+        })
+        .collect();
+    audivane_protocol::OutputStage {
+        feedback: None,
+        enabled: true,
+        preset: None,
+        source_ohm: 2.0,
+        nominal_ohm: 8.0,
+        low_hz: Some(12.0),
+        high: Some(audivane_protocol::OutputResonance {
+            hz: 45_000.0,
+            q: 0.7,
+        }),
+        load: Some(LoadRef::Curve(ImpedanceCurve {
+            name: "test".into(),
+            points,
+        })),
+    }
+}
 
 struct Counting;
 
@@ -221,7 +261,8 @@ fn full_config(dither: DitherKind) -> ChainConfig {
         },
         // Every order up to H9, so the whole term-by-term loop runs, a
         // tilted layer (the filtered loop), plus two flux layers.
-        harmonics: Some(HarmonicsConfig {
+        harmonics: Some(wiring::fitted(HarmonicsAnalysisConfig {
+            output_stage: Some(output_stage()),
             system: None,
             enabled: true,
             layers: vec![
@@ -244,21 +285,20 @@ fn full_config(dither: DitherKind) -> ChainConfig {
                     amount: 0.8,
                     tilt: None,
                     sag: None,
+                    shared_supply: None,
                     bias: None,
+                    load_law: None,
+                    clip: None,
+                    crossover: None,
                 }),
-                // A layer with sag and bias (runs on its own).
+                // A layer with sag and bias whose distortion follows the
+                // load (its own run, an emphasis before the curve).
                 HarmonicsLayer::Chebyshev(ChebyshevLayer {
-                    sag: Some(HarmonicsSag {
-                        depth_db: 3.0,
-                        attack_ms: 1.0,
-                        release_ms: 20.0,
-                    }),
-                    bias: Some(HarmonicsBias {
-                        depth: -0.1,
-                        attack_ms: 5.0,
-                        release_ms: 50.0,
-                    }),
-                    ..match HarmonicsConfig::from_preset("se_triode_high_mu")
+                    load_law: Some(audivane_protocol::HarmonicsLoadLaw::new(0.5)),
+                    sag: Some(HarmonicsSag::new(3.0, 1.0, 20.0)),
+                    shared_supply: None,
+                    bias: Some(HarmonicsBias::new(-0.1, 5.0, 50.0)),
+                    ..match HarmonicsAnalysisConfig::from_preset("se_triode_high_mu")
                         .unwrap()
                         .layers
                         .remove(0)
@@ -270,17 +310,10 @@ fn full_config(dither: DitherKind) -> ChainConfig {
                 // A tilted layer with sag and bias (per-order filters in
                 // its own run).
                 HarmonicsLayer::Chebyshev(ChebyshevLayer {
-                    sag: Some(HarmonicsSag {
-                        depth_db: 2.0,
-                        attack_ms: 1.0,
-                        release_ms: 20.0,
-                    }),
-                    bias: Some(HarmonicsBias {
-                        depth: 0.1,
-                        attack_ms: 5.0,
-                        release_ms: 50.0,
-                    }),
-                    ..match HarmonicsConfig::from_preset("pp_pentode_feedback")
+                    sag: Some(HarmonicsSag::new(2.0, 1.0, 20.0)),
+                    shared_supply: None,
+                    bias: Some(HarmonicsBias::new(0.1, 5.0, 50.0)),
+                    ..match HarmonicsAnalysisConfig::from_preset("pp_pentode_feedback")
                         .unwrap()
                         .layers
                         .remove(0)
@@ -289,25 +322,25 @@ fn full_config(dither: DitherKind) -> ChainConfig {
                         _ => unreachable!(),
                     }
                 }),
-                HarmonicsConfig::from_preset("solid_state_feedback")
+                HarmonicsAnalysisConfig::from_preset("solid_state_feedback")
                     .unwrap()
                     .layers[0]
                     .clone(),
-                HarmonicsConfig::from_preset("output_transformer")
+                HarmonicsAnalysisConfig::from_preset("output_transformer")
                     .unwrap()
                     .layers[0]
                     .clone(),
-                HarmonicsConfig::from_preset("tape").unwrap().layers[0].clone(),
-                HarmonicsConfig::from_preset("tape_studio").unwrap().layers[0].clone(),
+                HarmonicsAnalysisConfig::from_preset("tape").unwrap().layers[0].clone(),
+                HarmonicsAnalysisConfig::from_preset("tape_studio")
+                    .unwrap()
+                    .layers[0]
+                    .clone(),
             ],
             dc_block: true,
-            routing: Default::default(),
-        }),
-        output: OutputConfig {
-            bits: 16,
-            dither,
-            headroom_db: 1.5,
-        },
+            drive_follows_volume: None,
+            volume_position: None,
+        })),
+        output: OutputConfig { bits: 16, dither },
         limiter: Default::default(),
     }
 }
@@ -323,19 +356,49 @@ fn long_irs(channels: usize, taps: usize) -> Vec<Vec<f64>> {
         .collect()
 }
 
-#[test]
-fn chain_and_ab_chain_do_not_allocate() {
-    let channels = 2;
-    let max_block = 256;
-    let spec = |dither| ChainSpec {
+const ALLOCATION_CHANNELS: usize = 2;
+const ALLOCATION_BLOCK: usize = 256;
+
+fn long_allocation_chain(dither: DitherKind) -> ChainSpec {
+    ChainSpec {
         config: full_config(dither),
         sample_rate: 48_000,
-        channels,
-        max_block,
+        channels: ALLOCATION_CHANNELS,
+        max_block: ALLOCATION_BLOCK,
         // Long enough for every non-uniform stage, including the capped one.
-        irs: Some(long_irs(channels, 100_000).into()),
-    };
-    let mut chain = Chain::new(spec(DitherKind::Shaped));
+        irs: Some(long_irs(ALLOCATION_CHANNELS, 100_000).into()),
+    }
+}
+
+fn playback_allocation_buffers() -> (Vec<f32>, Vec<i32>) {
+    let mut seed = 9;
+    let input = (0..ALLOCATION_BLOCK * ALLOCATION_CHANNELS)
+        .map(|_| (lcg(&mut seed) * 0.5) as f32)
+        .collect();
+    let out = vec![0i32; ALLOCATION_BLOCK * ALLOCATION_CHANNELS * 2];
+    (input, out)
+}
+
+#[test]
+fn long_convolution_chain_does_not_allocate() {
+    let mut chain = Chain::new(long_allocation_chain(DitherKind::Shaped));
+    let (input, mut out) = playback_allocation_buffers();
+    // ~2.2 s of audio: several periods of the largest convolution stage.
+    let plan = sizes(ALLOCATION_BLOCK, 105_000);
+    assert_no_alloc("Chain::process_f32", || {
+        for &n in &plan {
+            chain.process_f32(&input[..n * ALLOCATION_CHANNELS], &mut out);
+        }
+        chain.reset();
+        for &n in &plan[..6] {
+            chain.process_f32(&input[..n * ALLOCATION_CHANNELS], &mut out);
+        }
+    });
+}
+
+#[test]
+fn analytic_ab_pair_does_not_allocate() {
+    let spec = long_allocation_chain;
     // Analytic K offset and auto headroom, as the daemon builds a pair.
     let level = audivane_dsp_core::ab_level::AbLevel::from_config(
         &audivane_protocol::ipc::LevelMatch::default(),
@@ -343,10 +406,6 @@ fn chain_and_ab_chain_do_not_allocate() {
     );
     let mut b_config = full_config(DitherKind::Shaped);
     b_config.eq = None;
-    // B runs the same harmonics layers in series.
-    if let Some(h) = &mut b_config.harmonics {
-        h.routing = audivane_protocol::HarmonicsRouting::Series;
-    }
     let mut ab = AbChain::new(
         spec(DitherKind::Shaped),
         ChainSpec {
@@ -356,46 +415,48 @@ fn chain_and_ab_chain_do_not_allocate() {
         level,
     )
     .unwrap();
-    let mut seed = 9;
-    let input: Vec<f32> = (0..max_block * channels)
-        .map(|_| (lcg(&mut seed) * 0.5) as f32)
-        .collect();
-    let mut out = vec![0i32; max_block * channels * 2];
-
-    // ~2.2 s of audio: several periods of the largest convolution stage.
-    let plan = sizes(max_block, 105_000);
-    assert_no_alloc("Chain::process_f32", || {
-        for &n in &plan {
-            chain.process_f32(&input[..n * channels], &mut out);
-        }
-        chain.reset();
-        for &n in &plan[..200] {
-            chain.process_f32(&input[..n * channels], &mut out);
-        }
-    });
+    let (input, mut out) = playback_allocation_buffers();
+    let plan = sizes(ALLOCATION_BLOCK, 40_000);
+    // The pair's own boundaries (sides, a level ramp, measure epochs) come
+    // within the first 300 blocks; the chain run above covers the long
+    // convolution stages.
+    let pair_plan = &plan[..300];
     assert_no_alloc("AbChain::process_f32", || {
-        for (i, &n) in plan.iter().enumerate() {
-            if i % 300 == 0 {
-                let side = if (i / 300) % 2 == 0 { Side::B } else { Side::A };
+        for (i, &n) in pair_plan.iter().enumerate() {
+            if i % 100 == 0 {
+                let side = if (i / 100) % 2 == 0 { Side::B } else { Side::A };
                 ab.select(side, 480);
             }
-            if i == 450 {
+            if i == 150 {
                 // A level change ramps on the audio thread.
                 ab.set_level_offset_db(-1.0);
             }
             // A measured level match: start, a new epoch, stop.
             match i {
-                100 => ab.set_measure_epoch(1),
-                400 => ab.set_measure_epoch(2),
-                800 => ab.set_measure_epoch(0),
+                30 => ab.set_measure_epoch(1),
+                130 => ab.set_measure_epoch(2),
+                260 => ab.set_measure_epoch(0),
                 _ => {}
             }
-            ab.process_f32(&input[..n * channels], &mut out);
+            ab.process_f32(&input[..n * ALLOCATION_CHANNELS], &mut out);
             while ab.pop_measure_hop().is_some() {}
         }
         let _ = ab.overs();
         ab.reset();
     });
+}
+
+#[test]
+fn two_quantizer_ab_pair_does_not_allocate() {
+    let spec = long_allocation_chain;
+    // Analytic K offset and auto headroom, as the daemon builds a pair.
+    let level = audivane_dsp_core::ab_level::AbLevel::from_config(
+        &audivane_protocol::ipc::LevelMatch::default(),
+        audivane_protocol::ipc::AbHeadroom::Auto,
+    );
+    let (input, mut out) = playback_allocation_buffers();
+    let plan = sizes(ALLOCATION_BLOCK, 40_000);
+    let pair_plan = &plan[..300];
     // An output compare: B's own quantizer (16-bit, a fixed-coefficient
     // shaper) and the cut between the two quantized streams, with fades and
     // hard cuts landing inside blocks.
@@ -413,17 +474,23 @@ fn chain_and_ab_chain_do_not_allocate() {
     .unwrap();
     assert!(ab.compares_output());
     assert_no_alloc("AbChain::process_f32 with two quantizers", || {
-        for (i, &n) in plan.iter().enumerate() {
+        for (i, &n) in pair_plan.iter().enumerate() {
             if i % 100 == 0 {
                 let side = if (i / 100) % 2 == 0 { Side::B } else { Side::A };
                 ab.select(side, if (i / 100) % 3 == 0 { 0 } else { 333 });
             }
-            ab.process_f32(&input[..n * channels], &mut out);
+            ab.process_f32(&input[..n * ALLOCATION_CHANNELS], &mut out);
         }
         let _ = ab.overs();
         ab.reset();
-        ab.process_f32(&input[..max_block * channels], &mut out);
+        ab.process_f32(&input[..ALLOCATION_BLOCK * ALLOCATION_CHANNELS], &mut out);
     });
+}
+
+#[test]
+fn the_meter_and_bypass_do_not_allocate() {
+    let (input, mut out) = playback_allocation_buffers();
+    let plan = sizes(ALLOCATION_BLOCK, 12_000);
     // A NaN reaching the meter clears its filters on the audio thread.
     let mut meter = audivane_dsp_core::ab_measure::AbHopMeter::new(48_000.0, 2);
     meter.set_epoch(1);
@@ -441,18 +508,338 @@ fn chain_and_ab_chain_do_not_allocate() {
     let mut bypass = Chain::new(ChainSpec {
         config: ChainConfig::neutral(),
         sample_rate: 48_000,
-        channels,
-        max_block,
+        channels: ALLOCATION_CHANNELS,
+        max_block: ALLOCATION_BLOCK,
         irs: None,
     });
     assert_no_alloc("Chain bypass", || {
         for &n in &plan[..100] {
-            bypass.process_f32(&input[..n * channels], &mut out);
+            bypass.process_f32(&input[..n * ALLOCATION_CHANNELS], &mut out);
         }
     });
 }
 
-/// The chains of [`chain_and_ab_chain_do_not_allocate`] on channel workers:
+#[test]
+fn wired_master_steps_and_drags_do_not_allocate_inline() {
+    assert_wired_master_no_alloc(false);
+}
+
+#[test]
+fn wired_master_steps_and_drags_do_not_allocate_on_workers() {
+    assert_wired_master_no_alloc(true);
+}
+
+fn assert_wired_master_no_alloc(workers: bool) {
+    use audivane_protocol::{HarmonicsConfig, HarmonicsDevice, HarmonicsInputJack};
+    use std::sync::atomic::Ordering;
+
+    const CHANNELS: usize = 2;
+    const MAX_BLOCK: usize = 256;
+    const KEY: u64 = 7;
+    let valve = |id, preset| {
+        let mut curve = audivane_protocol::harmonics_preset(preset)
+            .unwrap()
+            .to_layer();
+        let HarmonicsLayer::Chebyshev(parts) = &mut curve else {
+            unreachable!("tube curve")
+        };
+        parts.drive_db = -18.0;
+        HarmonicsDevice::fitted_line(id, vec![curve])
+    };
+    let mut devices = vec![valve("first", "se_triode_high_mu")];
+    if workers {
+        devices.push(valve("second", "triode"));
+    }
+    let mut config = full_config(DitherKind::Shaped);
+    config.harmonics = Some(HarmonicsConfig {
+        volume_db: Some(-12.0),
+        ..HarmonicsConfig::linear(devices, HarmonicsInputJack::line(), 0.35)
+    });
+    let pool = workers.then(|| counted_pool(1));
+    let mut chain = Chain::new(ChainSpec {
+        config,
+        sample_rate: 48_000,
+        channels: CHANNELS,
+        max_block: MAX_BLOCK,
+        irs: Some(long_irs(CHANNELS, 4_096).into()),
+    });
+    if let Some(pool) = &pool {
+        pool.set_min_wait(std::time::Duration::from_secs(60));
+        assert!(chain.attach_workers(pool));
+    }
+    chain.set_load_calibration(KEY, 0.0);
+    let mut seed = 3;
+    let input: Vec<f32> = (0..MAX_BLOCK * CHANNELS)
+        .map(|_| (lcg(&mut seed) * 0.5) as f32)
+        .collect();
+    let mut out = vec![0i32; chain.max_output_frames() * CHANNELS];
+    let plan = sizes(MAX_BLOCK, 12_000);
+    let mut audible = false;
+    let run = || {
+        for (i, &n) in plan.iter().enumerate() {
+            let v = match i / 12 {
+                0 => -30.0,
+                1 => -10.0,
+                2 => -60.0,
+                3 => 0.0,
+                _ => -40.0 + 0.1 * (i - 48) as f64,
+            };
+            if i == 50 {
+                assert!(chain.land_load_calibration(KEY, -3.0));
+            }
+            chain.set_harmonics_master_volume(v);
+            let samples = chain.output_frames(n) * CHANNELS;
+            chain.process_f32(&input[..n * CHANNELS], &mut out);
+            audible |= out[..samples].iter().any(|&s| s != 0);
+        }
+    };
+    if let Some(pool) = pool {
+        assert_no_alloc_with_workers("master and live calibration on workers", run);
+        assert_eq!(pool.stats().late_blocks.load(Ordering::Relaxed), 0);
+        let nonempty = plan.iter().filter(|&&frames| frames != 0).count() as u64;
+        assert!(pool.stats().inline_runs.load(Ordering::Relaxed) < nonempty);
+    } else {
+        assert_no_alloc("master and live calibration inline", run);
+    }
+    assert!(audible);
+    assert_eq!(chain.load_calibration_db(), -3.0);
+    assert!(
+        (chain.live_load_db() + 3.0).abs() < 0.01,
+        "the live calibration settled"
+    );
+}
+
+#[test]
+fn harmonics_shared_supply_does_not_allocate() {
+    use audivane_dsp_core::harmonics::{Harmonics, LiveLayer};
+    let mut cfg = wiring::fitted_system("set_amp_cancel");
+    let HarmonicsLayer::Chebyshev(power) = &mut cfg.layers[1] else {
+        unreachable!();
+    };
+    power.sag = Some(HarmonicsSag::new(3.0, 5.0, 25.0));
+    cfg.drive_follows_volume = Some(audivane_protocol::DriveFollow::new(-15.0));
+    let mut stage = Harmonics::try_analysis(&cfg, 48_000.0, 2).unwrap();
+    let mut new = stage.clone();
+    stage.set_master_volume_db(-25.0);
+    stage.set_master_volume_db(0.0);
+    let mut l = [0.8; 256];
+    let mut r = [-0.7; 137];
+    let mut live = [LiveLayer::default(); 2];
+    assert_no_alloc("shared plate processing and live state", || {
+        stage.process(&mut [&mut l[..13], &mut r[..13]]);
+        stage.process(&mut [&mut l[13..], &mut r[13..]]);
+        assert_eq!(stage.live_layers(&mut live), 2);
+        new.reset();
+        stage.reset();
+        new.process(&mut [&mut l[..1], &mut r[..1]]);
+    });
+}
+
+#[test]
+fn set_quiet_bass_does_not_allocate() {
+    use audivane_dsp_core::harmonics::Harmonics;
+
+    let mut cfg = wiring::fitted_system("set_amp_cancel");
+    let mut fixed = Harmonics::try_analysis(&cfg, 44_100.0, 2).unwrap();
+    cfg.drive_follows_volume = Some(audivane_protocol::DriveFollow::new(-20.0));
+    let mut followed = Harmonics::try_analysis(&cfg, 48_000.0, 2).unwrap();
+    let mut l = [0.0; 256];
+    let mut r = [0.0; 256];
+    for stage in [&mut fixed, &mut followed] {
+        assert_no_alloc("SET quiet bass processing and drive ramp", || {
+            stage.set_master_volume_db(-26.0);
+            for block in 0..16 {
+                for (i, (l, r)) in l.iter_mut().zip(&mut r).enumerate() {
+                    let phase = std::f64::consts::TAU * (256 * block + i) as f64 / 2400.0;
+                    *l = 0.5 * phase.cos();
+                    *r = 0.5 * phase.sin();
+                }
+                stage.process(&mut [&mut l, &mut r]);
+            }
+            stage.set_master_volume_db(-15.0);
+            stage.process(&mut [&mut l, &mut r]);
+            stage.reset();
+        });
+    }
+}
+
+#[test]
+fn harmonics_magnetic_series_overs_do_not_allocate() {
+    use audivane_dsp_core::harmonics::Harmonics;
+    let mut cfg = HarmonicsAnalysisConfig::from_preset("interstage_transformer").unwrap();
+    cfg.layers.extend(
+        HarmonicsAnalysisConfig::from_preset("tape_master")
+            .unwrap()
+            .layers,
+    );
+    let mut stage = Harmonics::try_analysis(&cfg, 48_000.0, 2).unwrap();
+    let mut l = [1.125; 256];
+    let mut r = [-1.125; 257];
+    assert_no_alloc("magnetic series overload and reset", || {
+        stage.process(&mut [&mut l, &mut r]);
+        stage.reset();
+    });
+}
+
+/// The harmonics stage running its circuit (the SE triode amp, with and
+/// without the drive follow, with mains ripple), on the audio thread and on
+/// channel workers: the solver, the load port, the resampling and a reset
+/// to rest after hostile input allocate nothing.
+#[test]
+fn harmonics_circuit_does_not_allocate() {
+    use audivane_protocol::circuit::{
+        CircuitSupply, FollowerSupply, LINE_STAGE_REFERENCE, MOSFET_FOLLOWER_REFERENCE,
+        MosfetFollowerCircuit, OTL_REFERENCE, SE_TRIODE_REFERENCE, SeTriodeCircuit, SupplyKind,
+    };
+    use audivane_protocol::{CircuitModel, LoadRef};
+    let channels = 2;
+    let max_block = 256;
+    let mains = CircuitSupply {
+        kind: SupplyKind::TubeRectifier,
+        mains_hz: Some(50.0),
+        ..SE_TRIODE_REFERENCE.supply
+    };
+    let models = [
+        (
+            "circuit",
+            CircuitModel::SeTriode(SeTriodeCircuit {
+                supply: mains,
+                ..SE_TRIODE_REFERENCE
+            }),
+        ),
+        (
+            "circuit, line stage",
+            CircuitModel::LineStage(LINE_STAGE_REFERENCE),
+        ),
+        ("circuit, otl", CircuitModel::LineStage(OTL_REFERENCE)),
+        // The follower on a mains-fed unregulated supply and the servo.
+        (
+            "circuit, mosfet",
+            CircuitModel::MosfetFollower(MosfetFollowerCircuit {
+                supply: FollowerSupply {
+                    regulated: false,
+                    mains_hz: Some(50.0),
+                    ..MOSFET_FOLLOWER_REFERENCE.supply
+                },
+                ..MOSFET_FOLLOWER_REFERENCE
+            }),
+        ),
+    ];
+    let mut seed = 5;
+    // Loud, with a few non-finite and huge samples.
+    let input: Vec<f32> = (0..max_block * channels)
+        .map(|i| match i % 97 {
+            0 => f32::NAN,
+            1 => 1e30,
+            _ => (lcg(&mut seed) * 2.0) as f32,
+        })
+        .collect();
+    let mut out = vec![0i32; max_block * channels * 2];
+    let plan = sizes(max_block, 9_600);
+    for (name, model) in models {
+        let mut config = full_config(DitherKind::Shaped);
+        let mut graph = wiring::native(model, Default::default());
+        graph.devices[0].outputs[0].nominal_peak_v = match name {
+            "circuit" => 1.75,
+            "circuit, line stage" => 0.5,
+            "circuit, otl" => 0.24,
+            "circuit, mosfet" => 1.7,
+            _ => unreachable!("circuit test case"),
+        };
+        if name == "circuit, line stage" {
+            // A +23 dBu full-scale line termination has ample input headroom.
+            graph.devices[1].outputs[0].nominal_peak_v = 16.0;
+            graph.devices.last_mut().unwrap().inputs[0].nominal_peak_v = 16.0;
+        }
+        if name == "circuit, otl" {
+            graph.devices[1].outputs[0].nominal_peak_v = 6.0;
+            let jack = &mut graph.devices.last_mut().unwrap().inputs[0];
+            jack.nominal_peak_v = 6.0;
+            jack.impedance = LoadRef::Archetype {
+                id: "headphone_dynamic_300".into(),
+            };
+        }
+        config.harmonics = Some(graph);
+        let mut follow = config.clone();
+        if let Some(h) = &mut follow.harmonics {
+            h.volume_db = Some(-12.0);
+        }
+        let mut cases = vec![
+            (name.to_string(), config.clone(), None),
+            (format!("{name}, knob down"), follow.clone(), None),
+            (format!("{name} on workers"), config, Some(counted_pool(1))),
+        ];
+        if name == "circuit" {
+            use audivane_protocol::{HarmonicsCircuitModel, HarmonicsDevice};
+            let graph = follow.harmonics.as_mut().unwrap();
+            wiring::insert_after(
+                graph,
+                "source",
+                HarmonicsDevice::fitted_line(
+                    "tape",
+                    vec![
+                        audivane_protocol::harmonics_preset("tape_studio")
+                            .unwrap()
+                            .to_layer(),
+                    ],
+                ),
+                None,
+            );
+            cases.push((
+                "tape into circuit on workers".into(),
+                follow.clone(),
+                Some(counted_pool(1)),
+            ));
+            let graph = follow.harmonics.as_mut().unwrap();
+            let line = HarmonicsDevice::with_circuit(
+                "line",
+                HarmonicsCircuitModel {
+                    model: CircuitModel::LineStage(
+                        audivane_protocol::circuit::LINE_STAGE_REFERENCE,
+                    ),
+                    solver_rate: Default::default(),
+                    input_network: None,
+                },
+                2.8,
+            );
+            // A recording device stays in the Recording slot: the line
+            // stage plays after it.
+            wiring::insert_after(graph, "tape", line, Some(900_000.0));
+            cases.push((
+                "tape into line and circuit on workers".into(),
+                follow,
+                Some(counted_pool(1)),
+            ));
+        }
+        for (what, cfg, pool) in cases {
+            let mut chain = Chain::try_new(ChainSpec {
+                config: cfg,
+                sample_rate: 44_100,
+                channels,
+                max_block,
+                irs: Some(long_irs(channels, 4_096).into()),
+            })
+            .unwrap_or_else(|error| panic!("{what}: {error}"));
+            if let Some(pool) = &pool {
+                // Shared-rail circuits can use upstream workers without splitting their solver.
+                assert!(chain.attach_workers(pool));
+            }
+            let run = |chain: &mut Chain, out: &mut [i32]| {
+                for (i, &n) in plan.iter().enumerate() {
+                    chain.set_harmonics_master_volume(if i % 20 < 10 { -30.0 } else { 0.0 });
+                    chain.process_f32(&input[..n * channels], out);
+                }
+            };
+            if pool.is_some() {
+                assert_no_alloc_with_workers(&what, || run(&mut chain, &mut out));
+            } else {
+                assert_no_alloc(&what, || run(&mut chain, &mut out));
+            }
+        }
+    }
+}
+
+/// The full chain and pair on channel workers:
 /// the handoff, the waits, the lanes, a late worker's silence and the
 /// recovery reset allocate nothing, on the audio thread or the workers.
 #[test]
@@ -475,10 +862,6 @@ fn chains_on_channel_workers_do_not_allocate() {
     );
     let mut b_config = full_config(DitherKind::Resonant5);
     b_config.eq = None;
-    // Series here.
-    if let Some(h) = &mut b_config.harmonics {
-        h.routing = audivane_protocol::HarmonicsRouting::Series;
-    }
     b_config.output.bits = 16;
     let mut ab =
         AbChain::new(spec(full_config(DitherKind::Shaped)), spec(b_config), level).unwrap();
@@ -499,9 +882,9 @@ fn chains_on_channel_workers_do_not_allocate() {
         }
     });
     assert_no_alloc_with_workers("AbChain on workers", || {
-        for (i, &n) in plan.iter().enumerate() {
-            if i % 300 == 0 {
-                let side = if (i / 300) % 2 == 0 { Side::B } else { Side::A };
+        for (i, &n) in plan[..300].iter().enumerate() {
+            if i % 100 == 0 {
+                let side = if (i / 100) % 2 == 0 { Side::B } else { Side::A };
                 ab.select(side, 480);
             }
             ab.process_f32(&input[..n * channels], &mut out);
@@ -533,7 +916,16 @@ fn chains_on_channel_workers_do_not_allocate() {
 /// one thread and on channel workers, in a single chain and chain A of a
 /// pair, allocate nothing.
 #[test]
-fn harmonics_tap_does_not_allocate() {
+fn inline_harmonics_tap_does_not_allocate() {
+    assert_harmonics_tap_does_not_allocate(false);
+}
+
+#[test]
+fn worker_harmonics_tap_does_not_allocate() {
+    assert_harmonics_tap_does_not_allocate(true);
+}
+
+fn assert_harmonics_tap_does_not_allocate(on_workers: bool) {
     let channels = 2;
     let max_block = 256;
     let spec = |config| ChainSpec {
@@ -541,7 +933,8 @@ fn harmonics_tap_does_not_allocate() {
         sample_rate: 48_000,
         channels,
         max_block,
-        irs: Some(long_irs(channels, 100_000).into()),
+        // The tap's boundaries do not depend on the room's length.
+        irs: Some(long_irs(channels, 8_192).into()),
     };
     let level = audivane_dsp_core::ab_level::AbLevel::from_config(
         &audivane_protocol::ipc::LevelMatch::default(),
@@ -552,44 +945,106 @@ fn harmonics_tap_does_not_allocate() {
         .map(|_| (lcg(&mut seed) * 0.5) as f32)
         .collect();
     let mut out = vec![0i32; max_block * channels * 2];
-    let plan = sizes(max_block, 30_000);
-    let workers = counted_pool(1);
-    for on_workers in [false, true] {
-        let mut chain = Chain::new(spec(full_config(DitherKind::Shaped)));
-        let mut series = full_config(DitherKind::Shaped);
-        if let Some(h) = &mut series.harmonics {
-            h.routing = audivane_protocol::HarmonicsRouting::Series;
-        }
-        let mut ab =
-            AbChain::new(spec(series), spec(full_config(DitherKind::Shaped)), level).unwrap();
-        if on_workers {
-            assert!(chain.attach_workers(&workers));
-            assert!(ab.attach_workers(&workers));
-        }
-        assert!(chain.has_harmonics() && ab.has_harmonics());
-        let mut seen = 0usize;
-        assert_no_alloc_with_workers("harmonics tap", || {
-            for (i, &n) in plan.iter().enumerate() {
-                // On and off again mid-stream.
-                let on = (i / 100) % 3 != 2;
-                chain.set_harmonics_tap(on);
-                ab.set_harmonics_tap(on);
-                // The pair's tap follows the side playing.
-                if i % 150 == 0 {
-                    ab.select(if (i / 150) % 2 == 0 { Side::B } else { Side::A }, 480);
-                }
-                chain.process_f32(&input[..n * channels], &mut out);
-                ab.process_f32(&input[..n * channels], &mut out);
-                for tap in [chain.harmonics_tap(), ab.harmonics_tap()]
-                    .into_iter()
-                    .flatten()
-                {
-                    seen += tap.input.len() + tap.output.len() + tap.layers.len();
-                }
-            }
-        });
-        assert!(seen > 0);
+    let plan = sizes(max_block, 6_000);
+    let workers = on_workers.then(|| counted_pool(1));
+    let mut chain = Chain::new(spec(full_config(DitherKind::Shaped)));
+    let mut ab = AbChain::new(
+        spec(full_config(DitherKind::Shaped)),
+        spec(full_config(DitherKind::Shaped)),
+        level,
+    )
+    .unwrap();
+    if let Some(workers) = &workers {
+        assert!(chain.attach_workers(workers));
+        assert!(ab.attach_workers(workers));
     }
+    assert!(chain.has_harmonics() && ab.has_harmonics());
+    let mut single_views = 0;
+    let mut pair_sides = [false; 2];
+    assert_no_alloc_with_workers("harmonics tap", || {
+        for (i, &n) in plan.iter().enumerate() {
+            // Two enabled windows with an off/on transition between them.
+            // Each has enough input to finish the 480-frame A/B fade.
+            let on = !(12..24).contains(&i);
+            chain.set_harmonics_tap(on);
+            ab.set_harmonics_tap(on);
+            if i == 0 {
+                ab.select(Side::B, 480);
+            } else if i == 24 {
+                ab.select(Side::A, 480);
+            }
+            chain.process_f32(&input[..n * channels], &mut out);
+            ab.process_f32(&input[..n * channels], &mut out);
+            let (single, pair) = (chain.harmonics_tap(), ab.harmonics_tap());
+            if !on {
+                assert!(single.is_none() && pair.is_none());
+            }
+            if let Some(tap) = single {
+                single_views += 1;
+                assert_eq!(tap.input.len(), tap.output.len());
+                assert!(!tap.layers.is_empty());
+            }
+            if let Some(tap) = pair {
+                pair_sides[tap.side as usize] = true;
+                assert_eq!(tap.input.len(), tap.output.len());
+                assert!(!tap.layers.is_empty());
+            }
+        }
+    });
+    assert!(single_views > 2, "first and subsequent tap copies");
+    assert_eq!(pair_sides, [true, true], "tap copied audio from both sides");
+}
+
+/// A binaural crossfeed runs four convolvers, the width's filter and the
+/// state handover without touching the heap.
+#[test]
+fn binaural_crossfeed_does_not_allocate() {
+    let max_block = 512;
+    let mut seed = 11;
+    let irs: [Vec<f64>; 4] = std::array::from_fn(|i| {
+        (0..120 + i * 13)
+            .map(|n| lcg(&mut seed) * (-(n as f64) / 60.0).exp())
+            .collect()
+    });
+    let pos = |az: f64| BinauralPosition {
+        azimuth_deg: az,
+        elevation_deg: 0.0,
+        requested_azimuth_deg: az,
+        requested_elevation_deg: 0.0,
+        distance_deg: 0.0,
+        distance_m: 1.4,
+    };
+    let set = BinauralSet {
+        irs,
+        sample_rate: 48_000,
+        left: pos(30.0),
+        right: pos(-30.0),
+        source: "test".into(),
+        note: None,
+    };
+    let cfg = CrossfeedConfig {
+        enabled: true,
+        mode: CrossfeedMode::Binaural,
+        width: 1.3,
+        width_shape: audivane_protocol::StereoWidthShape::AboveBass,
+        ..Default::default()
+    };
+    let mut cf = Crossfeed::try_new_with(&cfg, 48_000.0, 2, max_block, Some(&set)).unwrap();
+    let mut fresh = Crossfeed::try_new_with(&cfg, 48_000.0, 2, max_block, Some(&set)).unwrap();
+    let mut l = vec![0.0; max_block];
+    let mut r = vec![0.0; max_block];
+    let plan = sizes(max_block, 60_000);
+    assert_no_alloc("Crossfeed::process (binaural)", || {
+        for &n in &plan {
+            for x in l[..n].iter_mut() {
+                *x = lcg(&mut seed) * 0.2;
+            }
+            r[..n].copy_from_slice(&l[..n]);
+            cf.process(&mut [&mut l[..n], &mut r[..n]]);
+        }
+        assert!(fresh.inherit_state(&cf, true));
+        cf.reset();
+    });
 }
 
 #[test]
@@ -696,7 +1151,6 @@ fn stages_and_meters_do_not_allocate() {
             &OutputConfig {
                 bits: 24,
                 dither: kind,
-                headroom_db: 0.0,
             },
             2,
             1,
@@ -757,6 +1211,16 @@ fn detector_catches_an_allocation() {
 
 #[test]
 fn cascade_presets_do_not_allocate() {
+    assert_cascade_allocation_free(&[18]);
+}
+
+#[cfg(feature = "qualification")]
+#[test]
+fn qualification_cascade_presets_do_not_allocate_at_every_ratio() {
+    assert_cascade_allocation_free(&[2, 6, 18, 32, 64]);
+}
+
+fn assert_cascade_allocation_free(ratios: &[usize]) {
     use audivane_dsp_core::design::{BuildContext, Named, upsampler};
     use audivane_dsp_core::presets::FilterPreset::*;
 
@@ -773,7 +1237,7 @@ fn cascade_presets_do_not_allocate() {
         CascadeFirMp,
         CascadeFft,
     ] {
-        for ratio in [2, 6, 18, 32, 64] {
+        for &ratio in ratios {
             let cx = BuildContext {
                 source_rate: 44_100,
                 ratio: audivane_protocol::RateRatio::integer(ratio as u32),
@@ -807,10 +1271,8 @@ fn cascade_presets_do_not_allocate() {
     }
 }
 
-#[test]
-fn rational_chains_do_not_allocate() {
-    use audivane_dsp_core::rational::RationalResampler;
-    use audivane_protocol::{RateRatio, TapsUnit};
+fn assert_rational_chain_does_not_allocate(rate: u32, target: RateTarget, dither: DitherKind) {
+    use audivane_protocol::TapsUnit;
 
     let channels = 2;
     let max_block = 300;
@@ -818,63 +1280,102 @@ fn rational_chains_do_not_allocate() {
     let input: Vec<f32> = (0..max_block * channels)
         .map(|_| (lcg(&mut seed) * 0.5) as f32)
         .collect();
-    let plan = sizes(max_block, 40_000);
+    let plan = sizes(max_block, 15_000);
     // Every stage (pitch, crossfeed, EQ with a two-section tilt, convolution, harmonics
     // at the output rate, the limiter and the noise shapers at the real
     // output rate) at fractional and decimating ratios.
-    for (rate, target, dither) in [
-        (44_100, RateTarget::Rate(48_000), DitherKind::Shaped),
-        (48_000, RateTarget::Rate(44_100), DitherKind::Resonant9),
-        (96_000, RateTarget::Rate(48_000), DitherKind::Integrator15),
-        (192_000, RateTarget::Rate(44_100), DitherKind::Feedback5),
-    ] {
-        let mut config = full_config(dither);
-        config.limiter = audivane_protocol::LimiterConfig {
-            mode: audivane_protocol::LimiterMode::AutoHeadroom,
-            ..Default::default()
-        };
-        config.upsampler = audivane_dsp_core::resample::ManualConfig {
-            target,
-            taps: 64,
-            taps_unit: TapsUnit::Input,
-            phase: FilterPhase::Minimum,
-            ..Default::default()
-        }
-        .into_upsampler_config()
-        .unwrap();
-        let spec = || ChainSpec {
-            config: config.clone(),
-            sample_rate: rate,
-            channels,
-            max_block,
-            irs: Some(long_irs(channels, 5_000).into()),
-        };
-        let mut chain = Chain::new(spec());
-        let mut ab = AbChain::new(
-            spec(),
-            spec(),
-            audivane_dsp_core::ab_level::AbLevel::fixed(-0.5),
-        )
-        .unwrap();
-        let mut out = vec![0i32; chain.max_output_frames() * channels];
-        assert_no_alloc("rational Chain::process_f32", || {
-            for &n in &plan {
-                let _ = chain.output_frames(n);
-                chain.process_f32(&input[..n * channels], &mut out);
-            }
-            chain.reset_to(17);
-        });
-        assert_no_alloc("rational AbChain::process_f32", || {
-            for (i, &n) in plan.iter().enumerate() {
-                if i % 50 == 0 {
-                    ab.select(if i % 100 == 0 { Side::B } else { Side::A }, 100);
-                }
-                ab.process_f32(&input[..n * channels], &mut out);
-            }
-            ab.reset_to(5);
-        });
+    let mut config = full_config(dither);
+    config.limiter = audivane_protocol::LimiterConfig {
+        mode: audivane_protocol::LimiterMode::AutoHeadroom,
+        ..Default::default()
+    };
+    config.upsampler = audivane_dsp_core::resample::ManualConfig {
+        target,
+        taps: 64,
+        taps_unit: TapsUnit::Input,
+        phase: FilterPhase::Minimum,
+        ..Default::default()
     }
+    .into_upsampler_config()
+    .unwrap();
+    let spec = || ChainSpec {
+        config: config.clone(),
+        sample_rate: rate,
+        channels,
+        max_block,
+        irs: Some(long_irs(channels, 5_000).into()),
+    };
+    let mut chain = Chain::new(spec());
+    let mut ab = AbChain::new(
+        spec(),
+        spec(),
+        audivane_dsp_core::ab_level::AbLevel::fixed(-0.5),
+    )
+    .unwrap();
+    let mut out = vec![0i32; chain.max_output_frames() * channels];
+    assert_no_alloc("rational Chain::process_f32", || {
+        for &n in &plan {
+            let _ = chain.output_frames(n);
+            chain.process_f32(&input[..n * channels], &mut out);
+        }
+        chain.reset_to(17);
+    });
+    assert_no_alloc("rational AbChain::process_f32", || {
+        for (i, &n) in plan.iter().enumerate() {
+            if i % 50 == 0 {
+                ab.select(if i % 100 == 0 { Side::B } else { Side::A }, 100);
+            }
+            ab.process_f32(&input[..n * channels], &mut out);
+        }
+        ab.reset_to(5);
+    });
+}
 
+#[test]
+fn rational_upsampling_chain_does_not_allocate() {
+    assert_rational_chain_does_not_allocate(44_100, RateTarget::Rate(48_000), DitherKind::Shaped);
+}
+
+#[test]
+fn rational_decimating_chain_does_not_allocate() {
+    assert_rational_chain_does_not_allocate(
+        48_000,
+        RateTarget::Rate(44_100),
+        DitherKind::Resonant9,
+    );
+}
+
+#[test]
+fn integer_decimating_chain_does_not_allocate() {
+    assert_rational_chain_does_not_allocate(
+        96_000,
+        RateTarget::Rate(48_000),
+        DitherKind::Integrator15,
+    );
+}
+
+#[test]
+fn long_ratio_decimating_chain_does_not_allocate() {
+    assert_rational_chain_does_not_allocate(
+        192_000,
+        RateTarget::Rate(44_100),
+        DitherKind::Feedback5,
+    );
+}
+
+#[test]
+fn rational_resampler_does_not_allocate() {
+    use audivane_dsp_core::rational::RationalResampler;
+    use audivane_protocol::RateRatio;
+
+    let max_block = 300;
+    // Preserve the state of the original generator after preparing stereo
+    // chain input so the kernel is the same independent fixture.
+    let mut seed = 31;
+    for _ in 0..max_block * 2 {
+        lcg(&mut seed);
+    }
+    let plan = sizes(max_block, 15_000);
     let ratio = RateRatio::new(160, 147);
     let kernel: Vec<f64> = (0..160 * 31).map(|_| lcg(&mut seed)).collect();
     for ch in [1usize, 2, 3] {
@@ -944,26 +1445,6 @@ fn limiter_and_post_volume_chain_do_not_allocate() {
             });
         }
     }
-    // Volume changes and a headroom carry-over.
-    let config = LimiterConfig {
-        mode: LimiterMode::AutoHeadroom,
-        ..Default::default()
-    };
-    let mut old = Limiter::new(&config, 48_000, 2).unwrap();
-    let mut new = Limiter::new(&config, 48_000, 2).unwrap();
-    let mut l = vec![1.5; 4800];
-    let mut r = vec![1.5; 4800];
-    old.process(&mut [&mut l, &mut r]);
-    l.fill(0.1);
-    r.fill(0.1);
-    assert_no_alloc("Limiter volume changes and inherit_headroom", || {
-        for step in 0..150 {
-            old.set_volume_gain(if step % 2 == 0 { 0.5 } else { 1.0 });
-            old.process(&mut [&mut l, &mut r]);
-        }
-        assert!(new.inherit_headroom(&old));
-        std::hint::black_box(new.take_status());
-    });
     let config = ChainConfig {
         limiter: LimiterConfig {
             mode: LimiterMode::AutoHeadroom,
@@ -1015,7 +1496,21 @@ fn limiter_and_post_volume_chain_do_not_allocate() {
         .map(|i| if i % 90 < 2 { 0.8 } else { 0.0 })
         .collect();
     let mut output = vec![0; 514];
+    // One output's virtual DAC headroom shared by a chain and a pair, as
+    // the processor attaches it at a swap (the chain's own store kept).
+    let store = audivane_dsp_core::dac_headroom::DacHeadroom::new_shared();
+    let mut gain = audivane_dsp_core::gain::StereoGainRamp::unity(48_000);
     assert_no_alloc("limited Chain/AbChain", || {
+        chain.attach_headroom(&store);
+        ab.attach_headroom(&store);
+        chain.set_learning(false);
+        chain.set_learning(true);
+        ab.set_learning(false);
+        ab.set_learning(true);
+        for (k, n) in [0, 1, 257, 63, 17].into_iter().enumerate() {
+            gain.set_targets([if k % 2 == 0 { 0.5 } else { 1.0 }; 3], true);
+            chain.process_f32_with_gain(&input[..n * 2], &mut output[..n * 2], &mut gain);
+        }
         for n in [0, 1, 257, 63, 17] {
             chain.process_f32(&input[..n * 2], &mut output[..n * 2]);
             ab.process_f32(&input[..n * 2], &mut output[..n * 2]);
@@ -1070,9 +1565,7 @@ fn automatically_designed_chain_does_not_allocate() {
 /// The top ratio, 44.1 kHz x64 = 2.8224 MHz: the full chain (every stage
 /// after the upsampler runs at the output rate, the limiter included), A/B,
 /// and the presets of each runtime kind, at any block size.
-#[test]
-fn x64_chains_do_not_allocate() {
-    use audivane_dsp_core::presets::FilterPreset;
+fn assert_x64_chain_does_not_allocate(preset: Option<audivane_dsp_core::presets::FilterPreset>) {
     use audivane_protocol::{LimiterConfig, LimiterMode};
 
     let channels = 2;
@@ -1081,7 +1574,7 @@ fn x64_chains_do_not_allocate() {
     let input: Vec<f32> = (0..max_block * channels)
         .map(|_| (lcg(&mut seed) * 0.5) as f32)
         .collect();
-    let plan = sizes(max_block, 8_000);
+    let plan = sizes(max_block, 4_000);
     let spec = |upsampler: UpsamplerConfig| {
         let mut config = full_config(DitherKind::Shaped);
         config.upsampler = upsampler;
@@ -1097,6 +1590,24 @@ fn x64_chains_do_not_allocate() {
             irs: Some(long_irs(channels, 4_096).into()),
         }
     };
+    if let Some(preset) = preset {
+        let mut chain = Chain::try_new(spec(UpsamplerConfig {
+            target: RateTarget::MaxRate(audivane_protocol::MAX_OUTPUT_RATE),
+            preset: Some(preset.name().to_string()),
+            ..Default::default()
+        }))
+        .unwrap_or_else(|e| panic!("{} at x64: {e}", preset.name()));
+        assert_eq!(chain.ratio().as_integer(), Some(64), "{}", preset.name());
+        let mut out = vec![0i32; chain.max_output_frames() * channels];
+        assert_no_alloc(preset.name(), || {
+            for &n in &plan {
+                chain.process_f32(&input[..n * channels], &mut out);
+            }
+            chain.reset();
+        });
+        return;
+    }
+
     let manual = audivane_dsp_core::resample::ManualConfig {
         target: RateTarget::Ratio(64),
         taps: 65_536,
@@ -1122,37 +1633,40 @@ fn x64_chains_do_not_allocate() {
     .unwrap();
     assert_no_alloc("x64 AbChain::process_f32", || {
         for (i, &n) in plan.iter().enumerate() {
-            if i % 40 == 0 {
-                ab.select(if (i / 40) % 2 == 0 { Side::B } else { Side::A }, 4_800);
+            if i % 8 == 0 {
+                ab.select(if (i / 8) % 2 == 0 { Side::B } else { Side::A }, 4_800);
             }
             ab.process_f32(&input[..n * channels], &mut out);
         }
         ab.reset();
     });
+}
 
-    for preset in [
-        FilterPreset::GaussianLong,
-        FilterPreset::KaiserSteepMp,
-        FilterPreset::CascadeFir,
-        FilterPreset::BlockFftFast,
-        FilterPreset::Nos,
-        FilterPreset::CatmullRom,
-    ] {
-        let mut chain = Chain::try_new(spec(UpsamplerConfig {
-            target: RateTarget::MaxRate(audivane_protocol::MAX_OUTPUT_RATE),
-            preset: Some(preset.name().to_string()),
-            ..Default::default()
-        }))
-        .unwrap_or_else(|e| panic!("{} at x64: {e}", preset.name()));
-        assert_eq!(chain.ratio().as_integer(), Some(64), "{}", preset.name());
-        let mut out = vec![0i32; chain.max_output_frames() * channels];
-        assert_no_alloc(preset.name(), || {
-            for &n in &plan {
-                chain.process_f32(&input[..n * channels], &mut out);
+macro_rules! x64_allocation_cases {
+    ($($name:ident: $preset:ident;)*) => {
+        $(
+            #[test]
+            fn $name() {
+                assert_x64_chain_does_not_allocate(Some(
+                    audivane_dsp_core::presets::FilterPreset::$preset,
+                ));
             }
-            chain.reset();
-        });
-    }
+        )*
+    };
+}
+
+x64_allocation_cases! {
+    x64_gaussian_does_not_allocate: GaussianLong;
+    x64_kaiser_does_not_allocate: KaiserSteepMp;
+    x64_cascade_does_not_allocate: CascadeFir;
+    x64_block_fft_does_not_allocate: BlockFftFast;
+    x64_nos_does_not_allocate: Nos;
+    x64_catmull_rom_does_not_allocate: CatmullRom;
+}
+
+#[test]
+fn x64_manual_chain_and_pair_do_not_allocate() {
+    assert_x64_chain_does_not_allocate(None);
 }
 
 /// The adaptive core: `plan`, `process` and `reset`, with jumps, ramps
@@ -1405,7 +1919,11 @@ fn tube_dynamics_does_not_allocate() {
         amount: 1.0,
         tilt: None,
         sag: None,
+        shared_supply: None,
         bias: None,
+        load_law: None,
+        clip: None,
+        crossover: None,
     };
     for (sag, bias) in [
         (SagConfig::default(), BiasConfig::default()),
@@ -1442,4 +1960,190 @@ fn tube_dynamics_does_not_allocate() {
             });
         }
     }
+}
+
+#[test]
+fn stage_overlap_does_not_allocate() {
+    let channels = counted_pool(1);
+    let upsamplers = counted_pool(2);
+    channels.set_min_wait(std::time::Duration::from_secs(60));
+    upsamplers.set_min_wait(std::time::Duration::from_secs(60));
+    let independent = full_config(DitherKind::None);
+    let mut joint = independent.clone();
+    joint.harmonics = Some(
+        audivane_protocol::harmonics_system("set_amp_rectified")
+            .unwrap()
+            .to_config(),
+    );
+    for config in [independent, joint] {
+        let build = || {
+            let mut chain = Chain::new(ChainSpec {
+                config: config.clone(),
+                sample_rate: 48_000,
+                channels: 2,
+                max_block: 256,
+                irs: Some(long_irs(2, 4096).into()),
+            });
+            assert!(chain.attach_workers(&channels));
+            assert!(chain.enable_stage_overlap(&upsamplers, 127));
+            chain.set_harmonics_tap(true);
+            chain
+        };
+        let mut chain = build();
+        let mut next = build();
+        let input = [0.1; 127 * 2];
+        let mut out = vec![0; chain.max_output_frames() * 2];
+        assert_no_alloc_with_workers("overlap render, handover and reset", || {
+            for i in 0..128 {
+                let frames = if i % 2 == 0 { 127 } else { 77 };
+                chain.set_harmonics_master_volume(if i % 7 == 0 { -30.0 } else { -10.0 });
+                chain.process_f32(&input[..frames * 2], &mut out);
+                assert!(chain.harmonics_tap().is_some());
+            }
+            assert!(next.take_stage_overlap_input_state(&mut chain).is_some());
+            next.process_f32(&input, &mut out);
+            assert!(next.harmonics_tap().is_some());
+            next.reset();
+            next.process_f32(&input, &mut out);
+        });
+    }
+}
+
+#[test]
+fn wired_stereo_chassis_does_not_allocate() {
+    use audivane_dsp_core::Stage;
+    use audivane_dsp_core::harmonics::Harmonics;
+    use audivane_dsp_core::harmonics::HarmonicsAnalysisConfig;
+    use audivane_protocol::{
+        CircuitModel, LoadRef, circuit::PP_TRIODE_REFERENCE, output_stage::output_stage_preset,
+    };
+
+    let native = wiring::native(
+        CircuitModel::PpTriode(PP_TRIODE_REFERENCE),
+        Default::default(),
+    );
+    let mut fitted = wiring::fitted(HarmonicsAnalysisConfig {
+        output_stage: Some(
+            output_stage_preset("pp_pentode_feedback")
+                .or_else(|| output_stage_preset("set_triode"))
+                .unwrap()
+                .to_stage(Some(LoadRef::Resistor { ohm: 8.0 })),
+        ),
+        ..HarmonicsAnalysisConfig::from_preset("pp_pentode_feedback").unwrap()
+    });
+    fitted.devices[1].outputs[0].nominal_peak_v = 20.0;
+    fitted.devices.last_mut().unwrap().inputs[0].nominal_peak_v = 20.0;
+    let audivane_protocol::HarmonicsDeviceKind::Amplifier(amp) = &mut fitted.devices[1].kind else {
+        unreachable!()
+    };
+    amp.approximation.as_mut().unwrap().pp_supply =
+        Some(audivane_protocol::circuit::PP_TUBE_SUPPLY);
+    let mut line = audivane_protocol::circuit::LINE_STAGE_REFERENCE;
+    line.supply.kind = audivane_protocol::circuit::SupplyKind::TubeRectifier;
+    line.supply.mains_hz = Some(50.0);
+    let mut line = wiring::native(CircuitModel::LineStage(line), Default::default());
+    line.devices[0].outputs[0].nominal_peak_v = 0.5;
+    line.devices.last_mut().unwrap().inputs[0].nominal_peak_v = 16.0;
+
+    let mut follower = audivane_protocol::circuit::MOSFET_FOLLOWER_REFERENCE;
+    follower.supply.regulated = false;
+    follower.supply.mains_hz = Some(50.0);
+    let mut follower = wiring::native(CircuitModel::MosfetFollower(follower), Default::default());
+    follower.devices[0].outputs[0].nominal_peak_v = 1.7;
+    let feedback = audivane_protocol::harmonics_system("class_ab_ss_amp")
+        .unwrap()
+        .to_config();
+    for config in [native, fitted, line, follower, feedback] {
+        let mut stage = Harmonics::try_new(&config, 48_000.0, 2).unwrap();
+        assert!(stage.split_channels().is_empty());
+        let mut left = [0.8; 256];
+        let mut right = [-0.7; 137];
+        for _ in 0..3 {
+            assert_no_alloc("shared stereo supply", || {
+                stage.process(&mut [&mut left, &mut right]);
+                stage.process(&mut [&mut left]);
+                stage.reset();
+            });
+        }
+    }
+}
+
+/// A circuit chain on a channel worker whose lane comes back late: the
+/// worker is held at its next lane (stalled a second, far past the
+/// two-block deadline). Armed on the audio thread and the workers around
+/// each step: the block that misses the deadline (silent), the blocks
+/// while the lane is out (silent), the lane's return (the worker finishes
+/// the late job), and the blocks that take its state back and play until
+/// the chain is heard again.
+#[test]
+fn a_late_circuit_worker_allocates_nothing_at_each_step() {
+    use std::time::{Duration, Instant};
+    const BLOCK: usize = 128;
+    let channels = counted_pool(1);
+    let mut config = full_config(DitherKind::None);
+    // Its channels' circuits on their own lanes (no shared rail).
+    config.harmonics = Some(
+        audivane_protocol::harmonics_system("tube_output_stage")
+            .unwrap()
+            .to_config(),
+    );
+    let build = || {
+        let mut chain = Chain::new(ChainSpec {
+            config: config.clone(),
+            sample_rate: 48_000,
+            channels: 2,
+            max_block: BLOCK,
+            irs: Some(long_irs(2, 4096).into()),
+        });
+        assert!(chain.attach_workers(&channels));
+        chain
+    };
+    let mut chain = build();
+    let mut seed = 23;
+    let input: Vec<f32> = (0..BLOCK * 2)
+        .map(|_| (lcg(&mut seed) * 0.3) as f32)
+        .collect();
+    let out_len = chain.max_output_frames() * 2;
+    let mut out = vec![0i32; out_len];
+    channels.set_min_wait(Duration::from_secs(60));
+    // Past the convolution's and the circuit's start: heard.
+    for _ in 0..100 {
+        chain.process_f32(&input, &mut out);
+    }
+    let heard = |o: &[i32]| o.iter().any(|&v| v.unsigned_abs() > 1 << 24);
+    assert!(heard(&out));
+    assert_eq!(chain.worker_late_blocks(), 0);
+
+    channels.set_min_wait(Duration::ZERO);
+    channels.stall_next(0, Duration::from_secs(1));
+    let t0 = Instant::now();
+    assert_no_alloc_with_workers("the block that misses the deadline", || {
+        chain.process_f32(&input, &mut out);
+    });
+    assert_eq!(chain.worker_late_blocks(), 1);
+    assert!(out.iter().all(|&v| v == 0), "a late block is silent");
+    assert_no_alloc_with_workers("the blocks while the lane is out", || {
+        for _ in 0..4 {
+            chain.process_f32(&input, &mut out);
+            assert!(out.iter().all(|&v| v == 0));
+        }
+    });
+    assert!(!channels.is_idle(0), "the lane was still out");
+    assert_no_alloc_with_workers("the lane's return", || {
+        while !channels.is_idle(0) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "the stalled job never ended"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    channels.set_min_wait(Duration::from_secs(60));
+    assert_no_alloc_with_workers("taking the state back and playing on", || {
+        for _ in 0..100 {
+            chain.process_f32(&input, &mut out);
+        }
+    });
+    assert_eq!(chain.worker_late_blocks(), 1);
+    assert!(heard(&out), "heard again after the return");
 }

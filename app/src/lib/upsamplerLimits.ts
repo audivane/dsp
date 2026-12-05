@@ -241,127 +241,6 @@ export function minimumPhaseBlockReason(beta: number): string | null {
   return inRange(beta, MIN_PHASE_BETA) ? null : `Minimum phase needs a Kaiser β between ${lo} and ${hi} (now ${beta}).`;
 }
 
-export interface KaiserBetaPreset {
-  readonly beta: number;
-  /** Where it sits on the steep ↔ deep scale, e.g. "Deep". */
-  readonly name: string;
-  /** Button text: "β 17 · Deep". */
-  readonly label: string;
-}
-
-export const DEFAULT_KAISER_BETA = 14;
-
-const preset = (beta: number, name: string): KaiserBetaPreset => ({ beta, name, label: `β ${beta} · ${name}` });
-
-/** Ordered from the steepest transition (lowest β) to the deepest stopband (highest β). */
-export const KAISER_BETA_PRESETS: readonly KaiserBetaPreset[] = [
-  preset(10, "Steep"),
-  preset(14, "Standard"),
-  preset(17, "Deep"),
-  preset(20, "Deeper"),
-  // Linear phase only: minimum phase is designed for β 2..20 (blocked through
-  // `kaiserBetaBlockReason`); 24 is also the top of the Stop at Nyquist range.
-  preset(24, "Deepest"),
-];
-
-/** One-line trade-off shown under the presets. */
-export const KAISER_BETA_HINT = "Lower β: steeper transition, less stopband rejection. Higher β: deeper rejection, wider transition.";
-
-/**
- * What the β control means with each window (the wire field stays
- * `kaiser_beta`). Kaiser: the window's own β. Gaussian: β picks the target
- * stopband (Kaiser's attenuation for that β) and the Gaussian is narrowed
- * until it is 10 dB below it at the kernel's ends, so a higher β is a
- * narrower window. Tukey: the taper shapes the window; β only sets the level
- * the reported stopband edge and depth are measured against.
- */
-export function betaControl(window: WindowKind): { label: string; title: string; hint: string | null } {
-  switch (window) {
-    case "gaussian":
-      return {
-        label: "Gaussian width (β)",
-        title:
-          "How narrow the Gaussian window is. β sets the stopband the filter aims for (the same depth as a Kaiser window with this β); the window is narrowed until it has faded 10 dB below that at the ends. Higher β: narrower window, deeper rejection, wider transition.",
-        hint: KAISER_BETA_HINT,
-      };
-    case "tukey":
-      return {
-        label: "Stopband reference (β)",
-        title:
-          "With the Tukey window β does not change the filter: the taper shapes it. β only sets the level the stopband edge and depth below are measured against.",
-        hint: null,
-      };
-    default:
-      return {
-        label: "Filter shape (Kaiser β)",
-        title: "The Kaiser window's β: it trades the transition width against the stopband depth.",
-        hint: KAISER_BETA_HINT,
-      };
-  }
-}
-
-/** Matching preset β, or null when a custom β (e.g. from CLI) is active. */
-export function selectedKaiserPreset(beta: number): number | null {
-  if (!Number.isFinite(beta)) return null;
-  const hit = KAISER_BETA_PRESETS.find((p) => Math.abs(p.beta - beta) < 1e-9);
-  return hit ? hit.beta : null;
-}
-
-/** Plain-language tooltip for a Kaiser β preset, computed from `kaiserAttenuationDb`. */
-/**
- * A β option's tooltip with the Tukey window, where β does not shape the
- * filter: it only sets the level the stopband edge and depth are measured
- * against.
- */
-export function tukeyReferenceTooltip(beta: number): string {
-  return `Measure the stopband against ≈ ${Math.round(kaiserAttenuationDb(beta))} dB (β = ${beta}). The filter itself does not change: with the Tukey window the taper shapes it.`;
-}
-
-/** The β row's readout with the Tukey window: only the measurement reference. */
-export function tukeyReferenceReadout(beta: number): string {
-  return `Stopband edge and depth are measured against ≈ ${kaiserAttenuationDb(beta).toFixed(1)} dB.`;
-}
-
-export function kaiserPresetTooltip(beta: number, name: string): string {
-  const db = Math.round(kaiserAttenuationDb(beta));
-  const ref = DEFAULT_KAISER_BETA;
-  const audibleRefDb = Math.round(kaiserAttenuationDb(ref));
-  const trade =
-    beta < ref
-      ? `steeper transition from passband to stopband than β ${ref} for the same tap count, trading a shallower stopband`
-      : beta === ref
-        ? "default balance of transition width and stopband depth"
-        : `deeper stopband than β ${ref}, against a wider transition from passband to stopband for the same tap count`;
-  const def = beta === ref ? ", default" : "";
-  return `${name} (β = ${beta}, ≈ ${db} dB stopband${def}): ${trade}. Past about ${audibleRefDb} dB the images already sit below the analog noise of real DACs (typically 110–130 dB), so deeper settings are measurable rather than audible (ideal 24-bit quantization is about 146 dB).`;
-}
-
-/** Why a candidate Kaiser β would make the current phase or cutoff mode invalid, or null. */
-export function kaiserBetaBlockReason(
-  u: { target: RateTarget; taps: number; phase: FilterPhase; cutoff_mode: CutoffMode; taps_unit?: TapsUnit; window?: WindowKind },
-  beta: number,
-  allowedRates: readonly number[] = [],
-): string | null {
-  const reasons: string[] = [];
-  if (u.phase === "minimum") {
-    const r = minimumPhaseBlockReason(beta);
-    if (r) reasons.push(r);
-  }
-  if (u.cutoff_mode === "nyquist_stop") {
-    const r = nyquistStopBlockReason({ ...u, kaiser_beta: beta }, allowedRates);
-    if (r) reasons.push(r);
-  }
-  return reasons.length > 0 ? reasons.join(" ") : null;
-}
-
-/** Kaiser empirical transition width Δf in Hz for `taps` at `outputRate`. */
-export function kaiserTransitionWidthHz(beta: number, taps: number, outputRate: number): number | null {
-  if (!Number.isFinite(beta) || !Number.isFinite(taps) || !Number.isFinite(outputRate)) return null;
-  if (taps <= 1 || outputRate <= 0) return null;
-  const atten = kaiserAttenuationDb(beta);
-  return (Math.max(0, atten - 7.95) / (14.36 * (taps - 1))) * outputRate;
-}
-
 /** What the connected engine's upsampler config has: an older engine leaves fields out. */
 export interface UpsamplerFeatures {
   preset: boolean;
@@ -388,9 +267,6 @@ export function upsamplerFeatures(u: object): UpsamplerFeatures {
 
 /** Tooltip for a control the connected engine does not have yet. */
 export const ENGINE_UPDATE_TIP = "The connected engine does not have this yet: update the engine to use it.";
-
-/** Deepest band attenuation minimum and intermediate phase support, dB. */
-export const MIN_PHASE_MAX_ATTEN_DB = 190.2;
 
 // ------------------------------------------------------------ manual designs at a rational ratio
 
@@ -452,59 +328,6 @@ export function manualRationalProblem(
     }
   }
   return null;
-}
-
-/** A length that fits the fractional limits, or why none does. */
-export type RationalFix = { taps_unit: "input"; taps: number } | { why: string };
-
-/**
- * The one-click fix when a manual design does not fit `target` (a
- * fractional rate): count the length in input samples, keeping the
- * duration it has now (output taps over the current integer ratio) as far
- * as every allowed rate's limit allows, and, with Stop at Nyquist, at least
- * the window's minimum at every allowed rate. Null when the design already
- * fits; `why` when no length meets both.
- */
-export function rationalLengthFix(
-  u: { target: RateTarget; taps: number; taps_unit: TapsUnit; phase: FilterPhase; phase_mix: number; cutoff_mode: CutoffMode; auto_taps: unknown; preset?: unknown; kaiser_beta: number; window?: WindowKind },
-  target: RateTarget,
-  allowedRates: readonly number[],
-  pipelines: number,
-  maxKernelTaps = FALLBACK_LIMITS.max_kernel_taps,
-): RationalFix | null {
-  if (!manualRationalProblem({ ...u, target }, allowedRates, pipelines)) return null;
-  const at = (taps: number) => ({ ...u, target, taps_unit: "input" as const, taps });
-  // The longest length per input sample that fits every allowed rate.
-  let max = maxKernelTaps;
-  for (let i = 0; i < ALLOWED_SOURCE_RATES.length + 1 && max >= 1; i++) {
-    const p = manualRationalProblem(at(max), allowedRates, pipelines);
-    if (!p) break;
-    max = p.maxPerInput < 1 ? 0 : Math.min(max - 1, p.maxPerInput);
-  }
-  if (max < 1 || manualRationalProblem(at(max), allowedRates, pipelines)) return { why: "No length fits this rate at every allowed rate: use a preset, or narrow the allowed rates." };
-  const now = u.taps_unit === "input" ? u.taps : Math.ceil(u.taps / Math.max(1, Math.round(worstCaseRatio(u.target))));
-  let taps = Math.max(1, Math.min(now, max));
-  if (u.cutoff_mode === "nyquist_stop") {
-    // Longer only helps Stop at Nyquist: find its shortest length up to `max`.
-    const nyq = (n: number) => nyquistStopBlockReason(at(n), allowedRates);
-    const atMax = nyq(max);
-    if (atMax) {
-      return {
-        why: `No length fits both here: the fractional limits allow at most ${max.toLocaleString("en-US")} taps per input sample, and ${atMax} Turn Stop at Nyquist off (the Fraction cutoff) or narrow the allowed rates.`,
-      };
-    }
-    if (nyq(taps)) {
-      let lo = taps;
-      let hi = max;
-      while (hi - lo > 1) {
-        const mid = Math.floor((lo + hi) / 2);
-        if (nyq(mid)) lo = mid;
-        else hi = mid;
-      }
-      taps = hi;
-    }
-  }
-  return { taps_unit: "input", taps };
 }
 
 /** dsp-core `kaiser_beta_for_attenuation`. */

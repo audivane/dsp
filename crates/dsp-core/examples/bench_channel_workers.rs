@@ -127,7 +127,6 @@ fn main() {
         output: OutputConfig {
             bits: 24,
             dither: DitherKind::Tpdf,
-            headroom_db: 1.0,
         },
         ..ChainConfig::neutral()
     };

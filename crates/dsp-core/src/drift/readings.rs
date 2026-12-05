@@ -221,28 +221,6 @@ fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
     x
 }
 
-/// What one device's readings say.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DeviceStats {
-    pub readings: usize,
-    /// The clock's offset from the system clock, ppm.
-    pub ppm: f64,
-    /// Reading noise: the readings about the fit, frames (standard
-    /// deviation, and the peak).
-    pub noise_rms: f64,
-    pub noise_peak: f64,
-    /// The same, from one reading to the next (the differenced residual
-    /// over √2: white noise reads the same as `noise_rms`, slow wander
-    /// reads less).
-    pub noise_diff: f64,
-    /// The most common steps of the played frame between consecutive
-    /// readings, beyond the period (`step − period`), with their counts.
-    pub steps: Vec<(i64, usize)>,
-    /// Wakeup lateness: `before − htstamp`, µs (median, 95th percentile,
-    /// max).
-    pub late_us: (f64, f64, f64),
-}
-
 /// The fit of a device's readings: a polynomial of `degree` on top of the
 /// nominal rate.
 pub fn fit(log: &Log, src: TimeSource, degree: usize) -> Fit {
@@ -252,52 +230,6 @@ pub fn fit(log: &Log, src: TimeSource, degree: usize) -> Fit {
         .map(|l| (l.time_ns(src), l.played()))
         .collect();
     Fit::new(&pts, log.rate, degree)
-}
-
-/// A device's statistics with readings placed at `src`. Skips the first
-/// `warmup` readings (the stream settling).
-pub fn device_stats(log: &Log, src: TimeSource, degree: usize, warmup: usize) -> DeviceStats {
-    let lines = &log.lines[warmup.min(log.lines.len() - 1)..];
-    let sub = Log {
-        lines: lines.to_vec(),
-        ..log.clone()
-    };
-    let f = fit(&sub, src, degree);
-    let res: Vec<f64> = lines
-        .iter()
-        .map(|l| l.played() as f64 - f.at(l.time_ns(src)))
-        .collect();
-    let n = res.len().max(1) as f64;
-    let mean = res.iter().sum::<f64>() / n;
-    let rms = (res.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / n).sqrt();
-    let peak = res.iter().fold(0.0f64, |a, r| a.max((r - mean).abs()));
-    let diff = (res.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum::<f64>()
-        / (res.len().saturating_sub(1)).max(1) as f64
-        / 2.0)
-        .sqrt();
-    let mut counts: std::collections::BTreeMap<i64, usize> = Default::default();
-    for w in lines.windows(2) {
-        let step = w[1].played() - w[0].played() - (w[1].written - w[0].written) as i64;
-        *counts.entry(step).or_default() += 1;
-    }
-    let mut steps: Vec<(i64, usize)> = counts.into_iter().collect();
-    steps.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
-    steps.truncate(6);
-    let mut late: Vec<f64> = lines
-        .iter()
-        .map(|l| (l.before_ns - l.htstamp_ns) as f64 * 1e-3)
-        .collect();
-    late.sort_by(f64::total_cmp);
-    let q = |p: f64| late[((late.len() - 1) as f64 * p).round() as usize];
-    DeviceStats {
-        readings: lines.len(),
-        ppm: f.ppm(),
-        noise_rms: rms,
-        noise_peak: peak,
-        noise_diff: diff,
-        steps,
-        late_us: (q(0.5), q(0.95), q(1.0)),
-    }
 }
 
 /// What a replay measured (as [`super::sim::Outcome`], against the fitted

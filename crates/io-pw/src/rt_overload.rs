@@ -372,3 +372,62 @@ mod tests {
         }
     }
 }
+
+// Research harness only (`classab-research`). At the end of the file so the
+// production code's line numbers, and so the default build, do not change.
+#[cfg(feature = "classab-research")]
+pub mod research {
+    use super::{RtLoopGuard, RtOverloadState};
+    use std::sync::atomic::Ordering;
+
+    /// The engine driver's audio-thread overload guard ([`RtLoopGuard`] and
+    /// its state) for a research callback thread: promoted through rtkit as
+    /// the driver promotes its audio thread, registered as the thread the
+    /// `SIGXCPU` handler demotes, with the run guard and the signal
+    /// bookkeeping on every iteration. No re-promotion after a demotion.
+    pub struct ResearchAudioThreadGuard {
+        state: RtOverloadState,
+        guard: RtLoopGuard,
+    }
+
+    impl ResearchAudioThreadGuard {
+        /// On the callback thread: `Some(priority)` promotes it as the driver
+        /// does (`RtLoopGuard::start`); `None` keeps normal priority, as
+        /// the driver does without rtkit.
+        pub fn start(priority: Option<u32>) -> Self {
+            let state = RtOverloadState::default();
+            let guard = match priority {
+                Some(priority) => RtLoopGuard::start(&state, priority),
+                None => RtLoopGuard::new(&state, false),
+            };
+            Self { state, guard }
+        }
+
+        /// The driver's per-iteration hook (`RtLoopGuard::on_iteration`).
+        #[inline]
+        pub fn on_iteration(&mut self) {
+            self.guard.on_iteration(&self.state, 0, 0);
+        }
+
+        /// Whether rtkit granted the promotion at start.
+        pub fn promoted(&self) -> bool {
+            self.state.promoted.load(Ordering::Acquire)
+        }
+
+        pub fn signals(&self) -> u64 {
+            self.state.signals()
+        }
+
+        pub fn demotions(&self) -> u64 {
+            self.state.demotions()
+        }
+
+        pub fn failed_demotions(&self) -> u64 {
+            self.state.failed_demotions()
+        }
+
+        pub fn naps(&self) -> u64 {
+            self.state.naps()
+        }
+    }
+}

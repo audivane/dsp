@@ -3,4 +3,4 @@
 /**
  * What a convolution warning is about.
  */
-export type ConvWarningKind = "subsonic" | "clip_risk";
+export type ConvWarningKind = "subsonic" | "clip_risk" | "balance";

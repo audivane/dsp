@@ -3,4 +3,4 @@
 /**
  * What one line of [`Call::HarmonicsSpectrum`] runs the tone through.
  */
-export type HarmonicsSpectrumTrace = { "kind": "stage" } | { "kind": "layer", layer: number, } | { "kind": "after", layer: number, };
+export type HarmonicsSpectrumTrace = { "kind": "stage" } | { "kind": "device", device: string, isolated: boolean, };

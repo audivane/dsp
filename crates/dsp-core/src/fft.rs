@@ -42,12 +42,6 @@ impl SplitSpectrum {
         self.im.copy_from_slice(&other.im);
     }
 
-    pub fn from_complex(src: &[Complex64]) -> Self {
-        let mut out = Self::new(src.len());
-        out.copy_from_complex(src);
-        out
-    }
-
     #[inline]
     pub fn copy_from_complex(&mut self, src: &[Complex64]) {
         assert_eq!(self.re.len(), src.len());

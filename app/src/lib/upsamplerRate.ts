@@ -80,9 +80,6 @@ export function rateKind(t: RateTarget): RateKind {
 /** Engine output rates an explicit `{rate}` target may name. */
 export const TARGET_RATES = [44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000, 705600, 768000] as const;
 
-/** Caps offered for "highest rate up to". */
-export const MAX_RATE_CAPS = [192000, 384000, 768000] as const;
-
 /** DAC rates above 768 kHz the engine opens: ×32 and ×64 of 44.1 and 48 kHz. */
 export const HIGH_OUTPUT_RATES = [1411200, 1536000, 2822400, 3072000] as const;
 
@@ -266,11 +263,6 @@ export function targetForKind(kind: RateKind, last: Partial<Record<RateKind, Rat
 
 const khz = (r: number) => `${Number((r / 1000).toFixed(1))} kHz`;
 const ratioStr = (r: RateRatio) => (r.down === 1 ? `×${r.up}` : `${r.up}/${r.down}`);
-
-/** "44.1 kHz → 48 kHz (160/147)", or "48 kHz (×1)" when the rate is not changed. */
-export function landingText(input: number, output: number, ratio: RateRatio): string {
-  return ratio.up === ratio.down ? `${khz(input)} (×1, not resampled)` : `${khz(input)} → ${khz(output)} (${ratioStr(ratio)})`;
-}
 
 /** Why the preview at a source rate shows no upsampling on this device, from the response's `device_landings`. */
 export interface DeviceLandingNote {

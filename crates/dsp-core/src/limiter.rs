@@ -1,4 +1,5 @@
-//! Linked look-ahead peak protection. Only the detector interpolates: audio
+//! Linked look-ahead peak protection (the output limiter: a limiter only;
+//! the virtual DAC headroom is [`crate::dac_headroom`]). Only the detector interpolates: audio
 //! remains an exact delayed copy whenever the gain is one.
 //!
 //! A bounded-slope attack is scheduled before the entire detector support,
@@ -19,18 +20,8 @@ const KAISER_BETA: f64 = 6.0;
 const DETECTOR_MARGIN_DB: f64 = 0.2;
 /// Detection points per base-rate (44.1/48 kHz) sample.
 const DETECTION_DENSITY: u32 = 8;
-const HEADROOM_STEP_DB: f64 = 0.5;
-/// Largest held attenuation. Anything beyond is left to the limiter, so one
-/// absurd sample cannot mute the session.
-pub const MAX_HEADROOM_DB: f64 = 12.0;
 /// Limit-mode onsets re-arm once the reduction is below this (0.01 dB).
 const ONSET_REARM: f64 = 0.998_849_369_936_505_2;
-/// Below this volume gain (-120 dB) the pre-volume level is unknown.
-const MIN_VOLUME: f64 = 1e-6;
-/// Largest material need tracked per channel (before volume). The applied
-/// headroom is capped at [`MAX_HEADROOM_DB`]; this only keeps the stored
-/// need finite.
-const MAX_MATERIAL_DB: f64 = 240.0;
 /// Gains this close to their release target snap to it, so a released
 /// limiter is bit-exact again.
 const SNAP: f64 = 1e-12;
@@ -83,54 +74,6 @@ impl Minimum {
     }
 }
 
-/// Held automatic headroom, per channel: `material_db[c]` is what channel
-/// `c`'s material needs before its digital volume/balance gain `gain_db[c]`;
-/// the applied headroom is the largest `material_db[c] + gain_db[c]`, so a
-/// volume or balance change moves it at once, both ways. Fixed-size after
-/// construction, so a chain rebuild can carry it over on the audio thread.
-#[derive(Clone, Debug, PartialEq)]
-struct Held {
-    material_db: Vec<f64>,
-    material_gain: Vec<f64>,
-    /// Largest gain of each channel in the current block, in dB
-    /// (`-inf` at or below [`MIN_VOLUME`]).
-    gain_db: Vec<f64>,
-    /// 1 / that gain (0 at or below [`MIN_VOLUME`]).
-    inv_gain: Vec<f64>,
-    db: f64,
-    gain: f64,
-}
-
-impl Held {
-    fn new(channels: usize) -> Self {
-        Self {
-            material_db: vec![0.0; channels],
-            material_gain: vec![1.0; channels],
-            gain_db: vec![0.0; channels],
-            inv_gain: vec![1.0; channels],
-            db: 0.0,
-            gain: 1.0,
-        }
-    }
-
-    fn forget_material(&mut self) {
-        self.material_db.fill(0.0);
-        self.material_gain.fill(1.0);
-        self.update();
-    }
-
-    fn update(&mut self) {
-        let db = self
-            .material_db
-            .iter()
-            .zip(&self.gain_db)
-            .fold(0.0_f64, |m, (material, gain)| m.max(material + gain))
-            .min(MAX_HEADROOM_DB);
-        self.db = db;
-        self.gain = if db == 0.0 { 1.0 } else { db_to_lin(-db) };
-    }
-}
-
 #[inline]
 fn dot(taps: &[f64; TAPS], x: &[f64]) -> f64 {
     // Eight independent sums let the compiler vectorise the loop.
@@ -145,6 +88,186 @@ fn dot(taps: &[f64; TAPS], x: &[f64]) -> f64 {
     ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]))
 }
 
+/// The detector's interpolation phases for `factor` points per output
+/// sample (none at 1: the samples alone).
+fn detector_phases(factor: usize) -> Vec<[f64; TAPS]> {
+    let i0_beta = bessel_i0_series(KAISER_BETA);
+    let half = (TAPS / 2) as f64;
+    (1..factor)
+        .map(|phase| {
+            let frac = phase as f64 / factor as f64;
+            let mut taps = std::array::from_fn(|i| {
+                let x = i as f64 - (TAPS / 2 - 1) as f64 - frac;
+                let sinc = (PI * x).sin() / (PI * x);
+                let t = x / half;
+                let w = bessel_i0_series(KAISER_BETA * (1.0 - t * t).max(0.0).sqrt()) / i0_beta;
+                sinc * w
+            });
+            let sum: f64 = taps.iter().sum();
+            for tap in &mut taps {
+                *tap /= sum;
+            }
+            taps
+        })
+        .collect()
+}
+
+/// A detector of the music's need at a plain virtual DAC (a chain's end
+/// without a Harmonics Source point): what each channel's peaks (the
+/// limiter's detector: the samples and the interpolated points between
+/// them) need below `ceiling`, in [`crate::dac_headroom::STEP_DB`] steps,
+/// raised into the output's store ([`crate::dac_headroom::DacHeadroom`])
+/// when a peak crosses the ceiling less the need so far. The need itself
+/// lives in the store; this holds the detector's history and a copy of the
+/// thresholds ([`Self::sync`]).
+///
+/// The interpolation runs only on frames whose detector window holds a
+/// sample that could take the interpolated peak over the threshold (a
+/// sample over the threshold divided by the phases' largest L1 norm), so
+/// quiet passages cost a comparison per sample. Fixed-size after
+/// construction; [`Self::push`] is allocation-free.
+#[derive(Clone, Debug)]
+pub struct PeakNeed {
+    phases: Vec<[f64; TAPS]>,
+    history: Vec<[f64; TAPS * 2]>,
+    pos: usize,
+    /// Frames each channel's window still holds a sample over `threshold / l1`.
+    hot: Vec<usize>,
+    l1: f64,
+    ceiling: f64,
+    need_db: Vec<f64>,
+    /// `ceiling` less each channel's need, linear.
+    threshold: Vec<f64>,
+    epoch: Option<u64>,
+}
+
+impl PeakNeed {
+    /// Needs below `ceiling_dbfs` for `channels` at `factor` detection
+    /// points per sample ([`detection_factor`]; 1 for the samples alone,
+    /// what a quantizer clips on).
+    pub fn new(channels: usize, ceiling_dbfs: f64, factor: usize) -> Self {
+        let phases = detector_phases(factor.max(1));
+        let l1 = phases
+            .iter()
+            .map(|t| t.iter().map(|v| v.abs()).sum::<f64>())
+            .fold(1.0_f64, f64::max);
+        let ceiling = db_to_lin(ceiling_dbfs);
+        Self {
+            history: if phases.is_empty() {
+                Vec::new()
+            } else {
+                vec![[0.0; TAPS * 2]; channels]
+            },
+            phases,
+            pos: 0,
+            hot: vec![0; channels],
+            l1,
+            ceiling,
+            need_db: vec![0.0; channels],
+            threshold: vec![ceiling; channels],
+            epoch: None,
+        }
+    }
+
+    /// The detector a limiter of `config` at `output_rate` uses, or the
+    /// samples against full scale without a limiter.
+    pub fn for_limiter(config: &LimiterConfig, output_rate: u32, channels: usize) -> Self {
+        if config.mode == LimiterMode::Off {
+            Self::new(channels, 0.0, 1)
+        } else {
+            Self::new(
+                channels,
+                config.ceiling_dbfs - DETECTOR_MARGIN_DB,
+                detection_factor(output_rate),
+            )
+        }
+    }
+
+    /// Each channel's need as last synced or learnt (dB, >= 0, a multiple
+    /// of the step).
+    pub fn need_db(&self) -> &[f64] {
+        &self.need_db
+    }
+
+    /// Take the store's needs (a reset store: from scratch, with the
+    /// detector history).
+    pub fn sync(&mut self, store: &crate::dac_headroom::DacHeadroom) {
+        let epoch = store.epoch();
+        if self.epoch != Some(epoch) {
+            self.epoch = Some(epoch);
+            self.history.fill([0.0; TAPS * 2]);
+            self.pos = 0;
+            self.hot.fill(0);
+            self.need_db.fill(0.0);
+            self.threshold.fill(self.ceiling);
+        }
+        for c in 0..self.need_db.len() {
+            let n = store.need_db(c);
+            if n > self.need_db[c] {
+                self.need_db[c] = n;
+                self.threshold[c] = self.ceiling * db_to_lin(n);
+            }
+        }
+    }
+
+    /// Raise the store to the needs learnt. Returns whether any rose.
+    pub fn publish(&self, store: &crate::dac_headroom::DacHeadroom) -> bool {
+        let mut rose = false;
+        for (c, &n) in self.need_db.iter().enumerate() {
+            rose |= store.raise(c, n);
+        }
+        rose
+    }
+
+    /// Feed frame `i` of `chans` (one slice per channel) scaled by `scale`
+    /// (a gain at or below unity after the detector's point, such as an
+    /// A/B side's level). Returns whether a need rose. Allocation-free.
+    #[inline]
+    pub fn push<C: AsRef<[f64]>>(&mut self, chans: &[C], i: usize, scale: f64) -> bool {
+        let mut rose = false;
+        let interpolate = !self.phases.is_empty();
+        for (c, chan) in chans.iter().enumerate().take(self.need_db.len()) {
+            let x = chan.as_ref()[i] * scale;
+            // Signed into the detector, rectified after it: the points
+            // between samples of opposite signs can peak higher than either.
+            let x = if x.is_finite() { x } else { 0.0 };
+            let threshold = self.threshold[c];
+            let mut peak = x.abs();
+            if interpolate {
+                let history = &mut self.history[c];
+                history[self.pos] = x;
+                history[self.pos + TAPS] = x;
+                if peak * self.l1 > threshold {
+                    self.hot[c] = TAPS;
+                }
+                if self.hot[c] > 0 {
+                    self.hot[c] -= 1;
+                    let window = &history[self.pos + 1..self.pos + 1 + TAPS];
+                    for taps in &self.phases {
+                        peak = peak.max(dot(taps, window).abs());
+                    }
+                }
+            }
+            if peak > threshold {
+                let needed =
+                    crate::dac_headroom::stepped_need_db(20.0 * (peak / self.ceiling).log10());
+                if needed > self.need_db[c] {
+                    self.need_db[c] = needed;
+                    self.threshold[c] = self.ceiling * db_to_lin(needed);
+                    rose = true;
+                }
+            }
+        }
+        if interpolate {
+            self.pos = (self.pos + 1) % TAPS;
+        }
+        rose
+    }
+}
+
+/// The output limiter: a ceiling, a look-ahead and a release, nothing
+/// learnt. The virtual DAC headroom is the output's
+/// ([`crate::dac_headroom`]), applied before it.
 pub struct Limiter {
     config: LimiterConfig,
     mode: LimiterMode,
@@ -164,23 +287,10 @@ pub struct Limiter {
     gain: f64,
     applied: f64,
     min_applied: f64,
-    /// Limit mode: the next gain decrease counts as an onset.
+    /// The next gain decrease counts as an onset.
     armed: bool,
     release: f64,
-    held: Held,
-    /// Per-channel material peak of the current frame (scratch).
-    material: Vec<f64>,
-    /// After a volume decrease the detector window still holds louder
-    /// samples: no material decision before this frame.
-    volume_settles_at: u64,
-    /// The volume/balance gain changes within the coming block: no material
-    /// decision in it or in the detector span after it.
-    ramping: bool,
-    output_rate: u32,
-    /// Frame of the last headroom step, for grouping steps into events.
-    last_step: Option<u64>,
-    /// Whether held headroom may change and events count (see
-    /// [`Limiter::set_learning`]).
+    /// Whether onsets count (see [`Limiter::set_learning`]).
     learning: bool,
     events: u64,
     /// Frame of the last peak over the detector ceiling (event attribution).
@@ -201,25 +311,7 @@ impl Limiter {
         if latency <= support {
             return Err("limiter look-ahead is shorter than detector support at this rate".into());
         }
-        let i0_beta = bessel_i0_series(KAISER_BETA);
-        let half = (TAPS / 2) as f64;
-        let phases = (1..factor)
-            .map(|phase| {
-                let frac = phase as f64 / factor as f64;
-                let mut taps = std::array::from_fn(|i| {
-                    let x = i as f64 - (TAPS / 2 - 1) as f64 - frac;
-                    let sinc = (PI * x).sin() / (PI * x);
-                    let t = x / half;
-                    let w = bessel_i0_series(KAISER_BETA * (1.0 - t * t).max(0.0).sqrt()) / i0_beta;
-                    sinc * w
-                });
-                let sum: f64 = taps.iter().sum();
-                for tap in &mut taps {
-                    *tap /= sum;
-                }
-                taps
-            })
-            .collect();
+        let phases = detector_phases(factor);
         let attack = latency - support;
         let detector_db = config.ceiling_dbfs - DETECTOR_MARGIN_DB;
         Ok(Self {
@@ -243,167 +335,47 @@ impl Limiter {
             min_applied: 1.0,
             armed: true,
             release: -(-1.0 / (f64::from(output_rate) * config.release_ms / 1000.0)).exp_m1(),
-            held: Held::new(channels),
-            material: vec![0.0; channels],
-            volume_settles_at: 0,
-            ramping: false,
-            output_rate,
-            last_step: None,
             learning: true,
             events: 0,
             last_over: 0,
         })
     }
 
-    /// Drain the counters: events since the last drain (headroom steps in
-    /// `auto_headroom`, limiting onsets in `limit`) and the largest gain
-    /// reduction since the last drain. Headroom is the current value.
+    /// The ceiling it limits to, dBFS.
+    pub fn ceiling_dbfs(&self) -> f64 {
+        self.config.ceiling_dbfs
+    }
+
+    /// Drain the counters: limiting onsets since the last drain and the
+    /// largest gain reduction since the last drain. The virtual DAC
+    /// headroom fields are the chain's to fill.
     pub fn take_status(&mut self) -> LimiterStatus {
         let reduction = -20.0 * self.min_applied.max(f64::MIN_POSITIVE).log10();
         self.min_applied = self.applied;
         LimiterStatus {
             active: self.mode != LimiterMode::Off,
-            headroom_db: self.held.db,
+            headroom_db: 0.0,
+            learned_db: 0.0,
             gain_reduction_db: reduction.max(0.0),
             events: std::mem::take(&mut self.events),
         }
     }
 
-    /// Digital volume/balance gain applied ahead of the stage in the coming
-    /// block, the same for every channel. See [`Limiter::set_channel_gains`].
-    pub fn set_volume_gain(&mut self, gain: f64) {
-        self.set_channel_gains(|_| gain);
-    }
-
-    /// Largest digital volume/balance gain of each channel (`gain(c)` for
-    /// channel `c`) applied ahead of the stage in the coming block. Held
-    /// headroom tracks the material before that gain, channel by channel,
-    /// so a volume or balance change moves the applied headroom at once,
-    /// both ways. No allocation.
-    pub fn set_channel_gains(&mut self, gain: impl Fn(usize) -> f64) {
-        let held = &mut self.held;
-        let mut decreased = false;
-        for (c, (inv, gain_db)) in held.inv_gain.iter_mut().zip(&mut held.gain_db).enumerate() {
-            let g = gain(c);
-            // A gain above unity (a boost; the daemon never applies one)
-            // counts as unity: the material is then measured after it.
-            let g = if g.is_finite() {
-                g.clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            let (new_inv, new_db) = if g > MIN_VOLUME {
-                (1.0 / g, 20.0 * g.log10())
-            } else {
-                (0.0, f64::NEG_INFINITY)
-            };
-            // A lower gain on any channel: its detector window still holds
-            // samples at the old, higher gain.
-            if new_db < *gain_db {
-                decreased = true;
-            }
-            *inv = new_inv;
-            *gain_db = new_db;
-        }
-        if decreased {
-            let support = (self.delay[0].len() - self.attack) as u64;
-            self.volume_settles_at = self.time + support + 1;
-        }
-        held.update();
-    }
-
-    /// The volume/balance gain ramps within the coming block (its gains
-    /// before and after differ). Material decisions pause for the block and
-    /// one detector span after it, so what is learnt does not depend on how
-    /// a ramp is split into blocks; limiting itself does not pause.
-    pub fn set_ramping(&mut self, ramping: bool) {
-        self.ramping = ramping;
-    }
-
-    /// Currently applied automatic headroom in dB.
-    pub fn headroom_db(&self) -> f64 {
-        self.held.db
-    }
-
-    /// Carry the held headroom over from the limiter of a chain being
-    /// replaced, when both run `auto_headroom` with the same config at the
-    /// same output rate and channel count (a rate change is usually a new
-    /// track). Plain copy:
-    /// safe on the audio thread. Returns whether it did.
-    pub fn inherit_headroom(&mut self, from: &Limiter) -> bool {
-        if self.mode != LimiterMode::AutoHeadroom
-            || self.config != from.config
-            || self.output_rate != from.output_rate
-            || self.delay.len() != from.delay.len()
-        {
-            return false;
-        }
-        self.held
-            .material_db
-            .copy_from_slice(&from.held.material_db);
-        self.held
-            .material_gain
-            .copy_from_slice(&from.held.material_gain);
-        self.held.update();
-        true
-    }
-
-    /// While off, held headroom does not step and no events
-    /// count; limiting itself is unchanged. The daemon turns it off while a
-    /// replacement chain warms up on audio that is not played.
+    /// While off no onsets count; limiting itself is unchanged. The daemon
+    /// turns it off while a replacement chain warms up on audio that is not
+    /// played.
     pub fn set_learning(&mut self, learning: bool) {
         self.learning = learning;
-    }
-
-    /// `material` is channel `c`'s post-volume peak over that channel's
-    /// largest gain in the block: never above the true pre-volume peak, so a
-    /// ramp cannot leave extra headroom.
-    /// Returns whether a new event was counted.
-    fn track_headroom(&mut self, c: usize, material: f64) -> bool {
-        let held = &mut self.held;
-        if held.inv_gain[c] == 0.0
-            || self.time < self.volume_settles_at
-            || material * held.material_gain[c] <= self.detector_ceiling
-        {
-            return false;
-        }
-        let needed = (20.0 * (material / self.detector_ceiling).log10() / HEADROOM_STEP_DB).ceil()
-            * HEADROOM_STEP_DB;
-        // The need is kept as measured (the cap is on the applied headroom,
-        // after each channel's gain), so lowering the volume later gives
-        // back exactly that much.
-        let needed = needed.clamp(0.0, MAX_MATERIAL_DB);
-        if needed > held.material_db[c] {
-            let applied = held.db;
-            held.material_db[c] = needed;
-            held.material_gain[c] = db_to_lin(-needed);
-            held.update();
-            if held.db <= applied {
-                // The digital volume already covers it: nothing pulled down.
-                return false;
-            }
-            // Steps within one look-ahead span (a peak still building up)
-            // are one event.
-            let span = self.delay[0].len() as u64;
-            let new = self.last_step.is_none_or(|t| self.time - t > span);
-            if new {
-                self.events = self.events.saturating_add(1);
-            }
-            self.last_step = Some(self.time);
-            return new;
-        }
-        false
     }
 }
 
 impl Limiter {
-    /// [`Stage::process`], calling `on_event(frame, age)` for every event it
-    /// counts (see [`Self::take_status`]): `frame` is the index in this
-    /// block, and the frame that caused the event entered the stage `age`
-    /// frames before it (at most [`Stage::latency_frames`]). A headroom step
-    /// is caused by the frame entering (age 0); a limiting onset, which the
-    /// look-ahead starts before its peak leaves, by the last peak that
-    /// entered over the detector, or by the frame leaving when the exact
+    /// [`Stage::process`], calling `on_event(frame, age)` for every onset it
+    /// counts (`limit` mode; with `auto_headroom` the events are the
+    /// headroom's steps, counted by the chain): `frame` is the index in
+    /// this block, and the frame that caused it entered the stage `age`
+    /// frames before (at most [`Stage::latency_frames`]): the last peak
+    /// that entered over the detector, or the frame leaving when the exact
     /// sample ceiling acts. Allocation-free.
     pub fn process_with(
         &mut self,
@@ -416,19 +388,9 @@ impl Limiter {
         }
         let frames = chans[0].len();
         assert!(chans.iter().all(|c| c.len() == frames));
-        if std::mem::take(&mut self.ramping) {
-            let support = (self.delay[0].len() - self.attack) as u64;
-            self.volume_settles_at = self
-                .volume_settles_at
-                .max(self.time + frames as u64 + support + 1);
-        }
         for i in 0..frames {
             let mut peak = 0.0_f64;
-            for ((chan, history), (material, &inv)) in chans
-                .iter_mut()
-                .zip(&mut self.history)
-                .zip(self.material.iter_mut().zip(&self.held.inv_gain))
-            {
+            for (chan, history) in chans.iter_mut().zip(&mut self.history) {
                 let x = if chan[i].is_finite() { chan[i] } else { 0.0 };
                 chan[i] = x;
                 history[self.history_pos] = x;
@@ -439,22 +401,13 @@ impl Limiter {
                     channel_peak = channel_peak.max(dot(taps, window).abs());
                 }
                 peak = peak.max(channel_peak);
-                *material = channel_peak * inv;
             }
             self.history_pos = (self.history_pos + 1) % TAPS;
-            if self.mode == LimiterMode::AutoHeadroom && self.learning {
-                for c in 0..self.material.len() {
-                    if self.track_headroom(c, self.material[c]) {
-                        on_event(i, 0);
-                    }
-                }
-            }
             let required = if peak > self.detector_ceiling {
                 self.detector_ceiling / peak
             } else {
                 1.0
             };
-            let required = required.min(self.held.gain);
             let end = self.time + self.attack as u64;
             if required < 1.0 {
                 self.future.push(end, required);
@@ -542,10 +495,6 @@ impl Stage for Limiter {
         self.applied = 1.0;
         self.min_applied = 1.0;
         self.armed = true;
-        self.held.forget_material();
-        self.volume_settles_at = 0;
-        self.ramping = false;
-        self.last_step = None;
         self.events = 0;
         self.last_over = 0;
     }
@@ -554,6 +503,28 @@ impl Stage for Limiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Repeating `[0.75, 0.75, -0.75, -0.75]` peaks at about +0.5 dBFS
+    /// between the samples (-2.5 dBFS on them): the need reads the
+    /// interpolated signed signal, as the limiter does.
+    #[test]
+    fn peak_need_sees_intersample_overs() {
+        let x: Vec<f64> = (0..4_800)
+            .map(|i| if i % 4 < 2 { 0.75 } else { -0.75 })
+            .collect();
+        let factor = detection_factor(48_000);
+        let mut need = PeakNeed::new(1, 0.0, factor);
+        for i in 0..x.len() {
+            need.push(&[x.as_slice()], i, 1.0);
+        }
+        assert_eq!(need.need_db(), &[1.0], "+0.51 dBFS over a 0 dBFS ceiling");
+        // The samples alone stay under it.
+        let mut samples = PeakNeed::new(1, 0.0, 1);
+        for i in 0..x.len() {
+            samples.push(&[x.as_slice()], i, 1.0);
+        }
+        assert_eq!(samples.need_db(), &[0.0]);
+    }
 
     #[test]
     fn detector_phases_have_unity_dc_and_flat_audio_passband() {

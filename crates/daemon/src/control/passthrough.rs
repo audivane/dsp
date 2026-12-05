@@ -61,13 +61,6 @@ pub fn format_bits(format: &str) -> Option<u32> {
     }
 }
 
-/// True when a PipeWire format is an integer format of at most 24 bits, i.e.
-/// exactly representable in the f32 graph bus.
-pub fn is_int_le_24(format: &str) -> bool {
-    format.trim().to_ascii_uppercase().starts_with('S')
-        && format_bits(format).is_some_and(|bits| bits <= 24)
-}
-
 /// True when the format name is an integer sample format (`S16LE`, `U8`, ...).
 fn is_int_format(format: &str) -> bool {
     matches!(
@@ -310,11 +303,14 @@ mod tests {
             dsp_active: false,
             active_sink: None,
             ab: None,
+            load_calibration: [None, None],
+            load_calibration_held_generation: None,
             volume: None,
             dsp_node: None,
             direct_node: None,
             frames_out: 0,
             chain_generation: 0,
+            chain_swap_seq: 0,
             gaps: Default::default(),
             device_caps: None,
             effective_rates: Vec::new(),
@@ -347,46 +343,6 @@ mod tests {
             muted: false,
             channels: Some(2),
         }
-    }
-
-    #[test]
-    fn clean_path_is_intact() {
-        let status = compute(&snapshot(), &[stream()], Some(&sink()), None);
-        assert!(status.intact, "{:?}", status.broken_because);
-        assert!(status.broken_because.is_empty());
-    }
-
-    #[test]
-    fn dsp_and_upsampling() {
-        let mut snap = snapshot();
-        snap.dsp_active = true;
-        snap.ratio = audivane_protocol::RateRatio::integer(4);
-        snap.output_rate = 176_400;
-        let status = compute(&snap, &[stream()], Some(&sink()), None);
-        assert_eq!(
-            status.broken_because,
-            vec![
-                PassthroughBreak::DspActive,
-                PassthroughBreak::Upsampling { ratio: 4 }
-            ]
-        );
-    }
-
-    #[test]
-    fn mixing_and_resampling() {
-        let mut a = stream();
-        a.rate = Some(48_000);
-        let status = compute(&snapshot(), &[stream(), a], Some(&sink()), None);
-        assert_eq!(
-            status.broken_because,
-            vec![
-                PassthroughBreak::Mixing { streams: 2 },
-                PassthroughBreak::Resampled {
-                    stream_rate: 48_000,
-                    graph_rate: 44_100
-                },
-            ]
-        );
     }
 
     #[test]
@@ -460,5 +416,45 @@ mod tests {
                 PassthroughBreak::Varispeed { speed: 1.08 },
             ]
         );
+
+        // A clean path is intact.
+        {
+            let status = compute(&snapshot(), &[stream()], Some(&sink()), None);
+            assert!(status.intact, "{:?}", status.broken_because);
+            assert!(status.broken_because.is_empty());
+        }
+
+        // DSP and upsampling each break it.
+        {
+            let mut snap = snapshot();
+            snap.dsp_active = true;
+            snap.ratio = audivane_protocol::RateRatio::integer(4);
+            snap.output_rate = 176_400;
+            let status = compute(&snap, &[stream()], Some(&sink()), None);
+            assert_eq!(
+                status.broken_because,
+                vec![
+                    PassthroughBreak::DspActive,
+                    PassthroughBreak::Upsampling { ratio: 4 }
+                ]
+            );
+        }
+
+        // Mixing and resampling each break it.
+        {
+            let mut a = stream();
+            a.rate = Some(48_000);
+            let status = compute(&snapshot(), &[stream(), a], Some(&sink()), None);
+            assert_eq!(
+                status.broken_because,
+                vec![
+                    PassthroughBreak::Mixing { streams: 2 },
+                    PassthroughBreak::Resampled {
+                        stream_rate: 48_000,
+                        graph_rate: 44_100
+                    },
+                ]
+            );
+        }
     }
 }

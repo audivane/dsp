@@ -2,8 +2,9 @@
 
 /**
  * Live FFT spectrum of the pre (chain input at the graph rate) and post
- * (chain output at the output rate) taps; `post` is the quantizer's output
- * scaled back to `f32`, within half an LSB of the value before quantization.
+ * (chain output at the output rate) taps; `post` is the chain's `f32` output
+ * just before the quantizer and dither (on paths with no floating-point
+ * output, Direct and bypass, the quantized output scaled back to `f32`).
  *
  * Each tap runs two Hann FFTs: 8192 points (50% overlap) for every bin and
  * 32768 points (87.5% overlap) for the low band, where a 1/24-octave bin is

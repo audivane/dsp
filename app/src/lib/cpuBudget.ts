@@ -14,23 +14,13 @@ import { fromUpsamplerConfig } from "./upsamplerAdapter";
 import { resolveRateRatio } from "./upsamplerRate";
 import { chainB } from "./abPatch";
 import { polyphaseSeconds } from "./polyphasePlan";
+import { chainMaxBlock, upsamplerEngineBlock } from "./filterDesign";
 
 /** Share of one core the upsampler may take (the mock's `status.limits.cpu_share`). */
 export const RT_BUDGET = 0.9;
 /** The mock machine: in-cache dot multiply-adds per second per channel. */
 const DOT_RATE = 5.0e9;
 const CHANNELS = 2;
-
-/** The chain block at `rate`: `scaled_quantum` (a power of two), 512 ..= 8192. */
-function chainBlock(quantum: number, rate: number): number {
-  const raw = Math.min(8192, Math.max(32, Math.floor((quantum * rate) / 48000)));
-  return Math.max(512, 2 ** Math.floor(Math.log2(raw)));
-}
-
-/** The FFT polyphase engine's input block for the chain block at `rate`. */
-function engineBlock(quantum: number, rate: number): number {
-  return Math.min(1024, chainBlock(quantum, rate));
-}
 
 /** Fraction of one core the custom upsampler `u` takes at `rate` (0 for presets and unity). */
 export function upsamplerLoad(u: UpsamplerConfig, rate: number, quantum: number): number {
@@ -43,7 +33,7 @@ export function upsamplerLoad(u: UpsamplerConfig, rate: number, quantum: number)
   const out = (rate * r.up) / r.down;
   if (r.down === 1) {
     const taps = leg.taps_unit === "input" ? leg.taps * r.up : leg.taps;
-    return CHANNELS * polyphaseSeconds(taps, r.up, engineBlock(quantum, rate), chainBlock(quantum, rate), rate);
+    return CHANNELS * polyphaseSeconds(taps, r.up, upsamplerEngineBlock(quantum, rate), chainMaxBlock(quantum, rate), rate);
   }
   const grid = leg.taps * (leg.taps_unit === "input" ? r.up : r.down);
   return (CHANNELS * out * Math.ceil(grid / r.up)) / DOT_RATE;

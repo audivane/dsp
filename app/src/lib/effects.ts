@@ -13,15 +13,25 @@ import type {
   DitherKind,
   EngineState,
   ChebyshevLayer,
+  ClipDevice,
+  ClipSide,
+  HarmonicsClip,
+  HarmonicsCrossover,
   HarmonicSign,
   HarmonicsBias,
+  HarmonicsLoadLaw,
   HarmonicsConfig,
+  LoadRef,
   HarmonicsLayer,
   HysteresisBassEq,
+  TapeEq,
+  TapeMachine,
   HarmonicsPreset,
   HarmonicsSystem,
   HarmonicsReadoutPoint,
   HarmonicsSag,
+  HarmonicsScreen,
+  HarmonicsSupply,
   HarmonicsTilt,
   OrderTilt,
   TiltShelf,
@@ -31,14 +41,18 @@ import type {
   PitchConfig,
   PitchQuality,
   VarispeedConfig,
+  CircuitPreset,
 } from "../api/types";
+import type { CircuitModel } from "../api/generated";
 import { fmtRate } from "./format";
+import { blankPath, configFromPath, newAmplifier, pathFromConfig, type HarmonicsPath, type LayerSettings } from "./harmonicsDevices";
 import { fmtSpeedPercent } from "./varispeed";
 import presetData from "../../../crates/protocol/src/harmonics_presets.json";
 
 // ---------------------------------------------------------------- ranges
 
 export const DC_CUTOFF = { min: 1, max: 20, def: 5 } as const;
+export const BINAURAL_TRIM = { min: -12, max: 12 } as const;
 export const CROSSFEED_CUTOFF = { min: 300, max: 2000 } as const;
 export const CROSSFEED_FEED = { min: 1, max: 15 } as const;
 /** Stereo width: the side gain `k` (1 = unchanged). */
@@ -97,11 +111,6 @@ export function pitchCents(p: PitchConfig | null | undefined): number {
 /** Whether the shifter changes the sound (the engine's `is_active`): on, with a shift. */
 export function pitchActive(p: PitchConfig | null | undefined): boolean {
   return !!p && p.enabled && pitchCents(p) !== 0;
-}
-
-/** On with no shift: the engine runs it as a no-op, so the samples pass untouched. */
-export function pitchIdle(p: PitchConfig | null | undefined): boolean {
-  return !!p && p.enabled && pitchCents(p) === 0;
 }
 
 export function pitchUsesTuning(p: PitchConfig | null | undefined): boolean {
@@ -188,7 +197,19 @@ export const CROSSFEED_MODES: { mode: CrossfeedMode; label: string; title: strin
 export const CROSSFEED_MATCHED_CORRELATION = 0.5;
 
 export function defaultCrossfeed(): CrossfeedConfig {
-  return { enabled: true, mode: "bs2b_default", cutoff_hz: 700, feed_db: 4.5, width: 1, width_shape: "flat", width_corner_hz: 700 };
+  return {
+    enabled: true,
+    mode: "bs2b_default",
+    cutoff_hz: 700,
+    feed_db: 4.5,
+    width: 1,
+    width_shape: "flat",
+    width_corner_hz: 700,
+    speaker_azimuth_deg: 30,
+    speaker_elevation_deg: 0,
+    binaural_left_trim_db: 0,
+    binaural_right_trim_db: 0,
+  };
 }
 
 /** The width's named steps: Mono, two narrower, unchanged, two wider. */
@@ -247,16 +268,29 @@ export function crossfeedOn(c: CrossfeedConfig | null | undefined): boolean {
 }
 
 export function crossfeedLabel(mode: CrossfeedMode): string {
+  if (mode === "binaural") return "Binaural (measured)";
   return CROSSFEED_MODES.find((m) => m.mode === mode)?.label ?? mode;
+}
+
+/** True when the stage is configured to use measured responses. */
+export function crossfeedBinaural(c: CrossfeedConfig | null | undefined): boolean {
+  return !!c && c.mode === "binaural";
 }
 
 export function crossfeedSummary(c: CrossfeedConfig | null | undefined): string {
   if (!crossfeedOn(c)) return "Off";
-  const { cutoffHz, feedDb } = crossfeedParams(c!);
   const k = stereoWidth(c!);
   const width = k === 1 ? "" : k === 0 ? "Mono" : `Width ${stereoWidthLabel(k)}`;
   const shaped = width && c!.width_shape === "above_bass" ? `${width} above bass` : width;
   if (c!.mode === "none") return shaped ? shaped : "No crossfeed, width 0";
+  if (c!.mode === "binaural") {
+    const path = c!.binaural_path ?? "";
+    const file = path.split(/[\\/]/).pop() || "no file";
+    const az = c!.speaker_azimuth_deg ?? 30;
+    const xf = `Binaural · ${file} · ±${Math.round(az)}°`;
+    return shaped ? `${xf} · ${shaped}` : xf;
+  }
+  const { cutoffHz, feedDb } = crossfeedParams(c!);
   const xf = `${crossfeedLabel(c!.mode)} · ${Math.round(cutoffHz)} Hz, ${trim(feedDb)} dB`;
   return shaped ? `${xf} · ${shaped}` : xf;
 }
@@ -440,17 +474,20 @@ function crossfeedScale(c: CrossfeedConfig, fs: number): number {
 
 /** The constant gain (dB) the stage applies: about 0 (its loudness match). */
 export function crossfeedLevelDb(c: CrossfeedConfig, fs: number): number {
+  if (c.mode === "binaural") return 0;
   return 20 * Math.log10(crossfeedScale(c, fs));
 }
 
 /** How far over the input's peak a worst-case signal can go, dB, width included. */
 export function crossfeedPeakDb(c: CrossfeedConfig, fs: number): number {
+  if (c.mode === "binaural") return 0;
   const st = stageOf(c, fs, crossfeedScale(c, fs));
   return 20 * Math.log10(st.g === 0 ? l1(st.direct) + l1(st.cross) : stageL1(st));
 }
 
 /** The stage's loudness change (dB) on typical stereo music (pink noise, correlation 0.5, A-weighted), width and level included. */
 export function crossfeedLoudnessDb(c: CrossfeedConfig, fs: number): number {
+  if (c.mode === "binaural") return 0;
   return 10 * Math.log10(stereoLoudnessGain(stageOf(c, fs, crossfeedScale(c, fs)), fs, CROSSFEED_MATCHED_CORRELATION));
 }
 
@@ -458,6 +495,9 @@ const cxDb = ([re, im]: Cx) => 20 * Math.log10(Math.max(Math.hypot(re, im), 1e-1
 
 /** Direct (own ear) and cross (other ear) path levels in dB at `freqs`, the stage's level and width included. */
 export function crossfeedResponse(c: CrossfeedConfig, fs: number, freqs: readonly number[]): { direct: number[]; cross: number[] } {
+  if (c.mode === "binaural") {
+    return { direct: freqs.map(() => 0), cross: freqs.map(() => -120) };
+  }
   const st = stageOf(c, fs, crossfeedScale(c, fs));
   const paths = freqs.map((f) => stagePaths(st, f, fs));
   return { direct: paths.map((p) => cxDb(p[0])), cross: paths.map((p) => cxDb(p[1])) };
@@ -466,20 +506,44 @@ export function crossfeedResponse(c: CrossfeedConfig, fs: number, freqs: readonl
 // ---------------------------------------------------------------- harmonics
 
 /** Ranges of the layer parameters (docs/control-plane.md). */
-export const HARMONIC_DRIVE = { min: -40, max: 0 } as const;
+export const HARMONIC_DRIVE = { min: -40, max: 24 } as const;
+/** Clip curve ranges (`ClipSide`, `ClipBlocking`). */
+export const CLIP_HEADROOM = { min: 0, max: 8 } as const;
+export const CLIP_KNEE = { min: 1, max: 32 } as const;
+/** Crossover ranges (`HarmonicsCrossover`). */
+export const CROSSOVER_IDLE = { min: 0, max: 8 } as const;
+export const CROSSOVER_FEEDBACK_DB = { min: 0, max: 80 } as const;
+export const CROSSOVER_LOOP_HZ = { min: 1, max: 200000 } as const;
 export const FLUX_CORNER = { min: 1, max: 5000 } as const;
 export const FLUX_BOOST = { min: 0, max: 40 } as const;
-export const FLUX_H3 = { min: -120, max: -12 } as const;
+export const FLUX_H3 = { min: -120, max: -3 } as const;
+/** Level of the calibration sine, dB re full scale. */
+export const FLUX_CAL_LEVEL = { min: -40, max: 30 } as const;
+/** Transformer core: air gap (times the iron's reluctance), DC bias (of the knee), hysteresis scale. */
+export const TRANSFORMER_GAP = { min: 0, max: 100 } as const;
+export const TRANSFORMER_DC_BIAS = { min: -0.9, max: 0.9 } as const;
+export const TRANSFORMER_HYSTERESIS = { min: 0, max: 4 } as const;
 export const FLUX_CAL = { min: 5, max: 1000 } as const;
-export const HYSTERESIS_H3 = { min: -120, max: -12 } as const;
+export const HYSTERESIS_H3 = { min: -120, max: -10 } as const;
 export const HYSTERESIS_CAL = { min: 20, max: 5000 } as const;
-export const HYSTERESIS_MIN_CLEAN_RATE_HZ = 176400;
 /** Hysteresis bass EQ pair (corner Hz, boost into the core dB) and field offset (in units of the core's saturation knee). */
 export const HYSTERESIS_EQ_HZ = { min: 20, max: 500 } as const;
 export const HYSTERESIS_EQ_DB = { min: 0, max: 12 } as const;
 export const HYSTERESIS_ASYMMETRY = { min: -1, max: 1 } as const;
+/** Tape machine ranges (docs/control-plane.md, "Tape machine"). */
+export const TAPE_SPEEDS_IPS = [3.75, 7.5, 15, 30] as const;
+export const TAPE_SOL_GAP_DB = { min: -3, max: 16 } as const;
+export const TAPE_BIAS_DB = { min: -3, max: 6 } as const;
+export const TAPE_HEAD_BUMP_DB = { min: 0, max: 6 } as const;
+export const TAPE_HEAD_BUMP_HZ = { min: 5, max: 300 } as const;
+export const TAPE_GAP_UM = { min: 0, max: 10 } as const;
+/** Tape formulations: the treble saturation output level at 10 kHz below the 1 kHz MOL, at 15 ips IEC (as the engine's `TAPE_FORMULATIONS`). */
+export const TAPE_FORMULATIONS: readonly { id: string; name: string; gap: number }[] = [
+  { id: "long_play", name: "Long play", gap: 1.5 },
+  { id: "high_output", name: "High output", gap: 2.5 },
+  { id: "mastering", name: "High output mastering", gap: 4.5 },
+];
 /** The most layers a stage holds. */
-export const HARMONIC_LAYERS_MAX = 8;
 /** Tilt shelf ranges: corners as fundamental frequencies, Hz; rise in dB. */
 export const TILT_LOW_HZ = { min: 20, max: 2000 } as const;
 export const TILT_HIGH_HZ = { min: 200, max: 20000 } as const;
@@ -508,64 +572,98 @@ export const DEFAULT_HARMONICS_PRESET = "se_triode_high_mu";
 export function defaultHarmonics(): HarmonicsConfig {
   const p = (presetData as unknown as HarmonicsPreset[]).find((x) => x.id === DEFAULT_HARMONICS_PRESET);
   if (!p) throw new Error(`missing harmonics preset ${DEFAULT_HARMONICS_PRESET}`);
-  return { enabled: true, dc_block: true, layers: [layerFromPreset(p)] };
+  return configFromPath({ ...blankPath(true), devices: [{ ...newAmplifier("line"), approximation: { layers: [layerFromPreset(p)] } }] });
 }
 
-/** A new layer from a preset: its parameters, on, with `preset` set. */
 export function layerFromPreset(p: HarmonicsPreset): HarmonicsLayer {
   return { ...structuredClone(p.layer), enabled: true, preset: p.id } as HarmonicsLayer;
 }
 
+/** The listener's loads (impedance and response), one per jack level. */
+export type KeptLoads = Partial<Record<string, { impedance: LoadRef; sections: LoadDevice["sections"] }>>;
+
 /**
- * The stage a system preset stands for: its layers (each an ordinary layer
- * from its layer preset, on) and routing, remembering the system (`system`,
- * the editor's baseline); `enabled` as given, DC blocker on.
+ * A system preset's wiring. With `keep`, the listener's load stays (their
+ * speakers or headphones) unless the system carries its own: the load of
+ * the system's jack level from `keep`, with the system's input nominal
+ * (its calibration). A line preset keeps a line load and leaves the
+ * speaker load in `keep` for the next speaker amp.
  */
-export function configFromSystem(s: HarmonicsSystem, enabled = true): HarmonicsConfig {
-  const layers = s.layers.map((l) => ({ ...structuredClone(l), enabled: true }) as HarmonicsLayer);
-  return s.routing && s.routing !== "parallel" ? { enabled, dc_block: true, layers, routing: s.routing, system: s.id } : { enabled, dc_block: true, layers, system: s.id };
+export function configFromSystem(s: HarmonicsSystem, enabled = s.config.enabled, keep?: KeptLoads | null): HarmonicsConfig {
+  // The engine calibrates the output for the load per system it names.
+  const config = { ...structuredClone(s.config), enabled, ...(s.id ? { system: s.id } : {}) };
+  return keep && !s.carries_load ? withLoads(config, keep) : config;
 }
 
-/** The system the stage was started from (undefined: built by hand, or one this engine does not list). */
+type LoadDevice = Extract<HarmonicsConfig["devices"][number], { kind: "load" }>;
+
+function onlyLoad(c: HarmonicsConfig | null | undefined): LoadDevice | undefined {
+  const loads = c?.devices.filter((d): d is LoadDevice => d.kind === "load") ?? [];
+  return loads.length === 1 && loads[0].inputs.length === 1 ? loads[0] : undefined;
+}
+
+/** `loads` with `c`'s load (when it has one) at its jack level. */
+export function loadsOf(c: HarmonicsConfig | null | undefined, loads: KeptLoads = {}): KeptLoads {
+  const load = onlyLoad(c);
+  if (!load) return loads;
+  return { ...loads, [load.inputs[0].level]: { impedance: structuredClone(load.inputs[0].impedance), sections: structuredClone(load.sections) } };
+}
+
+/** `c` with the kept load of its load's jack level, if there is one. */
+function withLoads(c: HarmonicsConfig, keep: KeptLoads): HarmonicsConfig {
+  const load = onlyLoad(c);
+  const kept = load && keep[load.inputs[0].level];
+  if (!load || !kept) return c;
+  const devices = c.devices.map((d) => d !== load ? d : {
+    ...load,
+    inputs: [{ ...load.inputs[0], impedance: structuredClone(kept.impedance) }],
+    sections: structuredClone(kept.sections).map((section) => ({ ...section, input: load.inputs[0].id })),
+  });
+  return { ...c, devices };
+}
+
+const LOADS_KEY = "audivane.harmonics.listenerLoads";
+
+/** The listener's loads remembered in this browser (empty when storage is unavailable). */
+export function rememberedLoads(): KeptLoads {
+  try {
+    const v = JSON.parse(localStorage.getItem(LOADS_KEY) ?? "{}");
+    return v && typeof v === "object" ? v as KeptLoads : {};
+  } catch {
+    return {};
+  }
+}
+
+export function rememberLoads(loads: KeptLoads) {
+  try {
+    localStorage.setItem(LOADS_KEY, JSON.stringify(loads));
+  } catch {
+    // Storage unavailable: the loads last this session's switch only.
+  }
+}
+
 export function stageSystem(c: HarmonicsConfig, systems: readonly HarmonicsSystem[] | null | undefined): HarmonicsSystem | undefined {
-  return c.system ? systems?.find((s) => s.id === c.system) : undefined;
+  return systems?.find((system) => !stageModified(c, system));
 }
 
-/**
- * The system's version of each layer of `c` (undefined for a layer added
- * by hand): layers pair with the system's by preset, in order, so moving or
- * removing one keeps the others paired.
- */
-export function systemLayers(c: HarmonicsConfig, system: HarmonicsSystem | undefined): (HarmonicsLayer | undefined)[] {
-  if (!system) return c.layers.map(() => undefined);
-  const free: (HarmonicsLayer | undefined)[] = [...system.layers];
-  return c.layers.map((l) => {
-    const i = free.findIndex((x) => x !== undefined && x.kind === l.kind && (x.preset ?? null) === (l.preset ?? null));
-    if (i < 0) return undefined;
-    const x = free[i];
-    free[i] = undefined;
-    return x;
-  });
+export function layerPresetId(layer: HarmonicsLayer): string | undefined {
+  return "preset" in layer ? layer.preset : undefined;
 }
 
-/** Whether a layer differs from `base` (its system's version), parameters only. */
 export function layerDiffers(l: HarmonicsLayer, base: HarmonicsLayer): boolean {
-  return JSON.stringify(layerParams(l)) !== JSON.stringify(layerParams(base));
+  return !sameJson(layerParams(l), layerParams(base));
 }
 
-/** Whether the stage differs from the system it was started from: its layers (which, in what order, on or off, their settings), routing or DC blocker. */
 export function stageModified(c: HarmonicsConfig, system: HarmonicsSystem): boolean {
-  const routing = (r: HarmonicsConfig["routing"]) => r ?? "parallel";
-  if (routing(c.routing) !== routing(system.routing) || !c.dc_block || c.layers.length !== system.layers.length) return true;
-  return c.layers.some((l, i) => {
-    const b = system.layers[i];
-    return !l.enabled || l.kind !== b.kind || (l.preset ?? null) !== (b.preset ?? null) || layerDiffers(l, b);
-  });
+  // The load in use is not part of a system that does not carry one.
+  // Which system a config was loaded from is not part of its wiring.
+  const { enabled: _enabled, system: _system, ...wiring } = system.carries_load ? c : withLoads(c, loadsOf(system.config));
+  const { enabled: _baselineEnabled, system: _baselineSystem, ...baseline } = configFromSystem(system);
+  return !sameJson(wiring, baseline);
 }
 
-/** The layer presets a system chains, by name (an unknown id as itself), e.g. "Single-ended triode, high-mu → Output transformer". */
 export function systemChain(s: HarmonicsSystem, presets: readonly HarmonicsPreset[]): string {
-  return s.layers.map((l) => (l.preset ? (presets.find((p) => p.id === l.preset)?.name ?? l.preset) : LAYER_KINDS[l.kind].tag)).join(s.routing && s.routing !== "parallel" ? " → " : " + ");
+  return (pathFromConfig(s.config)?.devices ?? []).map((device) => harmonicsDeviceName(device, presets)).join(" → ");
 }
 
 /** A flat tilt (both shelves at 0 dB, low corner 100 Hz, high corner 2 kHz), as the engine's default. */
@@ -600,31 +698,152 @@ export function defaultBias(): HarmonicsBias {
   return { depth: 0, attack_ms: 300, release_ms: 2000 };
 }
 
-export const sagOn = (s: HarmonicsSag | null | undefined): boolean => !!s && s.depth_db > 0;
-export const biasOn = (b: HarmonicsBias | null | undefined): boolean => !!b && b.depth !== 0;
+/** Typical rail drop (dB) and time constants (ms) of each supply under a class AB stage (the engine's `HarmonicsSupply::typical`). */
+export const SUPPLY_TYPICAL: Record<HarmonicsSupply, { depth_db: number; attack_ms: number; release_ms: number; label: string; title: string }> = {
+  solid_state: { depth_db: 0.6, attack_ms: 20, release_ms: 100, label: "Solid-state, capacitor input", title: "About 7 % at full output (winding resistance and the reservoir's peak charging); falls in about 20 ms, recovers in about 100 ms." },
+  solid_state_choke: { depth_db: 0.25, attack_ms: 40, release_ms: 80, label: "Solid-state, choke input", title: "About 3 %: the choke holds the current steady, so only the DC resistances drop; the LC filter answers in tens of ms." },
+  tube_rectifier: { depth_db: 1.4, attack_ms: 30, release_ms: 250, label: "Tube rectifier, capacitor input", title: "About 15 %: the rectifier's own plate resistance and drop; a slower recovery, the swell such amps are known for." },
+  tube_rectifier_choke: { depth_db: 0.7, attack_ms: 40, release_ms: 200, label: "Tube rectifier, choke input", title: "About 8 %: the rectifier's drop, steadied by the choke." },
+  regulated: { depth_db: 0, attack_ms: 20, release_ms: 100, label: "Regulated", title: "A regulated rail holds its voltage: no sag (a class A stage's constant current draws none either)." },
+};
 
-/** Whether a Chebyshev layer has sag or bias set (a depth other than 0), whatever the amount. */
-export function chebyshevHasDynamics(l: ChebyshevLayer): boolean {
-  return sagOn(l.sag) || biasOn(l.bias);
+/** A pentode screen supply's default: about 1 kOhm on 47 uF, 7 % at full power. */
+export function defaultScreen(): HarmonicsScreen {
+  return { depth_db: 0.6, attack_ms: 47, release_ms: 47 };
 }
 
-/** Whether sag or bias is set and the amount above 0 (both depths scale with it): the layer runs on its own. */
-export function chebyshevDynamic(l: ChebyshevLayer): boolean {
-  return l.amount > 0 && chebyshevHasDynamics(l);
+/** The rail and screen drops a sag applies (0 when regulated), dB. */
+export const sagRailDb = (s: HarmonicsSag): number => (s.supply === "regulated" ? 0 : s.depth_db);
+export const sagScreenDb = (s: HarmonicsSag): number => (s.supply === "regulated" ? 0 : (s.screen?.depth_db ?? 0));
+
+export const sagOn = (s: HarmonicsSag | null | undefined): boolean => !!s && (sagRailDb(s) > 0 || sagScreenDb(s) > 0);
+export const biasOn = (b: HarmonicsBias | null | undefined): boolean => !!b && b.depth !== 0;
+
+/** Maximum applied sag in dB, with the receiver's own screen drop. */
+export function layerSagDepth(l: ChebyshevLayer, layers: readonly HarmonicsLayer[]): number {
+  const donor = l.shared_supply && layers[l.shared_supply.donor_layer];
+  if (donor?.kind === "chebyshev" && donor.enabled && donor.amount > 0) {
+    return (donor.sag ? sagRailDb(donor.sag) * donor.amount : 0) + (l.sag?.screen?.depth_db ?? 0) * l.amount;
+  }
+  return l.sag ? (sagRailDb(l.sag) + sagScreenDb(l.sag)) * l.amount : 0;
 }
 
 /** Whether the layer is a Chebyshev layer with sag or bias on. */
-export function layerDynamic(l: HarmonicsLayer): boolean {
-  return l.kind === "chebyshev" && chebyshevDynamic(l);
+export function layerDynamic(l: HarmonicsLayer, layers: readonly HarmonicsLayer[]): boolean {
+  return l.kind === "chebyshev" && l.enabled && l.amount > 0 && (layerSagDepth(l, layers) > 0 || biasOn(l.bias));
 }
 
 /** `c` with the sag of Chebyshev layer `i` replaced by `fn` of it (depth 0 when it has none). */
-export function withSag(c: HarmonicsConfig, i: number, fn: (s: HarmonicsSag) => HarmonicsSag): HarmonicsConfig {
+export function withSag(c: LayerSettings, i: number, fn: (s: HarmonicsSag) => HarmonicsSag): LayerSettings {
   return withLayer(c, i, (l) => (l.kind === "chebyshev" ? { ...l, sag: fn(l.sag ?? defaultSag()) } : l));
 }
 
+/** Load law range, and the exponent it starts from (a triode power stage's, from the device models). */
+export const LOAD_EXPONENT = { min: -1, max: 1 } as const;
+export const DEFAULT_LOAD_EXPONENT = 0.5;
+
+export interface LoadLawProfile {
+  readonly id: string;
+  readonly label: string;
+  readonly law: HarmonicsLoadLaw;
+  readonly note: string;
+}
+
+/** Typical load-law setups by output stage class and feedback amount. */
+export const LOAD_LAW_PROFILES: readonly LoadLawProfile[] = [
+  { id: "se_triode", label: "SE triode", law: { exponent: 0.45, low_exponent: 0.7 }, note: "Single-ended power triode into an output transformer (steeper into bass primary and speaker dips)." },
+  { id: "pp_triode", label: "PP triode", law: { exponent: 0.5, low_exponent: 0.65 }, note: "Push-pull triode pair into an output transformer." },
+  { id: "pp_pentode_fb", label: "PP pentode (14 dB FB)", law: { exponent: 0.35, low_exponent: 0.45 }, note: "Push-pull pentode with moderate global feedback." },
+  { id: "pp_pentode_low_fb", label: "PP pentode (6 dB FB)", law: { exponent: 0.1 }, note: "Push-pull pentode with light global feedback (near load-flat)." },
+  { id: "otl_cf", label: "OTL cathode follower", law: { exponent: 0.6, low_exponent: 0.45 }, note: "Output-transformerless cathode follower into headphones (flattens below R_out toward 32 ohm)." },
+  { id: "class_a_mosfet", label: "Class A MOSFET", law: { exponent: 1.0 }, note: "Zero-feedback class-A MOSFET source follower." },
+  { id: "low_fb_ab", label: "Low-FB solid state", law: { exponent: 0.5 }, note: "Solid-state class AB stage with light global feedback." },
+];
+
+/** Whether a load law changes the distortion (matches Rust `HarmonicsLoadLaw::is_on`). */
+export function loadLawOn(law: HarmonicsLoadLaw | null | undefined): boolean {
+  return !!law && (law.exponent !== 0 || (law.low_exponent ?? 0) !== 0 || (law.primary_cutoff ?? 0) > 0 || (law.supply_gain ?? 0) > 0);
+}
+
+/** The effective exponent below nominal impedance (`low_exponent`, defaulting to `exponent`). */
+export function loadLawEffectiveLow(law: HarmonicsLoadLaw): number {
+  return law.low_exponent ?? law.exponent;
+}
+
+/** The profile id matching `law` (within slider resolution), or "" when custom. */
+export function matchLoadLawProfile(law: HarmonicsLoadLaw): string {
+  const lo = loadLawEffectiveLow(law);
+  const hit = LOAD_LAW_PROFILES.find((p) => Math.abs(p.law.exponent - law.exponent) < 1e-6 && Math.abs(loadLawEffectiveLow(p.law) - lo) < 1e-6);
+  return hit ? hit.id : "";
+}
+
+/**
+ * `c` with the load law of Chebyshev layer `i` set (`null`: off). The
+ * exponents are `law`'s exactly (an absent `low_exponent` clears it); every
+ * other field (primary cutoff, supply gain, oversampling)
+ * carries over unless `law` sets it.
+ */
+export function withLoadLaw(c: LayerSettings, i: number, law: HarmonicsLoadLaw | null): LayerSettings {
+  return withLayer(c, i, (l) => {
+    if (l.kind !== "chebyshev") return l;
+    const { load_law: previous, ...rest } = l;
+    if (!law) return rest;
+    const kept: Partial<HarmonicsLoadLaw> = { ...previous };
+    delete kept.exponent;
+    delete kept.low_exponent;
+    const next = { ...kept, ...law } as HarmonicsLoadLaw;
+    for (const k of Object.keys(next) as (keyof HarmonicsLoadLaw)[]) if (next[k] === undefined || next[k] === false) delete next[k];
+    return { ...rest, load_law: next };
+  });
+}
+
+/** `c` with the load law of layer `i` changed by `fn` (no law: unchanged). */
+export function editLoadLaw(c: LayerSettings, i: number, fn: (law: HarmonicsLoadLaw) => HarmonicsLoadLaw): LayerSettings {
+  const l = c.layers[i];
+  if (l?.kind !== "chebyshev" || !l.load_law) return c;
+  const next = fn({ ...l.load_law });
+  for (const k of Object.keys(next) as (keyof HarmonicsLoadLaw)[]) if (next[k] === undefined || next[k] === false) delete next[k];
+  return withLayer(c, i, (x) => (x.kind === "chebyshev" ? { ...x, load_law: next } : x));
+}
+
+const limitSide = (headroom: number, knee: number): ClipSide => ({ headroom, knee, conduct: 1, onset: 0.05, conduct_from: 0 });
+
+/** The editor's starting clip curve for `device` (as `HarmonicsClip::for_device`; presets carry fitted ones). */
+export function clipForDevice(device: ClipDevice): HarmonicsClip {
+  switch (device) {
+    case "triode":
+      return { device, positive: { headroom: 1, knee: 2, conduct: 0.15, onset: 0.05, conduct_from: 0 }, negative: limitSide(0.4, 2.5), blocking: { charge_ms: 2, recover_ms: 50 } };
+    case "pentode":
+      return { device, positive: { headroom: 0.15, knee: 4, conduct: 0.15, onset: 0.05, conduct_from: 0 }, negative: limitSide(0.4, 2.5), blocking: { charge_ms: 2, recover_ms: 50 } };
+    case "solid_state":
+      return { device, positive: limitSide(0.1, 12), negative: limitSide(0.1, 12), recovery_ms: 0.05 };
+    case "class_d":
+      return { device, positive: limitSide(0.12, 32), negative: limitSide(0.12, 32) };
+    default:
+      return { device: "generic", positive: limitSide(0.3, 3), negative: limitSide(0.3, 3) };
+  }
+}
+
+/** `c` with the clip curve of Chebyshev layer `i` replaced (`null`: the generic one). */
+export function withClip(c: LayerSettings, i: number, clip: HarmonicsClip | null): LayerSettings {
+  return withLayer(c, i, (l) => {
+    if (l.kind !== "chebyshev") return l;
+    const { clip: _, ...rest } = l;
+    return clip ? { ...rest, clip } : rest;
+  });
+}
+
+/** `c` with the crossover of Chebyshev layer `i` replaced (`null`: none). */
+export function withCrossover(c: LayerSettings, i: number, x: HarmonicsCrossover | null): LayerSettings {
+  return withLayer(c, i, (l) => {
+    if (l.kind !== "chebyshev") return l;
+    const { crossover: _, ...rest } = l;
+    return x ? { ...rest, crossover: x } : rest;
+  });
+}
+
 /** `c` with the bias of Chebyshev layer `i` replaced by `fn` of it (depth 0 when it has none). */
-export function withBias(c: HarmonicsConfig, i: number, fn: (b: HarmonicsBias) => HarmonicsBias): HarmonicsConfig {
+export function withBias(c: LayerSettings, i: number, fn: (b: HarmonicsBias) => HarmonicsBias): LayerSettings {
   return withLayer(c, i, (l) => (l.kind === "chebyshev" ? { ...l, bias: fn(l.bias ?? defaultBias()) } : l));
 }
 
@@ -649,12 +868,36 @@ function layerParams(l: HarmonicsLayer): unknown {
       amount: l.amount,
       tilt: tiltParams(l.tilt),
       // Depth 0 sounds as none.
-      sag: sagOn(l.sag) ? l.sag : null,
+      sag: sagOn(l.sag) || (l.shared_supply && (l.sag?.screen?.depth_db ?? 0) > 0) ? l.sag : null,
+      shared_supply: l.shared_supply ? { donor_layer: l.shared_supply.donor_layer, rc_ms: l.shared_supply.rc_ms } : null,
       bias: biasOn(l.bias) ? l.bias : null,
+      load_law: loadLawOn(l.load_law) ? {
+        exponent: l.load_law!.exponent,
+        low_exponent: loadLawEffectiveLow(l.load_law!),
+        oversample: l.load_law!.oversample ?? false,
+        supply_gain: l.load_law!.supply_gain ?? 0,
+        primary_cutoff: l.load_law!.primary_cutoff ?? 0,
+      } : null,
+      clip: l.clip ?? null,
+      // Class A adds no crossover.
+      crossover: l.crossover && l.crossover.class !== "a" ? l.crossover : null,
     };
   }
   if (l.kind === "flux") {
-    return { kind: l.kind, corner_hz: l.corner_hz, max_boost_db: l.max_boost_db, target_h3_db: l.target_h3_db, calibration_hz: l.calibration_hz };
+    // A link that is off sounds as none.
+    const link = l.follow_output?.enabled ? { power_ratio: l.follow_output.power_ratio, headroom_db: l.follow_output.headroom_db ?? 0 } : null;
+    const t = l.transformer ? { material: l.transformer.material, gap: l.transformer.gap ?? 0, dc_bias: l.transformer.dc_bias ?? 0, hysteresis: l.transformer.hysteresis ?? 1 } : null;
+    return {
+      kind: l.kind,
+      corner_hz: l.corner_hz,
+      max_boost_db: l.max_boost_db,
+      target_h3_db: l.target_h3_db,
+      calibration_hz: l.calibration_hz,
+      calibration_level_db: l.calibration_level_db ?? 0,
+      calibration_thd: !!l.calibration_thd,
+      transformer: t,
+      follow_output: link,
+    };
   }
   return {
     kind: l.kind,
@@ -666,7 +909,24 @@ function layerParams(l: HarmonicsLayer): unknown {
     // Switched off, or at 0 dB / 0, sounds as none.
     bass_eq: hysteresisEqOn(l.bass_eq) ? { hz: l.bass_eq!.hz, db: l.bass_eq!.db } : null,
     asymmetry: l.asymmetry ? l.asymmetry : null,
+    // Switched off sounds as none.
+    machine: l.machine && l.machine.enabled !== false ? { ...tapeMachineDefaults(), ...l.machine, enabled: true } : null,
   };
+}
+
+/** A tape machine's fields with their defaults filled (the preset data leaves some out). */
+export function tapeMachineDefaults(): TapeMachine {
+  return { enabled: true, speed_ips: 15, eq: "iec", sol_gap_db: 2.5, bias_db: 0, head_bump_db: 0, head_bump_hz: undefined, gap_um: 0 };
+}
+
+/** The EQ standards a tape speed has curves for (AES is the 30 ips one). */
+export function tapeEqsAt(speed: number): TapeEq[] {
+  return speed === 30 ? ["aes"] : ["nab", "iec"];
+}
+
+/** The head bump's peak frequency when the machine leaves it to the speed, Hz. */
+export function tapeHeadBumpHz(m: TapeMachine): number {
+  return m.head_bump_hz ?? (10 / 3) * m.speed_ips;
 }
 
 /** Whether a hysteresis layer's bass EQ pair changes the sound. */
@@ -685,14 +945,16 @@ export function defaultHysteresisEq(): HysteresisBassEq {
  * names no preset, or one this engine does not list).
  */
 export function layerModified(l: HarmonicsLayer, presets: readonly HarmonicsPreset[]): boolean | null {
-  const p = l.preset ? presets.find((x) => x.id === l.preset) : undefined;
+  const id = layerPresetId(l);
+  const p = id ? presets.find((x) => x.id === id) : undefined;
   if (!p) return null;
   return JSON.stringify(layerParams(l)) !== JSON.stringify(layerParams(p.layer));
 }
 
 /** The layer back at its preset's parameters (kept on or off); unchanged when it has none. */
 export function resetLayer(l: HarmonicsLayer, presets: readonly HarmonicsPreset[]): HarmonicsLayer {
-  const p = l.preset ? presets.find((x) => x.id === l.preset) : undefined;
+  const id = layerPresetId(l);
+  const p = id ? presets.find((x) => x.id === id) : undefined;
   return p ? { ...layerFromPreset(p), enabled: l.enabled } : l;
 }
 
@@ -705,39 +967,44 @@ export const LAYER_KINDS: Record<HarmonicsLayer["kind"], { tag: string; customNa
 
 /** The layer's display name: its preset's, else "Custom" and its kind. */
 export function layerName(l: HarmonicsLayer, presets: readonly HarmonicsPreset[] = []): string {
-  const p = l.preset ? presets.find((x) => x.id === l.preset) : undefined;
+  const id = layerPresetId(l);
+  const p = id ? presets.find((x) => x.id === id) : undefined;
   if (p) return p.name;
-  if (l.preset) return l.preset;
+  if (id) return id;
   return LAYER_KINDS[l.kind].customName;
 }
 
-export const PRESET_ORIGINS: { origin: string; label: string; title: string }[] = [
-  { origin: "hand_picked", label: "Hand-picked", title: "The stage's original characters, levels picked by ear." },
-  { origin: "computed", label: "Computed", title: "From device equations at a stated operating point." },
-  { origin: "archetype", label: "Archetypes", title: "Typical behaviour of a kind of device, not one model." },
-];
-
-/** Presets grouped by origin, in the order of `PRESET_ORIGINS` (unknown origins last). */
-export function presetGroups(presets: readonly HarmonicsPreset[]): { origin: string; label: string; title: string; presets: HarmonicsPreset[] }[] {
-  const known = PRESET_ORIGINS.map((o) => ({ ...o, presets: presets.filter((p) => p.origin === o.origin) }));
-  const rest = presets.filter((p) => !PRESET_ORIGINS.some((o) => o.origin === p.origin));
-  const groups = rest.length ? [...known, { origin: "other", label: "Other", title: "", presets: rest }] : known;
-  return groups.filter((g) => g.presets.length > 0);
+/** `c` with layer `i` replaced by `fn` of it. */
+export function withLayer(c: LayerSettings, i: number, fn: (l: HarmonicsLayer) => HarmonicsLayer): LayerSettings {
+  const layers = c.layers.map((l, j) => (j === i ? fn(l) : l));
+  return { ...c, layers: layers.map((l, j) => remapSupply(l, (i) => {
+    const donor = layers[i];
+    return i !== j && donor?.kind === "chebyshev" && !donor.shared_supply ? i : -1;
+  })) };
 }
 
-/** `c` with layer `i` replaced by `fn` of it. */
-export function withLayer(c: HarmonicsConfig, i: number, fn: (l: HarmonicsLayer) => HarmonicsLayer): HarmonicsConfig {
-  return { ...c, layers: c.layers.map((l, j) => (j === i ? fn(l) : l)) };
+function remapSupply(layer: HarmonicsLayer, index: (i: number) => number): HarmonicsLayer {
+  if (layer.kind !== "chebyshev" || !layer.shared_supply) return layer;
+  const donor_layer = index(layer.shared_supply.donor_layer);
+  if (donor_layer === layer.shared_supply.donor_layer) return layer;
+  return { ...layer, shared_supply: donor_layer < 0 ? undefined : { ...layer.shared_supply, donor_layer } };
+}
+
+/** Remove a layer, clearing its taps and keeping the other taps wired. */
+export function removeLayer(c: LayerSettings, i: number): LayerSettings {
+  const layers = c.layers.filter((_, j) => j !== i)
+    .map((l) => remapSupply(l, (j) => j === i ? -1 : j > i ? j - 1 : j));
+  return { ...c, layers };
 }
 
 /** `c` with layer `i` moved to position `to` (the others keep their order); `c` itself when either is out of range. */
-export function moveLayer(c: HarmonicsConfig, i: number, to: number): HarmonicsConfig {
+export function moveLayer(c: LayerSettings, i: number, to: number): LayerSettings {
   const n = c.layers.length;
   if (i === to || i < 0 || to < 0 || i >= n || to >= n) return c;
   const layers = [...c.layers];
   const [l] = layers.splice(i, 1);
   layers.splice(to, 0, l);
-  return { ...c, layers };
+  return { ...c, layers: layers.map((l) => remapSupply(l, (j) => movedIndex(j, i, to) ?? j)) };
 }
 
 /** Where the open layer card goes after layer `i` moves to `to`. */
@@ -749,13 +1016,8 @@ export function movedIndex(open: number | null, i: number, to: number): number |
   return open;
 }
 
-/** Whether the stage runs its layers in series. */
-export function harmonicsSeries(c: HarmonicsConfig | null | undefined): boolean {
-  return c?.routing === "series";
-}
-
 /** `c` with one Chebyshev order of layer `i` set (index 0 is H2; null = off). */
-export function withOrderLevel(c: HarmonicsConfig, i: number, order: number, db: number | null): HarmonicsConfig {
+export function withOrderLevel(c: LayerSettings, i: number, order: number, db: number | null): LayerSettings {
   return withLayer(c, i, (l) => {
     if (l.kind !== "chebyshev") return l;
     const levels_db = [...l.levels_db] as ChebyshevLayer["levels_db"];
@@ -765,7 +1027,7 @@ export function withOrderLevel(c: HarmonicsConfig, i: number, order: number, db:
 }
 
 /** `c` with one Chebyshev order's sign of layer `i` set. */
-export function withOrderSign(c: HarmonicsConfig, i: number, order: number, sign: HarmonicSign): HarmonicsConfig {
+export function withOrderSign(c: LayerSettings, i: number, order: number, sign: HarmonicSign): LayerSettings {
   return withLayer(c, i, (l) => {
     if (l.kind !== "chebyshev") return l;
     const signs = [...l.signs] as ChebyshevLayer["signs"];
@@ -775,7 +1037,7 @@ export function withOrderSign(c: HarmonicsConfig, i: number, order: number, sign
 }
 
 /** `c` with the tilt of Chebyshev layer `i` replaced by `fn` of it (a flat default when it has none). */
-export function withTilt(c: HarmonicsConfig, i: number, fn: (t: HarmonicsTilt) => HarmonicsTilt): HarmonicsConfig {
+export function withTilt(c: LayerSettings, i: number, fn: (t: HarmonicsTilt) => HarmonicsTilt): LayerSettings {
   return withLayer(c, i, (l) => (l.kind === "chebyshev" ? { ...l, tilt: fn(l.tilt ?? defaultTilt()) } : l));
 }
 
@@ -825,7 +1087,7 @@ export function sweepCurves(sweep: readonly HarmonicsReadoutPoint[] | undefined,
  * `invert_even` and `amount`; drive taken as 0 dB). Flux layers are not
  * counted: the engine's `harmonics_readout` has the exact figures.
  */
-function harmonicAmplitudes(c: HarmonicsConfig): number[] {
+function harmonicAmplitudes(c: LayerSettings): number[] {
   const a = [0, 0, 0, 0, 0, 0, 0, 0];
   for (const l of c.layers) {
     if (l.kind !== "chebyshev" || !l.enabled) continue;
@@ -845,7 +1107,7 @@ function harmonicAmplitudes(c: HarmonicsConfig): number[] {
  * output headroom are). A grid estimate of the engine's certified bound
  * (its DC blocker's first tap taken as 1) for the Chebyshev layers.
  */
-export function harmonicsPeakDb(c: HarmonicsConfig): number {
+export function harmonicsPeakDb(c: LayerSettings): number {
   // a[k] for k = 2..9, signed.
   const a = [0, 0, ...harmonicAmplitudes(c)];
   let maxO = -Infinity;
@@ -882,47 +1144,53 @@ export function harmonicsOn(c: HarmonicsConfig | null | undefined): boolean {
   return !!c && c.enabled;
 }
 
-/** "Triode", "Triode + Tape, hot", "Triode + 2 more", or "Off" (names from `presets` when known). */
-export function harmonicsSummary(c: HarmonicsConfig | null | undefined, presets: readonly HarmonicsPreset[] = []): string {
-  if (!harmonicsOn(c)) return "Off";
-  const on = c!.layers.filter((l) => l.enabled);
-  if (on.length === 0) return "No layers on";
-  const names = on.map((l) => layerName(l, presets));
+export const CIRCUIT_KINDS: Record<CircuitModel["kind"], string> = {
+  se_triode: "SE triode amp",
+  pp_triode: "PP triode amp",
+  pp_pentode: "PP pentode amp",
+  ss_feedback: "Class AB solid state",
+  mosfet_follower: "Class A follower",
+  line_stage: "Tube line stage",
+};
+
+export function harmonicsDeviceName(device: HarmonicsPath["devices"][number], presets: readonly HarmonicsPreset[] = [], circuits: readonly CircuitPreset[] = []): string {
+  if (device.kind === "load_box") return "Load box";
+  const preset = circuits.find((item) => item.id === device.preset);
+  if (preset) return preset.name;
+  const model = device.circuit?.model;
+  if (model) return model.kind === "line_stage" && model.load.kind === "output_stage" ? "OTL headphone amp" : CIRCUIT_KINDS[model.kind];
+  const first = device.approximation?.layers[0];
+  return first ? layerName(first, presets) : device.output.level === "speaker" ? "Power amplifier" : "Line device";
+}
+
+export function harmonicsSummary(c: HarmonicsConfig | null | undefined, presets: readonly HarmonicsPreset[] = [], circuitPresets: readonly CircuitPreset[] = []): string {
+  if (!c?.enabled) return "Off";
+  const devices = pathFromConfig(c)?.devices ?? [];
+  if (!devices.length) return "No devices";
+  const names = devices.map((device) => harmonicsDeviceName(device, presets, circuitPresets));
   return names.length <= 2 ? names.join(" + ") : `${names[0]} + ${names.length - 1} more`;
 }
 
-export function fmtPercent(p: number): string {
-  if (p >= 1) return `${p.toFixed(2)}%`;
-  if (p >= 0.01) return `${p.toFixed(3)}%`;
-  return `${p.toPrecision(2)}%`;
+/** Whether two JSON values are equal, whatever their objects' key order (the engine and the shipped JSON order keys differently). */
+export function sameJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const ka = Object.keys(a).filter((k) => (a as Record<string, unknown>)[k] !== undefined);
+  const kb = Object.keys(b).filter((k) => (b as Record<string, unknown>)[k] !== undefined);
+  return ka.length === kb.length && ka.every((k) => sameJson((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]));
 }
 
 // ---------------------------------------------------------------- limiter
-
-export const LIMITER_MODES: { mode: LimiterMode; label: string; title: string }[] = [
-  { mode: "off", label: "Off", title: "No limiter: samples above full scale clip in the quantizer." },
-  {
-    mode: "limit",
-    label: "Limit",
-    title: "Hold peaks at the ceiling: the gain dips briefly and recovers with the release time. Not bit-perfect.",
-  },
-  {
-    mode: "auto_headroom",
-    label: "Auto headroom",
-    title: "Learn how much the music needs and lower the level in 0.5 dB steps that stay for the rest of the stream (no pumping); the limiter catches what is left. Not bit-perfect.",
-  },
-];
 
 export function defaultLimiter(): LimiterConfig {
   return { mode: "auto_headroom", ceiling_dbfs: LIMITER_CEILING.def, lookahead_ms: LIMITER_LOOKAHEAD.def, release_ms: LIMITER_RELEASE.def };
 }
 
-/** The Limiter line: mode, ceiling, and the fixed output headroom when there is one ("Off · −3 dB"). */
-export function limiterSummary(c: LimiterConfig | null | undefined, headroomDb = 0): string {
-  const cut = headroomDb > 0 ? ` · ${sign(-headroomDb, Number.isInteger(headroomDb) ? 0 : 1)} dB` : "";
-  if (!c || c.mode === "off") return `Off${cut}`;
-  const label = LIMITER_MODES.find((m) => m.mode === c.mode)?.label ?? c.mode;
-  return `${label} · ${sign(c.ceiling_dbfs)} dBTP${cut}`;
+/** The Limiter line: the ceiling and the virtual DAC headroom ("−0.5 dBTP, headroom Auto"). The limiter always runs: a missing config is the default, `off` plays as `limit`. */
+export function limiterSummary(c: LimiterConfig | null | undefined): string {
+  const lim = c ?? defaultLimiter();
+  return `${sign(lim.ceiling_dbfs)} dBTP, headroom ${lim.mode === "auto_headroom" ? "Auto" : "Off"}`;
 }
 
 /** The look-ahead delay the engine adds at an output rate: whole frames, rounded up. */
@@ -1024,8 +1292,6 @@ export function stagesOn(chain: ChainConfig) {
     limiter: !!chain.limiter && chain.limiter.mode !== "off",
   };
 }
-
-export { sign as fmtSigned };
 
 // ---------------------------------------------------------------- telemetry
 

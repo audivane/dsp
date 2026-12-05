@@ -20,7 +20,7 @@ export function convList(chain: ChainConfig | null | undefined): ConvolutionConf
 
 /** The convolution guards of `cfg` (left out of the config at their defaults). */
 export function convSafety(cfg: EngineConfig | null | undefined): ConvolutionSafety {
-  return cfg?.convolution_safety ?? { max_boost_db: 12, subsonic_hz: 20 };
+  return cfg?.convolution_safety ?? { max_boost_db: 12, binaural_max_boost_db: 20, subsonic_hz: 20 };
 }
 
 export function emptyEq(name = ""): EqProfile {
@@ -87,12 +87,6 @@ export function sectionBands(eq: EqProfile | null | undefined, section: EqSectio
   if (!eq) return [];
   if (section === "linked") return eq.bands;
   return (section === "left" ? eq.left?.bands : eq.right?.bands) ?? [];
-}
-
-export function sectionPreamp(eq: EqProfile | null | undefined, section: EqSection): number {
-  if (!eq) return 0;
-  if (section === "linked") return eq.preamp_db;
-  return (section === "left" ? eq.left?.preamp_db : eq.right?.preamp_db) ?? 0;
 }
 
 export function sectionSet(eq: EqProfile | null | undefined, section: EqSection): ChannelEq {

@@ -127,12 +127,8 @@ pub fn check_patch(patch: &Value) -> Result<(), String> {
             "ab.b.patch.output must be an object (side B may set its own bits and dither)",
         )?;
         if let Some(key) = output.keys().find(|k| !OUTPUT_OWN.contains(&k.as_str())) {
-            let why = if key == "headroom_db" {
-                "both sides take the same output headroom before the mix"
-            } else {
-                "side B may set only its own bits and dither; the device, its format and \
-                 the rate are shared"
-            };
+            let why = "side B may set only its own bits and dither; the device, its format and \
+                 the rate are shared";
             return Err(format!(
                 "ab.b.patch.output.{key} may not differ from chain A ({why})"
             ));
@@ -177,7 +173,7 @@ pub fn align_chain(b: &mut ChainConfig, a: &ChainConfig) -> Vec<&'static str> {
 /// RFC 7386 merge, with one addition: a patch that only removes fields
 /// from a stage chain A does not have leaves that stage absent (tilt off
 /// with no EQ in A stays no EQ, not an empty profile).
-fn merge(target: &mut Value, patch: &Value) {
+pub(super) fn merge(target: &mut Value, patch: &Value) {
     let Value::Object(p) = patch else {
         *target = patch.clone();
         return;

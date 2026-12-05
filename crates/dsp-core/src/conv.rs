@@ -92,8 +92,6 @@ pub struct Convolver {
     ch_states: Vec<ChannelState>,
     block_in_scratch: Vec<f64>,
     block_out_scratch: Vec<f64>,
-    /// Estimated work (flop-like units) done by the last `process` call.
-    last_cost: f64,
     /// [`filter_id`] of the IRs and partition schedule: another convolver
     /// with the same one runs the same filter ([`Self::inherit_state`]).
     filter_id: u64,
@@ -168,7 +166,6 @@ impl Convolver {
                 ch_states: Vec::new(),
                 block_in_scratch: Vec::new(),
                 block_out_scratch: Vec::new(),
-                last_cost: 0.0,
                 filter_id: 0,
             };
         }
@@ -212,7 +209,6 @@ impl Convolver {
             ch_states,
             block_in_scratch: vec![0.0; base_block],
             block_out_scratch: vec![0.0; base_block],
-            last_cost: 0.0,
             filter_id: filter_id(irs, plan, base_block),
         }
     }
@@ -222,12 +218,6 @@ impl Convolver {
     /// it). The stream-end flush adds it to [`Stage::latency_frames`].
     pub fn ir_tail_frames(&self) -> usize {
         self.ir_len.saturating_sub(1)
-    }
-
-    /// Estimated work of the last `process` call, in flop-like units. Lets
-    /// tests check that tail-stage work is spread evenly without timing.
-    pub fn last_process_cost(&self) -> f64 {
-        self.last_cost
     }
 
     /// One single-channel convolver per channel, each running its channel
@@ -250,7 +240,6 @@ impl Convolver {
                 ch_states: vec![ch],
                 block_in_scratch: self.block_in_scratch.clone(),
                 block_out_scratch: self.block_out_scratch.clone(),
-                last_cost: 0.0,
                 filter_id: self.filter_id,
             })
             .collect()
@@ -334,7 +323,6 @@ impl Stage for Convolver {
         for ch in chans.iter() {
             assert_eq!(ch.len(), n, "all channels must have the same frame count");
         }
-        self.last_cost = 0.0;
         if n == 0 {
             return;
         }
@@ -355,10 +343,9 @@ impl Stage for Convolver {
                     &self.block_in_scratch,
                     &mut self.block_out_scratch,
                 );
-                self.last_cost += head.block_cost(ir_idx);
                 for (stage, tail) in self.tails.iter_mut().zip(ch.tails.iter_mut()) {
                     if let Some(tail) = tail {
-                        self.last_cost += stage.tick(
+                        stage.tick(
                             ir_idx,
                             tail,
                             &self.block_in_scratch,
@@ -386,7 +373,6 @@ impl Stage for Convolver {
                 tail.reset();
             }
         }
-        self.last_cost = 0.0;
     }
 }
 

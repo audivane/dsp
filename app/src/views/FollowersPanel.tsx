@@ -16,6 +16,8 @@ import {
   followerLatencyTitle,
   ownChainLabel,
   followerRows,
+  followerAmpNote,
+  followerHarmonicsOn,
   followsVolume,
   fmtTrim,
   speedCapNote,
@@ -54,6 +56,8 @@ function FollowerCard({ row, devices, epoch }: { row: FollowerRow; devices: read
   const name = nameOf(devices, f.device);
   const follows = followsVolume(f);
   const volumeTitle = follows ? TRIM_VOLUME_TITLE : VOLUME_TITLE;
+  const mainHarmonics = useApp((s) => !!s.config?.chain.harmonics?.enabled);
+  const ampNote = followerAmpNote(follows, followerHarmonicsOn(f, row.status ?? undefined, mainHarmonics), mainHarmonics);
   return (
     <li className={"follower-card" + (f.enabled ? "" : " off")} aria-label={name}>
       <div className="follower-head">
@@ -129,6 +133,7 @@ function FollowerCard({ row, devices, epoch }: { row: FollowerRow; devices: read
           onChange={(p) => st.editFollower(f.device, { output_channels: p })}
         />
       )}
+      {ampNote && <p className="follower-note">{ampNote}</p>}
       {own && (
         <div className="follower-own" title="This device plays its own chain: the main chain with changes of its own (set with avdsp ctl follower DEVICE --chain-patch). It follows every other edit of the main chain.">
           {own}

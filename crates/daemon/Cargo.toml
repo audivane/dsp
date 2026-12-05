@@ -7,8 +7,17 @@ license.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[features]
+# Exhaustive analyzer test matrices.
+qualification = []
+# The paced Class AB work-cap measurement: the `classab-measure` example
+# (`engine/processor/class_ab_adaptive_measure.rs`, docs/classab-research.md).
+# It adds nothing to the daemon binary or the default build.
+classab-research = ["audivane-io-alsa/classab-research", "audivane-io-pw/classab-research"]
+
 [dependencies]
 audivane-dsp-core.workspace = true
+audivane-dsp-brir.workspace = true
 audivane-protocol.workspace = true
 audivane-io-alsa.workspace = true
 audivane-io-pw.workspace = true
@@ -28,3 +37,7 @@ zbus = "6"
 [[bin]]
 name = "audivane-dsp"
 path = "src/main.rs"
+
+[[example]]
+name = "classab-measure"
+required-features = ["classab-research"]

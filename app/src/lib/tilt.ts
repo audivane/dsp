@@ -115,20 +115,6 @@ export function tiltStageDb(eq: EqProfile | null | undefined, fs: number, freqs:
   return out;
 }
 
-/** Largest boost of the tilt anywhere, dB (≥ 0). */
-export function tiltPeakDb(t: TiltConfig | null | undefined, fs: number): number {
-  if (!t || !t.enabled) return 0;
-  const v = tiltDb(t, fs, [1, t.start_hz, effectiveEndHz(t, fs), 0.5 * fs]);
-  return Math.max(0, ...v);
-}
-
-export function pivotText(p: TiltPivot): string {
-  if (p === "start") return "start";
-  if (p === "end") return "end";
-  if (p === "center") return "centre";
-  return `${Math.round(p.hz)} Hz`;
-}
-
 /** "1 kHz", "200 Hz". */
 export function cornerText(hz: number): string {
   if (hz >= 1000) return `${fmtFreq(hz).replace(/k$/, "")} kHz`;

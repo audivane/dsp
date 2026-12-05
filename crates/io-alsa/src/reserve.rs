@@ -296,12 +296,6 @@ pub fn device_present_gated_in(roots: &crate::identity::Roots, device: &str) -> 
         .is_some_and(|dir| crate::identity::pinned_card_allowed(roots, device, &dir))
 }
 
-/// [`device_present`] against another `/proc/asound` tree, without the
-/// pins (tests).
-pub fn device_present_in(root: &std::path::Path, device: &str) -> bool {
-    playback_card_dir(root, device).is_some()
-}
-
 /// The `cardN` directory of `device`'s card while its playback PCM is
 /// there.
 fn playback_card_dir(root: &std::path::Path, device: &str) -> Option<std::path::PathBuf> {

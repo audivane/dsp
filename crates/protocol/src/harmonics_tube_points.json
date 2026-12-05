@@ -1,0 +1,21 @@
+{
+  "max_plate_v": { "high_mu": 300, "medium_mu": 300, "low_mu_power": 450 },
+  "max_plate_w": { "high_mu": 1.0, "medium_mu": 2.75, "low_mu_power": 40.0 },
+  "se_triode": {
+    "driver": {
+      "high_mu": { "plate_v": 200, "bias_v": -1.5, "cathode_ohm": 1740 },
+      "medium_mu": { "plate_v": 200, "bias_v": -6, "cathode_ohm": 610 },
+      "low_mu_power": { "plate_v": 200, "bias_v": -43.75, "cathode_ohm": 2190 }
+    },
+    "power": {
+      "high_mu": { "plate_v": 300, "bias_v": -2.2, "cathode_ohm": 1360 },
+      "medium_mu": { "plate_v": 300, "bias_v": -13, "cathode_ohm": 1840 },
+      "low_mu_power": { "plate_v": 340, "bias_v": -72, "cathode_ohm": 1310 }
+    }
+  },
+  "line_stage": {
+    "high_mu": { "plate_ohm": 100000, "cathode_ohm": 1500 },
+    "medium_mu": { "plate_ohm": 22000, "cathode_ohm": 1500 },
+    "low_mu_power": { "plate_ohm": 3300, "cathode_ohm": 1500 }
+  }
+}

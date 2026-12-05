@@ -17,10 +17,3 @@ export const FALLBACK_LIMITS: EngineLimits = {
 export function engineLimits(published: EngineLimits | null | undefined): EngineLimits {
   return published ?? FALLBACK_LIMITS;
 }
-
-/** The power-of-two lengths the length control offers: 4k up to the engine's kernel limit. */
-export function tapChoices(maxKernelTaps: number): number[] {
-  const out: number[] = [];
-  for (let n = 4096; n <= maxKernelTaps; n *= 2) out.push(n);
-  return out;
-}

@@ -1,13 +1,13 @@
 // The Harmonics page's live analysis: what the playing side's stage does to
 // the music actually playing (engine `harmonics_live`, polled a few times a
 // second while the page is open): the numbers now (cards in the Analysis
-// panel), the music's spectrum with the added content over it, and the
-// added level's history with the sag.
+// panel), the music's spectrum with the nonlinear residual over it, and
+// the nonlinear residual's history with the sag.
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { HarmonicsLive, HarmonicsReadout } from "../api/types";
 import { fmtDb, fmtFreq } from "../lib/format";
-import { HISTORY_RANGES, type HistoryRange, type LiveBucket, bucketHistory, gmAt, holdSpectrum, liveFreqs, liveHistory, partHideKey, partLabel, partTitle } from "../lib/harmonicsLive";
+import { HISTORY_RANGES, type HistoryRange, type LiveBucket, bucketHistory, gmAt, holdSpectrum, liveFreqs, liveHistory } from "../lib/harmonicsLive";
 import { sameView, type ViewLimits, type ViewRange } from "../lib/plotView";
 import { X_PRESETS, Y_PRESETS, loadRangeChoice, saveRangeChoice, xPresetSpan, type RangeChoice, type XPreset, type YPreset } from "../lib/graphPrefs";
 import { SPECTRUM_SMOOTHINGS, SpectrumAnimator, monotonePathD, smoothFractionalOctave, spectrumCurvePoints, traceMonotone, type SpectrumSmoothing } from "../lib/spectrum";
@@ -17,7 +17,6 @@ import { errorText, store, useApp } from "../store/store";
 import { Seg } from "../components/Seg";
 import type { HarmUnit } from "../lib/harmonicsPlot";
 import { cssVar } from "../theme";
-import { bandColor } from "./eqColors";
 import { ZoomPlot, type PlotGeom } from "./ZoomPlot";
 
 /** How often the panel asks the engine for a frame, ms. */
@@ -106,13 +105,13 @@ const fmtHz = (f: number) => (f >= 1000 ? `${fmtFreq(f).slice(0, -1)} kHz` : `${
 const STATE_TEXT: Record<Exclude<HarmonicsLive["state"], "playing">, string> = {
   waiting: "Starting the analysis…",
   idle: "Nothing is playing through the DSP chain.",
-  off: "The harmonics stage is off: turn it on to see what it adds to the music.",
-  silent: "Silence: nothing to add to.",
+  off: "The harmonics stage is off.",
+  silent: "Silence at the stage input.",
   hidden: "Hidden during the blind test: a live readout would give the side away.",
 };
 
 /** The shared hide set's keys of the history's own lines. */
-const KEY_TOTAL = 400;
+const KEY_RESIDUAL = 401;
 const KEY_MUSIC = 200;
 const KEY_SAG = 300;
 
@@ -133,7 +132,7 @@ export function StatCard({ k, v, sub, title, accent = false }: { k: string; v: R
 }
 
 /**
- * The cards of the music playing now (what the stage adds, the level
+ * The cards of the music playing now (the output difference, the level
  * change and sag, the music's level), or what stops them (nothing playing,
  * the stage off, a blind test).
  */
@@ -149,30 +148,40 @@ export function LiveStats({ live, blind = false, unit, readout }: { live: LiveFe
   // Gm at the music's peak, from the "Against level" sweep (under load when
   // the stage has sag or bias, the state the music keeps it in).
   const sweep = readout?.under_load?.length ? readout.under_load : (readout?.sweep ?? []);
-  const gm = gmAt(sweep, f.music_peak_dbfs);
+  // The sweeps play at the master knob: with a Source cut or an A/B side's
+  // offset in the path the music drives it elsewhere, so no live Gm.
+  const gm = Math.abs(f.drive_vs_sweep_db) < 0.05 ? gmAt(sweep, f.music_peak_dbfs) : null;
   const gmTone = sweep[0]?.freq_hz;
   const pct = `${fmtPct(f.added_pct)} %`;
+  const residual = f.nonlinear_db;
+  const nonlinear = residual == null
+    ? "Unavailable"
+    : unit === "pct" ? `${fmtPct(100 * 10 ** (residual / 20))} %` : `${sgn(residual, 1)} dB`;
   return (
     <div className="harm-stat-cards" aria-live="off">
       <StatCard
-        k="Adding"
+        k="Output difference"
         accent
         v={unit === "pct" ? pct : db}
-        sub={unit === "pct" ? db : pct}
-        title={`The added content: the stage's output minus its linear part (the input at the stage's gain, fitted over about the last second), relative to the music coming out. Loudest part of the window: ${sgn(f.added_peak_db, 1)} dB.`}
+        sub={`${unit === "pct" ? db : pct} · with the path's response`}
+        title={`The loaded output minus a gain-matched copy of the device path input, relative to that copy. It includes the path's linear response (frequency and phase, an output transformer's corners for example) as well as hum and distortion, so it stays put when the volume drops. Peak over the last second ${sgn(f.added_peak_db, 1)} dB.`}
+      />
+      <StatCard
+        k="Nonlinear residual"
+        v={nonlinear}
+        title="The loaded output minus the quiet linear prediction for the same music, relative to that prediction. The measured reference includes the path’s magnitude and phase. The residual includes distortion, compression and hum. It needs a matching reference and continuous audio at settled settings."
       />
       <StatCard
         k="Level change"
-        v={`${sgn(f.level_change_db, 2)} dB`}
-        sub="against quiet signals"
-        title="How much the stage turns the music's level down or up now, against its gain for quiet signals: sag and the curve's own compression. Counted apart from the added content."
+        v={f.level_change_db == null ? "Unavailable" : `${sgn(f.level_change_db, 2)} dB`}
+        title="The fitted gain for the music playing now, compared with the stage's nominal small-signal gain. The device path's frequency response and phase can affect the fit along with compression and sag."
       />
       {f.layers.length > 0 && (
         <StatCard
           k="Sag"
           v={sag > 0.005 ? `${sgn(-sag, 2)} dB` : "none"}
-          sub={biased.length ? biased.map((l) => `bias L${l.layer + 1} ${(100 * l.bias).toFixed(1)} %`).join(" · ") : "the deepest layer"}
-          title="How far the sag turns the drive down now (the deepest layer). Bias: each layer's operating point now, as a fraction of full scale."
+          sub={biased.length ? biased.map((l) => `bias L${l.layer + 1} ${(100 * l.bias).toFixed(1)} %`).join(" · ") : "the deepest approximation"}
+          title="How far the supply rail has sagged now (the deepest approximation): the lower rail drives the curve harder. Bias: each approximation’s operating point now, as a fraction of full scale."
         />
       )}
       {gm !== null && gmTone !== undefined && (
@@ -180,14 +189,14 @@ export function LiveStats({ live, blind = false, unit, readout }: { live: LiveFe
           k="Gm"
           v={gm.toFixed(3)}
           sub={`a ${fmtHz(gmTone)} sine at the music's peak`}
-          title={`GedLee Gm of the stage's curve over the swing the music uses now: read off the "Against level" sweep (a ${fmtHz(gmTone)} sine) at the music's peak, ${sgn(f.music_peak_dbfs, 1)} dBFS${readout?.under_load?.length ? ", under load" : ""}. Gm weighs the curve by where a signal spends its time, so it reads the curve, not the music: the test sine's tone sets which layers' frequency shaping counts. Lower is cleaner.`}
+          title={`GedLee Gm of the stage's curve over the swing the music uses now: read off the "Against level" sweep (a ${fmtHz(gmTone)} sine) at the music's peak, ${sgn(f.music_peak_dbfs, 1)} dBFS${readout?.under_load?.length ? ", under load" : ""}. Gm weighs the curve by where a signal spends its time, so it reads the curve, not the music: the test sine's tone sets which approximations’ frequency shaping counts. Lower is cleaner.`}
         />
       )}
       <StatCard
-        k="Music"
+        k="Path input"
         v={`${sgn(f.music_level_dbfs, 1)} dBFS`}
-        sub={`peak ${sgn(f.music_peak_dbfs, 1)} · centre ${fmtHz(f.centroid_hz)}`}
-        title="The music's level now: RMS + 3 dB (the sine level the sweeps use), its sample peak, and where its energy is centred (power-weighted, 20 Hz–20 kHz)."
+        sub={`mono average · peak ${sgn(f.music_peak_dbfs, 1)} · centre ${fmtHz(f.centroid_hz)}`}
+        title="The level going into the path now, a mono average of both channels: RMS + 3 dB (the sine level the sweeps use), its sample peak, and where its energy is centred (power-weighted, 20 Hz–20 kHz)."
       />
     </div>
   );
@@ -221,9 +230,7 @@ export function liveFit(traces: readonly (readonly number[])[], freqs: readonly 
   return Number.isFinite(min) ? Math.max(LIMITS.y0, Math.floor(min / 10) * 10 - 10) : null;
 }
 
-type HistMode = "total" | "parts";
 const RANGE_KEY = "avdsp-harm-live-range";
-const MODE_KEY = "avdsp-harm-live-mode";
 
 /**
  * The live graphs' state, held by the page so a graph keeps it (its hold,
@@ -255,7 +262,7 @@ export function useLiveGraphs() {
     anim.current.animator.reset();
   };
   const [hold, setHold] = useState(false);
-  const held = useRef<{ music: number[] | null; added: number[] | null }>({ music: null, added: null });
+  const held = useRef<{ music: number[] | null; residual: number[] | null }>({ music: null, residual: null });
   // The last frame drawn, kept through a short gap (a quiet moment, a
   // track change) so the plot doesn't flicker; once nothing has played
   // for PAUSE_KEEP_MS the traces fall away (a peak hold stays). The axes stay.
@@ -266,48 +273,53 @@ export function useLiveGraphs() {
     setRangeState(r);
     savePref(RANGE_KEY, String(r));
   };
-  const [mode, setModeState] = useState<HistMode>(() => loadPref(MODE_KEY, ["total", "parts"], "total"));
-  const setMode = (m: HistMode) => {
-    setModeState(m);
-    savePref(MODE_KEY, m);
-  };
   const axis = useRef<{ key: string; y0: number; y1: number } | null>(null);
-  return { unit, setUnit, view, setView, smoothing, setSmoothing, presets, setPresets, fit, anim, hold, setHold, held, last, lastAt, range, setRange, mode, setMode, axis };
+  return { unit, setUnit, view, setView, smoothing, setSmoothing, presets, setPresets, fit, anim, hold, setHold, held, last, lastAt, range, setRange, axis };
 }
 
 export type LiveGraphs = ReturnType<typeof useLiveGraphs>;
 
 const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
 
-/** The music's live spectrum with the added content over it. `head` goes at the end of its header row; `height` overrides the plot's. */
+/** The music's live spectrum with the quiet-reference residual over it. */
 export function LiveSpectrum({ frame, g: s, height, resize, head }: { frame: HarmonicsLive | null; g: LiveGraphs; height?: number; resize?: ReactNode; head?: ReactNode }) {
   const { unit, setUnit, hold, setHold, held, last, lastAt, view, setView, smoothing, setSmoothing, presets, setPresets, fit, anim } = s;
-  if (frame) {
-    last.current = frame;
+  const playing = frame?.state === "playing" ? frame : null;
+  const referenceInvalid = frame?.state === "waiting" || frame?.state === "off" || frame?.state === "hidden";
+  if (playing) {
+    if (playing.nonlinear_spectrum && !last.current?.nonlinear_spectrum) fit.current = null;
+    last.current = playing;
     lastAt.current = Date.now();
+  } else if (referenceInvalid && last.current?.nonlinear_spectrum) {
+    last.current = { ...last.current, nonlinear_spectrum: undefined };
   }
   const f = last.current;
-  const cleared = !frame && !hold && Date.now() - lastAt.current > PAUSE_KEEP_MS;
+  const cleared = !playing && !hold && Date.now() - lastAt.current > PAUSE_KEEP_MS;
   const shift = unit === "dbr" && f ? -f.music_level_dbfs : 0;
   // Hold: per bin the largest level seen since it was turned on.
   const music = useMemo(() => {
-    if (!frame) return held.current.music ?? f?.music ?? [];
-    held.current.music = hold ? holdSpectrum(held.current.music, frame.music) : null;
-    return hold ? held.current.music! : frame.music;
+    if (!playing) return held.current.music ?? f?.music ?? [];
+    held.current.music = hold ? holdSpectrum(held.current.music, playing.music) : null;
+    return hold ? held.current.music! : playing.music;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [frame, hold]);
-  const added = useMemo(() => {
-    if (!frame) return held.current.added ?? f?.added ?? [];
-    held.current.added = hold ? holdSpectrum(held.current.added, frame.added) : null;
-    return hold ? held.current.added! : frame.added;
+  const residual = useMemo(() => {
+    if (referenceInvalid || (playing && !playing.nonlinear_spectrum)) {
+      held.current.residual = null;
+      return [];
+    }
+    const bins = playing?.nonlinear_spectrum;
+    if (!bins) return held.current.residual ?? f?.nonlinear_spectrum ?? [];
+    held.current.residual = hold ? holdSpectrum(held.current.residual, bins) : null;
+    return hold ? held.current.residual! : bins;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [frame, hold]);
   const bpo = f?.bins_per_octave ?? 24;
   // What the traces move toward: smoothed, in the unit shown.
   const targets = useMemo(() => {
     const sm = (v: readonly number[]) => smoothFractionalOctave(v, bpo, smoothing, ANIM_FLOOR).map((d) => d + shift);
-    return { music: sm(music), added: sm(added) };
-  }, [music, added, smoothing, bpo, shift]);
+    return { music: sm(music), residual: sm(residual) };
+  }, [music, residual, smoothing, bpo, shift]);
   const a = anim.current;
   if (a.targets !== targets) {
     a.targets = targets;
@@ -316,7 +328,7 @@ export function LiveSpectrum({ frame, g: s, height, resize, head }: { frame: Har
   const freqs = useMemo(() => (f ? liveFreqs(f, f.music.length) : []), [f]);
   const nyq = f ? f.rate / 2 : 384000;
   const xSpan = xPresetSpan(presets.x, nyq);
-  if (presets.y === "fit" && fit.current === null && freqs.length) fit.current = liveFit([targets.music, targets.added], freqs, xSpan.lo, xSpan.hi);
+  if (presets.y === "fit" && fit.current === null && freqs.length) fit.current = liveFit([targets.music, targets.residual], freqs, xSpan.lo, xSpan.hi);
   const home: ViewRange = { x0: xSpan.lo, x1: xSpan.hi, ...liveYRange(presets.y, unit, fit.current) };
   const shown = view ?? home;
   const pickX = (x: XPreset) => {
@@ -326,7 +338,7 @@ export function LiveSpectrum({ frame, g: s, height, resize, head }: { frame: Har
     setView(view ? (sameView({ ...view, x0: sp.lo, x1: sp.hi }, next) ? null : { ...view, x0: sp.lo, x1: sp.hi }) : null);
   };
   const pickY = (y: YPreset) => {
-    if (y === "fit") fit.current = liveFit([targets.music, targets.added], freqs, shown.x0, shown.x1);
+    if (y === "fit") fit.current = liveFit([targets.music, targets.residual], freqs, shown.x0, shown.x1);
     const r = liveYRange(y, unit, fit.current);
     setPresets({ ...presets, y });
     const next = { ...home, ...r };
@@ -349,7 +361,7 @@ export function LiveSpectrum({ frame, g: s, height, resize, head }: { frame: Har
     // has come for a while (settled) they stay as drawn.
     const settled = hold && a.animator.started && t - a.at > PAUSE_KEEP_MS;
     if (!settled) {
-      const step = a.animator.step({ frameKey: targets, frameAtMs: hold ? t : a.at, nowMs: t, tap: "both", peakHold: false, preTarget: targets.music, postTarget: targets.added, floorDb: ANIM_FLOOR, ceilDb: ANIM_CEIL, staleMs: PAUSE_KEEP_MS });
+      const step = a.animator.step({ frameKey: targets, frameAtMs: hold ? t : a.at, nowMs: t, tap: "both", peakHold: false, preTarget: targets.music, postTarget: targets.residual, floorDb: ANIM_FLOOR, ceilDb: ANIM_CEIL, staleMs: PAUSE_KEEP_MS });
       if (step.clearFrame) {
         a.animator.reset();
         a.cleared = targets;
@@ -360,7 +372,7 @@ export function LiveSpectrum({ frame, g: s, height, resize, head }: { frame: Har
     const bottom = g.top + g.h;
     const yOf = (db: number) => Math.max(g.top - 2000, Math.min(bottom + 2000, g.yOf(db)));
     const pts = (bins: Float64Array) => spectrumCurvePoints(bins, f.f_min_hz, f.bins_per_octave, g.xOf, yOf, g.left + g.w, nyq);
-    // The music, grey and filled faintly; the added content in the accent.
+    // The music, grey and filled faintly, and the nonlinear residual in the accent.
     const m = pts(a.animator.pre);
     if (m.xs.length >= 2) {
       ctx.save();
@@ -380,12 +392,12 @@ export function LiveSpectrum({ frame, g: s, height, resize, head }: { frame: Har
       ctx.stroke();
       ctx.restore();
     }
-    const ad = pts(a.animator.post);
-    if (ad.xs.length >= 2) {
+    const r = pts(a.animator.post);
+    if (targets.residual.length && r.xs.length >= 2) {
       ctx.strokeStyle = cssVar("--accent");
       ctx.lineWidth = 1.75;
       ctx.beginPath();
-      traceMonotone(ctx, ad.xs, ad.ys);
+      traceMonotone(ctx, r.xs, r.ys);
       ctx.stroke();
     }
   };
@@ -418,15 +430,17 @@ export function LiveSpectrum({ frame, g: s, height, resize, head }: { frame: Har
     const i = nearest(x);
     const u = unit === "dbr" ? "dBr" : "dBFS";
     const mu = targets.music[i];
-    const ad = targets.added[i];
-    const d = ad - mu;
-    return { x: freqs[i], y: ad, text: `${fmtHz(freqs[i])}  music ${sgn(mu, 1)} ${u}  added ${sgn(ad, 1)} ${u}  (${Math.abs(d).toFixed(1)} dB ${d > 0 ? "over" : "under"} the music)` };
+    const r = targets.residual[i];
+    const text = `${fmtHz(freqs[i])}  music ${sgn(mu, 1)} ${u}`;
+    if (r === undefined) return { x: freqs[i], y: mu, text };
+    const d = r - mu;
+    return { x: freqs[i], y: r, text: `${text}  residual ${sgn(r, 1)} ${u}  (${Math.abs(d).toFixed(1)} dB ${d > 0 ? "over" : "under"} the music)` };
   };
   const yName = (db: number) => `${sgn(db, 0)} ${unit === "dbr" ? "dBr" : "dBFS"}`;
   return (
     <div className="harm-live-spectrum">
       <div className="row harm-graph-head">
-        <span className="k harm-graph-title" title="Band power of the music going into the stage (grey) and of what the stage adds to it (blue), on 1/24-octave bins, smoothed to the fraction of an octave chosen: 0 dBFS is a full-scale sine. dBr puts the music's level at 0.">
+        <span className="k harm-graph-title" title="Band power of the stage input (grey) and the quiet-reference residual (blue). The residual removes the stage's small-signal gain and phase response. 0 dBFS is a full-scale sine. dBr puts the music's level at 0.">
           Live spectrum
         </span>
         <Seg<SpecUnit>
@@ -445,7 +459,7 @@ export function LiveSpectrum({ frame, g: s, height, resize, head }: { frame: Har
           aria-pressed={hold}
           title="Peak hold: keep each bin's loudest level since it was turned on"
           onClick={() => {
-            held.current = { music: null, added: null };
+            held.current = { music: null, residual: null };
             setHold(!hold);
           }}
         >
@@ -462,11 +476,11 @@ export function LiveSpectrum({ frame, g: s, height, resize, head }: { frame: Har
           y={yOn ?? null}
           onY={pickY}
           yTitle={(p) => (p === "fit" ? `${yName(yTop(unit))} down to just under the quietest trace now (picking it again fits again)` : `${yName(yTop(unit))} down to ${yName(-Number(p))}`)}
-          xTitle={{ nyquist: "Up to half the output rate: what the stage adds above the audio band" }}
+          xTitle={{ nyquist: "Up to half the output rate, including the residual above the audio band" }}
         />
       </div>
       <ZoomPlot
-        ariaLabel="Spectrum of the music playing and of what the harmonics stage adds to it"
+        ariaLabel="Spectrum of the music playing and the harmonics stage's nonlinear residual"
         className="ups-canvas-wrap harm-live-plot"
         style={height ? { height } : undefined}
         scale="log"
@@ -475,7 +489,7 @@ export function LiveSpectrum({ frame, g: s, height, resize, head }: { frame: Har
         limits={LIMITS}
         onView={(v) => setView(sameView(v, home) ? null : v)}
         freqs={freqs}
-        mags={targets.added}
+        mags={targets.residual.length ? targets.residual : targets.music}
         mode="box"
         boxAxis="x"
         drawCurve={draw}
@@ -493,7 +507,7 @@ export function LiveSpectrum({ frame, g: s, height, resize, head }: { frame: Har
         </span>
         <span>
           <i style={{ background: "var(--accent)" }} />
-          added by the stage
+          nonlinear residual{!residual.length && " unavailable"}
         </span>
         <span className="hint">{hold ? "peak hold" : cleared ? "nothing playing" : `${Math.round(f.window_ms)} ms window, every ${Math.round(f.interval_ms)} ms`}</span>
       </div>
@@ -544,13 +558,17 @@ function runs(buckets: readonly LiveBucket[], value: (b: LiveBucket) => number |
 /** A smooth line through the buckets' values (a monotone cubic through their centres), broken at gaps. */
 function path(buckets: readonly LiveBucket[], value: (b: LiveBucket) => number | null, x: (t: number) => number, y: (v: number) => number): string {
   return runs(buckets, value, x, y)
-    .map((r) => monotonePathD(r.xs, r.ys))
+    .map((r) => {
+      if (r.xs.length > 1) return monotonePathD(r.xs, r.ys);
+      const b = r.b[0];
+      return `M${x(b.t0).toFixed(1)},${r.ys[0].toFixed(1)}H${x(b.t1).toFixed(1)}`;
+    })
     .join("");
 }
 
 /**
  * The area from `bottom` up to a smooth envelope through the buckets'
- * values (the peak band, the strips' fills), broken at gaps. A lone bucket
+ * values (the strips' fills), broken at gaps. A lone bucket
  * is its own column.
  */
 function area(buckets: readonly LiveBucket[], value: (b: LiveBucket) => number | null, x: (t: number) => number, y: (v: number) => number, bottom: number): string {
@@ -574,21 +592,15 @@ function useHidden(): [Set<number>, (k: number) => void] {
 }
 
 /**
- * The added level over time, with the music's level and the sag in their own
- * strips under it (one time axis). `height` overrides the whole chart's;
- * `onTop` (shown in the slot away from the live cards) repeats the added
- * level, sag and music level in the legend, which the numbers above already
- * give in the column.
+ * The nonlinear residual over time, with music and sag on separate scales.
+ * The legend shows current levels when the chart is pinned above the cards.
  */
 export function LiveHistoryChart({ frame, version, g, height, resize, head, onTop = false }: { frame: HarmonicsLive | null; version: number; g: LiveGraphs; height?: number; resize?: ReactNode; head?: ReactNode; onTop?: boolean }) {
   const [wrap, w] = useWidth();
-  const { range, setRange, mode, setMode } = g;
+  const { range, setRange } = g;
   const [hover, setHover] = useState<number | null>(null);
   const [hidden, toggle] = useHidden();
   const axisRef = g.axis;
-  const split = frame?.split ?? "total";
-  const canSplit = split !== "total";
-  const byParts = mode === "parts" && canSplit;
   // The newest frame's time: the chart's right edge moves with the data.
   const now = Date.now();
   const plotW = Math.max(60, w - PAD_L - PAD_R);
@@ -605,40 +617,24 @@ export function LiveHistoryChart({ frame, version, g, height, resize, head, onTo
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [version, range, n],
   );
-  const partKeys = useMemo(() => {
-    const keys = new Set<string>();
-    for (const b of buckets) for (const k of Object.keys(b.parts)) keys.add(k);
-    for (const p of frame?.parts ?? []) keys.add(p.key);
-    return [...keys].sort((a, b) => partHideKey(a) - partHideKey(b));
-  }, [buckets, frame]);
-  if (liveHistory.points.length === 0 && !frame) return <div className="harm-live-history" ref={wrap} />;
   const t1 = buckets.length ? buckets[buckets.length - 1].t1 : now;
   const t0 = t1 - range;
   const x = (t: number) => PAD_L + ((t - t0) / range) * plotW;
-  // The level axis: from the quietest line shown to the loudest peak.
+  // Fit the residual's range, including levels near the reference floor.
   let lo = Infinity;
   let hi = -Infinity;
   for (const b of buckets) {
-    if (b.added === null) continue;
-    if (!hidden.has(KEY_TOTAL) || !byParts) {
-      lo = Math.min(lo, b.added);
-      hi = Math.max(hi, b.peak ?? b.added);
-    }
-    if (byParts)
-      for (const [k, v] of Object.entries(b.parts))
-        if (!hidden.has(partHideKey(k)) && v > -150) {
-          lo = Math.min(lo, v);
-          hi = Math.max(hi, v);
-        }
+    if (b.residual === null) continue;
+    lo = Math.min(lo, b.residual);
+    hi = Math.max(hi, b.residual);
   }
   // In 20 dB steps and sticky, so it doesn't jump as the window scrolls:
   // it widens at once to fit a new level, narrows only once an end has
-  // 40 dB unused, keeps its range through silence, and starts afresh when
-  // the lines shown or the time range change.
-  const axisKey = `${range}|${byParts}|${[...hidden].sort((a, b) => a - b).join(",")}`;
+  // 40 dB unused, keeps its range through silence, and resets for a new time range.
+  const axisKey = String(range);
   if (Number.isFinite(lo)) {
-    const t0 = Math.max(-160, Math.floor((lo - 5) / 20) * 20);
-    const t1 = Math.min(20, Math.ceil((hi + 3) / 20) * 20);
+    const t0 = Math.floor((lo - 5) / 20) * 20;
+    const t1 = Math.ceil((hi + 3) / 20) * 20;
     const a = axisRef.current;
     if (!a || a.key !== axisKey) axisRef.current = { key: axisKey, y0: t0, y1: t1 };
     else {
@@ -661,7 +657,7 @@ export function LiveHistoryChart({ frame, version, g, height, resize, head, onTo
   const tickStep = y1 - y0 > 60 || mainH < 110 ? 20 : 10;
   for (let v = Math.ceil(y0 / tickStep) * tickStep; v <= y1; v += tickStep) yTicks.push(v);
   // The music's level in its own strip (its own scale, −60..0 dBFS), so it
-  // doesn't read against the main plot's dBc axis.
+  // doesn't read against the residual's axis.
   const musicTop = bottom + GAP;
   const yMusic = (v: number) => musicTop + MUSIC_H - ((Math.max(-60, Math.min(0, v)) + 60) / 60) * MUSIC_H;
   // The sag strip: 0 at its top down to the deepest sag seen (at least 1 dB).
@@ -670,24 +666,17 @@ export function LiveHistoryChart({ frame, version, g, height, resize, head, onTo
   const ySag = (v: number) => sagTop + (Math.min(sagMax, Math.max(0, v)) / sagMax) * SAG_H;
   const axisTop = showSag ? sagTop + SAG_H : showMusic ? musicTop + MUSIC_H : bottom;
   const h = axisTop + AXIS_H;
-  const latest = [...buckets].reverse().find((b) => b.added !== null) ?? null;
   const cur = frame?.state === "playing" ? frame : null;
   const hb = hover !== null ? buckets[hover] : null;
-  const accent = byParts ? "var(--fg)" : "var(--accent)";
+  const accent = "var(--accent)";
   const items: { k: number; label: string; value: string; colour: string; title: string }[] = [
     {
-      k: KEY_TOTAL,
-      label: "Added",
-      value: !onTop ? "" : cur ? `${sgn(cur.added_db, 0)} dBc` : latest?.added != null ? `${sgn(latest.added, 0)} dBc` : "-",
+      k: KEY_RESIDUAL,
+      label: "Nonlinear residual",
+      value: onTop && cur ? cur.nonlinear_db == null ? "Unavailable" : `${sgn(cur.nonlinear_db, 1)} dB` : "",
       colour: accent,
-      title: "The added content against the music out: the line is each interval's average, the shaded band its loudest moment.",
+      title: "Average residual power relative to the quiet linear prediction. Gaps mark intervals without a valid reference.",
     },
-    ...(byParts
-      ? partKeys.map((key) => {
-          const p = cur?.parts.find((q) => q.key === key);
-          return { k: partHideKey(key), label: partLabel(key), value: p ? `${sgn(p.level_db, 0)}` : "", colour: key === "even" ? bandColor(0) : key === "odd" ? bandColor(1) : bandColor(partHideKey(key) - 2), title: partTitle(key) };
-        })
-      : []),
     ...(hasSag
       ? [
           {
@@ -695,11 +684,11 @@ export function LiveHistoryChart({ frame, version, g, height, resize, head, onTo
             label: "Sag",
             value: onTop && cur ? `${sgn(-cur.layers.reduce((m, l) => Math.max(m, l.sag_db), 0), 1)} dB` : "",
             colour: "var(--bad)",
-            title: "How far the sag turns the drive down (the deepest layer): its own strip at the bottom, in dB.",
+            title: "How far the supply rail sags (the deepest approximation): its own strip at the bottom, in dB.",
           },
         ]
       : []),
-    { k: KEY_MUSIC, label: "Music", value: onTop && cur ? `${sgn(cur.music_level_dbfs, 0)} dBFS` : "", colour: "var(--muted)", title: "The music's level (RMS + 3 dB) in its own strip under the chart, −60 to 0 dBFS, to read peaks against loud passages." },
+    { k: KEY_MUSIC, label: "Path input", value: onTop && cur ? `${sgn(cur.music_level_dbfs, 0)} dBFS` : "", colour: "var(--muted)", title: "The level going into the path (a mono average, RMS + 3 dB) in its own strip under the chart, −60 to 0 dBFS, to read peaks against loud passages." },
   ];
   const onMove = (e: React.MouseEvent<SVGSVGElement>) => {
     const r = e.currentTarget.getBoundingClientRect();
@@ -715,35 +704,15 @@ export function LiveHistoryChart({ frame, version, g, height, resize, head, onTo
   return (
     <div className="harm-live-history" ref={wrap}>
       <div className="row harm-graph-head">
-        <span className="k harm-graph-title" title="The added level over time (a few points a second, kept for ten minutes while this page is open), with the sag under it.">
+        <span className="k harm-graph-title" title="Nonlinear residual and sag over time, kept for ten minutes while this page is open.">
           History
         </span>
-        <Seg<HistMode>
-          label="Lines"
-          value={byParts ? "parts" : "total"}
-          onChange={setMode}
-          options={[
-            ["total", "Total", "The total added level with its peaks"],
-            [
-              "parts",
-              split === "even_odd" ? "Even / odd" : "By order",
-              split === "orders"
-                ? "Each order's products on the music: H2 of every note plus the intermodulation the 2nd order makes between them, and so on (evaluated per channel from the stage's curve). The odd orders, and a single even order, are within about 0.1 dB of what the stage makes. With several even orders the stage's 5 Hz DC blocker acts on their sum, so in the moments just after a sudden level change in deep bass their lines are estimates (their total stays exact). Where the even orders' terms cancel each other, their total is shown instead"
-                : split === "even_odd" && frame?.split_note
-                  ? `Even and odd totals: ${frame.split_note}`
-                  : split === "even_odd"
-                  ? "An estimate. In series the orders mix (cross terms), so the split is by parity: the even and the odd part of the stage's curve. Its 5 Hz DC blocker can only be modelled, so in the moments just after a sudden level change in deep bass the lines can read well off"
-                  : `Total only: ${frame?.split_note ?? "this stage has layers with memory"}, so its products cannot be split from its curve alone`,
-              !canSplit,
-            ],
-          ]}
-        />
         <Seg<HistoryRange> label="Time range" value={range} onChange={setRange} options={HISTORY_RANGES.map((r) => [r, RANGE_TEXT[r], `The last ${RANGE_TEXT[r]}`])} />
         <div className="spacer" />
         {head}
       </div>
       <div className="harm-live-chart">
-        <svg width={w} height={h} role="img" aria-label="The added level and the sag over time" onMouseMove={onMove} onMouseLeave={() => setHover(null)}>
+        <svg width={w} height={h} role="img" aria-label="Nonlinear residual over time" onMouseMove={onMove} onMouseLeave={() => setHover(null)}>
           <rect x={PAD_L} y={top} width={plotW} height={mainH} className="mp-bg" />
           {yTicks.map((v) => (
             <g key={"y" + v}>
@@ -778,25 +747,9 @@ export function LiveHistoryChart({ frame, version, g, height, resize, head, onTo
               <path d={path(buckets, (b) => b.music, x, yMusic)} fill="none" className="harm-live-music" />
             </>
           )}
-          {!hidden.has(KEY_TOTAL) && (
-            <>
-              <path d={area(buckets, (b) => b.peak, x, y, bottom)} className="harm-live-peak" style={{ fill: accent }} />
-              <path d={path(buckets, (b) => b.added, x, y)} fill="none" style={{ stroke: accent }} strokeWidth={2} strokeLinejoin="round" />
-            </>
+          {!hidden.has(KEY_RESIDUAL) && (
+            <path d={path(buckets, (b) => b.residual, x, y)} className="harm-live-residual" fill="none" style={{ stroke: accent }} strokeWidth={2} strokeLinejoin="round" />
           )}
-          {byParts &&
-            partKeys
-              .filter((k) => !hidden.has(partHideKey(k)))
-              .map((k) => (
-                <path
-                  key={k}
-                  d={path(buckets, (b) => (b.parts[k] !== undefined && b.parts[k] > -150 ? b.parts[k] : null), x, y)}
-                  fill="none"
-                  style={{ stroke: k === "even" ? bandColor(0) : k === "odd" ? bandColor(1) : bandColor(partHideKey(k) - 2) }}
-                  strokeWidth={1.5}
-                  strokeLinejoin="round"
-                />
-              ))}
           {showSag && (
             <>
               <rect x={PAD_L} y={sagTop} width={plotW} height={SAG_H} className="mp-bg" />
@@ -817,17 +770,7 @@ export function LiveHistoryChart({ frame, version, g, height, resize, head, onTo
         {hb && hb.n > 0 && (
           <div className="harm-live-tip" style={tipX > w / 2 ? { right: w - tipX + 8 } : { left: tipX + 8 }}>
             <div className="hint">{clock((hb.t0 + hb.t1) / 2)}</div>
-            <div>
-              Added {sgn(hb.added ?? -160, 1)} dBc <span className="hint">peak {sgn(hb.peak ?? -160, 1)}</span>
-            </div>
-            {byParts &&
-              partKeys
-                .filter((k) => hb.parts[k] !== undefined)
-                .map((k) => (
-                  <div key={k}>
-                    {partLabel(k)} {sgn(hb.parts[k], 1)} dBc
-                  </div>
-                ))}
+            <div>Nonlinear residual {hb.residual === null ? "unavailable" : `${sgn(hb.residual, 1)} dB`}</div>
             {hasSag && <div>Sag {sgn(-(hb.sag ?? 0), 2)} dB</div>}
             <div>Music {sgn(hb.music ?? -160, 1)} dBFS</div>
           </div>
@@ -840,10 +783,8 @@ export function LiveHistoryChart({ frame, version, g, height, resize, head, onTo
             {c.label} {c.value && <span className="mono harm-live-val">{c.value}</span>}
           </button>
         ))}
-        <span className="hint">dB relative to the music{showMusic ? "; the music's own strip in dBFS" : ""}</span>
+        <span className="hint">dB relative to the quiet prediction{showMusic ? " · music level in dBFS" : ""}</span>
       </div>
-      {byParts && split === "orders" && <p className="harm-plot-help">each order's line is its harmonics of every note plus the intermodulation it makes between notes · click a line to hide it</p>}
-      {!canSplit && frame?.split_note && mode === "parts" && <p className="harm-plot-help">Total only: {frame.split_note}.</p>}
     </div>
   );
 }

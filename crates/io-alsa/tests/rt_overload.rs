@@ -3,10 +3,10 @@
 //! keeps a busy real-time thread under the limit by napping.
 //!
 //! `RLIMIT_RTTIME` is per process, so this file holds a single test (its
-//! own process). It runs for real when rtkit grants real-time scheduling
-//! (`SCHED_RR`) to the
-//! test thread; otherwise it raises `SIGXCPU` itself and checks the
-//! handler (simulated). The output says which ran.
+//! own process). By default it raises `SIGXCPU` itself and checks the
+//! handler and the run guard (simulated). With `AUDIVANE_IT_RT=1` it runs
+//! for real under rtkit's real-time scheduling (`SCHED_RR`) and fails if
+//! rtkit does not grant it (DEV.md).
 
 use audivane_io_alsa::{
     RunGuard, audio_thread_demotion_failures, audio_thread_demotions, current_tid,
@@ -188,19 +188,23 @@ fn simulated_run() {
     assert!(forced.naps() >= 5, "napped {} times", forced.naps());
     signal_at_normal_priority_is_no_demotion();
     eprintln!(
-        "rt_overload: SIMULATED (rtkit did not grant real-time scheduling): handler and run guard"
+        "rt_overload: SIMULATED (AUDIVANE_IT_RT=1 runs it under real-time scheduling): handler and run guard"
     );
 }
 
 #[test]
 fn an_overloaded_realtime_thread_is_demoted_not_killed() {
-    std::thread::spawn(|| match promote_current_thread_rt(10) {
-        Ok(_) if thread_is_realtime(0) => real_run(),
-        other => {
-            eprintln!(
-                "rt_overload: rtkit promotion unavailable: {:?}",
-                other.err()
+    let real = std::env::var_os("AUDIVANE_IT_RT").is_some();
+    std::thread::spawn(move || {
+        if real {
+            promote_current_thread_rt(10)
+                .expect("AUDIVANE_IT_RT is set: rtkit must grant real-time scheduling");
+            assert!(
+                thread_is_realtime(0),
+                "AUDIVANE_IT_RT is set: the thread did not become real-time"
             );
+            real_run();
+        } else {
             simulated_run();
         }
     })

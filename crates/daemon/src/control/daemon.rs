@@ -196,10 +196,6 @@ impl Daemon {
         self.shutdown.wait_timeout(timeout)
     }
 
-    pub fn is_stopping(&self) -> bool {
-        self.shutdown.is_requested()
-    }
-
     /// Shut everything down: stop admitting requests, drain active dispatches,
     /// flush queued config writes, give the default sink back, stop the
     /// watchers, close the engine, and join the persistence worker.

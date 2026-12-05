@@ -23,6 +23,7 @@ required-features = ["gui"]
 [features]
 default = []
 gui = [
+    "dep:env_logger",
     "dep:tauri",
     "dep:tauri-build",
     "dep:tauri-plugin-dialog",
@@ -47,7 +48,7 @@ serde.workspace = true
 serde_json.workspace = true
 hound.workspace = true
 log.workspace = true
-env_logger.workspace = true
+env_logger = { workspace = true, optional = true }
 libc = "0.2"
 zbus = "6"
 tempfile = "3"

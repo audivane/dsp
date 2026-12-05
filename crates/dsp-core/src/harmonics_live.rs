@@ -5,11 +5,12 @@
 //! curve makes `k`-th harmonics of every note and the intermodulation
 //! between them. What is exact is the curve's own decomposition:
 //!
-//! - **Orders** (a parallel stage of static Chebyshev layers: no sag or
+//! - **Orders** (a single static Chebyshev layer: no sag or
 //!   bias, no tilt, no flux or tape layer): the stage is
 //!   `y = L x + Σ_k a_k D_k(x)` with `D_k` the Chebyshev term minus its
 //!   value and slope at 0, so each order's products on the actual music are
-//!   `a_k D_k(x)`, evaluated from the tapped input.
+//!   `a_k D_k(x)`, evaluated from the tapped input. Linear wiring gains
+//!   set the level into the curve and scale its products at the output.
 //! - **Even / odd** (a series chain of such layers): the chain is still a
 //!   curve `f`, so its even part `(f(x) + f(−x)) / 2` and odd part
 //!   `(f(x) − f(−x)) / 2` are well defined, but cross terms between layers
@@ -22,7 +23,7 @@
 //! holds the DC of the music before the window, and after a loud bass
 //! passage it decays through the window. Each even part runs through the
 //! same filter, started in its steady state for the window repeated. For
-//! a parallel stage [`LiveCurve::eval_with`] then takes the stage's own
+//! a single layer [`LiveCurve::eval_with`] then takes the stage's own
 //! state (read at a block's end on the audio thread): a single even order
 //! carries exactly what the stage's blocker carries; several share that
 //! one blocker, so the state goes to their total and each line is an
@@ -38,8 +39,9 @@
 //! The curve acts on each channel: a split of several channels' mean
 //! output evaluates it per channel and averages the parts.
 
-use super::{Harmonics, LEN, T_AT_0, T_SLOPE_0};
-use audivane_protocol::{HarmonicsConfig, HarmonicsLayer};
+use super::HarmonicsAnalysisConfig;
+use super::{Harmonics, INPUT_LIMIT, LEN, T_AT_0, T_SLOPE_0};
+use audivane_protocol::HarmonicsLayer;
 
 /// Working buffers [`LiveCurve::eval_with`] reuses across calls.
 #[derive(Clone, Debug, Default)]
@@ -68,6 +70,7 @@ pub enum LiveSplit {
 /// One static layer: `linear · x_c + Σ coef_k D_k(x_c) + over`.
 #[derive(Clone, Debug)]
 struct CurveStage {
+    wire_gain: Option<f64>,
     linear: f64,
     coef: [f64; LEN],
     top: usize,
@@ -149,6 +152,9 @@ impl CurveStage {
     #[inline]
     fn parts(&self, raw: f64) -> (f64, f64, f64) {
         let x = if raw.is_finite() { raw } else { 0.0 };
+        if let Some(gain) = self.wire_gain {
+            return (0.0, 0.0, x * gain);
+        }
         let xc = x.clamp(-1.0, 1.0);
         let rest = self.linear * xc + (x - xc);
         let two_x = 2.0 * xc;
@@ -172,6 +178,8 @@ pub struct LiveCurve {
     stages: Vec<CurveStage>,
     /// With [`LiveSplit::Orders`]: the orders with a term.
     orders: Vec<usize>,
+    order_input_gain: f64,
+    order_output_gain: f64,
     linear_gain: f64,
 }
 
@@ -209,8 +217,8 @@ impl LiveCurve {
         let _ = self.eval_with(x, out, &mut LiveScratch::default(), None);
     }
 
-    /// [`Self::eval`] with reused working buffers and, for a parallel
-    /// stage, the real DC blocker's state `seed = (i, z)` just before
+    /// [`Self::eval`] with reused working buffers and, for a single
+    /// layer, the real DC blocker's state `seed = (i, z)` just before
     /// sample `i` of `x` (the stage's own state, read at a block's end), so
     /// the even orders carry the music before the window as the stage's
     /// blocker does instead of the window looped: exactly for one even
@@ -241,7 +249,8 @@ impl LiveCurve {
                 let top = self.orders.last().copied().unwrap_or(1);
                 for (i, &raw) in x.iter().enumerate() {
                     let v = if raw.is_finite() { raw } else { 0.0 };
-                    let xc = v.clamp(-1.0, 1.0);
+                    let xc = (v.clamp(-INPUT_LIMIT, INPUT_LIMIT) * self.order_input_gain)
+                        .clamp(-1.0, 1.0);
                     let two_x = 2.0 * xc;
                     let (mut t_prev, mut t) = (1.0, xc);
                     let mut j = 0;
@@ -255,7 +264,15 @@ impl LiveCurve {
                         }
                     }
                 }
-                self.even_orders(st, out, scratch, seed)
+                // The seed is in the bank's units. Apply downstream gain
+                // after matching the bank's DC blocker state.
+                let fit = self.even_orders(st, n, out, scratch, seed);
+                if self.order_output_gain != 1.0 {
+                    for sample in out.iter_mut().flatten().chain(&mut scratch.e) {
+                        *sample *= self.order_output_gain;
+                    }
+                }
+                fit
             }
             LiveSplit::EvenOdd => {
                 let (even, odd) = out.split_at_mut(1);
@@ -310,11 +327,11 @@ impl LiveCurve {
     fn even_orders(
         &self,
         st: &CurveStage,
+        n: usize,
         out: &mut [Vec<f64>],
         scratch: &mut LiveScratch,
         seed: Option<(usize, f64)>,
     ) -> LiveFit {
-        let n = out.first().map_or(0, Vec::len);
         let at = seed.map_or(0, |(i, _)| i.min(n));
         let evens = || (0..self.orders.len()).filter(|&j| self.orders[j].is_multiple_of(2));
         let count = evens().count();
@@ -402,18 +419,25 @@ pub struct LiveFit {
 
 /// Why the stage built for `config` has no [`LiveCurve`], from its layers
 /// alone (before building, so a tape layer is never calibrated here).
-fn memory_reason(config: &HarmonicsConfig) -> Option<&'static str> {
+fn memory_reason(config: &HarmonicsAnalysisConfig) -> Option<&'static str> {
     config
         .layers
         .iter()
         .filter(|l| l.enabled() && l.amount() > 0.0)
         .find_map(|l| match l {
+            HarmonicsLayer::RectifiedSet(_) => Some("the rectified SET has a supply and a transformer with memory"),
             HarmonicsLayer::Flux(_) => Some(
                 "a transformer layer has memory (its shelves): its products depend on what came before",
             ),
             HarmonicsLayer::Hysteresis(_) => {
                 Some("a tape layer has memory (hysteresis): its products depend on what came before")
             }
+            HarmonicsLayer::Chebyshev(c) if crate::harmonics_load::applies(c, config) => Some(
+                "a layer that follows the load drives its curve through a filter: its products depend on what came before",
+            ),
+            HarmonicsLayer::Chebyshev(c) if c.clips() && !c.is_dynamic() => Some(
+                "a layer driven past its edge or crossing over has memory (its oversampling, feedback and blocking): its products depend on what came before",
+            ),
             HarmonicsLayer::Chebyshev(_) => None,
         })
 }
@@ -421,18 +445,21 @@ fn memory_reason(config: &HarmonicsConfig) -> Option<&'static str> {
 /// The stage `config` builds at `output_rate` as a [`LiveCurve`], or why it
 /// has none (a layer with memory). Off the audio thread: builds the stage
 /// (static Chebyshev layers only, which build fast).
-pub fn live_curve(config: &HarmonicsConfig, output_rate: f64) -> Result<LiveCurve, String> {
+pub fn live_curve(config: &HarmonicsAnalysisConfig, output_rate: f64) -> Result<LiveCurve, String> {
     if let Some(why) = memory_reason(config) {
         return Err(why.into());
     }
-    let stage = Harmonics::try_new(config, output_rate, 1).map_err(|e| e.to_string())?;
+    let stage = Harmonics::try_analysis(config, output_rate, 1).map_err(|e| e.to_string())?;
     stage.live_curve()
 }
 
 impl Harmonics {
     /// This stage as a [`LiveCurve`] ([`live_curve`]).
     pub fn live_curve(&self) -> Result<LiveCurve, String> {
-        let one = |h: &Harmonics| -> Result<CurveStage, String> {
+        fn one(h: &Harmonics) -> Result<CurveStage, String> {
+            if h.circuit.is_some() || h.output.is_some() {
+                return Err("the circuit or loaded output network has memory".into());
+            }
             if let Some(g) = h.groups.first() {
                 return Err(match g {
                     crate::harmonics_layer::LayerGroup::Dynamic(_) => {
@@ -444,6 +471,12 @@ impl Harmonics {
                     crate::harmonics_layer::LayerGroup::Hysteresis(_) => {
                         "a tape layer has memory (hysteresis)"
                     }
+                    crate::harmonics_layer::LayerGroup::Load(_) => {
+                        "a layer that follows the load drives its curve through a filter"
+                    }
+                    crate::harmonics_layer::LayerGroup::Clip(_) => {
+                        "a layer driven past its edge or crossing over has memory (its oversampling, feedback and blocking)"
+                    }
                 }
                 .into());
             }
@@ -451,31 +484,76 @@ impl Harmonics {
                 return Err("tilted orders pass through filters, which have memory".into());
             }
             Ok(CurveStage {
+                wire_gain: h.wire_gain.map(|g| g * h.volume_point_gain()),
                 linear: h.bank.linear,
                 coef: h.bank.coef,
                 top: h.bank.top,
                 dc: h.bank.dc_block.then_some((h.bank.hpf_b0, h.bank.hpf_a1)),
             })
-        };
-        if self.is_series() {
-            let stages = self.series.iter().map(one).collect::<Result<Vec<_>, _>>()?;
-            Ok(LiveCurve {
-                split: LiveSplit::EvenOdd,
-                stages,
-                orders: Vec::new(),
-                linear_gain: self.linear_gain(),
-            })
-        } else {
-            let st = one(self)?;
-            let orders = (2..=st.top).filter(|&k| st.coef[k] != 0.0).collect();
-            Ok(LiveCurve {
-                split: LiveSplit::Orders,
-                stages: vec![st],
-                orders,
-                linear_gain: self.linear_gain(),
-            })
         }
+
+        fn add_scale(stages: &mut Vec<CurveStage>, gain: f64) {
+            if gain != 1.0 {
+                stages.push(CurveStage {
+                    wire_gain: Some(gain),
+                    linear: 1.0,
+                    coef: [0.0; LEN],
+                    top: 0,
+                    dc: None,
+                });
+            }
+        }
+
+        fn append(h: &Harmonics, stages: &mut Vec<CurveStage>) -> Result<(), String> {
+            if h.output.is_some() || h.circuit.is_some() {
+                return Err("the circuit or loaded output network has memory".into());
+            }
+            add_scale(stages, h.input_trim);
+            if h.series.is_empty() {
+                stages.push(one(h)?);
+            } else {
+                for child in &h.series {
+                    append(child, stages)?;
+                }
+            }
+            add_scale(stages, h.output_trim);
+            Ok(())
+        }
+
+        let mut stages = Vec::new();
+        append(self, &mut stages)?;
+        let mut banks = stages
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.wire_gain.is_none());
+        if let (Some((index, bank)), None) = (banks.next(), banks.next()) {
+            let gain = |wires: &[CurveStage]| wires.iter().filter_map(|s| s.wire_gain).product();
+            return Ok(LiveCurve {
+                split: LiveSplit::Orders,
+                orders: (2..=bank.top).filter(|&k| bank.coef[k] != 0.0).collect(),
+                order_input_gain: gain(&stages[..index]),
+                order_output_gain: gain(&stages[index + 1..]),
+                stages: vec![bank.clone()],
+                linear_gain: self.linear_gain(),
+            });
+        }
+        Ok(LiveCurve {
+            split: LiveSplit::EvenOdd,
+            stages,
+            orders: Vec::new(),
+            order_input_gain: 1.0,
+            order_output_gain: 1.0,
+            linear_gain: self.linear_gain(),
+        })
     }
+}
+
+pub fn wiring_live_curve(
+    config: &audivane_protocol::HarmonicsConfig,
+    output_rate: f64,
+) -> Result<LiveCurve, String> {
+    let stage = Harmonics::try_new(config, output_rate, 1).map_err(|e| e.to_string())?;
+    stage.live_curve()
 }
 
 #[cfg(test)]
@@ -501,9 +579,9 @@ mod tests {
     fn orders_sum_to_the_stage_output() {
         let rate = 96_000.0;
         for (dc_block, tol_db) in [(false, -250.0), (true, -35.0)] {
-            let mut cfg = HarmonicsConfig::from_preset("se_triode_high_mu").unwrap();
+            let mut cfg = HarmonicsAnalysisConfig::from_preset("se_triode_high_mu").unwrap();
             cfg.dc_block = dc_block;
-            let mut stage = Harmonics::try_new(&cfg, rate, 1).unwrap();
+            let mut stage = Harmonics::try_analysis(&cfg, rate, 1).unwrap();
             let curve = stage.live_curve().unwrap();
             assert_eq!(curve.split(), LiveSplit::Orders);
             assert!(curve.orders().contains(&2));
@@ -529,6 +607,47 @@ mod tests {
                 "dc_block {dc_block}: residual {rel_db:.1} dB under the products"
             );
             eprintln!("dc_block {dc_block}: residual {rel_db:.1} dB relative to the added content");
+        }
+    }
+
+    #[test]
+    fn wired_order_matches_playback_through_gain_and_dc_transient() {
+        use audivane_protocol::{HarmonicsConfig, HarmonicsDeviceKind};
+
+        let rate = 96_000.0;
+        let mut config = HarmonicsConfig::from_preset("se_triode_high_mu").unwrap();
+        config.devices[0].outputs[0].nominal_peak_v *= 0.65;
+        let fit = config.devices.iter_mut().find(|d| d.id == "fit").unwrap();
+        fit.outputs[0].nominal_peak_v *= 1.7;
+        let HarmonicsDeviceKind::Amplifier(amp) = &mut fit.kind else {
+            unreachable!();
+        };
+        let HarmonicsLayer::Chebyshev(layer) = &mut amp.approximation.as_mut().unwrap().layers[0]
+        else {
+            unreachable!();
+        };
+        layer.levels_db[1..].fill(None);
+
+        let mut stage = Harmonics::try_new(&config, rate, 1).unwrap();
+        let curve = stage.live_curve().unwrap();
+        assert_eq!(curve.split(), LiveSplit::Orders);
+        assert_eq!(curve.orders(), &[2]);
+
+        // The loud lead-in charges the blocker before the quiet window.
+        stage.process(&mut [&mut [0.8; 8192]]);
+        let dc = stage.live_dc(0).unwrap();
+        assert!(dc.abs() > 0.01);
+        let input = tone(8192, rate, &[55.0, 440.0], 0.06);
+        let mut output = input.clone();
+        stage.process(&mut [&mut output]);
+
+        let mut parts = Vec::new();
+        let mut scratch = LiveScratch::default();
+        let fit = curve.eval_with(&input, &mut parts, &mut scratch, Some((0, dc)));
+        assert!(fit.exact);
+        assert_eq!(scratch.even_total(), parts[0]);
+        for ((x, y), h2) in input.into_iter().zip(output).zip(&parts[0]) {
+            assert!((y - curve.linear_gain() * x - h2).abs() < 1e-12);
         }
     }
 }

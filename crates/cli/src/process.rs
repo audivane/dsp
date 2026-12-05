@@ -28,6 +28,19 @@ pub fn run(args: ProcessArgs) -> Result<i32> {
     let out_bits = config.output.bits;
     let dither = config.output.dither;
     let irs = load_irs(&config, wav.rate, wav.channels)?;
+    let brir = match config.crossfeed.as_ref().filter(|c| c.wants_binaural()) {
+        Some(cf) => Some(
+            audivane_dsp_brir::load(
+                &cf.binaural_path,
+                audivane_dsp_brir::Angles {
+                    azimuth_deg: cf.speaker_azimuth_deg,
+                    elevation_deg: cf.speaker_elevation_deg,
+                },
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
+        ),
+        None => None,
+    };
     let ratio = if passthrough {
         audivane_protocol::RateRatio::ONE
     } else {
@@ -51,7 +64,7 @@ pub fn run(args: ProcessArgs) -> Result<i32> {
     };
 
     let started = Instant::now();
-    let mut chain = Chain::try_new(spec)?;
+    let mut chain = Chain::try_new_with_binaural(spec, brir)?;
     let latency = chain.latency_out_frames();
 
     let channels = wav.channels;

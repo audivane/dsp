@@ -5,15 +5,18 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ChebyshevLayer, FluxLayer, HarmonicsConfig, HarmonicsLayer, HarmonicsSpectrum, HysteresisLayer } from "../api/types";
-import { sagOn } from "../lib/effects";
+import { sagOn, sagRailDb, sagScreenDb } from "../lib/effects";
 import { fmtDb, fmtFreq, minus } from "../lib/format";
+import { resolveFlux } from "../lib/fluxLink";
+import { blankPath, configFromPath, newAmplifier, type LayerSettings } from "../lib/harmonicsDevices";
+import { layerPlotKey, readoutVolumeKey } from "../lib/harmonicsDrive";
 import { SAG_TEST, SAG_TEST_SECONDS, chebApplied, chebCurve, fluxCurve, fluxDrive, fluxH3Db, harmonicsDb, niceGain, sagTrace } from "../lib/harmonicsCurves";
-import { errorText, store } from "../store/store";
+import { errorText, store, useApp } from "../store/store";
 import { BAND_COLORS } from "./eqColors";
 
 const fmtHz = (f: number) => (f >= 1000 ? `${fmtFreq(f).slice(0, -1)} kHz` : `${fmtFreq(f)} Hz`);
 
-interface Series {
+export interface Series {
   xs: readonly number[];
   ys: readonly number[];
   colour: string;
@@ -22,7 +25,7 @@ interface Series {
   label?: string;
 }
 
-interface Axis {
+export interface Axis {
   min: number;
   max: number;
   ticks: readonly number[];
@@ -36,7 +39,7 @@ const PT = 8;
 const PB = 18;
 
 /** A small SVG line chart (fixed axes, no interaction). */
-function Chart({ x, y, series, height = 170, label, square, marks }: { x: Axis; y: Axis; series: Series[]; height?: number; label: string; square?: boolean; marks?: { x: number; y: number; text: string; colour: string; below?: boolean }[] }) {
+export function Chart({ x, y, series, height = 170, label, square, marks }: { x: Axis; y: Axis; series: Series[]; height?: number; label: string; square?: boolean; marks?: { x: number; y: number; text: string; colour: string; below?: boolean }[] }) {
   const wrap = useRef<HTMLDivElement>(null);
   const [w, setW] = useState(300);
   useEffect(() => {
@@ -120,12 +123,12 @@ const grid = (n: number, f: (x: number) => number, lo = -1, hi = 1) => {
 const cycle = (n = 256) => Array.from({ length: n }, (_, i) => (2 * Math.PI * i) / (n - 1));
 
 /** The explainer under a layer's editor: collapsed by default, drawn only when open. */
-export function LayerExplain({ layer, index, stage }: { layer: HarmonicsLayer; index: number; stage: HarmonicsConfig }) {
+export function LayerExplain({ layer, stage, biasReach, summary = "What this approximation does to a sine" }: { layer: HarmonicsLayer; stage: LayerSettings; biasReach?: number; summary?: string }) {
   const [open, setOpen] = useState(false);
   return (
     <details className="harm-explain" open={open} onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}>
-      <summary>What this layer does to a sine</summary>
-      {open && (layer.kind === "chebyshev" ? <ChebyshevExplain layer={layer} /> : layer.kind === "flux" ? <FluxExplain layer={layer} /> : <TapeExplain layer={layer} index={index} stage={stage} />)}
+      <summary>{summary}</summary>
+      {open && (layer.kind === "chebyshev" ? <ChebyshevExplain layer={layer} biasReach={biasReach} loaded={!!stage.output_stage?.enabled && (layer.load_law?.exponent ?? 0) !== 0} /> : layer.kind === "flux" ? <FluxExplain layer={resolveFlux(layer, stage.output_stage)} /> : <TapeExplain layer={layer} dcBlock={stage.dc_block} />)}
     </details>
   );
 }
@@ -138,7 +141,7 @@ function BendToggle({ on, set }: { on: boolean; set: (v: boolean) => void }) {
   );
 }
 
-function ChebyshevExplain({ layer }: { layer: ChebyshevLayer }) {
+function ChebyshevExplain({ layer, biasReach, loaded }: { layer: ChebyshevLayer; biasReach?: number; loaded: boolean }) {
   const [bend, setBend] = useState(false);
   const a = useMemo(() => chebApplied(layer), [layer]);
   const curve = (v: number) => chebCurve(a, v);
@@ -155,7 +158,7 @@ function ChebyshevExplain({ layer }: { layer: ChebyshevLayer }) {
   const mag = niceGain(peak, 0.8);
   const hs = harmonicsDb(curve, 1, 5);
   const xs = th.map((t) => t / (2 * Math.PI));
-  const dyn = sagOn(layer.sag) || (layer.bias?.depth ?? 0) !== 0;
+  const dyn = layer.amount > 0 && (layer.shared_supply || sagOn(layer.sag) || (layer.bias?.depth ?? 0) !== 0);
   return (
     <>
       <p className="stage-note">
@@ -168,7 +171,7 @@ function ChebyshevExplain({ layer }: { layer: ChebyshevLayer }) {
             <BendToggle on={bend} set={setBend} />
           </div>
           <Chart label="Transfer curve against the straight line" square x={unitAxis} y={unitAxis} series={[{ ...grid(2, (x) => x), colour: MUTED, dash: true, width: 1.2 }, { ...tc, colour: ACCENT }]} />
-          <p className="stage-note">Dashed: a perfect amplifier. Solid: this layer, input across, output up{bend ? ", its bend drawn ten times deeper" : ""}.</p>
+          <p className="stage-note">Dashed: a perfect amplifier. Solid: this approximation, input across, output up{bend ? ", its bend drawn ten times deeper" : ""}.</p>
         </div>
         <div>
           <span className="k">Wave in and out</span>
@@ -178,16 +181,21 @@ function ChebyshevExplain({ layer }: { layer: ChebyshevLayer }) {
           <p className="stage-note">The output minus the clean sine: the harmonics on their own.</p>
         </div>
       </div>
-      {dyn && <SagExplain layer={layer} />}
+      {dyn && (layer.shared_supply ? (
+        <p className="stage-note">The plate follows approximation {layer.shared_supply.donor_layer + 1} through its decoupling RC. The live view shows each approximation’s sag and bias as the signal plays.</p>
+      ) : <SagExplain layer={layer} reach={biasReach} loaded={loaded} />)}
     </>
   );
 }
 
-function SagExplain({ layer }: { layer: ChebyshevLayer }) {
-  const tr = useMemo(() => sagTrace(layer), [layer]);
+function SagExplain({ layer, reach, loaded }: { layer: ChebyshevLayer; reach?: number; loaded: boolean }) {
+  const tr = useMemo(() => sagTrace(layer, reach), [layer, reach]);
+  const fixed = layer.bias?.kind === "fixed";
+  const pair = layer.bias?.topology === "push_pull";
   const sag = sagOn(layer.sag);
   const bias = (layer.bias?.depth ?? 0) !== 0;
   const lo = Math.min(-24, Math.floor((Math.min(...tr.driveDb) - 2) / 6) * 6);
+  const top = Math.max(0, Math.ceil(Math.max(...tr.driveDb) * 2) / 2);
   const hAll = [...tr.h2, ...tr.h3, ...tr.h2Rest, ...tr.h3Rest].filter((v) => v > -199);
   const hMax = Math.min(0, Math.ceil((Math.max(...hAll, -60) + 5) / 20) * 20);
   const hMin = Math.max(-160, Math.floor((Math.min(...hAll, -60) - 5) / 20) * 20);
@@ -195,21 +203,39 @@ function SagExplain({ layer }: { layer: ChebyshevLayer }) {
   for (let v = hMax; v >= hMin; v -= 20) hTicks.push(v);
   const yTicks: number[] = [];
   for (let v = 0; v >= lo; v -= 6) yTicks.push(v);
+  if (top >= 3) yTicks.unshift(top);
   const tAxis: Axis = { min: 0, max: SAG_TEST_SECONDS, ticks: [0, 1, 2, 3, 4], fmt: (v) => `${v} s` };
   const maxBias = Math.max(...tr.bias.map(Math.abs));
+  const railDb = sag ? sagRailDb(layer.sag!) * layer.amount : 0;
+  const screenDb = sag ? sagScreenDb(layer.sag!) * layer.amount : 0;
+  // The rail's timing is the plate's, or the screen's when only the screen sags.
+  const railTiming = railDb > 0 ? layer.sag : layer.sag?.screen;
   return (
     <div className="harm-explain-grid">
       <div>
         <span className="k">{sag ? "Level into the curve (dB)" : "Operating point"}</span>
         {sag ? (
-          <Chart label="Input level and the drive after sag over the test signal" height={140} x={tAxis} y={{ min: lo, max: 0, ticks: yTicks }} series={[{ xs: tr.t, ys: tr.inputDb, colour: MUTED, dash: true, width: 1.2, label: "input" }, { xs: tr.t, ys: tr.driveDb, colour: ACCENT, label: "drive after sag" }]} />
+          <Chart label="Input level and the level the curve sees under the sagging rail, over the test signal" height={140} x={tAxis} y={{ min: lo, max: top, ticks: yTicks }} series={[{ xs: tr.t, ys: tr.inputDb, colour: MUTED, dash: true, width: 1.2, label: "input" }, { xs: tr.t, ys: tr.driveDb, colour: ACCENT, label: "into the curve (rail sagged)" }]} />
         ) : (
           <Chart label="The bias operating point over the test signal" height={140} x={tAxis} y={{ min: -Math.max(0.01, maxBias) * 1.2, max: Math.max(0.01, maxBias) * 1.2, ticks: [0], fmt: () => "0" }} series={[{ xs: tr.t, ys: tr.bias, colour: ACCENT, label: "operating point" }]} />
         )}
         <p className="stage-note">
           Test signal: quiet ({SAG_TEST[0][1]} dBFS), a long loud passage (0 dBFS), quiet, then a short loud hit.{" "}
-          {sag && `Sag ${fmtDb(-(layer.sag!.depth_db * layer.amount), 1)} dB at full level, attack ${layer.sag!.attack_ms} ms, release ${layer.sag!.release_ms} ms. `}
-          {bias && `Bias moves the operating point to ${(100 * Math.abs(maxBias)).toFixed(1)} % of full scale on loud passages (attack ${layer.bias!.attack_ms} ms, release ${layer.bias!.release_ms} ms).`}
+          {sag && (
+            <>
+              {railDb > 0 && `Rail sag ${fmtDb(-railDb, 1)} dB at full output, attack ${layer.sag!.attack_ms} ms, release ${layer.sag!.release_ms} ms: the lower rail drives the curve harder. `}
+              {screenDb > 0 && `Screen sag ${fmtDb(-screenDb, 1)} dB at full output, attack ${layer.sag!.screen!.attack_ms} ms, release ${layer.sag!.screen!.release_ms} ms: the lower screen rail drives the curve harder. `}
+            </>
+          )}
+          {bias &&
+            (fixed
+              ? sag
+                ? `Fixed bias: the operating point moves with the rail, to ${(100 * Math.abs(maxBias)).toFixed(1)} % of full scale on loud passages (the rail's timing, attack ${railTiming!.attack_ms} ms, release ${railTiming!.release_ms} ms).`
+                : "Fixed bias moves only with a sagging rail: without sag it stays put."
+              : `Bias moves the operating point to ${(100 * Math.abs(maxBias)).toFixed(1)} % of full scale on loud passages (attack ${layer.bias!.attack_ms} ms, release ${layer.bias!.release_ms} ms).`)}
+          {bias && pair && " A push-pull pair shifts both halves together, so only the odd harmonics move."}
+          {bias && reach !== undefined && Math.abs(reach) < Math.abs(layer.bias!.depth * layer.amount) && ` Held at ${(100 * Math.abs(reach)).toFixed(1)} %, the reach the stage's peak bound allows.`}
+          {sag && loaded && " Drawn into the tap's nominal load: in playback this approximation’s rail follows the current its load draws, so a higher load sags it (and a fixed bias with it) less, a dip more."}
         </p>
       </div>
       <div>
@@ -226,7 +252,7 @@ function SagExplain({ layer }: { layer: ChebyshevLayer }) {
             { xs: tr.t, ys: tr.h3, colour: BAND_COLORS[1], label: "H3" },
           ]}
         />
-        <p className="stage-note">Dashed: without {sag && bias ? "sag and bias" : sag ? "sag" : "bias"}. {sag ? "A short hit ends before a slow attack reacts; loud passages come out a little quieter and cleaner." : "Sustained loud passages shift the even/odd balance; the level stays put."}</p>
+        <p className="stage-note">Dashed: without {sag && bias ? "sag and bias" : sag ? "sag" : "bias"}. {sag ? "A short hit ends before a slow attack reacts; loud passages come out a little quieter and more distorted." : "Sustained loud passages shift the even/odd balance; the level stays put."}</p>
       </div>
     </div>
   );
@@ -256,7 +282,7 @@ function FluxExplain({ layer }: { layer: FluxLayer }) {
           <BendToggle on={bend} set={setBend} />
         </div>
         <Chart
-          label="The flux layer's soft S-curve at the calibration frequency and above the corner"
+          label="The flux approximation's soft S-curve at the calibration frequency and above the corner"
           square
           x={unitAxis}
           y={unitAxis}
@@ -287,17 +313,20 @@ function FluxExplain({ layer }: { layer: FluxLayer }) {
   );
 }
 
-/** One cycle through the tape layer alone at its calibration frequency, 0 dBFS, from the engine. */
-function useLoop(stage: HarmonicsConfig, index: number, freq: number) {
+/** One cycle through the tape approximation alone at its calibration frequency, 0 dBFS, from the engine. */
+function useLoop(layerConfig: HarmonicsConfig, freq: number) {
   const st = store();
   const [data, setData] = useState<HarmonicsSpectrum | null>(null);
   const [error, setError] = useState<string | null>(null);
   const seq = useRef(0);
-  const key = JSON.stringify([stage.layers[index], stage.dc_block, freq]);
+  // The master volume drives the path: the loop is at the volume now.
+  const volume = useApp((a) => readoutVolumeKey(layerConfig, a.status?.volume?.volume_db));
+  const rate = useApp((a) => a.status?.output_rate || null);
+  const key = layerPlotKey(layerConfig, freq, volume, rate);
   useEffect(() => {
     const my = ++seq.current;
     const t = setTimeout(() => {
-      st.harmonicsSpectrum({ ...stage, enabled: true }, freq, 0, [{ kind: "layer", layer: index }], () => my === seq.current)
+      st.harmonicsSpectrum(layerConfig, freq, 0, [{ kind: "stage" }], () => my === seq.current)
         .then((r) => {
           if (my === seq.current) {
             setData(r);
@@ -308,15 +337,24 @@ function useLoop(stage: HarmonicsConfig, index: number, freq: number) {
           if (my === seq.current) setError(errorText(e));
         });
     }, 250);
-    return () => clearTimeout(t);
+    return () => {
+      clearTimeout(t);
+      ++seq.current;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
-  return { data, error };
+  return { data: rate === null || data?.rate_hz === rate ? data : null, error };
 }
 
-function TapeExplain({ layer, index, stage }: { layer: HysteresisLayer; index: number; stage: HarmonicsConfig }) {
+function TapeExplain({ layer, dcBlock }: {
+  layer: HysteresisLayer;
+  dcBlock: boolean;
+}) {
   const freq = Math.min(20000, Math.max(20, layer.calibration_hz));
-  const { data, error } = useLoop(stage, index, freq);
+  const config = configFromPath({ ...blankPath(true), dc_block: dcBlock,
+    devices: [{ ...newAmplifier("line"), approximation: { layers: [{ ...layer, kind: "hysteresis", enabled: true }] } }],
+  });
+  const { data, error } = useLoop(config, freq);
   const line = data?.lines[0];
   const loop = useMemo(() => {
     if (!line) return null;
@@ -343,7 +381,7 @@ function TapeExplain({ layer, index, stage }: { layer: HysteresisLayer; index: n
         {error && <div className="notice warn">Loop unavailable: {error}</div>}
         {loop ? (
           <Chart
-            label="Output against input for one cycle of a full-scale sine through the tape layer"
+            label="Output against input for one cycle of a full-scale sine through the tape approximation"
             square
             x={unitAxis}
             y={{ min: -1.25, max: 1.25, ticks: UNIT }}

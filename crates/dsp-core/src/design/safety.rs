@@ -519,7 +519,7 @@ fn peak_index(h: &[f64]) -> usize {
 /// Whether `k`'s delay is its design's convention: the centre for linear
 /// phase (`floor(N / 2)` on the preset paths; `floor((N - 1) / 2)`, and
 /// exactly `(N - 1) / 2` on a rational grid, on the `standard` path), the
-/// first largest tap otherwise.
+/// first tap with the largest magnitude otherwise.
 fn delay_ok(d: &KernelDesign, k: &Kernel, integer: bool) -> bool {
     let n = k.taps.len();
     let standard = d.numerics.path == ArithmeticPath::Standard;

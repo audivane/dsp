@@ -45,6 +45,17 @@ export interface FineSliderProps {
    *  gestures must not outlive them (the top bar's, keyed by connection). */
   commitOnUnmount?: boolean;
   title?: string;
+  /** Ticks on the track, informational (the amp's clip point on the
+   *  volume): nothing stops the slider there. */
+  marks?: SliderMark[];
+}
+
+export interface SliderMark {
+  db: number;
+  /** Shown on hover. */
+  title: string;
+  /** Hatch the track from the mark to the top (the range where the amp clips). */
+  over?: boolean;
 }
 
 export function FineSlider(props: FineSliderProps) {
@@ -238,6 +249,15 @@ export function FineSlider(props: FineSliderProps) {
         onDoubleClick={() => !disabled && props.onReset?.()}
       >
         <div className="fine-track">
+          {props.marks?.map((m) => {
+            const left = `${Math.max(0, Math.min(100, taper.pos(m.db) * 100))}%`;
+            return (
+              <span key={m.db}>
+                {m.over && <span className="fine-over" style={{ left }} aria-hidden="true" />}
+                <span className="fine-mark" title={m.title} style={{ left }} />
+              </span>
+            );
+          })}
           {known && (
             <>
               <span className="fine-fill" style={{ left: `${left}%`, width: `${width}%` }} />

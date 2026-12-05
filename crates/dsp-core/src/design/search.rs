@@ -44,7 +44,7 @@ use std::sync::{Mutex, OnceLock};
 /// The search starts at this fraction of the window model's estimate. The
 /// model is an upper bound (the worst case over lengths, ratios and
 /// cutoffs); the shortest measured lengths sit a little above these
-/// fractions (`paths::general::tests::calibrate_search_start`), so the
+/// fractions in calibration, so the
 /// start is just below the smallest.
 pub fn start_fraction(w: Option<&Window>) -> f64 {
     match w {

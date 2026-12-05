@@ -8,8 +8,8 @@
 //! Distances are in window bins (`1 / N` cycles per grid sample for an
 //! N-tap kernel): a cosine-sum window's spectrum has the same shape in bins
 //! at every length, so one table holds at every N, ratio and cutoff. Every
-//! constant is measured (the `calibration` tests below, `--ignored`): the
-//! largest relative error past a distance from the cutoff, the worst over
+//! constant is based on measurements of the largest relative error past
+//! a distance from the cutoff, taking the worst result over
 //! lengths, ratios, cutoffs and the window's samplings.
 //!
 //! | Window | Nominal attenuation | Half transition |
@@ -40,13 +40,13 @@ pub const KAISER_BETA_RANGE: (f64, f64) = (2.0, 30.0);
 pub const DPSS_NW_RANGE: (f64, f64) = (1.0, 10.0);
 
 /// How far short of Kaiser's formula at `beta = pi nw` a DPSS-windowed
-/// sinc's error is past `dpss_half_bins` (measured by `calibrate_dpss`:
-/// at most 11.5 dB, nw 7; 9.3 at nw 4; Kaiser's own is 14).
+/// sinc's error is past `dpss_half_bins` (11.5 dB measured at nw 7 and
+/// 9.3 dB at nw 4. The Kaiser model uses 14 dB).
 pub const DPSS_SHORTFALL_DB: f64 = 12.0;
 
 /// The DPSS model's factor on Kaiser's main lobe at `beta = pi nw`
-/// (measured by `calibrate_dpss`: the error is under the nominal level
-/// from 0.99 of it on, every nw).
+/// (the measured error was under the nominal level from 0.99 of that
+/// width onward for every tested nw).
 const DPSS_FACTOR: f64 = 1.0;
 
 /// The DPSS half transition in bins: the main lobe, `sqrt(nw^2 + 1)` times

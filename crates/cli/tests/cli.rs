@@ -4,7 +4,7 @@
 //! fixtures are checked in.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 fn avdsp() -> &'static str {
@@ -169,6 +169,3 @@ fn process_passthrough_is_bit_exact() {
         "24-bit passthrough must be byte-identical"
     );
 }
-
-#[allow(dead_code)]
-fn assert_path(_: &Path) {}

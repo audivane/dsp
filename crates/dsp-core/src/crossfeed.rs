@@ -1,10 +1,10 @@
-//! Headphone crossfeed stage (bs2b and Linkwitz-style) with a stereo width
-//! control.
+//! Headphone crossfeed (bs2b and Linkwitz-style), measured binaural
+//! responses, and a stereo width control.
 //!
 //! Stereo only (`channels == 2`), at the source sample rate, placed before the
 //! parametric EQ so headphone correction EQ remains last before the
-//! transducer. Each output channel is `direct(own) + cross(other)`, both paths
-//! first-order IIR sections.
+//! transducer. Each output channel is `direct(own) + cross(other)`: first-order
+//! IIR sections, or the measured four-path matrix.
 //!
 //! - **bs2b modes** implement the published Bauer stereophonic-to-binaural
 //!   design (bs2b library, MIT, by Boris Mikhaylov) for a feed level `L` dB and
@@ -14,6 +14,11 @@
 //!   bilinear transform: `H_D + H_C = 1`, so mono is exactly flat. The corner
 //!   (`f_c = 796.4 Hz`) gives a 0.3 ms low-frequency interaural delay.
 //! - **`none`**: no crossfeed; the stage runs for its width alone.
+//! - **`binaural`**: four measured responses (`LL`, `LR`, `RL`, `RR`) run
+//!   through the matrix convolver ([`crate::matrix`]), loaded from a SOFA
+//!   file or a HeSuVi/Impulcifer WAV by the caller. The level rule and the
+//!   peak bound are in [`crate::binaural`]; the stage adds the convolver's
+//!   latency and its IR tail to the chain's readouts.
 //!
 //! **Width (`CrossfeedConfig.width`, side gain `k`):** after the crossfeed
 //! sums, the side `d = L − R` is scaled by `k` and the mid left alone:
@@ -39,13 +44,16 @@
 //! handle what goes over, as for every stage. All of it is computed at
 //! build, never on the audio thread.
 
+use crate::binaural::{Binaural, BinauralError, BinauralSet};
 use crate::biquad::Coeffs;
 use crate::loudness::analytic_offset_db;
+use crate::matrix::ConvIrs;
 use crate::{Complex64, Stage, db_to_lin, lin_to_db};
 use audivane_protocol::{
-    CROSSFEED_CUTOFF_MAX_HZ, CROSSFEED_CUTOFF_MIN_HZ, CROSSFEED_FEED_MAX_DB, CROSSFEED_FEED_MIN_DB,
-    CrossfeedConfig, CrossfeedMode, STEREO_WIDTH_CORNER_MAX_HZ, STEREO_WIDTH_CORNER_MIN_HZ,
-    STEREO_WIDTH_MAX, STEREO_WIDTH_MIN, StereoWidthShape,
+    BINAURAL_TRIM_MAX_DB, BINAURAL_TRIM_MIN_DB, CROSSFEED_CUTOFF_MAX_HZ, CROSSFEED_CUTOFF_MIN_HZ,
+    CROSSFEED_FEED_MAX_DB, CROSSFEED_FEED_MIN_DB, CrossfeedConfig, CrossfeedMode,
+    STEREO_WIDTH_CORNER_MAX_HZ, STEREO_WIDTH_CORNER_MIN_HZ, STEREO_WIDTH_MAX, STEREO_WIDTH_MIN,
+    StereoWidthShape,
 };
 use std::f64::consts::PI;
 use std::fmt;
@@ -68,6 +76,8 @@ pub enum CrossfeedError {
     InvalidSampleRate,
     /// Custom parameters out of range.
     InvalidParams(String),
+    /// The binaural mode's measured responses are missing or unusable.
+    Binaural(BinauralError),
 }
 
 impl fmt::Display for CrossfeedError {
@@ -78,6 +88,7 @@ impl fmt::Display for CrossfeedError {
             }
             Self::InvalidSampleRate => write!(f, "crossfeed requires a positive sample rate"),
             Self::InvalidParams(msg) => write!(f, "crossfeed: {msg}"),
+            Self::Binaural(e) => write!(f, "crossfeed: {e}"),
         }
     }
 }
@@ -121,7 +132,7 @@ fn first_order(b0: f64, b1: f64, a1: f64) -> Coeffs {
 
 /// Exact `‖h‖₁` of a stable first-order section: `h[0] = b0`,
 /// `h[n] = (b1 + b0 p) p^(n-1)` with `p = -a1`.
-fn l1_norm(c: &Coeffs) -> f64 {
+pub(crate) fn l1_norm(c: &Coeffs) -> f64 {
     let p = -c.a1;
     c.b0.abs() + (c.b1 + c.b0 * p).abs() / (1.0 - p.abs())
 }
@@ -290,25 +301,92 @@ impl Kernel {
     }
 }
 
+impl fmt::Debug for Crossfeed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Crossfeed")
+            .field("active", &self.active)
+            .field("sample_rate", &self.sample_rate)
+            .field("width", &self.width)
+            .field("width_shape", &self.width_shape)
+            .field("peak_bound", &self.peak_bound)
+            .field("level_db", &self.level_db)
+            .field("binaural", &self.binaural.is_some())
+            .finish()
+    }
+}
+
 /// Stereo headphone crossfeed and width stage.
-#[derive(Clone, Debug)]
 pub struct Crossfeed {
     active: bool,
     sample_rate: f64,
     width: f64,
     width_shape: StereoWidthShape,
     peak_bound: f64,
+    /// The stage's constant gain, dB (0 without crossfeed; the binaural
+    /// level rule when measured responses run).
+    level_db: f64,
     kernel: Kernel,
+    /// Measured responses instead of the filter model (`mode: binaural`).
+    binaural: Option<Binaural>,
 }
 
 impl Crossfeed {
+    /// Whether width state also matches, if the measured history can be copied.
+    pub(crate) fn binaural_width_if_compatible(&self, from: &Crossfeed) -> Option<bool> {
+        if self.active != from.active {
+            return None;
+        }
+        self.binaural
+            .as_ref()?
+            .inherited_width_matches(from.binaural.as_ref()?)
+    }
+
+    /// Move a compatible measured history when width and trim are unchanged.
+    pub(crate) fn take_binaural_state(&mut self, from: &mut Crossfeed) -> bool {
+        let (Some(dst), Some(src)) = (&mut self.binaural, &mut from.binaural) else {
+            return false;
+        };
+        self.active == from.active && dst.take_state(src)
+    }
+
+    /// Effective output gains for upstream handover.
+    pub(crate) fn binaural_ear_gain(&self) -> [f64; 2] {
+        self.binaural
+            .as_ref()
+            .filter(|_| self.active)
+            .map_or([1.0; 2], Binaural::ear_gain)
+    }
+
+    pub(crate) fn binaural_untrimmed_peaks(&self) -> Option<[f64; 2]> {
+        self.binaural.as_ref().map(Binaural::untrimmed_peak_bounds)
+    }
+
+    /// A measured stage whose last [`Self::inherit_state`] carried its
+    /// convolvers' history over (its tail continues; only the width's
+    /// one-pole may have started fresh).
+    pub fn binaural_conv_inherited(&self) -> bool {
+        self.binaural.as_ref().is_some_and(Binaural::conv_inherited)
+    }
+
     /// Carry `from`'s filter state over when it runs the same kernel (every
     /// coefficient bit for bit); otherwise nothing changes. Returns whether
-    /// it did. Real-time safe.
-    pub fn inherit_state(&mut self, from: &Crossfeed) -> bool {
+    /// it did. `copy` allows a measured stage's state to be copied: its
+    /// convolver history runs to megabytes, so a chain swap hands it over
+    /// only within its budget ([`Self::state_bytes`]); over it the stage
+    /// starts fresh and its caller warms the chain up for its tail. The
+    /// filter model's few doubles are always taken. Real-time safe.
+    pub fn inherit_state(&mut self, from: &Crossfeed, copy: bool) -> bool {
+        if self.active != from.active {
+            return false;
+        }
+        if let (Some(d), Some(s)) = (&mut self.binaural, &from.binaural) {
+            return copy && d.inherit_state(s);
+        }
+        if self.binaural.is_some() || from.binaural.is_some() {
+            return false;
+        }
         let (d, s) = (&mut self.kernel, &from.kernel);
-        let same = self.active == from.active
-            && d.direct == s.direct
+        let same = d.direct == s.direct
             && d.cross == s.cross
             && d.crossfeed == s.crossfeed
             && d.scale == s.scale
@@ -324,7 +402,8 @@ impl Crossfeed {
         same
     }
 
-    /// Build a crossfeed stage for `sample_rate` and `channels`.
+    /// Build a crossfeed stage for `sample_rate` and `channels` without
+    /// measured responses: the `binaural` mode fails.
     ///
     /// Returns [`CrossfeedError::RequiresStereo`] when the config is active
     /// and `channels != 2`.
@@ -332,6 +411,18 @@ impl Crossfeed {
         config: &CrossfeedConfig,
         sample_rate: f64,
         channels: usize,
+    ) -> Result<Self, CrossfeedError> {
+        Self::try_new_with(config, sample_rate, channels, 0, None)
+    }
+
+    /// [`Self::try_new`], with the measured responses for `mode: binaural`
+    /// and the largest block the stage will process.
+    pub fn try_new_with(
+        config: &CrossfeedConfig,
+        sample_rate: f64,
+        channels: usize,
+        max_block: usize,
+        binaural: Option<&BinauralSet>,
     ) -> Result<Self, CrossfeedError> {
         if config.is_active() && channels != 2 {
             return Err(CrossfeedError::RequiresStereo { channels });
@@ -370,6 +461,60 @@ impl Crossfeed {
             )));
         }
 
+        for (name, db) in config.binaural_trim_fields() {
+            if !(BINAURAL_TRIM_MIN_DB..=BINAURAL_TRIM_MAX_DB).contains(&db) {
+                return Err(CrossfeedError::InvalidParams(format!(
+                    "{name} must be between {BINAURAL_TRIM_MIN_DB} and {BINAURAL_TRIM_MAX_DB} dB (got {db})"
+                )));
+            }
+        }
+
+        let width_g = (width - 1.0) / 2.0;
+        let side_hp = match config.width_shape {
+            StereoWidthShape::Flat => None,
+            StereoWidthShape::AboveBass => Some(high_pass(corner, sample_rate)),
+        };
+
+        if config.mode == CrossfeedMode::Binaural {
+            let Some(set) = binaural else {
+                return Err(CrossfeedError::Binaural(BinauralError::Set(
+                    "the binaural mode needs a loaded SOFA or WAV file".into(),
+                )));
+            };
+            let bin = Binaural::try_new(set, sample_rate, max_block)
+                .map_err(CrossfeedError::Binaural)?
+                .with_width(width, side_hp)
+                .with_ear_gain([
+                    db_to_lin(config.binaural_left_trim_db),
+                    db_to_lin(config.binaural_right_trim_db),
+                ]);
+            let level_db = bin.level_db();
+            let peak_bound = bin.peak_gain_bound();
+            let inert = Kernel {
+                direct: first_order(1.0, 0.0, 0.0),
+                cross: first_order(0.0, 0.0, 0.0),
+                crossfeed: false,
+                scale: 1.0,
+                width_g: 0.0,
+                side_hp: None,
+                direct_l: OnePoleState::default(),
+                direct_r: OnePoleState::default(),
+                cross_l: OnePoleState::default(),
+                cross_r: OnePoleState::default(),
+                side: OnePoleState::default(),
+            };
+            return Ok(Self {
+                active: config.is_active(),
+                sample_rate,
+                width,
+                width_shape: config.width_shape,
+                peak_bound,
+                level_db,
+                kernel: inert,
+                binaural: Some(bin),
+            });
+        }
+
         let crossfeed = config.crossfeed_active();
         let (direct, cross) = match config.mode {
             CrossfeedMode::Linkwitz => complementary_design(cutoff_hz, feed_db, sample_rate),
@@ -378,11 +523,6 @@ impl Crossfeed {
                 let (d, c, _) = bs2b_design(cutoff_hz, feed_db, sample_rate);
                 (d, c)
             }
-        };
-        let width_g = (width - 1.0) / 2.0;
-        let side_hp = match config.width_shape {
-            StereoWidthShape::Flat => None,
-            StereoWidthShape::AboveBass => Some(high_pass(corner, sample_rate)),
         };
         let unscaled = Kernel {
             direct,
@@ -420,49 +560,70 @@ impl Crossfeed {
             width,
             width_shape: config.width_shape,
             peak_bound,
+            level_db: if config.is_active() {
+                lin_to_db(scale)
+            } else {
+                0.0
+            },
             kernel,
+            binaural: None,
         })
     }
 
     /// Crossfeed direct-path coefficients (level scale included; without
-    /// crossfeed, the scale alone). The width is not in them.
+    /// crossfeed, the scale alone). The width is not in them; the binaural
+    /// mode has no IIR coefficients (its first-order identity is returned).
     pub fn direct_coeffs(&self) -> Coeffs {
         self.kernel.direct
     }
 
     /// Crossfeed cross-path coefficients (level scale included; zero
-    /// without crossfeed). The width is not in them.
+    /// without crossfeed). The width is not in them; the binaural mode has
+    /// no IIR coefficients (zero is returned).
     pub fn cross_coeffs(&self) -> Coeffs {
         self.kernel.cross
     }
 
+    /// Complex response from input `input` (`0` L, `1` R) to output `output`
+    /// (`0` L, `1` R) at `f_hz`, with level, width and any ear trim.
+    /// The filter models use the direct path on the diagonal and the
+    /// crossfeed path elsewhere.
+    pub fn path_response(&self, output: usize, input: usize, f_hz: f64) -> Complex64 {
+        if let Some(b) = &self.binaural {
+            return b.path_response(output, input, f_hz);
+        }
+        let (d, c) = self.kernel.paths(f_hz, self.sample_rate);
+        if output == input { d } else { c }
+    }
+
     /// Complex frequency response of the stage's direct path (own channel
-    /// to own ear, width included) at `f_hz`.
+    /// to own ear, width included) at `f_hz`; the left ear's for the
+    /// binaural mode.
     pub fn direct_response(&self, f_hz: f64) -> Complex64 {
-        self.kernel.paths(f_hz, self.sample_rate).0
+        self.path_response(0, 0, f_hz)
     }
 
     /// Complex frequency response of the stage's cross path (other channel
-    /// to this ear, width included) at `f_hz`.
+    /// to this ear, width included) at `f_hz`; the left ear's for the
+    /// binaural mode.
     pub fn cross_response(&self, f_hz: f64) -> Complex64 {
-        self.kernel.paths(f_hz, self.sample_rate).1
+        self.path_response(0, 1, f_hz)
     }
 
     /// Complex frequency response for a mono signal (`L == R`) at `f_hz`;
-    /// the width does not change it.
+    /// the width does not change it. The left ear's for the binaural mode.
     pub fn mono_response(&self, f_hz: f64) -> Complex64 {
-        let (d, c) = self.kernel.paths(f_hz, self.sample_rate);
-        d + c
+        self.path_response(0, 0, f_hz) + self.path_response(0, 1, f_hz)
     }
 
-    /// The stage's direct and cross paths at `f_hz` as built (level and
-    /// width included): output `L = d L + c R`, `R = c L + d R`. `(1, 0)`
-    /// when inactive.
-    pub fn stereo_paths(&self, f_hz: f64) -> (Complex64, Complex64) {
-        if !self.active {
-            return (Complex64::new(1.0, 0.0), Complex64::new(0.0, 0.0));
-        }
-        self.kernel.paths(f_hz, self.sample_rate)
+    /// True when the stage runs measured responses (`mode: binaural`).
+    pub fn is_binaural(&self) -> bool {
+        self.binaural.is_some()
+    }
+
+    /// True when the stage plays its measured responses (enabled).
+    pub fn is_active(&self) -> bool {
+        self.active
     }
 
     /// Side gain `k` the stage was built with.
@@ -476,32 +637,38 @@ impl Crossfeed {
     }
 
     /// Constant gain (dB) the stage applies: the crossfeed's loudness match
-    /// (0 without crossfeed). 0 when inactive.
+    /// or the binaural level rule (0 without crossfeed). 0 when inactive.
     pub fn level_db(&self) -> f64 {
-        if self.active {
-            lin_to_db(self.kernel.scale)
-        } else {
-            0.0
-        }
+        if self.active { self.level_db } else { 0.0 }
     }
 
     /// Worst-case peak gain of the stage as built, width included
-    /// (`‖h_D′‖₁ + ‖h_C′‖₁`) for inputs
-    /// with `|L|, |R| <= 1`.
+    /// (`‖h_D′‖₁ + ‖h_C′‖₁`; the largest output row for the binaural mode)
+    /// for inputs with `|L|, |R| <= 1`.
     pub fn peak_gain_bound(&self) -> f64 {
         self.peak_bound
     }
 
-    /// Power response of one output channel at `f_hz` as built (level and
-    /// width included) for equal-power stereo input with inter-channel
-    /// correlation `rho`; 1 when inactive. The A/B analytic level match uses
-    /// it with [`MATCHED_CORRELATION`].
+    /// Mean power of the two outputs at `f_hz`, with level, width and any
+    /// ear trim, for equal-power stereo input with correlation `rho`.
+    /// Returns 1 when inactive. A/B level matching uses [`MATCHED_CORRELATION`].
     pub fn stereo_power_response(&self, f_hz: f64, rho: f64) -> f64 {
         if !self.active {
             return 1.0;
         }
+        if let Some(b) = &self.binaural {
+            return b.stereo_power(f_hz, rho);
+        }
         let (d, c) = self.kernel.paths(f_hz, self.sample_rate);
         stereo_power(d, c, rho)
+    }
+
+    /// One output's power for equal-power stereo input at correlation `rho`.
+    pub(crate) fn output_power_response(&self, ear: usize, f_hz: f64, rho: f64) -> f64 {
+        match self.binaural.as_ref().filter(|_| self.active) {
+            Some(b) => b.output_power(ear, f_hz, rho),
+            None => self.stereo_power_response(f_hz, rho),
+        }
     }
 
     /// [`Self::peak_gain_bound`] in dB: how far over the input's peak a
@@ -514,11 +681,32 @@ impl Crossfeed {
     /// pink-noise input with inter-channel correlation `rho`, A-weighted (0
     /// at [`MATCHED_CORRELATION`] and width 1).
     pub fn loudness_change_db(&self, rho: f64) -> f64 {
-        let out = |f: f64| {
-            let (d, c) = self.kernel.paths(f, self.sample_rate);
-            stereo_power(d, c, rho)
-        };
+        let out = |f: f64| self.stereo_power_response(f, rho);
         -analytic_offset_db(&|_| 1.0, &out, self.sample_rate)
+    }
+
+    /// The four measured responses (`[LL, LR, RL, RR]`) at the stream rate,
+    /// with the common level applied. Width and trim follow these taps.
+    pub fn binaural_paths(&self) -> Option<&[Vec<f64>; 4]> {
+        self.binaural.as_ref().map(Binaural::paths)
+    }
+
+    /// The measured filter matrix with output trim applied and width off,
+    /// for the convolution guards' row gains.
+    pub fn binaural_conv_irs(&self) -> Option<ConvIrs> {
+        self.binaural.as_ref().map(Binaural::conv_irs)
+    }
+
+    /// Frames the stage rings after its delay once the input ends (0
+    /// without measured responses).
+    pub fn ir_tail_frames(&self) -> usize {
+        self.binaural.as_ref().map_or(0, Binaural::ir_tail_frames)
+    }
+
+    /// Bytes this stage's state takes (a binaural convolver's; the filter
+    /// model's is a handful of doubles).
+    pub fn state_bytes(&self) -> usize {
+        self.binaural.as_ref().map_or(0, Binaural::state_bytes)
     }
 }
 
@@ -531,20 +719,35 @@ impl Stage for Crossfeed {
         let left = &mut left_slice[0];
         let right = &mut right_slice[0];
         let frames = left.len().min(right.len());
+        // Non-finite input would poison the filter state forever (and the
+        // convolver's history).
+        for x in left[..frames].iter_mut().chain(&mut right[..frames]) {
+            if !x.is_finite() {
+                *x = 0.0;
+            }
+        }
 
+        if let Some(b) = &mut self.binaural {
+            b.process(left, right);
+            return;
+        }
         let k = &mut self.kernel;
         for i in 0..frames {
-            // Non-finite input would poison the recursive state forever.
-            let xl = if left[i].is_finite() { left[i] } else { 0.0 };
-            let xr = if right[i].is_finite() { right[i] } else { 0.0 };
-            let (yl, yr) = k.frame(xl, xr);
+            let (yl, yr) = k.frame(left[i], right[i]);
             left[i] = yl;
             right[i] = yr;
         }
     }
 
+    fn latency_frames(&self) -> usize {
+        self.binaural.as_ref().map_or(0, Binaural::latency_frames)
+    }
+
     fn reset(&mut self) {
         self.kernel.reset();
+        if let Some(b) = &mut self.binaural {
+            b.reset();
+        }
     }
 }
 
@@ -743,7 +946,7 @@ mod tests {
     #[test]
     fn non_finite_input_does_not_poison_state() {
         let mut cf = Crossfeed::try_new(&cfg(CrossfeedMode::Bs2bDefault), 48_000.0, 2).unwrap();
-        let mut fresh = cf.clone();
+        let mut fresh = Crossfeed::try_new(&cfg(CrossfeedMode::Bs2bDefault), 48_000.0, 2).unwrap();
         let sig = |i: usize| (i as f64 * 0.01).sin() * 0.5;
         let mut l: Vec<f64> = (0..512).map(sig).collect();
         let mut r: Vec<f64> = (0..512).map(|i| sig(i + 7)).collect();
@@ -848,8 +1051,8 @@ mod tests {
     }
 
     /// Impulse responses of the stage's direct and cross paths.
-    fn paths_ir(cf: &Crossfeed, n: usize) -> (Vec<f64>, Vec<f64>) {
-        let mut cf = cf.clone();
+    fn paths_ir(cfg: &CrossfeedConfig, fs: f64, n: usize) -> (Vec<f64>, Vec<f64>) {
+        let mut cf = Crossfeed::try_new(cfg, fs, 2).unwrap();
         cf.reset();
         let mut l = vec![0.0; n];
         let mut r = vec![0.0; n];
@@ -889,7 +1092,7 @@ mod tests {
                         let tag = format!("{mode:?} {shape:?} k {k} @{fs}");
                         let cf = Crossfeed::try_new(&c, fs, 2).unwrap();
                         let bound = cf.peak_gain_bound();
-                        let (hd, hc) = paths_ir(&cf, n);
+                        let (hd, hc) = paths_ir(&c, fs, n);
                         let l1: f64 = hd.iter().chain(&hc).map(|x| x.abs()).sum();
                         assert!((l1 - bound).abs() < 2e-9 * bound, "{tag}: {l1} vs {bound}");
                         // The input that reaches the bound at the last
@@ -897,7 +1100,7 @@ mod tests {
                         let sign = |x: f64| if x < 0.0 { -1.0 } else { 1.0 };
                         let mut l: Vec<f64> = (0..n).map(|i| sign(hd[n - 1 - i])).collect();
                         let mut r: Vec<f64> = (0..n).map(|i| sign(hc[n - 1 - i])).collect();
-                        let mut run_cf = cf.clone();
+                        let mut run_cf = Crossfeed::try_new(&c, fs, 2).unwrap();
                         run(&mut run_cf, &mut l, &mut r);
                         let peak = l.iter().chain(&r).fold(0.0_f64, |m, x| m.max(x.abs()));
                         assert!(peak <= bound + 1e-12, "{tag}: {peak} > {bound}");
@@ -910,7 +1113,7 @@ mod tests {
                         let mut noise = Noise(3);
                         let mut l: Vec<f64> = (0..n).map(|_| sign(noise.next() - 0.5)).collect();
                         let mut r: Vec<f64> = (0..n).map(|_| sign(noise.next() - 0.5)).collect();
-                        let mut run_cf = cf.clone();
+                        let mut run_cf = Crossfeed::try_new(&c, fs, 2).unwrap();
                         run(&mut run_cf, &mut l, &mut r);
                         let peak = l.iter().chain(&r).fold(0.0_f64, |m, x| m.max(x.abs()));
                         assert!(peak <= bound + 1e-12, "{tag}: noise {peak} > {bound}");

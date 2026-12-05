@@ -2,7 +2,7 @@
 
 How the engine drives a PipeWire graph from the DAC clock: the APIs it uses,
 the PipeWire and ALSA behaviour it depends on, and the measurements from the
-driver-mode spike (`crates/io-alsa`, `crates/io-pw`, `tests/spike/`).
+driver-mode spike (`crates/io-alsa`, `crates/io-pw`).
 
 ## Verdict
 
@@ -43,7 +43,7 @@ with `rate_diff = 1.0`: no adaptive resampling and no clock drift.
    `pw_stream_trigger_process()` back to back without waiting for the previous
    graph cycle (for example in a tight prefill loop) makes PipeWire's profiler
    count cycle misses (`pw-top ERR` climbs).
-   [`driver.rs`](../crates/io-pw/src/driver.rs) handles this:
+   [`rt.rs`](../crates/io-pw/src/engine_driver/rt.rs) handles this:
    - During prefill (`!alsa_running`), each trigger waits synchronously on an
      `eventfd` (`data_efd`) and a `cycles_completed` atomic before the next
      one, so prefill stays sequential.
@@ -52,30 +52,41 @@ with `rate_diff = 1.0`: no adaptive resampling and no clock drift.
      `period_in * ratio` block, advance the clock, trigger the next cycle.
      This gives `pw-top ERR=0` and a constant `drift_frames = -quantum`,
      bounded to one period.
-   - `period_in` is opened equal to the quantum PipeWire actually runs:
-     `scaled_quantum` mirrors PipeWire's `node.latency` scaling, which rounds
-     `q48 * rate / 48000` down to a power of two (`clock.power-of-two-quantum`,
-     default on) and caps it at the quantum limit (8192). A 1024 quantum runs
-     512 at 44.1 kHz, 1024 at 88.2 kHz, 2048 at 176.4 kHz and 4096 at
-     352.8 kHz. Matching `period_in` to the scaled quantum avoids firing two
-     cycles per period.
-   - When the quantum still differs from the period (`clock.force-quantum`, a
-     client asking for lower latency, non-default settings), cycles are
-     counted per quantum consumed and the extra ones are fired from the poll
-     timeout, at least half a quantum apart (`CyclePacer`), never back to
-     back. The start cushion holds one period plus two quanta, so the ring
-     never zero-fills across graph cycles.
+   - `scaled_quantum` chooses the bounded power of two closest to the
+     configured duration, `q48 / 48000` seconds, with ties rounded up.
+     On a graph rate change the ALSA period request uses that quantum
+     scaled by the output ratio. Both sinks request the corresponding
+     `node.latency = frames/graph_rate` and refresh it if the graph lands
+     at a different rate. With the default 1024 target, the request is
+     `1024/44100` at 44.1 kHz, `2048/88200` at 88.2 kHz and
+     `4096/176400` at 176.4 kHz. At the matching rate PipeWire's
+     power-of-two rounding leaves the request intact.
+   - PipeWire may choose another quantum when a client asks for lower
+     latency, the graph is locked or forced, or server bounds apply.
+     `clock.min-quantum` and `clock.max-quantum` scale with the graph rate
+     relative to `clock.rate`. The allocation limit
+     (`default.clock.quantum-limit`) is in frames at every rate. PipeWire
+     applies its clamps before rounding down when power-of-two rounding
+     is enabled and the quantum is unforced.
+   - The driver reads the live graph quantum and the ALSA period
+     independently. A same-rate mismatch keeps the device open. Cycles
+     are counted per quantum consumed. Extra cycles fire from the poll
+     timeout at least half a quantum apart (`CyclePacer`). Each period earns
+     all its cycles. Up to eight unfinished cycles can carry into the next
+     period. The start cushion targets one period plus two quanta within
+     the ring.
 
 3. **Stream pause tail drain.** When a client stops or reaches EOF (for
    example `pw-play`), PipeWire moves `audivane_dsp` from `Streaming` to
    `Paused`. Dropping the ALSA PCM at `!want_active` would truncate the final
    ~4096 frames still buffered in the `rtrb` ring and the ALSA DMA buffer.
-   `drain_alsa_tail()` in `engine_driver.rs` flushes the remaining ring audio
-   to ALSA, then feeds silence through the DSP for what processing still holds
-   back: the varispeed stage's tail, the multi-device alignment line and the
-   chain's own tail (`chain_tail_frames`, from `Chain::tail_out_frames`: the
-   upsampler's, convolution's and limiter lookahead's latency plus a
-   convolution IR's whole length, since a room IR's peak can sit far into it).
+   `drain_alsa_tail()` in `engine_driver/rt_graph.rs` flushes the remaining
+   ring audio to ALSA, then feeds silence through the DSP for what processing
+   still holds back: the varispeed stage's tail, the multi-device alignment
+   line and the chain's own tail (`chain_tail_frames`, from
+   `Chain::tail_out_frames`: the upsampler's, convolution's and limiter
+   lookahead's latency plus a convolution IR's whole length, since a room
+   IR's peak can sit far into it).
    Without it, a stream's final stretch, up to the filter's latency (371 ms
    for `block_fft`), would never play and would stop at full level. It then
    pads silence until the DAC has played everything and calls
@@ -98,7 +109,7 @@ with `rate_diff = 1.0`: no adaptive resampling and no clock drift.
 4. **Bit-exact `F32LE` to `i32` / `S24` conversion.** PipeWire converts 24-bit
    integer sources into normalized `f32` via `x / 8_388_608.0` (`2^23`), which
    is exact in IEEE-754 single precision across the signed 24-bit range
-   `[-8_388_608, 8_388_607]`. `f32_to_left_justified_i32()` multiplies by
+   `[-8_388_608, 8_388_607]`. The conversion multiplies by
    `2_147_483_648.0` (`2^31`) in `f64`, rounds and clamps to `[i32::MIN,
    i32::MAX]`, recovering `x << 8` with zero LSB error.
 
@@ -134,20 +145,19 @@ with `rate_diff = 1.0`: no adaptive resampling and no clock drift.
 ## Spike measurements
 
 Verified unattended against ALSA loopback (`hw:Loopback,0,0` playback, then
-`hw:Loopback,1,0` capture) with PipeWire 1.6.8 and WirePlumber
-(`tests/spike/`):
+`hw:Loopback,1,0` capture) with PipeWire 1.6.8 and WirePlumber:
 
 | Test | Setup | Result |
 | --- | --- | --- |
-| 60 s 4× upsampling (`test_driver.sh`) | 48 kHz 24-bit 1 kHz sine (`-6 dBFS`) to 192 kHz `S32_LE`, `period=1024`, `quantum=256` | `alsa_xruns=0`, `ring_underruns=0`, `pw-top ERR=0`, `max_abs_drift=256.00 frames` (1 quantum), residual `−92.9 dB`, `0.00000 rad` phase jumps |
-| 24-bit bit-perfect (`test_bitperfect.sh`) | 3 s 48 kHz 24-bit deterministic white noise, 1:1 `S32_LE` | 144,000 consecutive stereo frames 100 % bit-identical in the top 24 bits (`low_byte_nonzero=0`) |
+| 60 s 4× upsampling (driver-mode spike) | 48 kHz 24-bit 1 kHz sine (`-6 dBFS`) to 192 kHz `S32_LE`, `period=1024`, `quantum=256` | `alsa_xruns=0`, `ring_underruns=0`, `pw-top ERR=0`, `max_abs_drift=256.00 frames` (1 quantum), residual `−92.9 dB`, `0.00000 rad` phase jumps |
+| 24-bit bit-perfect (driver-mode spike) | 3 s 48 kHz 24-bit deterministic white noise, 1:1 `S32_LE` | 144,000 consecutive stereo frames 100 % bit-identical in the top 24 bits (`low_byte_nonzero=0`) |
 | Rate switching (`test_rate.sh`) | Fixed 48 kHz, `--follow-rate` with `node.rate = "1/48000"`, and `--follow-rate` with `clock.force-rate = 44100` | Fixed and pinned cases stayed at 48 kHz (`ERR=0`, `xruns=0`); forced 44.1 kHz reopened ALSA at 176.4 kHz (`period=512`, `buffer=1536`, `quantum=128`) and locked with `xruns=0`, `drift_frames=-128.00` |
 
 ## Hardening and chain warm-up cost
 
 1. **`DesiredDspConfig` generations and dynamic `RateTarget`**
    ([`lifecycle.rs`](../crates/io-pw/src/lifecycle.rs),
-   [`engine_driver.rs`](../crates/io-pw/src/engine_driver.rs)). Runtime
+   [`control.rs`](../crates/io-pw/src/engine_driver/control.rs)). Runtime
    `apply` propagates `(dsp_enabled, rate_target, max_ratio)` with a monotonic
    `generation` counter (`RtControlCmd::UpdateDesiredDsp`) to the RT ALSA
    thread, so Direct to DSP transitions always recompute against the latest
@@ -223,16 +233,16 @@ Verified unattended against ALSA loopback (`hw:Loopback,0,0` playback, then
 3. **PipeWire `settings` metadata ownership and crash recovery**
    ([`metadata.rs`](../crates/io-pw/src/metadata.rs)). Startup waits for
    initial `metadata::property` events and a `core.sync(0)` barrier before
-   writing `clock.allowed-rates`, `clock.force-rate` and
-   `clock.force-quantum`. Originals are persisted atomically (`tmp`, `fsync`,
-   `rename`) to `$XDG_RUNTIME_DIR/audivane-dsp/settings-restore.json` before
+   writing `clock.allowed-rates` and `clock.force-rate`. Quantum preferences
+   use each sink's `node.latency`. Originals are persisted atomically
+   (`tmp`, `fsync`, `rename`) to `$XDG_RUNTIME_DIR/audivane-dsp/settings-restore.json` before
    they are overwritten, recovered on startup after a crash (`SIGKILL`), and
    restored on teardown only for keys still owned; externally edited keys are
    left untouched.
 
 4. **Bounded `SynchronizedIo` quiesce and zero-drop RT stash**
    ([`clock.rs`](../crates/io-pw/src/clock.rs),
-   [`processor.rs`](../crates/daemon/src/engine/processor.rs)).
+   [`processor`](../crates/daemon/src/engine/processor/mod.rs)).
    `SynchronizedIo::quiesce_reader` bounds the writer wait to 500 ms (spin,
    then yield) and logs an error if it stalls. `DaemonProcessor` splits chain
    swaps onto `swap_rx`, holds up to 4 retired chains in a fixed RT-owned
@@ -240,7 +250,7 @@ Verified unattended against ALSA loopback (`hw:Loopback,0,0` playback, then
    rather than deallocating on the RT thread.
 
 5. **Parallel chain warm-up and latency alignment CPU cost**
-   ([`processor.rs`](../crates/daemon/src/engine/processor.rs)). Replacing a
+   ([`processor`](../crates/daemon/src/engine/processor/mod.rs)). Replacing a
    running chain runs `new_chain` in parallel with `active_chain` for
    `latency_out_frames + 1024` output frames (~197 ms for a 65,536-tap ×4
    linear-phase upsampler at 48 to 192 kHz) before switching.

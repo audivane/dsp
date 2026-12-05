@@ -579,7 +579,7 @@ fn cache() -> &'static Mutex<Cache> {
     CACHE.get_or_init(|| Mutex::new(Cache::default()))
 }
 
-/// Shortest member of the odd centred family N = 2 k L + 1 meeting the
+/// Shortest member of the odd centred family N = 2 k max(L, M) + 1 meeting the
 /// measured budget, including phase conversion. Results (and failures) are
 /// cached per process by everything the design depends on: the window,
 /// phase (and mix), the band edges as fractions of the intermediate rate,
@@ -622,8 +622,6 @@ pub fn search_workspace(cfg: &ManualConfig, ratio: RateRatio) -> u64 {
 
 /// [`automatic_design_for`] and the search's workspace.
 fn searched_for(cfg: &ManualConfig, ratio: RateRatio) -> Searched {
-    #[cfg(test)]
-    count_search();
     let a = match automatic_target(cfg) {
         Ok(a) => a,
         Err(e) => return (Err(e), 0),
@@ -914,8 +912,6 @@ pub fn automatic_design_uncached_for(
     cfg: &ManualConfig,
     ratio: RateRatio,
 ) -> Result<UpsamplerDesign, String> {
-    #[cfg(test)]
-    count_search();
     let a = automatic_target(cfg)?;
     let estimate = automatic_estimate_for(cfg, ratio)?;
     let mut manual = cfg.clone();
@@ -1060,18 +1056,6 @@ pub fn automatic_design_uncached_for(
     }
     d.taps = taps(k);
     Ok(d)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Calls into the search (cached or not) on this thread, for tests
-    /// that a caller does not search.
-    static SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-fn count_search() {
-    SEARCHES.with(|n| n.set(n.get() + 1));
 }
 
 #[cfg(test)]

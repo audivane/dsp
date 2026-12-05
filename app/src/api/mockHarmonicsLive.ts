@@ -4,7 +4,9 @@
 // playing" panel works in the browser without an engine. Nothing here is
 // measured.
 
+import { activeLayers } from "../lib/harmonicsDevices";
 import type { HarmonicsConfig, HarmonicsLive, HarmonicsLiveLayer, HarmonicsLivePart, HarmonicsLiveSplit, HarmonicsLiveState } from "./types";
+import { layerDynamic, layerSagDepth } from "../lib/effects";
 
 const F_MIN = 10;
 const BPO = 24;
@@ -35,8 +37,8 @@ function emptyFrame(state: HarmonicsLiveState, seq: number, rate: number): Harmo
     added_db: FLOOR,
     added_pct: 0,
     added_peak_db: FLOOR,
-    level_change_db: 0,
     linear_gain_db: 0,
+    drive_vs_sweep_db: 0,
     music_rms_dbfs: FLOOR,
     music_level_dbfs: FLOOR,
     music_peak_dbfs: FLOOR,
@@ -54,7 +56,8 @@ function stageOrders(c: HarmonicsConfig): { orders: number[]; split: HarmonicsLi
   let memory = false;
   let note: string | undefined;
   const sag: { layer: number; depth: number }[] = [];
-  c.layers.forEach((l, i) => {
+  const layers = activeLayers(c);
+  layers.forEach((l, i) => {
     if (l.enabled === false) return;
     if (l.kind === "chebyshev") {
       if (l.amount <= 0) return;
@@ -62,10 +65,10 @@ function stageOrders(c: HarmonicsConfig): { orders: number[]; split: HarmonicsLi
       l.levels_db.forEach((v, k) => {
         if (v !== null && v !== undefined) p[k] += pow(v + amt + (k + 1) * (l.drive_db ?? 0));
       });
-      if ((l.sag?.depth_db ?? 0) > 0 || (l.bias?.depth ?? 0) !== 0) {
+      if (layerDynamic(l, layers)) {
         memory = true;
         note ??= "sag and bias move the curve with the music's envelope";
-        if ((l.sag?.depth_db ?? 0) > 0) sag.push({ layer: i, depth: (l.sag?.depth_db ?? 0) * l.amount });
+        sag.push({ layer: i, depth: layerSagDepth(l, layers) });
       }
       if (l.tilt) {
         memory = true;
@@ -80,9 +83,8 @@ function stageOrders(c: HarmonicsConfig): { orders: number[]; split: HarmonicsLi
       note ??= l.kind === "flux" ? "a transformer layer has memory (its shelves): its products depend on what came before" : "a tape layer has memory (hysteresis): its products depend on what came before";
     }
   });
-  const series = c.routing === "series";
-  const active = c.layers.filter((l) => l.enabled !== false && (l.kind !== "chebyshev" || l.amount > 0)).length;
-  const split: HarmonicsLiveSplit = memory ? "total" : series && active > 1 ? "even_odd" : "orders";
+  const active = layers.filter((l) => l.enabled !== false && (l.kind !== "chebyshev" || l.amount > 0)).length;
+  const split: HarmonicsLiveSplit = memory ? "total" : active > 1 ? "even_odd" : "orders";
   return { orders: p.map(dbOf), split, note: memory ? note : undefined, sag, memory };
 }
 
@@ -92,7 +94,7 @@ function stageOrders(c: HarmonicsConfig): { orders: number[]; split: HarmonicsLi
  */
 export function mockHarmonicsLive(c: HarmonicsConfig | null | undefined, rate: number, playing: boolean, tMs: number, seq: number): HarmonicsLive {
   if (!playing) return emptyFrame("idle", seq, rate);
-  if (!c || !c.enabled || c.layers.every((l) => l.enabled === false)) return emptyFrame("off", seq, rate);
+  if (!c || !c.enabled || !c.devices.some((device) => device.kind === "amplifier")) return emptyFrame("off", seq, rate);
   const t = tMs / 1000;
   // A quiet bridge every 30 s (silence for 2 s).
   if (t % 30 > 28) {

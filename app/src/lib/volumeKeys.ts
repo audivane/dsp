@@ -20,12 +20,6 @@ export function volumeRange(vs: Pick<VolumeStatus, "min_db" | "max_db">): { lo: 
   return { lo, hi: Math.max(lo, hi) };
 }
 
-/** Digital volume is never applied on the Direct sink or with Bypass on: a
- *  DAC without a hardware mixer then keeps its own level (bit-perfect). */
-export function volumeOnDac(vs: Pick<VolumeStatus, "hardware"> | null | undefined, activeSink: string | null | undefined, dspEnabled: boolean): boolean {
-  return !!vs && !vs.hardware && (activeSink === "direct" || !dspEnabled);
-}
-
 /**
  * The change one key press makes: mute toggles the mute (and only it); up
  * and down move the volume by `stepDb`, kept in range and on the 0.1 dB

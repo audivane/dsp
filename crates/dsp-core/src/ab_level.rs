@@ -4,17 +4,24 @@
 //!   pair plays `g_A = min(0, −o)` and `g_B = g_A + o`: the louder side is
 //!   cut, nothing is raised.
 //! - **Shared headroom** `H` cuts both sides by the same amount, so it never
-//!   changes the comparison. `auto` sizes it from each side's predicted
-//!   worst-case peak gain `P` (sine worst case: EQ `max |H|`, convolution
-//!   `max |H|` (a filter matrix output: its row summed, every input in the
-//!   phase that adds up; both certified between bins, [`row_peak_bound`]),
-//!   the crossfeed bound, the upsampler, the harmonics reach), after the
-//!   output headroom. A alone plays at its natural gain (the output
-//!   headroom and the limiter handle its peaks), so the pair cuts only
-//!   what B needs beyond A's own peaks:
-//!   `H = max(0, max(g_A + P_A, g_B + P_B) - max(0, P_A))`,
-//!   capped at [`AB_HEADROOM_MAX_DB`]. Turning A/B on never turns A down
-//!   unless B peaks higher than A.
+//!   changes the comparison. Its purpose is fairness: the limiter or the
+//!   quantizer must not act on one side only. `auto` is the output's
+//!   virtual DAC headroom ([`crate::dac_headroom`]): one need per channel
+//!   for the whole output, learnt on each plain side's output after its
+//!   level gain (the limiter's detector, [`crate::limiter::PeakNeed`]) and
+//!   at each Harmonics side's Source point, and applied to both sides: a
+//!   plain side at the mix, a Harmonics side at its Source point. Given
+//!   back by the volume when every Harmonics side has it at its Source
+//!   point, a plain cut otherwise. Capped at [`AB_HEADROOM_MAX_DB`]; a
+//!   fresh stream starts at 0, and a rising need reaches the cut over a
+//!   raised-cosine ramp in dB: 10 ms with a limiter (which covers the first
+//!   peaks), 2 ms without one (the first ms of a new peak can clip).
+//! - **The worst-case bound** (diagnostics only, [`AbGains::bound_db`]):
+//!   the same rule on each side's predicted sine worst-case peak gain `P`
+//!   (EQ `max |H|`, convolution `max |H|` (a filter matrix output: its row
+//!   summed, every input in the phase that adds up; both certified between
+//!   bins, [`row_peak_bound`]), the crossfeed bound, the upsampler, the
+//!   harmonics reach), at full volume.
 //! - **The analytic offset** integrates each side's power response over a
 //!   pink reference with K- (default) or A-weighting
 //!   ([`crate::loudness::weighted_offset_db`]). The terms: DC block, EQ (with
@@ -87,18 +94,36 @@ pub struct AbGains {
     pub gain_a_db: f64,
     /// B's level-match gain, <= 0; `gain_b_db - gain_a_db == offset_db`.
     pub gain_b_db: f64,
-    /// Shared headroom cut from both sides, >= 0.
+    /// Shared headroom cut, >= 0: the fixed cut (both sides), or for `auto`
+    /// the output's virtual DAC headroom as the pair applies it (0 when the
+    /// pair is built).
     pub headroom_db: f64,
-    /// The predicted worst-case peak gains of A and B that `auto` sized
-    /// the headroom from (see [`Self::with_offset`]).
-    pub peak_db: [f64; 2],
+    /// The predicted worst-case peak gains of A and B (see
+    /// [`Self::bound_db`]); `None` when the pair did not compute them (a
+    /// fixed offset with a fixed headroom).
+    pub peak_db: Option<[f64; 2]>,
+    /// The cut the worst-case peak gains would ask for at full volume
+    /// (`auto`'s rule on `peak_db`). Diagnostics only: no mode applies it.
+    pub bound_db: Option<f64>,
+}
+
+/// `max(0, g_A + E_A, g_B + E_B)`, capped at [`AB_HEADROOM_MAX_DB`]; 0
+/// when not finite.
+fn shared_cut(gain_a_db: f64, gain_b_db: f64, e_a: f64, e_b: f64) -> f64 {
+    let need = (gain_a_db + e_a).max(gain_b_db + e_b);
+    if need.is_finite() {
+        need.clamp(0.0, AB_HEADROOM_MAX_DB)
+    } else {
+        0.0
+    }
 }
 
 impl AbGains {
     /// Never-boost gains for `offset_db` and the shared headroom for
-    /// `headroom`, with each side's predicted peak gain `peak_a_db` /
-    /// `peak_b_db` (used by `auto`). A non-finite offset counts as 0.
-    pub fn new(offset_db: f64, headroom: AbHeadroom, peak_a_db: f64, peak_b_db: f64) -> Self {
+    /// `headroom` (`auto` starts at 0, [`crate::dac_headroom`]), with
+    /// each side's predicted peak gain `peak_db` (A, B) for the diagnostic
+    /// bound, when known. A non-finite offset counts as 0.
+    pub fn new(offset_db: f64, headroom: AbHeadroom, peak_db: Option<[f64; 2]>) -> Self {
         let offset_db = if offset_db.is_finite() {
             offset_db
         } else {
@@ -109,35 +134,36 @@ impl AbGains {
         // `-o + o` can round to a tiny positive number: never above 0 dB.
         let gain_b_db = gain_b_db.min(0.0);
         let headroom_db = match headroom {
-            AbHeadroom::Auto => {
-                // A's own peaks are what playing A alone already risks:
-                // only B's excess over them (or over full scale) is cut.
-                let allowed = peak_a_db.max(0.0);
-                let need = (gain_a_db + peak_a_db).max(gain_b_db + peak_b_db) - allowed;
-                if need.is_finite() { need } else { 0.0 }
-            }
+            AbHeadroom::Auto => 0.0,
             AbHeadroom::Fixed { db } => {
                 if db.is_finite() {
-                    db
+                    db.clamp(0.0, AB_HEADROOM_MAX_DB)
                 } else {
                     0.0
                 }
             }
-        }
-        .clamp(0.0, AB_HEADROOM_MAX_DB);
+        };
         Self {
             offset_db,
             gain_a_db,
             gain_b_db,
             headroom_db,
-            peak_db: [peak_a_db, peak_b_db],
+            peak_db,
+            bound_db: peak_db.map(|[a, b]| shared_cut(gain_a_db, gain_b_db, a, b)),
         }
     }
 
     /// The same pair's gains for another offset: what
-    /// [`crate::chain::AbChain::set_level_offset_db`] applies.
+    /// [`crate::chain::AbChain::set_level_offset_db`] applies (an `auto`
+    /// headroom restarts at 0 here; the pair recomputes it from what it
+    /// has heard).
     pub fn with_offset(&self, offset_db: f64, headroom: AbHeadroom) -> Self {
-        Self::new(offset_db, headroom, self.peak_db[0], self.peak_db[1])
+        Self::new(offset_db, headroom, self.peak_db)
+    }
+
+    /// Linear level-match gains `(A, B)`, without the shared headroom.
+    pub fn level_linear(&self) -> (f64, f64) {
+        (db_to_lin(self.gain_a_db), db_to_lin(self.gain_b_db))
     }
 
     /// Linear gains `(A, B)` with the headroom folded in.
@@ -269,7 +295,11 @@ pub struct SideTerms<'a> {
     /// The harmonics stage's peak bounds ([`crate::harmonics::Harmonics::peak_bounds`];
     /// empty when off): it plays at its natural level, so its worst case
     /// enters the peak prediction.
-    pub harmonics_peaks: &'a [f64],
+    pub harmonics_peaks: &'a [crate::harmonics::LayerReach],
+    /// The harmonics output stage's L1 norm after the layers
+    /// ([`crate::harmonics::Harmonics::output_l1`]; 1 without one): a
+    /// linear filter, so it multiplies the layers' reach.
+    pub harmonics_l1: f64,
 }
 
 /// The certified peak's grid, over the row's longest filter: 64 points per
@@ -605,18 +635,20 @@ impl SideTerms<'_> {
             // correlation. The crossfeed's own correlation change (and its
             // width) is in the composition, not assumed.
             let one = Complex64::new(1.0, 0.0);
-            let paths = self.crossfeed.map(|x| x.stereo_paths(f_hz));
+            // Use each measured ear's power on its matrix input. The
+            // estimate keeps the source correlation for these ears. The
+            // filter model also composes the crossfeed's complex paths.
+            let measured = self.crossfeed.filter(|cf| cf.is_binaural());
             let pre = |i: usize, k: usize| {
-                let x = match paths {
-                    Some((d, c)) => {
-                        if i == k {
-                            d
-                        } else {
-                            c
-                        }
+                let x = match (self.crossfeed, measured) {
+                    (_, Some(cf)) if i == k => {
+                        let p = cf.output_power_response(i, f_hz, MATCHED_CORRELATION);
+                        Complex64::new(p.max(0.0).sqrt(), 0.0)
                     }
-                    None if i == k => one,
-                    None => Complex64::new(0.0, 0.0),
+                    (_, Some(_)) => Complex64::new(0.0, 0.0),
+                    (Some(cf), None) => cf.path_response(i, k, f_hz),
+                    (None, None) if i == k => one,
+                    (None, None) => Complex64::new(0.0, 0.0),
                 };
                 let eq = self.eq.map_or(one, |e| e.response_channel(i, f_hz));
                 x * eq
@@ -624,16 +656,16 @@ impl SideTerms<'_> {
             let out = |j: usize| m.power(j, f_hz, MATCHED_CORRELATION, &pre);
             return dc * up * harm * 0.5 * (out(0) + out(1));
         }
-        let xf = self
-            .crossfeed
-            .map_or(1.0, |x| x.stereo_power_response(f_hz, MATCHED_CORRELATION));
         let channel = |c: usize| {
             let eq = self
                 .eq
                 .map_or(1.0, |e| e.response_channel(c, f_hz).norm_sqr());
-            eq * self.conv.power(c, f_hz)
+            let xf = self.crossfeed.map_or(1.0, |cf| {
+                cf.output_power_response(c, f_hz, MATCHED_CORRELATION)
+            });
+            xf * eq * self.conv.power(c, f_hz)
         };
-        dc * xf * up * harm * 0.5 * (channel(0) + channel(1))
+        dc * up * harm * 0.5 * (channel(0) + channel(1))
     }
 
     /// Predicted worst-case peak gain of the side, in dB (sine worst case,
@@ -659,10 +691,10 @@ impl SideTerms<'_> {
         let total = if self.harmonics_peaks.is_empty() || !total.is_finite() {
             total
         } else {
-            lin_to_db(crate::harmonics::peak_reach(
-                self.harmonics_peaks,
-                db_to_lin(total),
-            ))
+            lin_to_db(
+                crate::harmonics::peak_reach(self.harmonics_peaks, db_to_lin(total))
+                    * self.harmonics_l1,
+            )
         };
         if total.is_finite() { total } else { 0.0 }
     }
@@ -680,11 +712,11 @@ mod tests {
     #[test]
     fn never_boost_gains() {
         for o in [-6.0, 0.0, 6.0, -0.35, 4.16] {
-            let g = AbGains::new(o, AbHeadroom::Fixed { db: 0.0 }, 0.0, 0.0);
+            let g = AbGains::new(o, AbHeadroom::Fixed { db: 0.0 }, None);
             assert!(g.gain_a_db <= 0.0 && g.gain_b_db <= 0.0, "{o}: {g:?}");
             assert_eq!(g.gain_b_db - g.gain_a_db, o, "{o}");
             assert!(g.gain_a_db == 0.0 || g.gain_b_db == 0.0, "{o}: {g:?}");
-            let h = AbGains::new(o, AbHeadroom::Fixed { db: 3.0 }, 0.0, 0.0);
+            let h = AbGains::new(o, AbHeadroom::Fixed { db: 3.0 }, None);
             assert_eq!(h.headroom_db, 3.0);
             let (la, lb) = g.linear();
             let (ha, hb) = h.linear();
@@ -728,6 +760,7 @@ mod tests {
             upsampler: None,
             harmonics_gain: 1.0,
             harmonics_peaks: &[],
+            harmonics_l1: 1.0,
         };
         let bound = db_to_lin(terms.peak_gain_db());
 

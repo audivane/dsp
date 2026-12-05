@@ -1,0 +1,332 @@
+//! The status snapshot, live streams and meters.
+
+use super::*;
+use audivane_protocol::ipc::{StageOverlapState, StageOverlapStatus};
+
+impl Service {
+    // ------------------------------------------------------------ status
+
+    pub fn status(&self) -> Status {
+        let (cfg, (preset, part_presets), (applied, revision)) = {
+            let guard = self.lock_config();
+            let preset = self.preset_state(&guard);
+            let levels = self.level_state_locked(&guard);
+            (guard.clone(), preset, levels)
+        };
+        let snap = self.engine.snapshot();
+        let facts = self.facts();
+
+        let graph_rate = if snap.graph_rate > 0 {
+            snap.graph_rate
+        } else {
+            cfg.rate.default_rate
+        };
+        let rate_ratio = if snap.graph_rate > 0 {
+            snap.ratio
+        } else if cfg.dsp_enabled {
+            resolve_rate_ratio(cfg.chain.upsampler.target, graph_rate)
+        } else {
+            RateRatio::ONE
+        };
+        let ratio = rate_ratio.as_integer().unwrap_or(0);
+        let output_rate = if snap.output_rate > 0 {
+            snap.output_rate
+        } else {
+            rate_ratio.output_rate(graph_rate).unwrap_or(graph_rate)
+        };
+        let quantum = if snap.quantum > 0 {
+            snap.quantum
+        } else {
+            audivane_protocol::scaled_quantum(cfg.quantum, graph_rate)
+        };
+        let device = if snap.device.is_empty() {
+            cfg.device.clone()
+        } else {
+            snap.device.clone()
+        };
+
+        let active_sink = snap.active_sink.or_else(|| {
+            [SinkChoice::Dsp, SinkChoice::Direct]
+                .into_iter()
+                .find(|choice| !facts.streams_on(*choice).is_empty())
+        });
+
+        let streams: Vec<StreamView> = match active_sink {
+            Some(choice) => facts
+                .streams_on(choice)
+                .into_iter()
+                .map(|stream| StreamView {
+                    node: stream.node,
+                    rate: stream.rate,
+                    channels: stream.channels,
+                    format: stream.format.clone(),
+                    volume: stream.volume,
+                    muted: stream.muted,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let sink_view = active_sink
+            .and_then(|choice| facts.sink(choice))
+            .map(|sink| SinkView {
+                node: sink.node,
+                volume: sink.volume,
+                muted: sink.muted,
+                channels: sink.channels,
+            });
+        // MPRIS sometimes knows the real source precision; the negotiated
+        // PipeWire format only describes the container (S32LE/F32LE). Only a
+        // player that is actually playing describes what is on the sink: a
+        // paused "current player" may be a different app entirely.
+        let native_bits = self
+            .now_playing()
+            .filter(|now| now.status == "Playing")
+            .and_then(|now| now.native_bits);
+        let passthrough: Passthrough =
+            passthrough::compute(&snap, &streams, sink_view.as_ref(), native_bits);
+
+        let overload_ab_off = cfg.ab.is_some() && self.lock_overload().plan(&cfg).ab.is_none();
+        let ab = if overload_ab_off {
+            Some(self.ab_status())
+        } else {
+            snap.ab
+                .clone()
+                .map(|status| self.decorate_ab(status, &cfg))
+                .or_else(|| {
+                    cfg.ab
+                        .as_ref()
+                        .map(|_| self.ab_status())
+                        .filter(|status| status.enabled)
+                })
+        };
+        let volume = Some(self.volume_status(&cfg, applied, revision));
+        let stage_overlap_delay =
+            if snap.state == EngineState::Playing && snap.active_sink == Some(SinkChoice::Dsp) {
+                self.engine.stage_overlap_delay_out_frames()
+            } else {
+                0
+            };
+        let stage_overlap = StageOverlapStatus {
+            requested_frames: cfg.stage_overlap_frames,
+            delay_out_frames: stage_overlap_delay,
+            state: if stage_overlap_delay > 0 {
+                StageOverlapState::Active
+            } else if cfg.stage_overlap_frames > 0 {
+                StageOverlapState::Unavailable
+            } else {
+                StageOverlapState::Off
+            },
+        };
+        let overload = self.overload_report_at(&snap, cfg.dsp_enabled);
+        let cap_landing = crate::control::overload::class_ab::CapLanding::main(
+            snap.chain_swap_seq,
+            snap.graph_rate,
+            snap.output_rate,
+        );
+        let circuit_floor = if cfg.dsp_enabled {
+            self.lock_overload()
+                .floor_report_at(&cfg, cap_landing)
+                .cloned()
+                .or_else(|| self.engine.circuit_floor_warning())
+        } else {
+            None
+        };
+
+        // One lock: a second one in the literal below would deadlock (the
+        // first guard lives to the end of the statement).
+        let upsampler_rates = self.lock_rate_plan().rows.clone();
+        Status {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            state: snap.state,
+            device,
+            // A queued config write that failed is a recent recoverable error:
+            // report it when the engine has nothing to say.
+            error: snap.error.clone().or_else(|| self.persist_error()),
+            format: snap.format,
+            graph_rate,
+            output_rate,
+            ratio,
+            rate_ratio,
+            quantum,
+            latency_ms: snap.latency_ms,
+            filter_latency_ms: snap.filter_latency_ms,
+            stage_overlap: Some(stage_overlap),
+            conv_latency_ms: snap.conv_latency_ms,
+            xruns: snap.xruns,
+            dsp_load: snap.dsp_load,
+            dsp_enabled: cfg.dsp_enabled,
+            eq_tilt: self.tilt_status(&cfg.chain, graph_rate),
+            eq_tilt_b: cfg
+                .ab
+                .as_ref()
+                .and_then(|ab| self.tilt_status(&ab.chain_b, graph_rate)),
+            active_sink,
+            passthrough,
+            ab,
+            load_calibration: if snap.load_calibration.iter().any(Option::is_some) {
+                snap.load_calibration
+                    .iter()
+                    .map(|s| {
+                        s.map(
+                            |(db, pending)| audivane_protocol::ipc::LoadCalibrationStatus {
+                                load_calibration_db: db,
+                                load_calibration_pending: pending,
+                            },
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            load_calibration_held_generation: snap.load_calibration_held_generation,
+            preset,
+            part_presets,
+            volume,
+            device_caps: snap.device_caps.clone(),
+            effective_rates: snap.effective_rates.clone(),
+            direct_rates: snap.direct_rates.clone(),
+            playable_rates: snap.playable_rates.clone(),
+            bypass_resampler: passthrough::bypass_resampler_status(
+                snap.bypass_resampler.clone(),
+                &cfg,
+                &snap,
+                &streams,
+                active_sink,
+                |rate| {
+                    let cfg = &cfg;
+                    let rates = audivane_io_pw::lifecycle::DeviceRates::playable(
+                        snap.device_caps.as_ref(),
+                        &cfg.formats,
+                    );
+                    audivane_io_pw::DesiredDspConfig {
+                        dsp_enabled: cfg.dsp_enabled,
+                        bypass: audivane_io_pw::BypassLeg {
+                            engine: true,
+                            buildable: crate::control::config::bypass_buildable_rate_pairs(cfg),
+                            allowed: audivane_io_pw::BypassLeg::allowed_bits(
+                                &cfg.rate.allowed_rates,
+                            ),
+                        },
+                        ..audivane_io_pw::DesiredDspConfig::default()
+                    }
+                    .bypass_landing(rate, rates)
+                },
+            ),
+            effective_default_rate: snap.effective_default_rate,
+            dither_bits: snap.dither_bits,
+            // Only while it can be held: playing, DSP on, the limiter on (the
+            // bank keeps the last block's value through a pause).
+            limiter_held_db: if snap.state == EngineState::Playing
+                && cfg.dsp_enabled
+                && cfg.chain.limiter.mode != audivane_protocol::LimiterMode::Off
+            {
+                self.engine.limiter_held_db()
+            } else {
+                0.0
+            },
+            normal_output: facts.normal_output.clone(),
+            overload,
+            circuit_floor,
+            class_ab_work_cap: (snap.state == EngineState::Playing
+                && snap.active_sink == Some(SinkChoice::Dsp)
+                && cfg.dsp_enabled)
+                .then(|| self.engine.class_ab_work_cap(cap_landing))
+                .flatten(),
+            upsampler_fallback_now: (snap.state == EngineState::Playing
+                && snap.active_sink != Some(SinkChoice::Direct)
+                && cfg.dsp_enabled)
+                .then(|| {
+                    upsampler_rates
+                        .iter()
+                        .find(|r| r.source_rate == snap.graph_rate && r.fallback.is_some())
+                        .cloned()
+                })
+                .flatten(),
+            upsampler_rates,
+            rt_load_max: snap.rt_load_max,
+            varispeed: Some(
+                snap.varispeed
+                    .unwrap_or_else(|| VarispeedStatus::from_config(&cfg.varispeed)),
+            ),
+            limits: Some(crate::control::cpu_budget::engine_limits()),
+            waiting_for_device: snap.waiting_for_device,
+            outputs: self.outputs_status(&cfg),
+            conv_warnings: self.engine.conv_warnings(),
+            calibration: self.calibration_status(&cfg),
+            unresolved_devices: self.unresolved_devices(),
+        }
+    }
+
+    /// The active presets (global, then each part's) and whether chain A
+    /// still matches them on the parts they hold.
+    pub(super) fn preset_state(
+        &self,
+        cfg: &EngineConfig,
+    ) -> (Option<PresetState>, Vec<PartPresetState>) {
+        let cache = self.lock_presets();
+        let global = cfg.active_preset.as_ref().and_then(|name| {
+            let preset = cache.get(None).filter(|preset| &preset.name == name)?;
+            Some(PresetState {
+                name: name.clone(),
+                modified: !preset.matches(&cfg.chain),
+            })
+        });
+        let parts = cfg
+            .active_part_presets
+            .iter()
+            .filter_map(|(part, name)| {
+                let preset = cache
+                    .get(Some(*part))
+                    .filter(|preset| &preset.name == name)?;
+                Some(PartPresetState {
+                    part: *part,
+                    name: name.clone(),
+                    modified: !preset.matches(&cfg.chain),
+                })
+            })
+            .collect();
+        (global, parts)
+    }
+
+    pub fn streams(&self) -> Vec<StreamInfo> {
+        self.facts()
+            .streams
+            .into_iter()
+            .map(|stream| StreamInfo {
+                node: stream.node,
+                app_name: stream.app_name,
+                binary: stream.binary,
+                media_name: stream.media_name,
+                rate: stream.rate,
+                channels: stream.channels,
+                format: stream.format,
+                sink: stream.sink,
+                volume: stream.volume,
+                muted: stream.muted,
+                volume_db: stream.volume_db,
+            })
+            .collect()
+    }
+
+    pub fn now_playing(&self) -> Option<NowPlaying> {
+        self.mpris.as_ref().and_then(|m| m.now_playing())
+    }
+
+    pub fn meters(&self) -> Meters {
+        self.engine.meters()
+    }
+
+    /// Latest live spectrum frame, if the engine has published one.
+    pub fn spectrum(&self) -> Option<Spectrum> {
+        self.engine.spectrum()
+    }
+
+    pub fn spectrum_generation(&self) -> u64 {
+        self.engine.spectrum_generation()
+    }
+
+    /// Ask the engine to copy spectrum taps (true while a client subscribes).
+    pub fn set_spectrum_enabled(&self, enabled: bool) {
+        self.engine.set_spectrum_enabled(enabled);
+    }
+}

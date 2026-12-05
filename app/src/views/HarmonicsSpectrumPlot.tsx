@@ -6,11 +6,13 @@
 // between the Readouts panel and the slot on top.
 
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { HarmonicsConfig, HarmonicsPreset, HarmonicsSpectrum, HarmonicsSpectrumLine, HarmonicsSpectrumPeak, HarmonicsSpectrumTrace } from "../api/types";
-import { harmonicsSeries, layerName } from "../lib/effects";
+import type { CircuitPreset, HarmonicsConfig, HarmonicsPreset, HarmonicsSpectrum, HarmonicsSpectrumLine, HarmonicsSpectrumPeak, HarmonicsSpectrumTrace } from "../api/types";
+import { harmonicsDeviceName } from "../lib/effects";
+import { pathFromConfig } from "../lib/harmonicsDevices";
 import { fmtDb, fmtFreq, fmtRate, minus } from "../lib/format";
 import { type HarmUnit, dbToPct, fmtPctNum, fmtPctValue, parsePctLimit, pctAxisPad, pctAxisTicks, pctTick } from "../lib/harmonicsPlot";
 import { xPresetSpan, X_PRESETS, Y_PRESETS, type HarmCompare, type HarmFollowSpec, type XPreset, type YPreset } from "../lib/graphPrefs";
+import { readoutVolumeKey } from "../lib/harmonicsDrive";
 import type { FollowStatus } from "../lib/harmonicsFollow";
 import { FollowButton, Followed } from "./HarmonicsFollow";
 import { DEFAULT_MIN_SPAN_Y_DB, interpAt, sameView, type ViewLimits, type ViewRange, type XScale } from "../lib/plotView";
@@ -52,23 +54,31 @@ function saveFlag(key: string, v: boolean): void {
   }
 }
 
-/** The traces a comparison asks for, with their labels (the whole stage last, drawn on top). */
-function tracesFor(config: HarmonicsConfig, compare: Compare, presets: HarmonicsPreset[]): { trace: HarmonicsSpectrumTrace; label: string }[] {
-  const active = config.layers.map((l, i) => ({ l, i })).filter(({ l }) => l.enabled);
-  const stage = { trace: { kind: "stage" } as HarmonicsSpectrumTrace, label: "Whole stage" };
-  if (compare === "alone" && active.length > 1) return [...active.map(({ l, i }) => ({ trace: { kind: "layer", layer: i } as HarmonicsSpectrumTrace, label: `${layerName(l, presets)} alone` })), stage];
-  if (compare === "after" && active.length > 1 && harmonicsSeries(config))
-    return [...active.slice(0, -1).map(({ l, i }) => ({ trace: { kind: "after", layer: i } as HarmonicsSpectrumTrace, label: `After ${layerName(l, presets)}` })), stage];
-  return [stage];
+const MAX_COMPARISON_TRACES = 15; // The engine accepts 16 traces, including Whole stage.
+
+function tracesFor(config: HarmonicsConfig, compare: Compare, presets: HarmonicsPreset[], circuitPresets: readonly CircuitPreset[]) {
+  if (compare === "stage") return [];
+  const isolated = compare === "alone";
+  return (pathFromConfig(config)?.devices ?? []).flatMap((device) => {
+    if (!device.id) return [];
+    const name = harmonicsDeviceName(device, presets, circuitPresets);
+    const trace: HarmonicsSpectrumTrace = { kind: "device", device: device.id, isolated };
+    return [{ trace, label: isolated ? `${name} alone` : `After ${name}` }];
+  });
 }
 
 /** The engine's spectrum of `config` for the tone, refreshed shortly after each change. */
-function useSpectrum(config: HarmonicsConfig, freq: number, level: number, traces: HarmonicsSpectrumTrace[], skip: boolean) {
+function useSpectrum(config: HarmonicsConfig, freq: number, level: number, traces: HarmonicsSpectrumTrace[], rate: number | null, skip: boolean) {
   const st = store();
-  const [data, setData] = useState<HarmonicsSpectrum | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<{ sourceKey: string; key: string; data: HarmonicsSpectrum } | null>(null);
+  const [failure, setFailure] = useState<{ key: string; message: string } | null>(null);
   const seq = useRef(0);
-  const key = JSON.stringify([config, freq, level, traces]);
+  // The master volume drives the path: the spectrum is at the volume now.
+  const volume = useApp((a) => readoutVolumeKey(config, a.status?.volume?.volume_db));
+  // A landing output calibration for the load moves the level heard.
+  const loadCal = useApp((a) => JSON.stringify(a.status?.load_calibration?.map((s) => s?.load_calibration_db) ?? null));
+  const sourceKey = JSON.stringify([config, traces, volume, rate, loadCal]);
+  const key = JSON.stringify([sourceKey, freq, level]);
   useEffect(() => {
     if (skip) return;
     const my = ++seq.current;
@@ -76,17 +86,23 @@ function useSpectrum(config: HarmonicsConfig, freq: number, level: number, trace
       st.harmonicsSpectrum(config, freq, level, traces, () => my === seq.current)
         .then((r) => {
           if (my !== seq.current) return;
-          setData(r);
-          setError(null);
+          setResult({ sourceKey, key, data: r });
+          setFailure(null);
         })
         .catch((e) => {
-          if (my === seq.current) setError(errorText(e));
+          if (my === seq.current) setFailure({ key, message: errorText(e) });
         });
     }, 200);
-    return () => clearTimeout(t);
+    return () => {
+      clearTimeout(t);
+      ++seq.current;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, skip]);
-  return { data, error };
+  // Keep the last tone visible while tuning the same signal path and traces.
+  const data = !skip && result?.sourceKey === sourceKey && (rate === null || result.data.rate_hz === rate) ? result.data : null;
+  const error = !skip && failure?.key === key ? failure.message : null;
+  return { data, error, updating: !skip && !error && (!data || result?.key !== key) };
 }
 
 /** The spectrum's x span for a preset (Nyquist: up to half the output rate; a linear axis starts at 0 Hz). */
@@ -122,21 +138,31 @@ export function followNyquist(v: ViewRange, oldNyq: number, nyq: number): ViewRa
  * in the app store, so they survive leaving the page and, per viewer,
  * restarts; only the data is fetched again.
  */
-export function useSpectrumState(config: HarmonicsConfig, presets: HarmonicsPreset[], skip: boolean) {
+export function useSpectrumState(config: HarmonicsConfig, presets: HarmonicsPreset[], circuitPresets: readonly CircuitPreset[], skip: boolean) {
   const st = store();
   const prefs = useApp((a) => a.harmGraph);
-  const { freq, level, compare, scale } = prefs;
+  const { level, compare, scale } = prefs;
+  const rate = useApp((a) => a.status?.output_rate || null);
+  // harmonics_spectrum accepts fundamental frequencies up to 45% of the output rate.
+  const maxFreq = rate === null ? 20000 : Math.min(20000, Math.floor(rate * 0.45));
+  const freq = Math.min(prefs.freq, maxFreq);
   const setFreq = (f: number) => st.setHarmGraph({ freq: f });
   const setLevel = (l: number) => st.setHarmGraph({ level: l });
   const setCompare = (c: Compare) => st.setHarmGraph({ compare: c });
   const [stats, setStatsState] = useState(() => loadFlag(STATS_KEY, true));
-  const series = harmonicsSeries(config);
-  const activeCount = config.layers.filter((l) => l.enabled).length;
-  const effCompare: Compare = activeCount < 2 || (compare === "after" && !series) ? "stage" : compare;
-  const named = useMemo(() => tracesFor(config, effCompare, presets), [config, effCompare, presets]);
+  const activeCount = pathFromConfig(config)?.devices.length ?? 0;
+  const effCompare: Compare = activeCount < 2 ? "stage" : compare;
+  const tracked = useMemo(() => tracesFor(config, effCompare, presets, circuitPresets), [config, effCompare, presets, circuitPresets]);
+  const [tracePage, setTracePage] = useState(0);
+  const tracePages = Math.max(1, Math.ceil(tracked.length / MAX_COMPARISON_TRACES));
+  const shownPage = Math.min(tracePage, tracePages - 1);
+  const named = useMemo(() => [
+    ...tracked.slice(shownPage * MAX_COMPARISON_TRACES, (shownPage + 1) * MAX_COMPARISON_TRACES),
+    { trace: { kind: "stage" } as const, label: "Whole stage" },
+  ], [tracked, shownPage]);
   const traces = useMemo(() => named.map((n) => n.trace), [named]);
-  const { data, error } = useSpectrum(config, freq, level, traces, skip);
-  const nyq = data ? data.rate_hz / 2 : prefs.nyq;
+  const { data, error, updating } = useSpectrum(config, freq, level, traces, rate, skip);
+  const nyq = rate !== null ? rate / 2 : data ? data.rate_hz / 2 : prefs.nyq;
   const stageLine = data?.lines[data.lines.length - 1];
   const floor = stageLine?.floor_db ?? -170;
   const home = useMemo(() => spectrumHome(scale), [scale]);
@@ -151,14 +177,14 @@ export function useSpectrumState(config: HarmonicsConfig, presets: HarmonicsPres
   // Another output rate: a view up to Nyquist follows it.
   useEffect(() => {
     const p = st.getState().harmGraph;
-    if (!data || p.nyq === nyq) return;
+    if (p.nyq === nyq) return;
     st.setHarmGraph({ nyq, view: p.view ? followNyquist(p.view, p.nyq, nyq) : null });
-  }, [nyq, data, st]);
+  }, [nyq, st]);
   const setStats = (v: boolean) => {
     setStatsState(v);
     saveFlag(STATS_KEY, v);
   };
-  return { freq, setFreq, level, setLevel, effCompare, setCompare, scale, setScale, view, setView, home, limits, nyq, floor, data, error, named, stageLine, series, activeCount, stats, setStats };
+  return { tracePages, shownPage, setTracePage, comparisonCount: tracked.length, freq, maxFreq, setFreq, level, setLevel, effCompare, setCompare, scale, setScale, view, setView, home, limits, nyq, floor, data, error, updating, named, stageLine, activeCount, stats, setStats };
 }
 
 export type SpectrumState = ReturnType<typeof useSpectrumState>;
@@ -168,8 +194,8 @@ const peakName = (p: HarmonicsSpectrumPeak) => (p.aliased ? `H${p.order} alias` 
 /** The level of order `k` in a line (−200: none). */
 const orderDb = (line: HarmonicsSpectrumLine, k: number) => line.peaks.find((p) => p.order === k)?.level_db ?? -200;
 
-/** The output word as a caption: "24-bit, TPDF dither, 3 dB headroom". */
-const wordText = (w: HarmonicsSpectrum["word"]) => `${w.bits}-bit, ${DITHER_TEXT[w.dither] ?? w.dither}, ${fmtDb(w.headroom_db, 1, false)} dB headroom`;
+/** The output word as a caption: "24-bit, TPDF dither". */
+const wordText = (w: HarmonicsSpectrum["word"]) => `${w.bits}-bit, ${DITHER_TEXT[w.dither] ?? w.dither}`;
 
 type Line = { line: HarmonicsSpectrumLine; label: string; colour: string };
 
@@ -193,7 +219,7 @@ function StatsInset({ data, lines, unit, beside }: { data: HarmonicsSpectrum; li
         {row(
           "THD+N",
           fmtLevel(stage.thd_n_db, unit),
-          `Everything but the fundamental in 20 Hz–20 kHz (harmonics and aliases) plus the output word's noise: ${wordText(data.word)} (volume at 0 dB; noise-shaped dither counted flat, an upper bound).`,
+          `Everything but the fundamental in 20 Hz–20 kHz (harmonics and aliases) plus the output word's noise: ${wordText(data.word)} (the test at the volume set now; noise-shaped dither counted flat, an upper bound).`,
         )}
         {[2, 3, 4, 5, 6, 7, 8, 9].map((k) => (
           <Fragment key={k}>{row(`H${k}`, fmtLevel(orderDb(stage, k), unit))}</Fragment>
@@ -252,7 +278,6 @@ export function SpectrumSection({
     return () => ro.disconnect();
   }, []);
   const beside = w >= STATS_BESIDE_MIN;
-  // Data mismatch (the lines array lags the traces while a call runs).
   const lines: Line[] = data
     ? data.lines.map((l, i) => {
         const last = i === data.lines.length - 1;
@@ -410,7 +435,7 @@ export function SpectrumSection({
   const fitY = yPresetRange("fit", s.floor).y0;
   const padL = pct ? pctAxisPad(view.y0, 52) : 52;
   // The tone the analyser plays (snapped to its grid), when the data is for this slider position.
-  const plays = data && Math.abs(data.freq_hz - s.freq) >= 0.05 && Math.abs(data.freq_hz - s.freq) <= data.bin_hz ? data.freq_hz : null;
+  const plays = data && !s.updating && !error && Math.abs(data.freq_hz - s.freq) >= 0.05 && Math.abs(data.freq_hz - s.freq) <= data.bin_hz ? data.freq_hz : null;
 
   return (
     <div className="harm-spectrum" ref={wrap}>
@@ -423,6 +448,7 @@ export function SpectrumSection({
         </button>
         <span className="hint">{data ? `${data.bin_hz.toFixed(2)} Hz bins` : ""}</span>
         <div className="spacer" />
+        {s.updating && <span className="hint" role="status">Updating…</span>}
         {head}
       </div>
       <div className="harm-spectrum-controls">
@@ -436,7 +462,7 @@ export function SpectrumSection({
               label="Tone frequency"
               value={s.freq}
               min={20}
-              max={20000}
+              max={s.maxFreq}
               step={1}
               log
               format={(f) => fmtHz(f)}
@@ -479,7 +505,7 @@ export function SpectrumSection({
           </Followed>
           <FollowButton on={followLevel} status={follow.status} what="its level (and, if you tick it, its spectral centre as the tone)" onClick={() => follow.set(followLevel ? "off" : "level")} />
         </div>
-        <div className="row">
+        {s.activeCount > 1 && <div className="row">
           <span className="k">Show</span>
           <Seg<Compare>
             label="Lines"
@@ -487,11 +513,21 @@ export function SpectrumSection({
             onChange={s.setCompare}
             options={[
               ["stage", "Stage", "The whole stage: what plays"],
-              ["alone", "+ each layer", s.activeCount < 2 ? "Needs two active layers" : "Each active layer alone, fed the clean tone, under the whole stage"],
-              ["after", "+ after each", !s.series ? "Series routing only" : s.activeCount < 2 ? "Needs two active layers" : "The chain after each layer, in order: how each layer adds to or cancels the ones before"],
+              ["alone", "+ each device", s.activeCount < 2 ? "Needs two active devices" : "Each active input device alone, fed the clean tone, under the whole stage"],
+              ["after", "+ after each", s.activeCount < 2 ? "Needs two active devices" : "The chain after each device, in order"],
             ]}
           />
-        </div>
+        </div>}
+        {s.tracePages > 1 && (
+          <label className="row">
+            <span className="k">Compared devices</span>
+            <select className="plain" value={s.shownPage} onChange={(e) => s.setTracePage(Number(e.target.value))}>
+              {Array.from({ length: s.tracePages }, (_, i) => (
+                <option key={i} value={i}>{i * MAX_COMPARISON_TRACES + 1}–{Math.min((i + 1) * MAX_COMPARISON_TRACES, s.comparisonCount)}</option>
+              ))}
+            </select>
+          </label>
+        )}
         <div className="row">
           <span className="k">Range</span>
           <RangePresets
@@ -516,6 +552,7 @@ export function SpectrumSection({
         </div>
       </div>
       {error && <div className="notice warn">Spectrum unavailable: {error}</div>}
+      {!data && <><div style={{ height }} />{resize}</>}
       {data && (
         <>
           <div className={"harm-spectrum-body" + (s.stats && beside ? " beside" : "")}>

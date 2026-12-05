@@ -85,18 +85,12 @@ const recentScrolls = new WeakMap<object, number>();
 let lastGlobalScrollAt = -Infinity;
 let scrollListeners = 0;
 
-/** Record that `target` scrolled at `at` ms (exposed for tests). */
-export function recordScroll(target: EventTarget | null, at = performance.now()) {
+function recordScroll(target: EventTarget | null, at: number) {
   if (!target || (typeof document !== "undefined" && target === document) || (typeof window !== "undefined" && target === window)) {
     lastGlobalScrollAt = at;
   } else {
     recentScrolls.set(target, at);
   }
-}
-
-/** Reset global scroll timestamp (for tests). */
-export function resetScrollGuard() {
-  lastGlobalScrollAt = -Infinity;
 }
 
 function onAnyScroll(e: Event) {

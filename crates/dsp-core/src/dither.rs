@@ -79,6 +79,9 @@ pub struct ClipStats {
     /// A/B overs that started in this block, counted to A and B (see
     /// [`crate::chain::AbChain::overs`]). Zero outside A/B.
     pub ab_overs: [f64; 2],
+    /// An A/B pair's shared headroom after this block (dB); `None` outside
+    /// A/B.
+    pub ab_headroom_db: Option<f64>,
 }
 
 impl ClipStats {
@@ -97,6 +100,7 @@ impl ClipStats {
         self.measured |= other.measured;
         self.ab_overs[0] += other.ab_overs[0];
         self.ab_overs[1] += other.ab_overs[1];
+        self.ab_headroom_db = other.ab_headroom_db.or(self.ab_headroom_db);
         let events = self.limiter.events.saturating_add(other.limiter.events);
         let reduction = self
             .limiter
@@ -506,11 +510,7 @@ mod tests {
     use audivane_protocol::{DitherKind, OutputConfig};
 
     fn cfg(bits: u32, dither: DitherKind) -> OutputConfig {
-        OutputConfig {
-            bits,
-            dither,
-            headroom_db: 0.0,
-        }
+        OutputConfig { bits, dither }
     }
 
     #[test]

@@ -13,6 +13,8 @@
 #   CARGO_TARGET_DIR   where cargo builds (default <source-dir>/target);
 #                      keep it between runs for fast rebuilds
 #   SKIP_TESTS=1       skip the protocol unit tests
+#   FAST=1             engine with thin LTO and 16 codegen units (test
+#                      packages; its own target dir)
 #
 # Output in <stage-dir>:
 #   root/              the file tree every package installs
@@ -48,7 +50,13 @@ stage_end
 # (still opt-level 3): with the engine's fat LTO they took a 90 s link of
 # their own after both builds.
 stage_start "rust: engine + CLI (release), app (release-ui) and protocol tests, in parallel"
-cargo build --release --locked --target-dir "$target/engine" \
+engine_env=() engine_dir=$target/engine
+if [ "${FAST:-0}" = 1 ]; then
+  engine_env=(CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16)
+  engine_dir=$target/engine-fast
+  log "FAST=1: engine with thin LTO and 16 codegen units (a test package)"
+fi
+env "${engine_env[@]}" cargo build --release --locked --target-dir "$engine_dir" \
   -p audivane-dsp-daemon -p audivane-dsp-cli > "$stage/engine.log" 2>&1 &
 engine=$!
 cargo build --profile release-ui --locked --target-dir "$target/app" \
@@ -75,8 +83,8 @@ stage_end
 stage_start "stage package tree"
 rm -rf "$stage/root"
 r=$stage/root
-install -Dm755 "$target/engine/release/audivane-dsp" "$r/usr/bin/audivane-dsp"
-install -Dm755 "$target/engine/release/avdsp" "$r/usr/bin/avdsp"
+install -Dm755 "$engine_dir/release/audivane-dsp" "$r/usr/bin/audivane-dsp"
+install -Dm755 "$engine_dir/release/avdsp" "$r/usr/bin/avdsp"
 install -Dm755 "$target/app/release-ui/audivane-dsp-ui" "$r/usr/bin/audivane-dsp-ui"
 strip --strip-unneeded "$r/usr/bin/audivane-dsp" "$r/usr/bin/avdsp" "$r/usr/bin/audivane-dsp-ui"
 

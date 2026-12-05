@@ -12,6 +12,8 @@ export const RECOMMENDED_LABEL = "Recommended";
 export const RECOMMENDED_BLURB = "Set it and forget it";
 export const RECOMMENDED_TIP =
   "A clean, steep linear-phase filter, its length sized automatically for each rate to the output's resolution, upsampling to the highest rate of the same family the DAC takes (up to 768 kHz, never a fractional ratio). Applies the whole setting at once; Custom then opens it for editing.";
+/** One line under the preset grid; the full recipe is its tooltip. */
+export const RECOMMENDED_SUMMARY = "Kaiser, automatic length, linear phase: flat to 20 kHz, stopped at the source Nyquist, up to 768 kHz in the same rate family.";
 export const RECOMMENDED_DETAIL = "Kaiser, automatic length (matches the output), linear phase, flat to 20 kHz at every source rate (0.908 × Nyquist below 44.1 kHz) and stopped from 1.00 × the source Nyquist, so higher source rates get a gentler, shorter filter; the highest rate of the same family, up to 768 kHz.";
 
 /**

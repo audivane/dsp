@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { FilterDesign } from "../api/types";
 import { catalogueDesign } from "../api/mockCatalogue";
 import { checkAll, checkDesign } from "../api/mockDesignCheck";
-import { bandRate, upsamplerEngineBlock } from "./filterDesign";
+import { bandRate, scaledQuantum, upsamplerEngineBlock } from "./filterDesign";
 
 const MAX = 8_388_608;
 const passes = (d: FilterDesign) => expect(checkAll(d, MAX)).toEqual([]);
@@ -15,8 +15,34 @@ describe("design edits", () => {
 });
 
 describe("plans", () => {
+  it.each([
+    [44100, [128, 256, 512, 1024, 2048, 4096]],
+    [48000, [128, 256, 512, 1024, 2048, 4096]],
+    [88200, [256, 512, 1024, 2048, 4096, 8192]],
+    [96000, [256, 512, 1024, 2048, 4096, 8192]],
+    [176400, [512, 1024, 2048, 4096, 8192, 8192]],
+    [192000, [512, 1024, 2048, 4096, 8192, 8192]],
+    [352800, [1024, 2048, 4096, 8192, 8192, 8192]],
+    [384000, [1024, 2048, 4096, 8192, 8192, 8192]],
+    [705600, [2048, 4096, 8192, 8192, 8192, 8192]],
+    [768000, [2048, 4096, 8192, 8192, 8192, 8192]],
+  ])("rounds the offered sizes at %i Hz", (rate, expected) => {
+    expect([128, 256, 512, 1024, 2048, 4096].map(q => scaledQuantum(q, rate))).toEqual(expected);
+  });
+
+  it("uses linear distance, rounds ties up and respects the bounds", () => {
+    expect(scaledQuantum(1024, 34000)).toBe(512);
+    expect(scaledQuantum(1024, 35999)).toBe(512);
+    expect(scaledQuantum(1024, 36000)).toBe(1024);
+    expect(scaledQuantum(1024, 36001)).toBe(1024);
+    expect(scaledQuantum(768, 48000)).toBe(1024);
+    expect(scaledQuantum(32, 44100)).toBe(32);
+    expect(scaledQuantum(8192, 44100)).toBe(8192);
+    expect(scaledQuantum(8192, 768000)).toBe(8192);
+  });
+
   it("sizes the engine block as the daemon does", () => {
-    expect(upsamplerEngineBlock(1024, 44100)).toBe(512);
+    expect(upsamplerEngineBlock(1024, 44100)).toBe(1024);
     expect(upsamplerEngineBlock(1024, 48000)).toBe(1024);
     expect(upsamplerEngineBlock(1000, 48000)).toBe(1024);
     expect(upsamplerEngineBlock(256, 48000)).toBe(512);

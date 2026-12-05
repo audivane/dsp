@@ -10,6 +10,10 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
+/// Naps the test needs to see: the guard working more than once, each one
+/// the run limit again without a sleep.
+const NAPS: u64 = 3;
+
 struct Counting;
 
 thread_local! {
@@ -57,9 +61,14 @@ fn the_guard_never_allocates() {
     let mut guard = RunGuard::new(Duration::from_millis(2)).nap_when_not_realtime();
     let before = overload_signals();
     let n = allocations(|| {
-        let t0 = Instant::now();
-        // Busy past the run limit several times: naps included.
-        while t0.elapsed() < Duration::from_millis(20) {
+        // Busy until the guard has napped three times, not for a fixed
+        // wall-clock window: a nap needs the run limit in time the thread
+        // actually runs, and a loaded machine can park this thread for
+        // longer than any window, so counting naps against 20 ms of wall
+        // clock fails on a busy machine. The deadline only bounds a guard
+        // that never naps.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while guard.naps() < NAPS && Instant::now() < deadline {
             std::hint::spin_loop();
             guard.check();
         }
@@ -76,6 +85,6 @@ fn the_guard_never_allocates() {
         restore_rttime_limits();
     });
     assert_eq!(n, 0, "allocations on the RT path");
-    assert!(guard.naps() >= 3, "naps: {}", guard.naps());
+    assert!(guard.naps() >= NAPS, "naps: {}", guard.naps());
     assert_eq!(overload_signals(), before + 1);
 }

@@ -42,16 +42,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     if data.len() % (8 * channels) != 0 {
         return Err("input must contain whole frames".into());
     }
-    let mut q = Quantizer::with_sample_rate(
-        &OutputConfig {
-            bits,
-            dither: kind,
-            headroom_db: 0.0,
-        },
-        channels,
-        seed,
-        rate,
-    );
+    let mut q =
+        Quantizer::with_sample_rate(&OutputConfig { bits, dither: kind }, channels, seed, rate);
     let mut out = vec![0; 257 * channels];
     let mut planar = vec![vec![0.0; 257]; channels];
     let mut writer = BufWriter::new(File::create(&args[1])?);

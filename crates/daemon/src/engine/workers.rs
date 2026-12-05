@@ -44,8 +44,10 @@ pub(crate) fn available_lanes() -> usize {
 }
 
 static POOL: OnceLock<Option<Arc<LanePool>>> = OnceLock::new();
+static UPSAMPLER_POOL: OnceLock<Option<Arc<LanePool>>> = OnceLock::new();
 
-/// Most workers whose priority [`tick`] follows (the engine runs one).
+/// Most workers whose priority [`tick`] follows, including the two
+/// optional upsampling workers.
 const TRACKED: usize = 4;
 /// Kernel thread ids of the workers (0: not started, or untracked).
 static WORKER_TIDS: [AtomicI32; TRACKED] = [const { AtomicI32::new(0) }; TRACKED];
@@ -79,10 +81,30 @@ fn pool() -> Option<&'static Arc<LanePool>> {
     .as_ref()
 }
 
+fn upsampler_pool() -> Option<&'static Arc<LanePool>> {
+    UPSAMPLER_POOL
+        .get_or_init(|| {
+            if std::thread::available_parallelism().map_or(1, |n| n.get()) < 4 {
+                log::info!("stage overlap needs four available CPU threads");
+                return None;
+            }
+            // Index 0 is the right-channel stage worker.
+            match LanePool::spawn(2, |index| start(index + 1)) {
+                Ok(pool) => Some(pool),
+                Err(e) => {
+                    log::warn!("stage overlap: cannot start upsampling workers ({e})");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
 /// A worker's overload guard ([`WorkerHook`]): a nap between jobs after
 /// 50 ms without a sleep; registered with the `SIGXCPU` handler.
 struct Guard {
     run: RunGuard,
+    index: usize,
     tid: Option<i32>,
 }
 
@@ -94,6 +116,9 @@ impl WorkerHook for Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
+        if let Some(slot) = WORKER_TIDS.get(self.index) {
+            slot.store(0, Ordering::Release);
+        }
         if let Some(tid) = self.tid {
             audivane_io_alsa::unregister_helper_thread(tid);
         }
@@ -111,12 +136,17 @@ fn start(index: usize) -> Guard {
             index + 1
         );
     }
-    if let Some(slot) = WORKER_TIDS.get(index) {
-        slot.store(audivane_io_alsa::current_tid(), Ordering::Release);
+    // Additional workers stay at normal priority if there is no slot in
+    // the signal handler's registry to demote them under overload.
+    if index == 0 || tid.is_some() {
+        if let Some(slot) = WORKER_TIDS.get(index) {
+            slot.store(audivane_io_alsa::current_tid(), Ordering::Release);
+        }
+        promote(index);
     }
-    promote(index);
     Guard {
         run: RunGuard::default(),
+        index,
         tid,
     }
 }
@@ -147,7 +177,18 @@ pub(crate) fn attach(chain: &mut ActiveChain, cfg: &EngineConfig) -> bool {
     }
     let attached = match chain {
         ActiveChain::Single(c) if c.channels() >= 2 && !c.is_bit_transparent() => {
-            pool().is_some_and(|p| c.attach_workers(p))
+            let attached = pool().is_some_and(|p| c.attach_workers(p));
+            if attached
+                && c.channels() == 2
+                && c.has_harmonics()
+                && c.ratio().up > c.ratio().down
+                && cfg.stage_overlap_frames > 0
+                && let Some(upsamplers) = upsampler_pool()
+                && c.enable_stage_overlap(upsamplers, cfg.stage_overlap_frames as usize)
+            {
+                log::debug!("stage overlap enabled, {} input frames", c.max_block());
+            }
+            attached
         }
         ActiveChain::Ab(ab) if ab.channels() >= 2 => pool().is_some_and(|p| ab.attach_workers(p)),
         _ => false,
@@ -226,26 +267,24 @@ fn elapsed_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// Log what the pool's counters gained since the last call: blocks a late
-/// worker made silent, lanes the audio thread ran because their worker was
-/// busy, and worker panics. Three relaxed loads when nothing moved.
+/// Log pool counter deltas for late blocks, inline lanes and worker panics.
 fn log_changes() {
     use std::sync::atomic::Ordering::Relaxed;
     static SEEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-    let Some(pool) = POOL.get().and_then(Option::as_ref) else {
-        return;
-    };
-    let s = pool.stats();
-    let now = [
-        s.late_blocks.load(Relaxed),
-        s.inline_runs.load(Relaxed),
-        s.panics.load(Relaxed),
-    ];
+    let mut now = [0u64; 3];
+    for pool in [&POOL, &UPSAMPLER_POOL]
+        .into_iter()
+        .filter_map(|pool| pool.get().and_then(Option::as_ref))
+    {
+        let s = pool.stats();
+        now[0] = now[0].wrapping_add(s.late_blocks.load(Relaxed));
+        now[1] = now[1].wrapping_add(s.inline_runs.load(Relaxed));
+        now[2] = now[2].wrapping_add(s.panics.load(Relaxed));
+    }
     let new: [u64; 3] = std::array::from_fn(|i| now[i].wrapping_sub(SEEN[i].swap(now[i], Relaxed)));
     if new[0] > 0 {
         log::warn!(
-            "channel workers: a worker missed its deadline; {} block(s) played as silence, the \
-             chain reset when it was back",
+            "channel workers: a deadline or inline fallback budget was missed in {} block(s)",
             new[0]
         );
     }
@@ -262,4 +301,13 @@ fn log_changes() {
             new[2]
         );
     }
+}
+
+/// A channel worker's start as the engine's (real-time through rtkit, the
+/// `SIGXCPU` registration and the run guard between jobs), for the Class AB
+/// research harness's own pool. At the end of the file so the production
+/// code's line numbers, and so the default binary, do not change.
+#[cfg(feature = "classab-research")]
+pub(crate) fn research_worker_start(index: usize) -> impl WorkerHook {
+    start(index)
 }

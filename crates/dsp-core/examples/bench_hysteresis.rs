@@ -1,6 +1,8 @@
-//! Per-sample CPU cost of `Harmonics` (Chebyshev and tape layers) at 48 kHz and
-//! 768 kHz (stereo), reporting ns/sample/channel and share of one core at
-//! 768 kHz stereo.
+//! Per-sample CPU cost of `Harmonics` (Chebyshev and tape layers) at 44.1,
+//! 96 and 768 kHz (stereo), reporting ns/sample/channel and, at 768 kHz,
+//! the share of real time one channel takes (a tape layer oversamples to a
+//! core of 352.8 kHz or more, 705.6 kHz below 88.2 kHz, so its cost per
+//! output sample falls as the rate rises until 352.8 kHz).
 //!
 //! ```text
 //! cargo run --release -p audivane-dsp-core --example bench_hysteresis
@@ -8,9 +10,8 @@
 
 use audivane_dsp_core::Stage;
 use audivane_dsp_core::harmonics::Harmonics;
-use audivane_protocol::{
-    ChebyshevLayer, HARMONICS_DEFAULT_SIGNS, HarmonicsConfig, HarmonicsLayer, HysteresisLayer,
-};
+use audivane_dsp_core::harmonics::HarmonicsAnalysisConfig;
+use audivane_protocol::{ChebyshevLayer, HARMONICS_DEFAULT_SIGNS, HarmonicsLayer, HysteresisLayer};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -87,8 +88,9 @@ fn bench_stage(stage: &mut dyn Stage, src: &[Vec<f64>; CHANNELS], blocks_per_run
 }
 
 /// One custom Chebyshev layer with `levels_db` (H2..=H9).
-fn harmonics_config(levels_db: [Option<f64>; 8]) -> HarmonicsConfig {
-    HarmonicsConfig {
+fn harmonics_config(levels_db: [Option<f64>; 8]) -> HarmonicsAnalysisConfig {
+    HarmonicsAnalysisConfig {
+        output_stage: None,
         system: None,
         enabled: true,
         layers: vec![HarmonicsLayer::Chebyshev(ChebyshevLayer {
@@ -101,14 +103,19 @@ fn harmonics_config(levels_db: [Option<f64>; 8]) -> HarmonicsConfig {
             amount: 1.0,
             tilt: None,
             sag: None,
+            shared_supply: None,
             bias: None,
+            load_law: None,
+            clip: None,
+            crossover: None,
         })],
         dc_block: true,
-        routing: Default::default(),
+        drive_follows_volume: None,
+        volume_position: None,
     }
 }
 
-fn harmonics_config_h5() -> HarmonicsConfig {
+fn harmonics_config_h5() -> HarmonicsAnalysisConfig {
     harmonics_config([
         Some(-40.0),
         Some(-45.0),
@@ -121,7 +128,7 @@ fn harmonics_config_h5() -> HarmonicsConfig {
     ])
 }
 
-fn harmonics_config_h9() -> HarmonicsConfig {
+fn harmonics_config_h9() -> HarmonicsAnalysisConfig {
     harmonics_config([
         Some(-40.0),
         Some(-45.0),
@@ -135,45 +142,45 @@ fn harmonics_config_h9() -> HarmonicsConfig {
 }
 
 fn main() {
-    let blocks_per_run = 1024; // 1,048,576 frames per channel (~2.10M channel-samples)
+    let blocks_per_run = 256; // 262,144 frames per channel
     println!(
         "Stage cost benchmark (stereo, block={BLOCK}, {blocks_per_run} blocks/run, best of {RUNS} runs):"
     );
     println!(
-        "{:<34} {:>12} {:>12} {:>16}",
-        "Stage (signal)", "48 kHz ns/sc", "768 kHz ns/sc", "768k stereo core"
+        "{:<34} {:>13} {:>13} {:>13} {:>11}",
+        "Stage (signal)", "44.1k ns/sc", "96k ns/sc", "768k ns/sc", "768k RT/ch"
     );
-    println!("{}", "-".repeat(78));
+    println!("{}", "-".repeat(88));
 
     let run_pair = |label: &str,
-                    make_48: &dyn Fn(f64) -> Box<dyn Stage>,
+                    make_stage: &dyn Fn(f64) -> Box<dyn Stage>,
                     make_src: &dyn Fn(f64) -> [Vec<f64>; CHANNELS]| {
-        let src48 = make_src(48_000.0);
-        let src768 = make_src(768_000.0);
-        let mut s48 = make_48(48_000.0);
-        let mut s768 = make_48(768_000.0);
-        let ns48 = bench_stage(s48.as_mut(), &src48, blocks_per_run);
-        let ns768 = bench_stage(s768.as_mut(), &src768, blocks_per_run);
-        // 768 kHz stereo is 1,536,000 channel-samples/s, so one core is
-        // 651.04 ns/sc.
-        let core_pct = (ns768 * 768_000.0 * CHANNELS as f64) / 1e9 * 100.0;
+        let ns = [44_100.0, 96_000.0, 768_000.0].map(|rate| {
+            let src = make_src(rate);
+            let mut stage = make_stage(rate);
+            bench_stage(stage.as_mut(), &src, blocks_per_run)
+        });
+        // One channel at 768 kHz is 768,000 samples/s: 1302 ns/sample is
+        // real time.
+        let rt = ns[2] * 768_000.0 / 1e9;
         println!(
-            "{:<34} {:>10.2} ns {:>10.2} ns {:>14.2}%",
-            label, ns48, ns768, core_pct
+            "{:<34} {:>10.1} ns {:>10.1} ns {:>10.1} ns {:>10.3}x",
+            label, ns[0], ns[1], ns[2], rt
         );
     };
 
     run_pair(
         "Harmonics (H2-H5, music)",
-        &|r| Box::new(Harmonics::try_new(&harmonics_config_h5(), r, CHANNELS).unwrap()),
+        &|r| Box::new(Harmonics::try_analysis(&harmonics_config_h5(), r, CHANNELS).unwrap()),
         &make_music_block,
     );
     run_pair(
         "Harmonics (H2-H9, music)",
-        &|r| Box::new(Harmonics::try_new(&harmonics_config_h9(), r, CHANNELS).unwrap()),
+        &|r| Box::new(Harmonics::try_analysis(&harmonics_config_h9(), r, CHANNELS).unwrap()),
         &make_music_block,
     );
-    let hyst_layer_cfg = HarmonicsConfig {
+    let hyst_layer_cfg = HarmonicsAnalysisConfig {
+        output_stage: None,
         system: None,
         enabled: true,
         layers: vec![HarmonicsLayer::Hysteresis(HysteresisLayer {
@@ -186,37 +193,44 @@ fn main() {
             calibration_hz: 1_000.0,
             bass_eq: None,
             asymmetry: None,
+            machine: None,
         })],
         dc_block: true,
-        routing: Default::default(),
+        drive_follows_volume: None,
+        volume_position: None,
     };
     run_pair(
         "Harmonics (1 hyst -40, music)",
-        &|r| Box::new(Harmonics::try_new(&hyst_layer_cfg, r, CHANNELS).unwrap()),
+        &|r| Box::new(Harmonics::try_analysis(&hyst_layer_cfg, r, CHANNELS).unwrap()),
         &make_music_block,
     );
     run_pair(
         "Harmonics (1 hyst -40, 0 dBFS)",
-        &|r| Box::new(Harmonics::try_new(&hyst_layer_cfg, r, CHANNELS).unwrap()),
+        &|r| Box::new(Harmonics::try_analysis(&hyst_layer_cfg, r, CHANNELS).unwrap()),
         &make_full_scale_sine_block,
     );
-    // The tape presets as they ship (bass EQ pair and field offset on), and
-    // without the two.
-    for id in ["tape_master", "tape_vintage"] {
-        let shipped = HarmonicsConfig::from_preset(id).unwrap();
+    // The tape presets as they ship, and without their machine (record EQ,
+    // playback response, gap loss: the oversampled core alone).
+    for id in [
+        "tape_master",
+        "tape_studio",
+        "tape_vintage",
+        "tape_30ips",
+        "tape_slow",
+    ] {
+        let shipped = HarmonicsAnalysisConfig::from_preset(id).unwrap();
         let mut plain = shipped.clone();
         if let HarmonicsLayer::Hysteresis(l) = &mut plain.layers[0] {
-            l.bass_eq = None;
-            l.asymmetry = None;
+            l.machine = None;
         }
-        for (what, cfg) in [("", shipped), (" no EQ/offset", plain)] {
+        for (what, cfg) in [("", shipped), (" no machine", plain)] {
             for (signal, make) in [
                 ("music", make_music_block as fn(f64) -> [Vec<f64>; CHANNELS]),
                 ("0 dBFS", make_full_scale_sine_block),
             ] {
                 run_pair(
                     &format!("{id}{what} ({signal})"),
-                    &|r| Box::new(Harmonics::try_new(&cfg, r, CHANNELS).unwrap()),
+                    &|r| Box::new(Harmonics::try_analysis(&cfg, r, CHANNELS).unwrap()),
                     &make,
                 );
             }

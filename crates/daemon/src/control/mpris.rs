@@ -20,7 +20,7 @@
 use audivane_protocol::ipc::NowPlaying;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use zbus::{Connection, OwnedVariant};
@@ -36,8 +36,6 @@ pub const DEFAULT_INTERVAL: Duration = Duration::from_millis(500);
 struct Shared {
     now: Mutex<Option<NowPlaying>>,
     quit: AtomicBool,
-    ready: Mutex<bool>,
-    ready_cv: Condvar,
 }
 
 /// Handle to the watcher thread.
@@ -55,8 +53,6 @@ impl MprisWatcher {
         let shared = Arc::new(Shared {
             now: Mutex::new(None),
             quit: AtomicBool::new(false),
-            ready: Mutex::new(false),
-            ready_cv: Condvar::new(),
         });
         let thread_shared = Arc::clone(&shared);
         let handle = thread::Builder::new()
@@ -69,26 +65,6 @@ impl MprisWatcher {
         })
     }
 
-    /// A watcher with no thread whose track the test sets
-    /// ([`Self::set_now_playing`]).
-    #[cfg(test)]
-    pub fn stub() -> Arc<Self> {
-        Arc::new(Self {
-            shared: Arc::new(Shared {
-                now: Mutex::new(None),
-                quit: AtomicBool::new(false),
-                ready: Mutex::new(true),
-                ready_cv: Condvar::new(),
-            }),
-            thread: Mutex::new(None),
-        })
-    }
-
-    #[cfg(test)]
-    pub fn set_now_playing(&self, now: Option<NowPlaying>) {
-        *self.shared.now.lock().unwrap() = now;
-    }
-
     /// The current track, if any player is (or was recently) playing.
     pub fn now_playing(&self) -> Option<NowPlaying> {
         self.shared
@@ -96,18 +72,6 @@ impl MprisWatcher {
             .lock()
             .map(|n| n.clone())
             .unwrap_or_default()
-    }
-
-    /// Wait until the first poll completed (or `timeout` elapsed). Mainly for
-    /// tests.
-    pub fn wait_ready(&self, timeout: Duration) -> bool {
-        let ready = self.shared.ready.lock().unwrap_or_else(|e| e.into_inner());
-        let (ready, _) = self
-            .shared
-            .ready_cv
-            .wait_timeout_while(ready, timeout, |r| !*r)
-            .unwrap_or_else(|e| e.into_inner());
-        *ready
     }
 
     pub fn shutdown(&self) {
@@ -132,7 +96,6 @@ fn watch(shared: Arc<Shared>, interval: Duration) {
         Ok(connection) => connection,
         Err(err) => {
             log::warn!("MPRIS disabled: cannot connect to the session bus: {err}");
-            mark_ready(&shared);
             return;
         }
     };
@@ -148,7 +111,6 @@ fn watch(shared: Arc<Shared>, interval: Duration) {
         if let Ok(mut slot) = shared.now.lock() {
             *slot = now;
         }
-        mark_ready(&shared);
 
         let elapsed = started.elapsed();
         thread::sleep(
@@ -274,13 +236,6 @@ async fn player_pid(connection: &Connection, name: &str) -> Option<u32> {
         .await
         .ok()?;
     reply.body().deserialize::<u32>().ok()
-}
-
-fn mark_ready(shared: &Shared) {
-    if let Ok(mut ready) = shared.ready.lock() {
-        *ready = true;
-        shared.ready_cv.notify_all();
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -598,92 +553,4 @@ fn take_u32(values: &HashMap<String, OwnedVariant>, key: &str) -> Option<u32> {
         return digits.parse::<u32>().ok().and_then(nonzero);
     }
     None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_players_whose_streams_go_through_audivane_match() {
-        // 100 browser -> 110 audio service; 200 another player; 300 a
-        // sandboxed player whose stream pid means nothing on the host.
-        let parent = |pid| match pid {
-            110 => Some(100),
-            100 | 200 => Some(1),
-            _ => None,
-        };
-        let streams = [
-            StreamOwner {
-                pid: Some(110),
-                names: vec!["chromium".into(), "Chromium".into()],
-            },
-            StreamOwner {
-                pid: Some(2),
-                names: vec!["spotify".into()],
-            },
-        ];
-        let chromium = "org.mpris.MediaPlayer2.chromium.instance100";
-        assert!(plays_through(chromium, Some(100), &streams, parent));
-        // The audio service's own pid, and the name alone, match too.
-        assert!(plays_through(chromium, Some(110), &streams, parent));
-        assert!(plays_through(chromium, None, &streams, parent));
-        // A player that plays to the speakers.
-        let other = "org.mpris.MediaPlayer2.vlc";
-        assert!(!plays_through(other, Some(200), &streams, parent));
-        // The sandboxed one by its name.
-        assert!(plays_through(
-            "org.mpris.MediaPlayer2.spotify",
-            Some(300),
-            &streams,
-            parent
-        ));
-        // Nothing on Audivane: nothing matches.
-        assert!(!plays_through(chromium, Some(100), &[], parent));
-    }
-
-    #[test]
-    fn tracker_prefers_the_most_recently_playing() {
-        let player = |name: &str, status: &str| PlayerSnapshot {
-            name: name.to_string(),
-            status: status.to_string(),
-            now: Some(NowPlaying {
-                player: name.to_string(),
-                title: Some(name.to_string()),
-                artist: None,
-                album: None,
-                status: status.to_string(),
-                native_rate: None,
-                native_bits: None,
-                track_id: None,
-            }),
-        };
-        let mut tracker = Tracker::default();
-        let first = tracker.update(vec![
-            player("org.mpris.MediaPlayer2.a", "Playing"),
-            player("org.mpris.MediaPlayer2.b", "Paused"),
-        ]);
-        assert_eq!(first.unwrap().player, "org.mpris.MediaPlayer2.a");
-
-        // b starts playing: it becomes current.
-        let second = tracker.update(vec![
-            player("org.mpris.MediaPlayer2.a", "Playing"),
-            player("org.mpris.MediaPlayer2.b", "Playing"),
-        ]);
-        assert_eq!(second.unwrap().player, "org.mpris.MediaPlayer2.b");
-
-        // a pauses: b is still current.
-        let third = tracker.update(vec![
-            player("org.mpris.MediaPlayer2.a", "Paused"),
-            player("org.mpris.MediaPlayer2.b", "Paused"),
-        ]);
-        assert_eq!(third.unwrap().player, "org.mpris.MediaPlayer2.b");
-
-        // b disappears, a is still paused: keep reporting a.
-        let fourth = tracker.update(vec![player("org.mpris.MediaPlayer2.a", "Paused")]);
-        assert_eq!(fourth.unwrap().player, "org.mpris.MediaPlayer2.a");
-
-        // Nothing left.
-        assert!(tracker.update(vec![]).is_none());
-    }
 }

@@ -8,6 +8,7 @@ import { Seg } from "../components/Seg";
 import { NumField } from "../components/StageParts";
 import { BlindRunPanel, BlindSetup } from "./BlindTest";
 import { AbCustomBuilder } from "./AbCustomBuilder";
+import { useHeadroomCovered } from "../components/useLimiterMeter";
 
 const HEADROOM_MAX_DB = 12;
 const OFFSET_MAX_DB = 60;
@@ -19,6 +20,7 @@ export function AbView() {
   const overload = useApp((s) => s.status?.overload ?? null);
   const active = useApp((s) => s.status?.preset?.name ?? s.config?.active_preset ?? null);
   const blindRun = useApp((s) => s.blindRun);
+  const covered = useHeadroomCovered();
   if (!cfg) return null;
   const abCfg: AbConfig | null = cfg.ab ?? null;
   const b = abCfg ? describeB(abCfg) : null;
@@ -70,9 +72,11 @@ export function AbView() {
                     <span className="ab-side-text">
                       <span className="ab-side-name">{side === "a" ? aText : (b?.title ?? "Not set")}</span>
                       <span className="ab-side-meta">
-                        {gain !== null && (
-                          <span className="mono" title={`Gain on ${side.toUpperCase()} before the shared headroom (0 dB or below)`}>
-                            {fmtDb(gain, 2)} dB
+                        {gain !== null && ab && (
+                          <span className="ab-side-cuts mono" title={`What side ${side.toUpperCase()} is turned down by now: its level match ${fmtDb(gain, 2)} dB, plus the shared virtual DAC headroom ${fmtDb(-ab.headroom_db, 1)} dB (the same on both sides, ${covered ? "given back by the volume" : "a cut at any volume while a Harmonics side's volume sits after its Source point"}).`}>
+                            <span>Level {fmtDb(gain, 2)}</span>
+                            <span>Headroom {fmtDb(-ab.headroom_db, 1)}</span>
+                            <span className="sum">Cut {fmtDb(gain - ab.headroom_db, 2)} dB</span>
                           </span>
                         )}
                         {on && <span className="ab-side-playing">Playing</span>}
@@ -185,7 +189,7 @@ function LevelPanel() {
         <span className="ab-tool">
           <span
             className="k"
-            title="A cut on both sides, after level matching, so B's own boosts (a bass shelf, say) do not clip. It never changes the comparison, only how loud both play."
+            title="A cut on both sides, after level matching, so the limiter or clipping never acts on one side only (B's bass shelf, say). It never changes the comparison, only how loud both play."
           >
             Headroom
           </span>
@@ -195,7 +199,7 @@ function LevelPanel() {
             disabled={!abCfg}
             onChange={(md) => void st.setAbHeadroom(md === "auto" ? { mode: "auto" } : { mode: "fixed", db: ab ? Math.round(ab.headroom_db * 10) / 10 : 3 })}
             options={[
-              ["auto", "Auto", `From each side's loudest possible peak, up to ${HEADROOM_MAX_DB} dB. Recommended.`],
+              ["auto", "Auto", `The output's one virtual DAC headroom, learnt from the music on either side where its virtual DAC is (a Harmonics side's Source point, a plain side's end), the same cut on both sides, up to ${HEADROOM_MAX_DB} dB. Starts at 0 on each new stream. The volume gives it back, unless a Harmonics side's volume sits at a pot or after its Source point: then it is a cut at any volume. Recommended.`],
               ["fixed", "Fixed", `Your own cut, 0 to ${HEADROOM_MAX_DB} dB`],
             ]}
           />
@@ -241,7 +245,10 @@ function LevelPanel() {
         </div>
       )}
       {ab && live ? (
-        <p className="ab-result" title="The gains the engine applies now. Both are 0 dB or below: the louder side is cut, and the shared headroom cuts both sides equally.">
+        <p
+          className="ab-result"
+          title={`The gains the engine applies now. Both are 0 dB or below: the louder side is cut, and the shared headroom cuts both sides equally.${ab.headroom_bound_db == null ? "" : ` Worst case at full volume (a sine through each chain): ${fmtDb(-ab.headroom_bound_db, 2)} dB.`}`}
+        >
           {levelText(ab)}
         </p>
       ) : (

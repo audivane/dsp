@@ -2,10 +2,12 @@
 import type { AbStatus } from "./AbStatus";
 import type { BypassResamplerStatus } from "./BypassResamplerStatus";
 import type { CalibrationStatus } from "./CalibrationStatus";
+import type { ClassAbWorkCap } from "./ClassAbWorkCap";
 import type { ConvWarning } from "./ConvWarning";
 import type { DeviceCapabilities } from "./DeviceCapabilities";
 import type { EngineLimits } from "./EngineLimits";
 import type { EngineState } from "./EngineState";
+import type { LoadCalibrationStatus } from "./LoadCalibrationStatus";
 import type { OutputsStatus } from "./OutputsStatus";
 import type { OverloadReport } from "./OverloadReport";
 import type { PartPresetState } from "./PartPresetState";
@@ -15,6 +17,7 @@ import type { RateAdmission } from "./RateAdmission";
 import type { RateRatio } from "./RateRatio";
 import type { SampleFormat } from "./SampleFormat";
 import type { SinkChoice } from "./SinkChoice";
+import type { StageOverlapStatus } from "./StageOverlapStatus";
 import type { TiltStatus } from "./TiltStatus";
 import type { UnresolvedDevice } from "./UnresolvedDevice";
 import type { VarispeedStatus } from "./VarispeedStatus";
@@ -47,7 +50,12 @@ ratio: number,
  * DAC rate / graph rate, reduced (`{up: 160, down: 147}` for 44.1k →
  * 48k, `{up: 1, down: 2}` for 192k → 96k).
  */
-rate_ratio: RateRatio, quantum: number, 
+rate_ratio: RateRatio, 
+/**
+ * Graph quantum in frames at `graph_rate`. Uses the engine's
+ * estimate before the graph has negotiated a quantum.
+ */
+quantum: number, 
 /**
  * End-to-end added latency (DSP + buffers), ms: the ALSA output buffer
  * delay plus [`Self::filter_latency_ms`], the varispeed stage and the
@@ -55,11 +63,15 @@ rate_ratio: RateRatio, quantum: number,
  */
 latency_ms: number, 
 /**
- * The part of [`Self::latency_ms`] that is filter delay in the active
- * chain (upsampler, convolution and limiter), ms. 0 on the Direct sink or with
+ * The part of [`Self::latency_ms`] from the active chain (filter delay
+ * and any stage overlap buffering), ms. 0 on the Direct sink or with
  * DSP off, where the chain is not in the path.
  */
 filter_latency_ms: number, 
+/**
+ * Requested and applied stage overlap. Omitted by older daemons.
+ */
+stage_overlap?: StageOverlapStatus, 
 /**
  * The convolution's own delay in the active chain, ms at the graph
  * rate: the IRs' bulk delay as the engine runs them (where the largest
@@ -88,6 +100,18 @@ eq_tilt_b: TiltStatus | null,
  * Which sink currently feeds the DAC.
  */
 active_sink: SinkChoice | null, passthrough: Passthrough, ab: AbStatus | null, 
+/**
+ * Each Harmonics side's output calibration for the load in use: chain
+ * A first, then chain B with A/B on (`null` for a side without an
+ * active Harmonics path, or with DSP off). Omitted by older daemons.
+ */
+load_calibration?: Array<LoadCalibrationStatus | null>, 
+/**
+ * Config generation of the edit waiting for its load calibration.
+ * While present, the previous path keeps playing. Omitted once the
+ * replacement is queued for handover.
+ */
+load_calibration_held_generation?: number, 
 /**
  * Active global preset, when chain A was saved to or loaded from one.
  */
@@ -137,9 +161,10 @@ effective_default_rate: number | null,
  */
 dither_bits: number | null, 
 /**
- * The limiter's held automatic headroom, dB (`>= 0`), for clients without
- * the `meters` topic; 0 when none is held or the limiter, DSP or playback
- * is off. Same value as `meters.limiter.headroom_db`.
+ * The virtual DAC headroom applied now, dB (`>= 0`, after the volume
+ * gave back what it could), for clients without the `meters` topic; 0
+ * when none is held or the limiter, DSP or playback is off. Same value
+ * as `meters.limiter.headroom_db`.
  */
 limiter_held_db: number, 
 /**
@@ -154,6 +179,20 @@ normal_output: string | null,
  * `None` when the engine runs the config as saved.
  */
 overload: OverloadReport | null, 
+/**
+ * Applied Class AB solver work cap on the DSP output.
+ */
+class_ab_work_cap?: ClassAbWorkCap, 
+/**
+ * A harmonics circuit at its minimum solver tier that this machine
+ * may not run in real time (`action: circuit_floor`): measured when a
+ * chain lands at startup or after a rate change, or seen as the hot
+ * stage of an overload. It keeps playing at the floor and nothing is
+ * switched; the message suggests its fitted Approximation. Separate
+ * from [`Self::overload`], which a fallback step can hold at the same
+ * time.
+ */
+circuit_floor?: OverloadReport, 
 /**
  * The requested upsampler at each source rate the engine would land
  * (chain A's, with DSP on): its estimated load, and what runs instead

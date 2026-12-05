@@ -576,13 +576,41 @@ const STAGE_LOUDNESS_SKIP_SECONDS: f64 = 0.5;
 /// ([`stage_loudness_reference`], one channel at [`STAGE_LOUDNESS_RATE`])
 /// minus the input's, after 0.5 s of settling. 0 when not finite.
 pub(crate) fn stage_loudness_change(input: &[f64], output: &[f64]) -> f64 {
-    let skip = (STAGE_LOUDNESS_SKIP_SECONDS * STAGE_LOUDNESS_RATE) as usize;
+    stage_loudness_change_at(input, output, STAGE_LOUDNESS_RATE)
+}
+
+/// [`stage_loudness_change`] at `rate` (for [`stage_loudness_reference_at`]).
+pub(crate) fn stage_loudness_change_at(input: &[f64], output: &[f64], rate: f64) -> f64 {
+    let skip = (STAGE_LOUDNESS_SKIP_SECONDS * rate) as usize;
     let lufs = |x: &[f64]| {
-        let mut meter = LufsMeter::new(STAGE_LOUDNESS_RATE, 1);
+        let mut meter = LufsMeter::new(rate, 1);
         meter.push(&[&x[skip..]]);
         meter.integrated_lufs()
     };
     let change = lufs(output) - lufs(input);
+    if change.is_finite() { change } else { 0.0 }
+}
+
+/// Level change of a stage on its reference, dB, without any gate: the
+/// K-weighted mean square of `output` over that of `input` (one channel at
+/// `rate`, after 0.5 s of settling). For small signals, which a loudness
+/// gate would drop (a quiet reference into a lossy load can fall under
+/// BS.1770's absolute gate). 0 when not finite.
+pub(crate) fn stage_level_change_at(input: &[f64], output: &[f64], rate: f64) -> f64 {
+    let skip = (STAGE_LOUDNESS_SKIP_SECONDS * rate) as usize;
+    let energy = |x: &[f64]| {
+        let (shelf, high_pass) = (k_shelf(rate), k_high_pass(rate));
+        let (mut s0, mut s1) = ([0.0; 2], [0.0; 2]);
+        let mut sum = 0.0;
+        for (i, &v) in x.iter().enumerate() {
+            let y = biquad_step(&high_pass, &mut s1, biquad_step(&shelf, &mut s0, v));
+            if i >= skip {
+                sum += y * y;
+            }
+        }
+        sum
+    };
+    let change = 10.0 * (energy(output) / energy(input)).log10();
     if change.is_finite() { change } else { 0.0 }
 }
 
@@ -608,6 +636,26 @@ pub(crate) fn stage_loudness_reference() -> Vec<f64> {
     let g = crate::db_to_lin(STAGE_LOUDNESS_RMS_DB) / rms;
     x.iter_mut().for_each(|v| *v *= g);
     x
+}
+
+/// [`stage_loudness_reference`] played at `rate`: the same signal, linearly
+/// interpolated (the loudness change compares the stage's output with this
+/// same input, so the interpolation's own response cancels).
+pub(crate) fn stage_loudness_reference_at(rate: f64) -> Vec<f64> {
+    let x = stage_loudness_reference();
+    if rate == STAGE_LOUDNESS_RATE {
+        return x;
+    }
+    let step = STAGE_LOUDNESS_RATE / rate;
+    let n = ((x.len() - 1) as f64 / step) as usize + 1;
+    (0..n)
+        .map(|i| {
+            let t = i as f64 * step;
+            let k = (t as usize).min(x.len() - 2);
+            let f = t - k as f64;
+            x[k] + (x[k + 1] - x[k]) * f
+        })
+        .collect()
 }
 
 #[cfg(test)]

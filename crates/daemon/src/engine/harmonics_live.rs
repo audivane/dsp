@@ -25,18 +25,26 @@
 //! never waits. With no `harmonics_live` call within
 //! [`HARMONICS_LIVE_HOLD_MS`] it parks.
 //!
-//! The analysis (protocol docs, [`HarmonicsLive`]): the least-squares gain `g`
-//! of the output on the input over a Hann window, the added content
-//! `a = y − g x`, log-binned spectra of the music and of `a`, the music's
-//! level and centroid, and the split of `a` by order or parity from the
-//! stage's static curve ([`LiveCurve`]) when it has one.
+//! The analyser fits a scalar gain `g` from the latency-aligned input `x`
+//! to the stage output `y`. It measures the output difference `y - g x`
+//! with DC removed, relative to the fitted reference `g x`. The live
+//! spectrum shows the input and this difference. Both renders tap the
+//! whole device path including its load. The legacy `added_*` fields carry
+//! the difference level. A separate residual uses convolution with the
+//! quiet impulse response of the applied path, including its phase, built
+//! at the tapped volume and Source cut and scaled by the tapped load
+//! calibration (the header carries them; any of them moving restarts the
+//! stable run). The level change is the output's gain over that
+//! prediction's, both fitted on the input over the same windows.
+//! Order or parity breakdowns use the stage's static curve ([`LiveCurve`])
+//! where available.
 //!
-//! **The headline** (the added level, its peak, the level change and the
+//! **The headline** (the difference level, its peak, the level change and the
 //! parts) covers the newest `AVERAGE_S`, not one window: while draining, the
 //! analyser keeps sums per short segment (`SpanFit`) and fits `g` over the
-//! whole span, following the slow level changes (sag's drive gain from the
+//! whole span, following the slow level changes (the rail's sag from the
 //! tap, the music's level for the curve's compression), so it moves calmly and
-//! a window's few bass cycles do not read the added level low. The parts are
+//! a window's few bass cycles do not read the difference level low. The parts are
 //! each window's split, as shares, applied to the headline.
 //!
 //! **The low band**: the window's FFT (about 11 Hz per bin) is coarser than a
@@ -44,7 +52,7 @@
 //! ([`crate::engine::spectrum`]), it comes from a longer span: the analyser
 //! decimates the mono sum's input and output by /2 stages to about 5 to 10 kHz
 //! (`LowBand`) and keeps the newest `LOW_SPAN_S`; each frame runs a Hann
-//! FFT of that span (about 1.5 Hz per bin) and fits the added content over it
+//! FFT of that span (about 1.5 Hz per bin) and fits the difference over it
 //! (`a = y − g x` with its own `g`, one fit over the whole span, so there is
 //! no join). Log bins narrower than `CROSSOVER_BINS` window FFT bins read
 //! the long span. Every log bin reads the interpolated band power, or a sine's
@@ -55,8 +63,10 @@ use crate::engine::spectrum::{HalfBandStage, LogBand, band_power, log_band, tona
 use audivane_dsp_core::chain::{HARMONICS_TAP_LAYERS, HarmonicsTap};
 use audivane_dsp_core::fft::RealFftPair;
 use audivane_dsp_core::harmonics::LiveLayer;
-use audivane_dsp_core::harmonics::live::{AGREE_DB, LiveCurve, LiveScratch, LiveSplit, live_curve};
-use audivane_protocol::HarmonicsConfig;
+use audivane_dsp_core::harmonics::live::{
+    AGREE_DB, LiveCurve, LiveScratch, LiveSplit, wiring_live_curve,
+};
+use audivane_protocol::ChainConfig;
 use audivane_protocol::ipc::{
     HARMONICS_LIVE_HOLD_MS, HarmonicsLive, HarmonicsLiveLayer, HarmonicsLivePart,
     HarmonicsLiveSplit, HarmonicsLiveState,
@@ -67,6 +77,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+#[path = "harmonics_live_reference.rs"]
+mod reference;
+use reference::{Probe, QuietReference, response_frames};
 
 /// Sample ring capacity, pairs: 341 ms at 768 kHz, 85 ms at 3.072 MHz
 /// (the analyser drains it every [`TICK`]).
@@ -128,7 +142,7 @@ pub fn fft_size(rate: u32) -> usize {
 /// channels 0 and 1.
 type TapFrame = [f32; 4];
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Header {
     epoch: u32,
     rate: u32,
@@ -142,11 +156,24 @@ struct Header {
     channels: u8,
     /// The side tapped runs a harmonics stage.
     active: bool,
+    /// The config owned by the chain that produced these frames.
+    config: Option<Arc<ChainConfig>>,
+    master_volume_db: f64,
+    /// The master knob without an A/B side's offset, dB (NaN: none set).
+    knob_db: f64,
     linear_gain: f64,
+    /// The drive offset the block ended at ([`HarmonicsTap::drive_offset_db`]).
+    drive_offset_db: Option<f64>,
+    /// [`HarmonicsTap::load_gain`].
+    load_gain: f64,
+    /// [`HarmonicsTap::source_cut_db`].
+    source_cut_db: f64,
+    /// [`HarmonicsTap::ramping`].
+    ramping: bool,
     layers: [LiveLayer; HARMONICS_TAP_LAYERS],
     n_layers: u8,
     /// The stage's DC blocker state on channels 0 and 1 after the block
-    /// (a parallel stage with its blocker on).
+    /// (a single stage with its blocker on).
     dc: Option<[f64; 2]>,
 }
 
@@ -159,6 +186,7 @@ pub struct HarmonicsLiveRt {
     gap: bool,
     /// Frames queued so far.
     written: u64,
+    master_volume_db: f64,
 }
 
 impl HarmonicsLiveRt {
@@ -168,12 +196,27 @@ impl HarmonicsLiveRt {
         self.enabled.load(Ordering::Relaxed)
     }
 
+    /// End the current analysis span after missing output frames.
+    pub(super) fn mark_gap(&mut self) {
+        self.gap = true;
+    }
+
+    pub(super) fn set_volume(&mut self, db: f64) {
+        self.master_volume_db = db;
+    }
+
     /// Queue one chain call's tap at the output `rate`: `tap` its frames
     /// (`None`: the call did not run the stage), `active` whether the side tapped
     /// has a stage at all. Wait-free and allocation-free; a call that does
     /// not fit is dropped whole.
     #[inline]
-    pub fn push(&mut self, tap: Option<HarmonicsTap<'_>>, active: bool, rate: u32) {
+    pub fn push(
+        &mut self,
+        tap: Option<HarmonicsTap<'_>>,
+        active: bool,
+        rate: u32,
+        config: Option<&Arc<ChainConfig>>,
+    ) {
         if !self.is_enabled() {
             return;
         }
@@ -194,7 +237,14 @@ impl HarmonicsLiveRt {
             side: tap.map_or(0, |t| t.side),
             channels: tap.map_or(0, |t| t.channels.min(255) as u8),
             active,
+            config: config.filter(|_| frames > 0).cloned(),
+            master_volume_db: self.master_volume_db,
+            knob_db: self.master_volume_db,
             linear_gain: 1.0,
+            drive_offset_db: None,
+            load_gain: 1.0,
+            source_cut_db: 0.0,
+            ramping: false,
             layers: [LiveLayer::default(); HARMONICS_TAP_LAYERS],
             n_layers: 0,
             dc: None,
@@ -211,11 +261,22 @@ impl HarmonicsLiveRt {
                 self.written += n as u64;
             }
             header.linear_gain = t.linear_gain;
+            header.drive_offset_db = t.drive_offset_db;
+            header.load_gain = t.load_gain;
+            header.source_cut_db = t.source_cut_db;
+            header.ramping = t.ramping;
+            // The level the tapped stage played at (an A/B side's level
+            // offset in it): the reference is built there.
+            if t.volume_db.is_finite() {
+                header.master_volume_db = t.volume_db;
+            }
             let n = t.layers.len().min(HARMONICS_TAP_LAYERS);
             header.layers[..n].copy_from_slice(&t.layers[..n]);
             header.n_layers = n as u8;
             header.dc = t.dc;
         }
+        // Only this producer writes headers. We checked the slot before
+        // cloning the config, and the caller still owns its original Arc.
         let _ = self.headers.push(header);
     }
 }
@@ -226,8 +287,6 @@ struct Shared {
     /// Milliseconds since `start` of the last poll, plus 1 (0: never).
     last_poll: AtomicU64,
     start: Instant,
-    /// The harmonics configs of sides A and B, for the static curve.
-    config: Mutex<[Option<HarmonicsConfig>; 2]>,
     thread: Mutex<Option<thread::Thread>>,
     /// Bumped by [`HarmonicsLiveWorker::suspend`]: the analysis drops
     /// everything it holds, and a frame from before is never published.
@@ -264,7 +323,6 @@ pub fn create() -> std::io::Result<(HarmonicsLiveRt, HarmonicsLiveWorker)> {
         latest: Mutex::new(empty_frame(HarmonicsLiveState::Waiting, 0, 0)),
         last_poll: AtomicU64::new(0),
         start: Instant::now(),
-        config: Mutex::new([None, None]),
         thread: Mutex::new(None),
         generation: AtomicU64::new(0),
     });
@@ -297,6 +355,7 @@ pub fn create() -> std::io::Result<(HarmonicsLiveRt, HarmonicsLiveWorker)> {
             epoch: 1,
             gap: false,
             written: 0,
+            master_volume_db: f64::NAN,
         },
         HarmonicsLiveWorker {
             shared,
@@ -347,14 +406,6 @@ impl HarmonicsLiveWorker {
         }
     }
 
-    /// The harmonics configs of sides A and B (on every apply; B `None`
-    /// without A/B), for the static curve of the side playing.
-    pub fn set_config(&self, a: Option<HarmonicsConfig>, b: Option<HarmonicsConfig>) {
-        if let Ok(mut c) = self.shared.config.lock() {
-            *c = [a, b];
-        }
-    }
-
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.handle.take() {
@@ -372,7 +423,7 @@ impl Drop for HarmonicsLiveWorker {
 
 /// Write every slot of a fresh ring once and read it back (off the audio
 /// thread), so its pages are mapped before the audio thread writes.
-fn touch<T: Copy>(tx: &mut rtrb::Producer<T>, rx: &mut rtrb::Consumer<T>, v: T) {
+fn touch<T: Clone>(tx: &mut rtrb::Producer<T>, rx: &mut rtrb::Consumer<T>, v: T) {
     let n = tx.slots();
     if let Ok(chunk) = tx.write_chunk_uninit(n) {
         chunk.fill_from_iter(std::iter::repeat(v));
@@ -391,7 +442,14 @@ const EMPTY_HEADER: Header = Header {
     side: 0,
     channels: 0,
     active: false,
+    config: None,
+    master_volume_db: f64::NAN,
+    knob_db: f64::NAN,
     linear_gain: 1.0,
+    drive_offset_db: None,
+    load_gain: 1.0,
+    source_cut_db: 0.0,
+    ramping: false,
     layers: [LiveLayer {
         layer: 0,
         sag_db: 0.0,
@@ -415,9 +473,12 @@ pub(crate) fn empty_frame(state: HarmonicsLiveState, seq: u64, rate: u32) -> Har
         added: Vec::new(),
         added_db: DB_FLOOR,
         added_pct: 0.0,
+        nonlinear_db: None,
+        nonlinear_spectrum: None,
         added_peak_db: DB_FLOOR,
-        level_change_db: 0.0,
+        level_change_db: None,
         linear_gain_db: 0.0,
+        drive_vs_sweep_db: 0.0,
         music_rms_dbfs: DB_FLOOR,
         music_level_dbfs: DB_FLOOR,
         music_peak_dbfs: DB_FLOOR,
@@ -495,7 +556,8 @@ fn run(shared: Arc<Shared>, stop: Arc<AtomicBool>, enabled: Arc<AtomicBool>, mut
         }
         let a = an.get_or_insert_with(|| Analyzer::new(now));
         a.drain(&mut rx, now);
-        if let Some(frame) = a.step(&shared, now)
+        a.advance_reference();
+        if let Some(frame) = a.step(now)
             && let Ok(mut l) = shared.latest.lock()
             && shared.generation.load(Ordering::Acquire) == generation
         {
@@ -513,7 +575,7 @@ struct Analyzer {
     epoch: u32,
     side: u8,
     channels: u8,
-    /// History ring of the newest `n` frames.
+    /// Newest FFT window and the preceding history for quiet convolution.
     hist: Vec<TapFrame>,
     pos: usize,
     filled: usize,
@@ -525,6 +587,25 @@ struct Analyzer {
     last_header: Option<Instant>,
     active: bool,
     linear_gain: f64,
+    /// The stage's drive offset at the newest block (the follow on).
+    drive_offset_db: Option<f64>,
+    config: Option<Arc<ChainConfig>>,
+    reference: Option<ReferenceState>,
+    reference_volume_db: Option<f64>,
+    /// The Source cut the reference is (to be) built at, dB.
+    reference_cut_db: f64,
+    stable_offset_db: Option<f64>,
+    /// The load calibration of the stable run, linear.
+    stable_load_gain: Option<f64>,
+    /// A level ramp moved at the end of the last block.
+    was_ramping: bool,
+    stable_frames: usize,
+    /// The load calibration at the newest block, linear: the quiet
+    /// prediction's scale.
+    load_gain: f64,
+    /// The tapped drive against the readout sweeps', dB
+    /// ([`HarmonicsLive::drive_vs_sweep_db`]).
+    drive_vs_sweep_db: f64,
     layers: Vec<LiveLayer>,
     interval: Duration,
     due: Instant,
@@ -552,10 +633,25 @@ struct Analyzer {
 }
 
 struct CurveCache {
-    config: Option<HarmonicsConfig>,
-    rate: u32,
+    /// The drive offset it is built at.
+    offset: Option<f64>,
     curve: Result<LiveCurve, String>,
 }
+
+enum ReferenceState {
+    Measuring(Box<Probe>),
+    Ready(Box<QuietReference>),
+    /// None could be built (since then): retried after
+    /// [`REFERENCE_RETRY`].
+    Unavailable(Instant),
+}
+
+/// How long a quiet reference that could not be built waits before the
+/// next try (the stage may have settled, or a new build may fit).
+const REFERENCE_RETRY: Duration = Duration::from_secs(2);
+
+/// Drive offsets closer than this share a live curve, dB.
+const CURVE_OFFSET_DB: f64 = 0.01;
 
 impl Analyzer {
     fn new(now: Instant) -> Self {
@@ -573,6 +669,17 @@ impl Analyzer {
             last_header: None,
             active: false,
             linear_gain: 1.0,
+            drive_offset_db: None,
+            config: None,
+            reference: None,
+            reference_volume_db: None,
+            reference_cut_db: 0.0,
+            stable_offset_db: None,
+            stable_load_gain: None,
+            was_ramping: false,
+            stable_frames: 0,
+            load_gain: 1.0,
+            drive_vs_sweep_db: 0.0,
             layers: Vec::new(),
             interval: BASE_INTERVAL,
             due: now,
@@ -611,14 +718,28 @@ impl Analyzer {
                 self.restart();
                 continue;
             }
-            let changed = h.rate != self.rate
+            let config_changed = h.frames > 0
+                && match (&self.config, &h.config) {
+                    (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                    (a, b) => a.is_some() != b.is_some(),
+                };
+            if h.rate != self.rate || config_changed {
+                self.reference = None;
+                self.curve = None;
+            }
+            if config_changed {
+                self.config = h.config;
+            }
+            let changed = config_changed
+                || h.rate != self.rate
                 || h.epoch != self.epoch
+                || h.active != self.active
                 || (h.frames > 0 && (h.side != self.side || h.channels != self.channels));
             if changed || lost {
                 if h.rate != self.rate {
                     self.rate = h.rate;
                     let n = fft_size(h.rate);
-                    self.hist = vec![[0.0; 4]; n];
+                    self.hist = vec![[0.0; 4]; n + response_frames(h.rate) - 1];
                     self.low = LowBand::new(h.rate);
                     self.span = SpanFit::new(h.rate);
                     self.spec = None;
@@ -632,13 +753,69 @@ impl Analyzer {
             }
             self.active = h.active;
             if h.frames > 0 {
+                // The knob sits inside the stage: the curve and the
+                // reference are the stage's at the volume now.
+                let volume = (h.master_volume_db.is_finite()
+                    && self.config.as_ref().is_some_and(|c| c.harmonics.is_some()))
+                .then_some(h.master_volume_db);
+                let volume_changed = self.reference_volume_db != volume;
+                let had_residual = self.stable_frames >= fft_size(self.rate)
+                    && matches!(self.reference, Some(ReferenceState::Ready(_)));
+                // The learned Source cut sits before the devices: the
+                // reference is built at it.
+                let cut_changed = (self.reference_cut_db - h.source_cut_db).abs() > 0.001;
+                if volume_changed || cut_changed {
+                    self.reference_volume_db = volume;
+                    self.reference_cut_db = h.source_cut_db;
+                    self.reference = None;
+                }
+                let offset_changed = match (self.stable_offset_db, h.drive_offset_db) {
+                    (Some(a), Some(b)) => (a - b).abs() > 0.001,
+                    (a, b) => a.is_some() != b.is_some(),
+                };
+                // The load calibration scales the prediction: a new value
+                // needs a window wholly after it.
+                let load_changed = self
+                    .stable_load_gain
+                    .is_none_or(|g| (h.load_gain - g).abs() > 1e-9 * g.abs().max(1e-9));
+                // A ramp moving at this block's start or end.
+                let ramping = h.ramping || self.was_ramping;
+                self.was_ramping = h.ramping;
+                if offset_changed || volume_changed || cut_changed || load_changed || ramping {
+                    self.stable_offset_db = h.drive_offset_db;
+                    self.stable_load_gain = Some(h.load_gain);
+                    self.stable_frames = 0;
+                    if had_residual {
+                        self.due = now;
+                    }
+                } else {
+                    self.stable_frames = self.stable_frames.saturating_add(frames as usize);
+                }
                 self.linear_gain = h.linear_gain;
+                self.drive_offset_db = h.drive_offset_db;
+                self.load_gain = h.load_gain;
+                // The readout sweeps drive the path at the master knob
+                // when it sits inside the path, at 0 dB when it plays after
+                // Harmonics: an A/B side's offset in the stage and the
+                // Source cut are not in them.
+                let knob_inside = self
+                    .config
+                    .as_ref()
+                    .and_then(|c| c.harmonics.as_ref())
+                    .is_none_or(|c| c.volume_inside());
+                let sweep_db = if knob_inside { h.knob_db } else { 0.0 };
+                let side_offset = if h.master_volume_db.is_finite() && sweep_db.is_finite() {
+                    h.master_volume_db - sweep_db
+                } else {
+                    0.0
+                };
+                self.drive_vs_sweep_db = side_offset - h.source_cut_db;
                 self.layers.clear();
                 self.layers
                     .extend_from_slice(&h.layers[..usize::from(h.n_layers)]);
             }
-            // The drive's turn-down now (the deepest sag), for the span's
-            // fit.
+            // The rail's sag now (the deepest), a regressor of the span's fit
+            // (a sagging rail compresses the curve on loud passages).
             let sag = self
                 .layers
                 .iter()
@@ -651,11 +828,12 @@ impl Analyzer {
             };
             let (a, b) = chunk.as_slices();
             let got = a.len() + b.len();
-            let n = self.hist.len();
-            if n > 0 {
+            let capacity = self.hist.len();
+            let n = fft_size(self.rate);
+            if capacity > 0 {
                 for &p in a.iter().chain(b) {
                     self.hist[self.pos] = p;
-                    self.pos = (self.pos + 1) % n;
+                    self.pos = (self.pos + 1) % capacity;
                     let (x, y) = (f64::from(p[0]), f64::from(p[1]));
                     self.low.push(x, y);
                     self.span.push(x, y, sag_gain);
@@ -701,6 +879,7 @@ impl Analyzer {
     fn restart(&mut self) {
         self.pos = 0;
         self.filled = 0;
+        self.stable_frames = 0;
         self.dcs.clear();
         self.low.reset();
         self.recent.clear();
@@ -710,7 +889,7 @@ impl Analyzer {
     /// The blocker's state at the first block end in the window: its
     /// offset in the window and the state on channels 0 and 1.
     fn dc_seed(&self) -> Option<(usize, [f64; 2])> {
-        let n = self.hist.len() as u64;
+        let n = fft_size(self.rate) as u64;
         let start = self.hist_end.checked_sub(n)?;
         self.dcs
             .iter()
@@ -718,7 +897,46 @@ impl Analyzer {
             .map(|&(p, d)| ((p - start) as usize, d))
     }
 
-    fn step(&mut self, shared: &Shared, now: Instant) -> Option<HarmonicsLive> {
+    fn advance_reference(&mut self) {
+        let n = fft_size(self.rate);
+        if !self.active || self.stable_frames < n {
+            return;
+        }
+        if let Some(ReferenceState::Unavailable(since)) = self.reference
+            && since.elapsed() >= REFERENCE_RETRY
+        {
+            self.reference = None;
+        }
+        if self.reference.is_none() {
+            self.reference = Some(
+                self.config
+                    .as_ref()
+                    .and_then(|c| c.harmonics.as_ref())
+                    .and_then(|config| {
+                        Probe::new(
+                            config,
+                            self.rate,
+                            self.reference_volume_db,
+                            self.reference_cut_db,
+                        )
+                    })
+                    .map_or(ReferenceState::Unavailable(Instant::now()), |p| {
+                        ReferenceState::Measuring(Box::new(p))
+                    }),
+            );
+        }
+        if let Some(ReferenceState::Measuring(p)) = &mut self.reference
+            && let Some(result) = p.advance(n)
+        {
+            self.reference = Some(
+                result.map_or(ReferenceState::Unavailable(Instant::now()), |response| {
+                    ReferenceState::Ready(Box::new(response))
+                }),
+            );
+        }
+    }
+
+    fn step(&mut self, now: Instant) -> Option<HarmonicsLive> {
         let quiet = match self.last_header {
             Some(t) => now.duration_since(t) > IDLE_AFTER,
             None => now.duration_since(self.started) > IDLE_AFTER,
@@ -730,7 +948,7 @@ impl Analyzer {
         if !self.active {
             return Some(empty_frame(HarmonicsLiveState::Off, self.seq, self.rate));
         }
-        if self.filled < self.hist.len() || self.hist.is_empty() {
+        if self.filled < fft_size(self.rate) || self.hist.is_empty() {
             return Some(empty_frame(
                 HarmonicsLiveState::Waiting,
                 self.seq,
@@ -741,7 +959,7 @@ impl Analyzer {
             return None;
         }
         let t0 = Instant::now();
-        self.refresh_curve(shared);
+        self.refresh_curve();
         let mut frame = self.analyse();
         let cost = t0.elapsed();
         frame.analysis_ms = cost.as_secs_f64() * 1e3;
@@ -759,34 +977,42 @@ impl Analyzer {
         Some(frame)
     }
 
-    fn refresh_curve(&mut self, shared: &Shared) {
-        let side = usize::from(self.side.min(1));
-        let config = shared.config.lock().ok().and_then(|c| c[side].clone());
+    fn refresh_curve(&mut self) {
+        let config = self.config.as_ref().and_then(|c| c.harmonics.as_ref());
+        // The curve the stage runs at the volume now (the knob sits
+        // inside it).
+        let offset = self.reference_volume_db;
         let fresh = self
             .curve
             .as_ref()
-            .is_some_and(|c| c.rate == self.rate && c.config == config);
+            .is_some_and(|c| match (c.offset, offset) {
+                (Some(a), Some(b)) => (a - b).abs() < CURVE_OFFSET_DB,
+                (a, b) => a.is_none() && b.is_none(),
+            });
         if fresh {
             return;
         }
-        let curve = match &config {
-            Some(c) => live_curve(c, f64::from(self.rate)),
+        let curve = match config {
+            Some(c) => match offset {
+                Some(v) => wiring_live_curve(
+                    &audivane_dsp_core::harmonics::at_wiring_volume(c, v),
+                    f64::from(self.rate),
+                ),
+                None => wiring_live_curve(c, f64::from(self.rate)),
+            },
             None => Err("no harmonics stage".into()),
         };
-        self.curve = Some(CurveCache {
-            config,
-            rate: self.rate,
-            curve,
-        });
+        self.curve = Some(CurveCache { offset, curve });
     }
 
     /// The newest window, oldest first: the mono sum's input and output,
     /// and the input of channels 0 and 1.
     fn window(&self) -> [Vec<f64>; 4] {
-        let n = self.hist.len();
+        let n = fft_size(self.rate);
         let mut out: [Vec<f64>; 4] = std::array::from_fn(|_| Vec::with_capacity(n));
-        for i in 0..n {
-            let f = self.hist[(self.pos + i) % n];
+        let start = self.pos + self.hist.len() - n;
+        for i in start..start + n {
+            let f = self.hist[i % self.hist.len()];
             for (o, v) in out.iter_mut().zip(f) {
                 o.push(f64::from(v));
             }
@@ -807,7 +1033,7 @@ impl Analyzer {
 
     fn analyse(&mut self) -> HarmonicsLive {
         let rate = self.rate;
-        let n = self.hist.len();
+        let n = fft_size(rate);
         let [x, y, x0, x1] = self.window();
         let low = self.low.window();
         let fixed = self.fixed_gain();
@@ -838,14 +1064,34 @@ impl Analyzer {
 
         let w = spec.window();
         let w = &w[..];
+        let mut level = None;
+        if let Some(ReferenceState::Ready(reference)) = &mut self.reference
+            && match (reference.drive_offset_db, self.drive_offset_db) {
+                (Some(a), Some(b)) => (a - b).abs() < 0.002,
+                (a, b) => a.is_some() == b.is_some(),
+            }
+        {
+            let needed = reference.needed(n);
+            if self.stable_frames >= needed {
+                let capacity = self.hist.len();
+                let start = self.pos + capacity - needed;
+                let samples = (start..start + needed).map(|i| self.hist[i % capacity]);
+                if let Some(r) = reference.measure_residual(samples, w, self.load_gain) {
+                    frame.nonlinear_db = Some(round(r.level_db, 100.0));
+                    let power = spec.power(r.residual);
+                    frame.nonlinear_spectrum = Some(spec.bins(&power, None));
+                    level = Some(r.gains);
+                }
+            }
+        }
         let sxx: f64 = w.iter().zip(&x).map(|(w, x)| w * x * x).sum();
         let proj = Projection::new(w, &x);
         let g = match proj.of(&y) {
             Some(g) if !fixed => g,
             _ => self.linear_gain,
         };
-        // What is left, its DC out (the even terms' offset, which a stage
-        // without its DC blocker passes; not heard, and not a product).
+        // Subtract the gain-matched input, then remove the residual's DC.
+        // A scalar fit leaves any frequency-dependent gain or phase shift.
         let mut added: Vec<f64> = x.iter().zip(&y).map(|(a, b)| b - g * a).collect();
         let sw: f64 = w.iter().sum();
         let dc = added.iter().zip(w).map(|(a, w)| a * w).sum::<f64>() / sw;
@@ -861,6 +1107,7 @@ impl Analyzer {
             music_out,
             sxx,
             peak: peak_ratio(&x, &added, g),
+            level,
             split: SplitSums::None,
         };
 
@@ -1042,14 +1289,19 @@ impl Analyzer {
         frame.added_db = round(db(ratio.sqrt()), 100.0);
         frame.added_pct = round(100.0 * ratio.sqrt(), 1e4);
         frame.added_peak_db = round(db(total.peak.sqrt()), 100.0);
-        frame.level_change_db = if self.linear_gain != 0.0 && total.music > 0.0 && total.sxx > 0.0 {
-            round(
-                db((total.music / total.sxx).sqrt() / self.linear_gain.abs()),
-                1e4,
-            )
-        } else {
-            0.0
-        };
+        // The output's fitted gain over the quiet prediction's, fitted
+        // alike, in the recent windows that have a prediction (the newest
+        // must): 0 dB for a linear path at any volume.
+        frame.level_change_db = newest.level.and_then(|_| {
+            let [out, quiet] = self
+                .recent
+                .iter()
+                .filter_map(|e| e.level)
+                .fold([0.0, 0.0], |[a, b], [x, y]| [a + x, b + y]);
+            let ratio = (out / quiet).abs();
+            (ratio.is_finite() && ratio > 0.0).then(|| round(db(ratio), 1e4))
+        });
+        frame.drive_vs_sweep_db = round(self.drive_vs_sweep_db, 1e3);
 
         // The newest windows split alike, each as the span's fit reads it.
         let run: Vec<(&WindowSums, SpanRead)> = self
@@ -1272,8 +1524,8 @@ impl SpanFit {
 
     /// Fit `g` over the newest complete groups and read every segment
     /// from the oldest of them on (when `fixed`, tests only: `g` is `g0`,
-    /// the stage's linear part, times the sag's drive gain, as the stage
-    /// turns it down); `None` before the first group.
+    /// the stage's linear part, which the sag leaves as it is); `None`
+    /// before the first group.
     fn fit(&self, g0: f64, fixed: bool) -> Option<Vec<SegRead>> {
         let partial = (self.done % PEAK_SEGMENTS as u64) as usize;
         let usable = self.segs.len().checked_sub(partial)?;
@@ -1363,7 +1615,8 @@ impl SpanFit {
         };
         let gain = |si: usize| -> f64 {
             if fixed {
-                return g0 * drive[si];
+                // The rail compresses the curve, never the linear gain.
+                return g0;
             }
             let r = regs(si, use_level, use_sag);
             beta[0] * r[0] + beta[1] * r[1] + beta[2] * r[2]
@@ -1440,6 +1693,9 @@ struct WindowSums {
     /// The music in's power (`Σ w x²`).
     sxx: f64,
     peak: f64,
+    /// The covariances of the input with the output and with the quiet
+    /// prediction ([`reference::Reading::gains`]; `None`: no prediction).
+    level: Option<[f64; 2]>,
     split: SplitSums,
 }
 
@@ -1931,30 +2187,27 @@ fn bin_db(v: f64) -> f32 {
 }
 
 #[cfg(test)]
+#[path = "harmonics_live_response_tests.rs"]
+mod response_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use audivane_dsp_core::Stage;
     use audivane_dsp_core::harmonics::Harmonics;
-
-    pub(super) fn shared(a: Option<HarmonicsConfig>, b: Option<HarmonicsConfig>) -> Shared {
-        Shared {
-            latest: Mutex::new(empty_frame(HarmonicsLiveState::Waiting, 0, 0)),
-            last_poll: AtomicU64::new(0),
-            start: Instant::now(),
-            config: Mutex::new([a, b]),
-            thread: Mutex::new(None),
-            generation: AtomicU64::new(0),
-        }
-    }
+    use audivane_protocol::HarmonicsConfig;
 
     /// One block of `chans` (one or two channels) through `stage`, tapped
-    /// as the chain does (mono sum, channels 0 and 1).
+    /// as the chain does (mono sum, channels 0 and 1; the input as
+    /// `delayed`, `chans` delayed by the stage's latency).
     pub(super) fn push_block(
         rt: &mut HarmonicsLiveRt,
         stage: &mut Harmonics,
         chans: &[&[f64]],
+        delayed: &[Vec<f64>],
         rate: u32,
         side: u8,
+        config: Option<&Arc<ChainConfig>>,
     ) {
         let n = chans[0].len();
         let mut ys: Vec<Vec<f64>> = chans.iter().map(|c| c.to_vec()).collect();
@@ -1964,14 +2217,11 @@ mod tests {
         }
         let k = chans.len() as f64;
         let mono = |v: &[Vec<f64>], i: usize| (v.iter().map(|c| c[i]).sum::<f64>() / k) as f32;
-        let xs: Vec<Vec<f64>> = chans.iter().map(|c| c.to_vec()).collect();
-        let xi: Vec<f32> = (0..n).map(|i| mono(&xs, i)).collect();
+        let xs = delayed;
+        let xi: Vec<f32> = (0..n).map(|i| mono(xs, i)).collect();
         let yi: Vec<f32> = (0..n).map(|i| mono(&ys, i)).collect();
-        let x0: Vec<f32> = chans[0].iter().map(|&v| v as f32).collect();
-        let x1: Vec<f32> = chans[chans.len().min(2) - 1]
-            .iter()
-            .map(|&v| v as f32)
-            .collect();
+        let x0: Vec<f32> = xs[0].iter().map(|&v| v as f32).collect();
+        let x1: Vec<f32> = xs[xs.len().min(2) - 1].iter().map(|&v| v as f32).collect();
         let mut layers = [LiveLayer::default(); HARMONICS_TAP_LAYERS];
         let n_layers = stage.live_layers(&mut layers);
         rt.push(
@@ -1983,6 +2233,11 @@ mod tests {
                 channels: chans.len(),
                 side,
                 linear_gain: stage.linear_gain(),
+                drive_offset_db: stage.drive_offset_db(),
+                volume_db: f64::NAN,
+                load_gain: stage.load_calibration_gain(),
+                source_cut_db: stage.source_headroom_db(),
+                ramping: stage.level_ramping(),
                 layers: &layers[..n_layers],
                 dc: stage
                     .live_dc(0)
@@ -1991,6 +2246,7 @@ mod tests {
             }),
             true,
             rate,
+            config,
         );
     }
 
@@ -2000,6 +2256,11 @@ mod tests {
         pub rt: HarmonicsLiveRt,
         pub rx: Rx,
         pub an: Analyzer,
+        /// The last input samples per channel, for the tap's delay.
+        history: Vec<Vec<f64>>,
+        /// The chain config the blocks carry (`None`: none, so no quiet
+        /// reference).
+        pub config: Option<Arc<ChainConfig>>,
     }
 
     pub(super) fn harness() -> Harness {
@@ -2013,6 +2274,7 @@ mod tests {
                 epoch: 1,
                 gap: false,
                 written: 0,
+                master_volume_db: f64::NAN,
             },
             rx: Rx {
                 samples: sample_rx,
@@ -2020,6 +2282,8 @@ mod tests {
                 consumed: 0,
             },
             an: Analyzer::new(Instant::now()),
+            history: Vec::new(),
+            config: None,
         }
     }
 
@@ -2027,7 +2291,28 @@ mod tests {
         /// One block of `chans` (one or two channels) through `stage`,
         /// tapped as the chain does (mono sum, channels 0 and 1).
         pub fn block(&mut self, stage: &mut Harmonics, chans: &[&[f64]], rate: u32, side: u8) {
-            push_block(&mut self.rt, stage, chans, rate, side);
+            let lat = stage.latency_frames();
+            self.history.resize_with(chans.len(), Vec::new);
+            let delayed: Vec<Vec<f64>> = chans
+                .iter()
+                .zip(&mut self.history)
+                .map(|(c, h)| {
+                    h.resize(lat.max(h.len()), 0.0);
+                    let all: Vec<f64> =
+                        h[h.len() - lat..].iter().chain(c.iter()).copied().collect();
+                    *h = all[all.len() - lat..].to_vec();
+                    all[..c.len()].to_vec()
+                })
+                .collect();
+            push_block(
+                &mut self.rt,
+                stage,
+                chans,
+                &delayed,
+                rate,
+                side,
+                self.config.as_ref(),
+            );
         }
 
         /// `chans` in blocks of 1024, the analyser draining after each.
@@ -2043,13 +2328,13 @@ mod tests {
             }
         }
 
-        pub fn frame(&mut self, sh: &Shared) -> HarmonicsLive {
+        pub fn frame(&mut self) -> HarmonicsLive {
             self.an.due = Instant::now();
-            self.an.step(sh, Instant::now()).unwrap()
+            self.an.step(Instant::now()).unwrap()
         }
     }
 
-    fn sines(n: usize, rate: f64, f: &[(f64, f64)]) -> Vec<f64> {
+    pub(super) fn sines(n: usize, rate: f64, f: &[(f64, f64)]) -> Vec<f64> {
         (0..n)
             .map(|i| {
                 f.iter()
@@ -2059,24 +2344,46 @@ mod tests {
             .collect()
     }
 
-    fn frame_for(config: &HarmonicsConfig, x: &[f64], rate: u32) -> HarmonicsLive {
-        let mut h = harness();
-        let mut stage = Harmonics::try_new(config, f64::from(rate), 1).unwrap();
-        h.feed(&mut stage, &[x], rate);
-        h.frame(&shared(Some(config.clone()), None))
-    }
-
     /// A stage with H2 alone at `db` (no DC blocker: the measured level is
     /// the steady one).
     fn h2_only(db: f64) -> HarmonicsConfig {
         let mut cfg = HarmonicsConfig::from_preset("se_triode_high_mu").unwrap();
-        let audivane_protocol::HarmonicsLayer::Chebyshev(l) = &mut cfg.layers[0] else {
+        let audivane_protocol::HarmonicsLayer::Chebyshev(l) =
+            &mut crate::harmonics_test_wiring::layers(&mut cfg)[0]
+        else {
             panic!("a Chebyshev preset");
         };
         l.levels_db = [Some(db), None, None, None, None, None, None, None];
         l.drive_db = 0.0;
         l.amount = 1.0;
         cfg
+    }
+
+    /// The knob sits before the stage's devices: the split is the stage's
+    /// at the volume now, not at full volume.
+    #[test]
+    fn the_split_follows_the_volume() {
+        let rate = 96_000;
+        let cfg = HarmonicsConfig::from_preset("se_triode_high_mu").unwrap();
+        let at = audivane_dsp_core::harmonics::at_wiring_volume(&cfg, -12.0);
+        let readout =
+            audivane_dsp_core::harmonics::wiring_readout(&at, f64::from(rate), None).unwrap();
+        let want_h2 = readout.points[0].harmonics_db[0];
+        let reference = audivane_dsp_core::harmonics::wiring_readout(&cfg, f64::from(rate), None)
+            .unwrap()
+            .points[0]
+            .harmonics_db[0];
+        assert!(reference - want_h2 > 6.0, "{reference} vs {want_h2}");
+        let x = sines(rate as usize, f64::from(rate), &[(1000.0, 1.0)]);
+        let mut analyzer = response_tests::render_playback(&cfg, &x, Some(-12.0));
+        let f = analyzer.step(Instant::now()).unwrap();
+        assert_eq!(f.split, HarmonicsLiveSplit::Orders, "{:?}", f.split_note);
+        let h2 = f.parts.iter().find(|p| p.key == "h2").unwrap();
+        assert!(
+            (h2.level_db - want_h2).abs() < 0.3,
+            "h2 {} vs readout {want_h2}",
+            h2.level_db
+        );
     }
 
     /// A sine through a stage of known harmonics: the added level is the
@@ -2086,13 +2393,20 @@ mod tests {
     fn a_sine_reads_the_stage_harmonics() {
         let rate = 96_000;
         let cfg = HarmonicsConfig::from_preset("se_triode_high_mu").unwrap();
-        let readout = audivane_dsp_core::harmonics::readout(&cfg, f64::from(rate), false).unwrap();
+        let readout =
+            audivane_dsp_core::harmonics::wiring_readout(&cfg, f64::from(rate), None).unwrap();
         let p0 = &readout.points[0];
         // A full-scale 1 kHz sine (the readout's first point).
         let x = sines(rate as usize, f64::from(rate), &[(1000.0, 1.0)]);
-        let f = frame_for(&cfg, &x, rate);
+        let mut analyzer = response_tests::render_playback(&cfg, &x, None);
+        let f = analyzer.step(Instant::now()).unwrap();
         assert_eq!(f.state, HarmonicsLiveState::Playing);
         assert_eq!(f.split, HarmonicsLiveSplit::Orders);
+        let (_, dc) = analyzer
+            .dc_seed()
+            .expect("callback supplies the blocker state");
+        assert!(dc[0].abs() > 1e-3);
+        assert_eq!(dc[0], dc[1]);
         let h2 = f.parts.iter().find(|p| p.key == "h2").unwrap();
         let want_h2 = p0.harmonics_db[0];
         assert!(
@@ -2108,6 +2422,16 @@ mod tests {
         );
         assert!((f.music_level_dbfs - 0.0).abs() < 0.05);
         assert!(f.music.len() > 200 && f.music.len() == f.added.len());
+    }
+
+    #[test]
+    fn an_empty_fitted_curve_keeps_the_live_analyzer_running() {
+        let mut cfg = HarmonicsConfig::from_preset("se_triode_high_mu").unwrap();
+        crate::harmonics_test_wiring::layers(&mut cfg).clear();
+        let x = sines(96_000, 96_000.0, &[(1000.0, 0.5)]);
+        let mut analyzer = response_tests::render_playback(&cfg, &x, None);
+        let frame = analyzer.step(Instant::now()).unwrap();
+        assert_eq!(frame.state, HarmonicsLiveState::Playing);
     }
 
     /// The interleaving that desynchronized the rings: a block lands while
@@ -2159,7 +2483,7 @@ mod tests {
         let sines = sines(fft_size(96_000) * 2, 96_000.0, &[(1000.0, 0.5)]);
         h.feed(&mut stage, &[&sines], 96_000);
         assert_eq!(h.an.filled, fft_size(96_000));
-        let f = h.frame(&shared(Some(cfg), None));
+        let f = h.frame();
         assert_eq!(f.state, HarmonicsLiveState::Playing);
         assert_eq!(h.rx.consumed, h.rt.written);
     }

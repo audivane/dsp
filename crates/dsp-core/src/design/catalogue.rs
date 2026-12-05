@@ -403,9 +403,6 @@ pub fn recommended() -> FilterDesign {
     })
 }
 
-/// The catalogue name of the varispeed stage's steep filters ([`varispeed`]).
-pub const VARISPEED: &str = "varispeed";
-
 /// The varispeed stage's steep ×2 and ÷2, built at the ratios 2/1 and 1/2:
 /// a Kaiser windowed sinc, flat to `passband_end` (the stage uses 0.907, and
 /// 0.8 above

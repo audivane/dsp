@@ -2,7 +2,10 @@
 import type { HarmonicsAliasing } from "./HarmonicsAliasing";
 import type { HarmonicsBiasLimit } from "./HarmonicsBiasLimit";
 import type { HarmonicsCleanRate } from "./HarmonicsCleanRate";
+import type { HarmonicsClipping } from "./HarmonicsClipping";
+import type { HarmonicsDriveReadout } from "./HarmonicsDriveReadout";
 import type { HarmonicsReadoutPoint } from "./HarmonicsReadoutPoint";
+import type { OutputStageReadout } from "./OutputStageReadout";
 
 /**
  * The result of [`Call::HarmonicsReadout`].
@@ -13,10 +16,15 @@ export type HarmonicsReadout = {
  */
 rate_hz: number, 
 /**
- * Loudness change on music, dB (BS.1770 on loud pink noise): what A/B
- * level matching counts for the stage.
+ * Internal solver rate of the built circuit, Hz. Present in Circuit mode.
  */
-level_change_db: number, 
+solver_rate_hz?: number, 
+/**
+ * Level against Harmonics off, dB, with the volume taken out: the
+ * stage's loudness change on music (BS.1770 on pink noise) in its
+ * small-signal range. What A/B level matching counts for the stage.
+ */
+level_vs_off_db: number, 
 /**
  * Certified worst-case peak gain for inputs within full scale, dB:
  * how far over 0 dBFS the stage can take a full-scale input (the stage
@@ -46,6 +54,12 @@ below_clean_rate?: Array<HarmonicsCleanRate>,
  */
 bias_limited?: Array<HarmonicsBiasLimit>, 
 /**
+ * Layers driven past their edge (a drive above 0 dB): where they start
+ * to clip and how they are oversampled at `rate_hz` (empty, and left
+ * out, when none). The sweeps reach past the edge from that level up.
+ */
+clipping?: Array<HarmonicsClipping>, 
+/**
  * Sine readouts: 1 kHz and 40 Hz at 0 and −18 dBFS. With sag or bias
  * on, these, `sweep` and `freq_sweep` are the static curves (envelopes
  * at rest, as a quiet passage or the onset of a loud one hears them).
@@ -70,4 +84,35 @@ freq_sweep?: Array<HarmonicsReadoutPoint>,
  * same tones as `sweep`, or every other level with slow layers; empty,
  * and left out, otherwise).
  */
-under_load?: Array<HarmonicsReadoutPoint>, };
+under_load?: Array<HarmonicsReadoutPoint>, 
+/**
+ * The output stage's response, load and fit (left out without an
+ * enabled output stage).
+ */
+output_stage?: OutputStageReadout, 
+/**
+ * The load used by the active circuit. Its loaded response is the
+ * fundamental gain in `freq_sweep`, measured through playback's solver.
+ */
+circuit_load?: string, 
+/**
+ * With the drive following the master volume: where it puts the layers
+ * at the volume the readout was taken at (left out when it is off).
+ * Every other field is read there.
+ */
+drive_follow?: HarmonicsDriveReadout, 
+/**
+ * With amp protection on: the volume from which it acts, dB (where a
+ * full-scale source reaches the amp's rails, less a margin). Left out
+ * when protection is off or the amp does not clip with the volume up
+ * to 0 dB.
+ */
+amp_protection_db?: number, 
+/**
+ * A wired path with a volume point: the volume at which a full-scale
+ * source reaches the amp's clip on the built path, its gain switch
+ * included, dB (above 0 dB: it does not clip on the knob), with
+ * protection off or on. Left out without a volume point or when the
+ * amp does not compress by then.
+ */
+amp_clip_db?: number, };

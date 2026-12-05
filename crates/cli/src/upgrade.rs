@@ -974,7 +974,7 @@ mod tests {
 
     #[test]
     fn install_commands_use_the_local_file() {
-        let f = Path::new("/home/u/.cache/audivane-dsp/upgrade/x/audivane-dsp_0.9.2-1_amd64.deb");
+        let f = Path::new("/cache/audivane-dsp/upgrade/x/audivane-dsp_0.9.2-1_amd64.deb");
         let s = |pm: PackageManager, a| {
             pm.install_command(a, f)
                 .iter()

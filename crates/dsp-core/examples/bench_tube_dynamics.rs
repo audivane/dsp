@@ -8,8 +8,9 @@
 
 use audivane_dsp_core::Stage;
 use audivane_dsp_core::harmonics::Harmonics;
+use audivane_dsp_core::harmonics::HarmonicsAnalysisConfig;
 use audivane_dsp_core::tube_dynamics::{BiasConfig, SagConfig, TubeDynamics, TubeDynamicsConfig};
-use audivane_protocol::{ChebyshevLayer, HARMONICS_DEFAULT_SIGNS, HarmonicsConfig, HarmonicsLayer};
+use audivane_protocol::{ChebyshevLayer, HARMONICS_DEFAULT_SIGNS, HarmonicsLayer};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -77,7 +78,11 @@ fn layer(levels_db: [Option<f64>; 8]) -> ChebyshevLayer {
         amount: 1.0,
         tilt: None,
         sag: None,
+        shared_supply: None,
         bias: None,
+        load_law: None,
+        clip: None,
+        crossover: None,
     }
 }
 
@@ -113,16 +118,18 @@ fn main() {
     type Make = Box<dyn Fn(f64) -> Box<dyn Stage>>;
     let mut cases: Vec<(String, Make)> = Vec::new();
     for (name, l) in [("H2-H5", h5), ("H2-H9", h9)] {
-        let static_cfg = HarmonicsConfig {
+        let static_cfg = HarmonicsAnalysisConfig {
+            output_stage: None,
             system: None,
             enabled: true,
             layers: vec![HarmonicsLayer::Chebyshev(l.clone())],
             dc_block: true,
-            routing: Default::default(),
+            drive_follows_volume: None,
+            volume_position: None,
         };
         cases.push((
             format!("Harmonics static ({name})"),
-            Box::new(move |r| Box::new(Harmonics::try_new(&static_cfg, r, CHANNELS).unwrap())),
+            Box::new(move |r| Box::new(Harmonics::try_analysis(&static_cfg, r, CHANNELS).unwrap())),
         ));
         for (label, sag, bias) in [
             ("depth 0", no_sag, no_bias),

@@ -13,11 +13,36 @@ publish.workspace = true
 audivane-protocol.workspace = true
 rustfft.workspace = true
 realfft.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
+[features]
+# Long playback qualification (clipping sweeps, optional music corpus): test
+# code only, outside the routine suite. See DEV.md.
+qualification = []
+# The Class AB research tool (`examples/classab_research.rs`,
+# docs/classab-research.md): admission arms, the stereo exchange length and
+# callback timing, with the solver itself unchanged. Never part of a shipped
+# build.
+classab-research = []
+# Adds the solver ablations and the per-sample trace for offline renders.
+# These hooks sit in the solver's inner loop, so time with
+# `classab-research` alone.
+classab-research-solver = ["classab-research"]
+
 [build-dependencies]
 cc = "1"
 
-[dev-dependencies]
+[[example]]
+name = "harmonics_circuit_fit"
+required-features = ["qualification"]
+
+[[example]]
+name = "harmonics_fit_qualification"
+required-features = ["qualification"]
+
+[[example]]
+name = "classab_research"
+required-features = ["classab-research"]

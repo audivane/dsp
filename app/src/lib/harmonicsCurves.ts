@@ -5,6 +5,7 @@
 // (dsp-core harmonics.rs, tube_dynamics.rs, flux.rs) in analog form.
 
 import type { ChebyshevLayer, FluxLayer } from "../api/types";
+import { sagRailDb, sagScreenDb } from "./effects";
 
 /** T_k(x) by the recurrence (valid beyond ±1, where the bias reaches). */
 export function chebT(k: number, x: number): number {
@@ -86,7 +87,7 @@ export interface SagTrace {
   t: number[];
   /** The input's peak level, dBFS. */
   inputDb: number[];
-  /** The level into the curve after the sag, dB (the input times the mean drive). */
+  /** The level the curve sees under the sagging rail, dB (the input over the mean rail: a lower rail drives the curve harder). */
   driveDb: number[];
   /** The operating point the bias moved to (fraction of full scale). */
   bias: number[];
@@ -98,21 +99,45 @@ export interface SagTrace {
 }
 
 /**
- * The layer's sag and bias on {@link SAG_TEST} (a 100 Hz tone at 9.6 kHz, one
- * point per cycle): the engine's envelopes of |x| (attack, release), drive
- * d = 1 − (1 − 10^(−D/20)) e_s and bias point b = β e_b, D and β times the
- * amount, and the harmonics of the curve at that drive and operating point,
- * tangent-compensated (the bias reach limit is ignored).
+ * The operating point the engine plays at rail `s`: cathode bias β e_b (its
+ * envelope), fixed bias β ((1/s − 1)/(Z − 1)) s clamped to [0, 1] before the
+ * last factor (Z = 1/s at the full sag; 0 without sag), either clamped to the
+ * certified reach (`tube_dynamics::BiasShift`).
  */
-export function sagTrace(l: ChebyshevLayer): SagTrace {
+export function biasPoint(fixed: boolean, beta: number, eb: number, s: number, zMax: number, reach: number): number {
+  const src = fixed ? (zMax > 1 ? Math.min(1, Math.max(0, (1 / s - 1) / (zMax - 1))) * s : 0) : eb;
+  return Math.min(Math.max(beta * src, Math.min(0, reach)), Math.max(0, reach));
+}
+
+/**
+ * The layer's sag and bias on {@link SAG_TEST} (a 100 Hz tone at 9.6 kHz, one
+ * point per cycle), into the nominal load: the engine's envelopes of the grid
+ * swing g|x| (g the layer's drive; attack, release; a load-following layer's
+ * plate envelope follows its load's current in playback, not drawn here), rail s = 1 − (1 − 10^(−D/20)) e_s (times
+ * the screen's, its detector squared), the bias point of {@link biasPoint}
+ * (D and β times the amount; `reach` the certified reach, the readout's
+ * `bias_limited` when cut, else the depth), and the harmonics of the
+ * rail-compressed curve s c(x / s) around b / s, tangent-compensated (a
+ * push-pull pair's even part kept at rest: the common shift moves the odd
+ * orders only).
+ */
+export function sagTrace(l: ChebyshevLayer, reach?: number): SagTrace {
   const fs = 9600;
   const f0 = 100;
   const per = fs / f0;
   const a = chebApplied(l);
-  const sagDb = l.sag ? l.sag.depth_db * l.amount : 0;
+  const sagDb = l.sag ? sagRailDb(l.sag) * l.amount : 0;
+  const screenDb = l.sag ? sagScreenDb(l.sag) * l.amount : 0;
+  const fixed = l.bias?.kind === "fixed";
+  const pair = l.bias?.topology === "push_pull";
   const beta = l.bias ? l.bias.depth * l.amount : 0;
   const sagK = 1 - Math.pow(10, -sagDb / 20);
+  const screenK = 1 - Math.pow(10, -screenDb / 20);
+  const zMax = 1 / ((1 - sagK) * (1 - screenK));
+  const lim = reach ?? beta;
+  const g = Math.min(1, Math.pow(10, l.drive_db / 20));
   const [sa, sr] = l.sag ? [onePole(l.sag.attack_ms, fs), onePole(l.sag.release_ms, fs)] : [0, 0];
+  const [ga, gr] = l.sag?.screen ? [onePole(l.sag.screen.attack_ms, fs), onePole(l.sag.screen.release_ms, fs)] : [0, 0];
   const [ba, br] = l.bias ? [onePole(l.bias.attack_ms, fs), onePole(l.bias.release_ms, fs)] : [0, 0];
   // S(v) = Σ a_k T_k(v); the curve around the operating point b, its tangent removed.
   const S = (v: number) => chebPoly(a, v) - v;
@@ -121,18 +146,25 @@ export function sagTrace(l: ChebyshevLayer): SagTrace {
   const shaped = (b: number) => {
     const sb = S(b);
     const slope = dS(b);
+    if (pair) {
+      // The pair's difference: the shifted curve's odd part, its even part at rest.
+      const s0 = S(0);
+      return (u: number) => L * u + (S(b + u) - S(b - u)) / 2 - slope * u + (S(u) + S(-u)) / 2 - s0;
+    }
     return (u: number) => L * u + S(b + u) - sb - slope * u;
   };
   const levelAt = (t: number) => SAG_TEST.reduce((lv, [s, db]) => (t >= s ? db : lv), SAG_TEST[0][1]);
   const out: SagTrace = { t: [], inputDb: [], driveDb: [], bias: [], h2: [], h3: [], h2Rest: [], h3Rest: [] };
   const rest = new Map<number, number[]>();
   let es = 0;
+  let eg = 0;
   let eb = 0;
   // Start settled on the quiet level (as music that has been playing a while).
   const amp0 = Math.pow(10, SAG_TEST[0][1] / 20);
   for (let i = 0; i < fs * 2; i++) {
-    const r = Math.abs(amp0 * Math.sin((2 * Math.PI * i) / per));
+    const r = g * Math.abs(amp0 * Math.sin((2 * Math.PI * i) / per));
     es = follow(es, r, sa, sr);
+    eg = follow(eg, r * r, ga, gr);
     eb = follow(eb, r, ba, br);
   }
   const cycles = Math.round(SAG_TEST_SECONDS * f0);
@@ -143,20 +175,24 @@ export function sagTrace(l: ChebyshevLayer): SagTrace {
     let dSum = 0;
     let bSum = 0;
     for (let i = 0; i < per; i++) {
-      const r = Math.abs(amp * Math.sin((2 * Math.PI * i) / per));
+      const r = g * Math.abs(amp * Math.sin((2 * Math.PI * i) / per));
       es = follow(es, r, sa, sr);
+      eg = follow(eg, r * r, ga, gr);
       eb = follow(eb, r, ba, br);
-      dSum += 1 - sagK * es;
-      bSum += beta * eb;
+      const s = (1 - sagK * es) * (1 - screenK * eg);
+      dSum += s;
+      bSum += biasPoint(fixed, beta, eb, s, zMax, lim);
     }
-    const d = dSum / per;
+    // The mean rail s: the curve sees x / s around b / s (its output times s
+    // only scales every line alike, so the dBc read at x / s holds).
+    const s = dSum / per;
     const b = bSum / per;
-    const h = harmonicsDb(shaped(b), d * amp, 3);
+    const h = harmonicsDb(shaped(b / s), amp / s, 3);
     if (!rest.has(db)) rest.set(db, harmonicsDb(shaped(0), amp, 3));
     const hr = rest.get(db)!;
     out.t.push(t);
     out.inputDb.push(db);
-    out.driveDb.push(db + 20 * Math.log10(d));
+    out.driveDb.push(db - 20 * Math.log10(s));
     out.bias.push(b);
     out.h2.push(h[0]);
     out.h3.push(h[1]);
@@ -166,8 +202,15 @@ export function sagTrace(l: ChebyshevLayer): SagTrace {
   return out;
 }
 
-/** |P(f)| of a flux layer's low shelf: DC gain 10^(boost/20), unity well above the corner. */
+/**
+ * |P(f)| of a flux layer's flux path. Record-head form: a low shelf, DC
+ * gain 10^(boost/20), unity well above the corner. Transformer form: the
+ * voltage's integral, flat below the corner (where the source impedance
+ * takes over from the primary inductance) and falling 6 dB per octave
+ * above it.
+ */
 export function fluxShelf(l: FluxLayer, f: number): number {
+  if (l.transformer) return l.corner_hz / Math.hypot(f, l.corner_hz);
   const g = Math.pow(10, l.max_boost_db / 20);
   const fc = l.corner_hz;
   return Math.sqrt((f * f + fc * fc) / (f * f + (fc / g) * (fc / g)));
@@ -176,8 +219,19 @@ export function fluxShelf(l: FluxLayer, f: number): number {
 /** D(u) = tanh(g u)/g − u, the saturator's distortion. */
 const fluxD = (g: number) => (u: number) => Math.tanh(g * u) / g - u;
 
-/** H3 (dB rel. the fundamental) of a flux layer with drive `g` for a sine at `freq` and peak `amp`. */
+/**
+ * H3 (dB rel. the fundamental) of a flux layer with drive `g` for a sine at
+ * `freq` and peak `amp`. A transformer's distortion is the magnetising
+ * current through the source impedance: it is not referred back through the
+ * flux path, as a head's is. An illustration (odd orders, no DC bias or
+ * hysteresis); the engine's readout is the measurement.
+ */
 export function fluxH3Db(l: FluxLayer, g: number, freq: number, amp: number): number {
+  if (l.transformer) {
+    const h = project((x) => fluxD(g)(amp * fluxShelf(l, freq) * x), 3);
+    const fund = Math.abs(amp + h[1]);
+    return Math.max(-200, 20 * Math.log10(Math.abs(h[3]) / fund + 1e-300));
+  }
   const p1 = fluxShelf(l, freq);
   const p3 = fluxShelf(l, 3 * freq);
   const h = project((x) => fluxD(g)(amp * p1 * x), 3);
@@ -185,13 +239,14 @@ export function fluxH3Db(l: FluxLayer, g: number, freq: number, amp: number): nu
   return Math.max(-200, 20 * Math.log10(Math.abs(h[3] / p3) / fund + 1e-300));
 }
 
-/** The saturator's drive g that puts H3 at the layer's target for a 0 dBFS sine at its calibration frequency. */
+/** The saturator's drive g that puts H3 at the layer's target for a sine at its calibration level and frequency. */
 export function fluxDrive(l: FluxLayer): number {
+  const amp = Math.pow(10, (l.calibration_level_db ?? 0) / 20);
   let lo = Math.log(1e-4);
   let hi = Math.log(1e3);
   for (let i = 0; i < 60; i++) {
     const mid = (lo + hi) / 2;
-    if (fluxH3Db(l, Math.exp(mid), l.calibration_hz, 1) < l.target_h3_db) lo = mid;
+    if (fluxH3Db(l, Math.exp(mid), l.calibration_hz, amp) < l.target_h3_db) lo = mid;
     else hi = mid;
   }
   return Math.exp((lo + hi) / 2);
@@ -200,7 +255,7 @@ export function fluxDrive(l: FluxLayer): number {
 /** The flux layer's static curve for a sine at `freq`: y = x + D(|P| x) / |P| (phase ignored). */
 export function fluxCurve(l: FluxLayer, g: number, freq: number, x: number): number {
   const p = fluxShelf(l, freq);
-  return x + fluxD(g)(p * x) / p;
+  return x + fluxD(g)(p * x) / (l.transformer ? 1 : p);
 }
 
 /** A "nice" magnification (1, 2, 5 × 10^n) that brings `peak` to about `target`. */

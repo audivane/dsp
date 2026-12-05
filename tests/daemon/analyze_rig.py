@@ -212,7 +212,9 @@ def cmd_check_xrun(jsonl_path: str, wav_path: str):
     print(f"PASS: XRUN recovery verified (xruns={max_xruns}, frames_out={max_frames}, tail_rms={tail_rms:.5f})")
 
 
-def write_24bit_wav(path: str, rate: int, seconds: float, seed: int = 0xA0D1_7A4E):
+def write_24bit_wav(path: str, rate: int, seconds: float, seed: int = 0xA0D1_7A4E, bits: int = 24):
+    """A 24-bit WAV of random samples; `bits=16` clears each low byte, so
+    every sample is exact in a 16-bit word too."""
     rng = random.Random(seed)
     nframes = int(round(rate * seconds))
     buf = bytearray(nframes * 2 * 3)
@@ -224,6 +226,8 @@ def write_24bit_wav(path: str, rate: int, seconds: float, seed: int = 0xA0D1_7A4
                 s24 = vals[(f * 2 + ch) % len(vals)]
             else:
                 s24 = rng.randint(-8388608, 8388607)
+            if bits == 16:
+                s24 = (s24 >> 8) << 8
             b = s24.to_bytes(4, "little", signed=True)
             buf[pos : pos + 3] = b[0:3]
             pos += 3
@@ -252,7 +256,7 @@ def read_24bit_wav(path: str):
     return rate, out
 
 
-def cmd_verify_bitperfect(orig_wav: str, cap_wav: str):
+def cmd_verify_bitperfect(orig_wav: str, cap_wav: str, *, full: bool = False):
     orig_rate, orig = read_24bit_wav(orig_wav)
     with wave.open(cap_wav, "rb") as wf:
         cap_rate = wf.getframerate()
@@ -260,11 +264,20 @@ def cmd_verify_bitperfect(orig_wav: str, cap_wav: str):
         sw = wf.getsampwidth()
         nframes = wf.getnframes()
         raw = wf.readframes(nframes)
-    if cap_rate != orig_rate or ch != 2 or sw != 4:
+    if cap_rate != orig_rate or ch != 2 or sw not in (2, 3, 4):
         raise AssertionError(
             f"Capture header mismatch: orig_rate={orig_rate} cap=({cap_rate} Hz, ch={ch}, sw={sw})"
         )
-    cap_raw = list(struct.unpack(f"<{nframes * ch}i", raw))
+    # Each captured word, left-aligned in 32 bits (S16_LE, S24_3LE, S32_LE).
+    if sw == 2:
+        cap_raw = [x << 16 for x in struct.unpack(f"<{nframes * ch}h", raw)]
+    elif sw == 3:
+        cap_raw = [
+            int.from_bytes(raw[i : i + 3], "little", signed=True) << 8 for i in range(0, len(raw), 3)
+        ]
+    else:
+        cap_raw = list(struct.unpack(f"<{nframes * ch}i", raw))
+    word = {2: "S16_LE", 3: "S24_3LE", 4: "S32_LE"}[sw]
     cap_24 = [x >> 8 for x in cap_raw]
 
     anchor_start_frame = 100
@@ -272,7 +285,7 @@ def cmd_verify_bitperfect(orig_wav: str, cap_wav: str):
     anchor = orig[anchor_start_frame * 2 : anchor_start_frame * 2 + anchor_len]
     match_idx = None
     first = anchor[0]
-    for idx in range(0, len(cap_24) - anchor_len, 2):
+    for idx in range(0, len(cap_24) - anchor_len + 1, 2):
         if cap_24[idx] == first and cap_24[idx : idx + anchor_len] == anchor:
             match_idx = idx
             break
@@ -283,6 +296,23 @@ def cmd_verify_bitperfect(orig_wav: str, cap_wav: str):
         )
 
     cap_start = match_idx - anchor_start_frame * 2
+    if full:
+        if cap_start < 0 or cap_start + len(orig) > len(cap_raw):
+            raise AssertionError("Capture does not contain the whole source")
+        for i, source in enumerate(orig):
+            expected = source << 8
+            actual = cap_raw[cap_start + i]
+            if actual != expected:
+                raise AssertionError(
+                    f"{word} mismatch at frame {i // 2}, channel {i % 2}: "
+                    f"expected {expected}, got {actual}"
+                )
+        print(
+            f"PASS: {len(orig) // 2} stereo frames ({len(orig)} samples) "
+            f"exact in {word} (offset={cap_start // 2} frames)"
+        )
+        return
+
     if cap_start < 0:
         orig_off = anchor_start_frame * 2
         cap_off = match_idx
@@ -413,9 +443,12 @@ def cmd_check_swap_steps(jsonl_path: str, wav_path: str, expected_rate: int, exp
 def main():
     cmd = sys.argv[1]
     if cmd == "gen_bitperfect":
-        write_24bit_wav(sys.argv[2], int(sys.argv[3]), float(sys.argv[4]))
+        bits = int(sys.argv[5]) if len(sys.argv) > 5 else 24
+        write_24bit_wav(sys.argv[2], int(sys.argv[3]), float(sys.argv[4]), bits=bits)
     elif cmd == "verify_bitperfect":
         cmd_verify_bitperfect(sys.argv[2], sys.argv[3])
+    elif cmd == "verify_bitperfect_full":
+        cmd_verify_bitperfect(sys.argv[2], sys.argv[3], full=True)
     elif cmd == "check_dsp_60s":
         cmd_check_dsp_60s(sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5]))
     elif cmd == "check_ab":

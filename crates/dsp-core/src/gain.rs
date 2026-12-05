@@ -154,6 +154,12 @@ impl StereoGainRamp {
         self.pos >= self.len
     }
 
+    /// A ramp is in progress: [`Self::next_frame`] moves the gains.
+    #[inline]
+    pub fn is_ramping(&self) -> bool {
+        !self.is_settled()
+    }
+
     /// Advance one output frame and return `[L, R, rest]` gains.
     #[inline]
     pub fn next_frame(&mut self) -> [f64; 3] {

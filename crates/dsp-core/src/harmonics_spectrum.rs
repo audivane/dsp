@@ -30,6 +30,18 @@
 //! below −180 dB) instead, so the leak smears no further than it does on an
 //! analyser.
 //!
+//! # Output stage
+//!
+//! The whole stage's line (trace `stage`) includes the output stage: the
+//! layers are simulated, then the window (one period of their steady
+//! state) goes through the output stage's response bin by bin, the exact
+//! steady state of the filter on a periodic input. The traces of one layer
+//! or of the chain up to a layer leave its response out (they show what a
+//! layer makes, or what the next layer receives), but keep the stage for
+//! what the layers take from it: the load the load-following layers see,
+//! the linked cores' fields and the caps their power stage sets, as in
+//! playback.
+//!
 //! # Output word
 //!
 //! The simulation is in `f64`, so its own floor is near −300 dB. What the
@@ -44,13 +56,15 @@
 //! output rate (`n / rate` is 0.08–0.7 s; `0.5 s + n / rate` with a tape
 //! layer): 10–60 ms for Chebyshev and flux layers at 96 kHz, 50–260 ms at
 //! 705.6 kHz, a tape layer at its real-time factor (about 0.1–0.5× per
-//! layer at 768 kHz). Lines run on up to [`MAX_THREADS`] threads, and each
+//! layer at 768 kHz). Lines run on up to [`max_threads`] threads, and each
 //! is cached by its layers' parameters, the rate and the tone.
 
-use crate::harmonics::{Harmonics, HarmonicsError, READOUT_SETTLE_SECONDS};
-use crate::harmonics_sim::{Lru, MAX_THREADS, unlabeled};
-use crate::{Complex64, Stage};
-use audivane_protocol::HarmonicsConfig;
+use crate::Complex64;
+use crate::Stage;
+use crate::harmonics::{
+    Harmonics, HarmonicsAnalysisConfig, HarmonicsError, READOUT_SETTLE_SECONDS, VolumePosition,
+};
+use crate::harmonics_sim::{Lru, max_threads, unlabeled};
 use audivane_protocol::HarmonicsLayer;
 use audivane_protocol::ipc::{
     HarmonicsSpectrum, HarmonicsSpectrumLine, HarmonicsSpectrumPeak, HarmonicsSpectrumTrace,
@@ -182,11 +196,16 @@ struct Raw {
     wave: Vec<f32>,
 }
 
-/// The config a trace runs.
+/// The config a trace runs, and whether its line goes through the output
+/// stage's response (only the whole stage's).
 fn trace_config(
-    config: &HarmonicsConfig,
+    config: &HarmonicsAnalysisConfig,
     trace: HarmonicsSpectrumTrace,
-) -> Result<HarmonicsConfig, HarmonicsError> {
+) -> Result<(HarmonicsAnalysisConfig, bool), HarmonicsError> {
+    // Linked flux layers keep the fields they derive from the output stage
+    // the traces below leave out, the caps their power stage sets and the
+    // volume position.
+    let config = &*crate::harmonics::follow::resolved(config);
     let get = |layer: u32| {
         config
             .layers
@@ -194,46 +213,69 @@ fn trace_config(
             .ok_or_else(|| HarmonicsError::InvalidLevel(format!("trace: no layer {layer}")))
     };
     match trace {
-        HarmonicsSpectrumTrace::Stage => Ok(config.clone()),
+        HarmonicsSpectrumTrace::Stage => Ok((config.clone(), true)),
         HarmonicsSpectrumTrace::Layer { layer } => {
             let mut l = get(layer)?.clone();
             match &mut l {
-                HarmonicsLayer::Chebyshev(c) => c.enabled = true,
+                HarmonicsLayer::Chebyshev(c) => {
+                    c.enabled = true;
+                    c.shared_supply = None;
+                }
                 HarmonicsLayer::Flux(f) => f.enabled = true,
                 HarmonicsLayer::Hysteresis(h) => h.enabled = true,
+                HarmonicsLayer::RectifiedSet(r) => r.enabled = true,
             }
-            Ok(HarmonicsConfig {
-                enabled: true,
-                layers: vec![l],
-                ..config.clone()
-            })
+            // The layer moves to index 0: so does its place relative to the
+            // volume (in the original chain, before reindexing), or the
+            // layers after it in the list would land on the wrong side.
+            let follows = crate::harmonics::follow::follows_volume(config, layer as usize);
+            Ok((
+                HarmonicsAnalysisConfig {
+                    enabled: true,
+                    layers: vec![l],
+                    volume_position: config.drive_follows_volume.map(|_| VolumePosition {
+                        first_following: u32::from(!follows),
+                    }),
+                    ..config.clone()
+                },
+                false,
+            ))
         }
         HarmonicsSpectrumTrace::After { layer } => {
             get(layer)?;
-            if !config.routing.is_series() {
-                return Err(HarmonicsError::InvalidLevel(
-                    "trace: `after` needs series routing".into(),
-                ));
-            }
-            Ok(HarmonicsConfig {
-                layers: config.layers[..=layer as usize].to_vec(),
-                ..config.clone()
-            })
+            Ok((
+                HarmonicsAnalysisConfig {
+                    layers: config.layers[..=layer as usize].to_vec(),
+                    ..config.clone()
+                },
+                false,
+            ))
         }
+        HarmonicsSpectrumTrace::Device { .. } => Err(HarmonicsError::InvalidLevel(
+            "trace: device traces require a wired HarmonicsConfig".into(),
+        )),
     }
+}
+
+#[derive(Clone, Debug)]
+enum Tap {
+    SharedPrefix(usize),
 }
 
 /// The steady-state output window of `config` on the tone and [`TAIL`]
 /// samples past it (phase-aligned: sample `i` is the response to the input
 /// `amp cos(2π c i / n)`).
-fn simulate(config: &HarmonicsConfig, rate: f64, plan: Plan) -> Result<Vec<f64>, HarmonicsError> {
+fn simulate(
+    config: &HarmonicsAnalysisConfig,
+    through_output: bool,
+    tap: Option<Tap>,
+    rate: f64,
+    plan: Plan,
+) -> Result<Vec<f64>, HarmonicsError> {
     let Plan { n, bin, amp, .. } = plan;
-    let mut stage = Harmonics::try_new(config, rate, 1)?;
+    let mut stage = Harmonics::try_analysis(config, rate, 1)?;
     let mut settle_s = stage.readout_settle_s().max(READOUT_SETTLE_SECONDS);
-    let tape = config
-        .layers
-        .iter()
-        .any(|l| matches!(l, HarmonicsLayer::Hysteresis(h) if h.enabled));
+    let tape = stage.has_tape();
     if !tape {
         settle_s += EXTRA_SETTLE_S;
     }
@@ -250,9 +292,51 @@ fn simulate(config: &HarmonicsConfig, rate: f64, plan: Plan) -> Result<Vec<f64>,
         .cycle()
         .take(settle + n + TAIL)
         .collect();
-    stage.process(&mut [buf.as_mut_slice()]);
+    if let Some(Tap::SharedPrefix(after)) = tap {
+        let mut trace = vec![0.0; buf.len()];
+        stage.process_trace_after(&mut buf, after, &mut trace);
+        buf = trace;
+    } else {
+        stage.process_layers(&mut [buf.as_mut_slice()]);
+    }
     buf.drain(..settle);
+    if let Some(filter) = stage.output_filter().filter(|_| through_output) {
+        // The output stage's steady state on the window (module docs); the
+        // tail keeps its jump from the window's start.
+        let (win, tail) = buf.split_at_mut(n);
+        let start: Vec<f64> = win[..tail.len()].to_vec();
+        periodic_through(win, rate, |f| filter.response(f));
+        for ((t, b), w) in tail.iter_mut().zip(&start).zip(win.iter()) {
+            *t = *w + (*t - *b);
+        }
+    }
     Ok(buf)
+}
+
+/// One period `x` of a periodic signal at `rate` through a filter of
+/// response `h`, in steady state (each DFT bin times `h` at its frequency).
+fn periodic_through(x: &mut [f64], rate: f64, h: impl Fn(f64) -> Complex64) {
+    use realfft::RealFftPlanner;
+    let n = x.len();
+    let mut planner = RealFftPlanner::<f64>::new();
+    let fwd = planner.plan_fft_forward(n);
+    let inv = planner.plan_fft_inverse(n);
+    let mut spec = fwd.make_output_vec();
+    fwd.process(x, &mut spec)
+        .expect("FFT lengths match the plan");
+    let last = spec.len() - 1;
+    for (j, v) in spec.iter_mut().enumerate() {
+        *v *= h(j as f64 * rate / n as f64);
+        // A real filter is real at DC and Nyquist.
+        if j == 0 || (j == last && n.is_multiple_of(2)) {
+            v.im = 0.0;
+        }
+    }
+    inv.process(&mut spec, x)
+        .expect("FFT lengths match the plan");
+    for v in x.iter_mut() {
+        *v /= n as f64;
+    }
 }
 
 fn fft(x: &[f64]) -> Vec<Complex64> {
@@ -413,12 +497,23 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn key(config: &HarmonicsConfig, rate: f64, plan: Plan) -> Key {
+fn key(
+    config: &HarmonicsAnalysisConfig,
+    through_output: bool,
+    after: Option<Tap>,
+    rate: f64,
+    plan: Plan,
+) -> Key {
     let layers: Vec<_> = config.layers.iter().map(unlabeled).collect();
     (
         format!(
-            "{} {:?} dc_block={} {layers:?}",
-            config.enabled, config.routing, config.dc_block
+            // With the follow, the volume it is built at and the layers it
+            // moves (not serialized, so named here).
+            "{} dc_block={} {layers:?} output={} through={through_output} after={after:?} {}",
+            config.enabled,
+            config.dc_block,
+            crate::output_stage::config_key(config),
+            crate::harmonics::follow::cache_key(config)
         ),
         [rate.to_bits(), plan.freq.to_bits(), plan.amp.to_bits()],
     )
@@ -440,7 +535,7 @@ fn finish(
     word: &HarmonicsSpectrumWord,
 ) -> HarmonicsSpectrumLine {
     let noise = word_noise(word);
-    let fund = raw.out_amp * crate::db_to_lin(-word.headroom_db.max(0.0));
+    let fund = raw.out_amp;
     let fund_p = 0.5 * fund * fund;
     let band_frac = ((BAND_HZ.1.min(0.5 * rate) - BAND_HZ.0) / (0.5 * rate)).max(0.0);
     // A partial of peak A gives |X| = A n a0 / 2 (a0 = 1 unwindowed); white
@@ -485,62 +580,82 @@ fn finish(
 /// Off the audio thread (allocates; milliseconds without tape layers, about
 /// a tape layer's real-time factor times 0.6–1.2 s of audio with them).
 pub fn spectrum(
-    config: &HarmonicsConfig,
+    config: &HarmonicsAnalysisConfig,
     output_rate: f64,
     freq_hz: f64,
     level_dbfs: f64,
     traces: &[HarmonicsSpectrumTrace],
     word: HarmonicsSpectrumWord,
 ) -> Result<HarmonicsSpectrum, HarmonicsError> {
-    if !output_rate.is_finite() || output_rate <= 0.0 {
-        return Err(HarmonicsError::InvalidSampleRate);
-    }
-    let top = MAX_TONE_FRACTION * output_rate;
-    if !(MIN_TONE_HZ..=top).contains(&freq_hz) {
-        return Err(HarmonicsError::InvalidLevel(format!(
-            "freq_hz must be in {MIN_TONE_HZ}..={top} (got {freq_hz})"
-        )));
-    }
-    if !(MIN_LEVEL_DBFS..=0.0).contains(&level_dbfs) {
-        return Err(HarmonicsError::InvalidLevel(format!(
-            "level_dbfs must be in {MIN_LEVEL_DBFS}..=0 (got {level_dbfs})"
-        )));
-    }
-    if traces.len() > MAX_TRACES {
-        return Err(HarmonicsError::InvalidLevel(format!(
-            "at most {MAX_TRACES} traces"
-        )));
-    }
+    validate_request(output_rate, freq_hz, level_dbfs, traces)?;
     let traces = if traces.is_empty() {
         &[HarmonicsSpectrumTrace::Stage][..]
     } else {
         traces
     };
     let plan = Plan::at(output_rate, freq_hz, level_dbfs);
+    crate::harmonics::validate_supply_links(config).map_err(HarmonicsError::InvalidLevel)?;
+    let shared = config.enabled
+        && crate::harmonics::supply::resolve(config)
+            .active_layers()
+            .any(|l| {
+                matches!(l, HarmonicsLayer::Chebyshev(c)
+                if c.amount > 0.0 && c.shared_plate_depth().is_some())
+            });
     let configs = traces
         .iter()
-        .map(|&t| trace_config(config, t))
+        .cloned()
+        .map(|t| {
+            if let HarmonicsSpectrumTrace::After { layer } = t
+                && let Some(prefix) = config.layers.get(..=layer as usize)
+            {
+                let n = prefix
+                    .iter()
+                    .filter(|l| l.enabled() && l.amount() > 0.0)
+                    .count();
+                if shared && n > 0 {
+                    return Ok((config.clone(), false, Some(Tap::SharedPrefix(n))));
+                }
+                // An inactive receiver's link may point past this prefix.
+                let (mut c, through) = trace_config(config, t)?;
+                let len = c.layers.len();
+                for l in &mut c.layers {
+                    if let HarmonicsLayer::Chebyshev(l) = l
+                        && l.shared_supply
+                            .is_some_and(|link| link.donor_layer as usize >= len)
+                    {
+                        l.shared_supply = None;
+                    }
+                }
+                return Ok((c, through, None));
+            }
+            trace_config(config, t).map(|(c, through)| (c, through, None))
+        })
         .collect::<Result<Vec<_>, _>>()?;
-    let keys: Vec<Key> = configs.iter().map(|c| key(c, output_rate, plan)).collect();
+    let keys: Vec<Key> = configs
+        .iter()
+        .map(|(c, through, after)| key(c, *through, after.clone(), output_rate, plan))
+        .collect();
     let mut raws: Vec<Option<Arc<Raw>>> = keys
         .iter()
         .map(|k| lock(&CACHE).get_mut(k).cloned())
         .collect();
-    // The missing lines (each config once), on up to MAX_THREADS threads.
+    // The missing lines (each config once), on up to `max_threads()` threads.
     let mut todo: Vec<usize> = Vec::new();
     for (i, r) in raws.iter().enumerate() {
         if r.is_none() && !todo.iter().any(|&j| keys[j] == keys[i]) {
             todo.push(i);
         }
     }
-    for chunk in todo.chunks(MAX_THREADS) {
+    for chunk in todo.chunks(max_threads()) {
         let done: Vec<Result<Raw, HarmonicsError>> = std::thread::scope(|s| {
             let handles: Vec<_> = chunk
                 .iter()
                 .map(|&i| {
-                    let cfg = &configs[i];
+                    let (cfg, through, after) = &configs[i];
                     s.spawn(move || {
-                        simulate(cfg, output_rate, plan).map(|out| analyse(&out, output_rate, plan))
+                        simulate(cfg, *through, after.clone(), output_rate, plan)
+                            .map(|out| analyse(&out, output_rate, plan))
                     })
                 })
                 .collect();
@@ -559,12 +674,12 @@ pub fn spectrum(
         .iter()
         .zip(&keys)
         .enumerate()
-        .map(|(i, (&t, k))| {
+        .map(|(i, (t, k))| {
             let raw = raws[i].clone().unwrap_or_else(|| {
                 let j = keys.iter().position(|kj| kj == k).expect("own key");
                 raws[j].clone().expect("simulated above")
             });
-            finish(&raw, t, output_rate, plan, &word)
+            finish(&raw, t.clone(), output_rate, plan, &word)
         })
         .collect();
     Ok(HarmonicsSpectrum {
@@ -586,21 +701,147 @@ pub(crate) fn clear_cache() {
     lock(&CACHE).clear();
 }
 
+fn validate_request(
+    output_rate: f64,
+    freq_hz: f64,
+    level_dbfs: f64,
+    traces: &[HarmonicsSpectrumTrace],
+) -> Result<(), HarmonicsError> {
+    if !output_rate.is_finite() || output_rate <= 0.0 {
+        return Err(HarmonicsError::InvalidSampleRate);
+    }
+    let top = MAX_TONE_FRACTION * output_rate;
+    if !(MIN_TONE_HZ..=top).contains(&freq_hz) {
+        return Err(HarmonicsError::InvalidLevel(format!(
+            "freq_hz must be in {MIN_TONE_HZ}..={top} (got {freq_hz})"
+        )));
+    }
+    if !(MIN_LEVEL_DBFS..=0.0).contains(&level_dbfs) {
+        return Err(HarmonicsError::InvalidLevel(format!(
+            "level_dbfs must be in {MIN_LEVEL_DBFS}..=0 (got {level_dbfs})"
+        )));
+    }
+    if traces.len() > MAX_TRACES {
+        return Err(HarmonicsError::InvalidLevel(format!(
+            "at most {MAX_TRACES} traces"
+        )));
+    }
+    Ok(())
+}
+
+pub fn wiring_spectrum(
+    config: &audivane_protocol::HarmonicsConfig,
+    output_rate: f64,
+    freq_hz: f64,
+    level_dbfs: f64,
+    traces: &[HarmonicsSpectrumTrace],
+    word: HarmonicsSpectrumWord,
+) -> Result<HarmonicsSpectrum, HarmonicsError> {
+    validate_request(output_rate, freq_hz, level_dbfs, traces)?;
+    let traces = if traces.is_empty() {
+        &[HarmonicsSpectrumTrace::Stage][..]
+    } else {
+        traces
+    };
+    let plan = Plan::at(output_rate, freq_hz, level_dbfs);
+    let mut lines = Vec::with_capacity(traces.len());
+    for trace in traces {
+        let key = (
+            format!("wiring {config:?} {trace:?}"),
+            [
+                output_rate.to_bits(),
+                plan.freq.to_bits(),
+                plan.amp.to_bits(),
+            ],
+        );
+        let cached = lock(&CACHE).get_mut(&key).cloned();
+        let raw = if let Some(cached) = cached {
+            cached
+        } else {
+            let mut stage = match trace {
+                HarmonicsSpectrumTrace::Stage => Harmonics::try_new(config, output_rate, 1)?,
+                HarmonicsSpectrumTrace::Device { device, isolated } => {
+                    Harmonics::trace_wiring(config, output_rate, device, *isolated)?
+                }
+                _ => {
+                    return Err(HarmonicsError::InvalidLevel(
+                        "Harmonics wiring traces use device IDs".into(),
+                    ));
+                }
+            };
+            let settle_seconds =
+                stage.readout_settle_s().max(READOUT_SETTLE_SECONDS) + EXTRA_SETTLE_S;
+            let settle = ((settle_seconds * output_rate).ceil() as usize).div_ceil(plan.n) * plan.n;
+            let mut signal: Vec<_> = (0..settle + plan.n + TAIL)
+                .map(|i| {
+                    plan.amp * (2.0 * PI * ((plan.bin * i) % plan.n) as f64 / plan.n as f64).cos()
+                })
+                .collect();
+            stage.process(&mut [&mut signal]);
+            let raw = Arc::new(analyse(&signal[settle..], output_rate, plan));
+            lock(&CACHE).get_or_insert_with(key, || raw.clone());
+            raw
+        };
+        lines.push(finish(&raw, trace.clone(), output_rate, plan, &word));
+    }
+    Ok(HarmonicsSpectrum {
+        rate_hz: output_rate,
+        freq_hz: plan.freq,
+        level_dbfs,
+        bin_hz: output_rate / plan.n as f64,
+        word,
+        freqs_hz: plot_freqs(output_rate)
+            .into_iter()
+            .map(|f| f as f32)
+            .collect(),
+        lines,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rectified_set_spectrum_follows_its_load_with_the_output_filter_off() {
+        use crate::harmonics::fitted_system;
+        use audivane_protocol::{ImpedanceCurve, ImpedancePoint, LoadRef};
+
+        let speaker = fitted_system("set_amp_cathode_bias");
+        let mut resistor = speaker.clone();
+        let stage = resistor.output_stage.as_mut().unwrap();
+        assert!(!stage.enabled);
+        stage.load = Some(LoadRef::Curve(ImpedanceCurve {
+            name: "8 ohm resistor".into(),
+            points: [20.0, 1000.0, 20_000.0]
+                .map(|hz| ImpedancePoint {
+                    hz,
+                    ohm: 8.0,
+                    deg: Some(0.0),
+                })
+                .to_vec(),
+        }));
+        let gain = |config| {
+            spectrum(config, 48_000.0, 20.0, 0.0, &[], WORD)
+                .unwrap()
+                .lines[0]
+                .gain_db
+        };
+        let loaded = gain(&speaker);
+        assert!(gain(&resistor) > loaded + 0.5);
+        assert_eq!(gain(&speaker), loaded);
+    }
     use audivane_protocol::DitherKind;
 
     const WORD: HarmonicsSpectrumWord = HarmonicsSpectrumWord {
         bits: 24,
         dither: DitherKind::Tpdf,
-        headroom_db: 3.0,
     };
 
     #[test]
     fn chebyshev_peaks_match_the_readout() {
         let rate = 96_000.0;
-        let cfg = HarmonicsConfig::from_preset("se_triode_high_mu").unwrap();
+        let cfg = HarmonicsAnalysisConfig::from_preset("se_triode_high_mu").unwrap();
         let s = spectrum(&cfg, rate, 1_000.0, 0.0, &[], WORD).unwrap();
         let r = crate::harmonics::readout(&cfg, rate, false).unwrap();
         let line = &s.lines[0];
@@ -631,5 +872,158 @@ mod tests {
         assert!(at(s.freq_hz).abs() < 0.1);
         assert!((f64::from(at(2.0 * s.freq_hz)) - pt.harmonics_db[0]).abs() < 0.5);
         assert_eq!(line.wave.len(), WAVE_POINTS);
+    }
+
+    #[test]
+    fn the_after_trace_is_what_the_next_layer_receives() {
+        // set_amp referenced at -20 dB, turned up to -5: the power triode
+        // holds at its edge and caps the transformer. The trace up to the
+        // transformer keeps that cap and the power stage's load, so it reads
+        // what the layers play.
+        let rate = 96_000.0;
+        let mut cfg = crate::harmonics::fitted_system("set_amp");
+        cfg.drive_follows_volume = Some(audivane_protocol::DriveFollow::new(-20.0));
+        let cfg = crate::harmonics::at_volume(&cfg, -5.0);
+        let last = cfg.layers.len() as u32 - 1;
+        let word = HarmonicsSpectrumWord {
+            bits: 32,
+            dither: DitherKind::None,
+        };
+        let trace = HarmonicsSpectrumTrace::After { layer: last };
+        let s = spectrum(&cfg, rate, 34.5, 0.0, std::slice::from_ref(&trace), word).unwrap();
+        let h3 = |line: &HarmonicsSpectrumLine| {
+            line.peaks
+                .iter()
+                .find(|p| p.order == 3 && !p.aliased)
+                .unwrap()
+                .level_db
+        };
+        let traced = h3(&s.lines[0]);
+        // Playback's layers on the exact coherent tone `spectrum` measured
+        // (`s.freq_hz` sits on the steep skirt of `ported_2way_8`'s 32 Hz port
+        // resonance, so using `plan.n` and `s.freq_hz` matches both frequency
+        // and integer-cycle coherence).
+        let n = Plan::at(rate, 34.5, 0.0).n;
+        let phase = |i: usize| 2.0 * PI * s.freq_hz * i as f64 / rate;
+        let mut x: Vec<f64> = (0..3 * n).map(|i| phase(i).cos()).collect();
+        Harmonics::try_analysis(&cfg, rate, 1)
+            .unwrap()
+            .process_layers(&mut [&mut x]);
+        let mag = |k: f64| {
+            let (a, b) = x[2 * n..]
+                .iter()
+                .enumerate()
+                .fold((0.0, 0.0), |(a, b), (i, y)| {
+                    let (sin, cos) = (k * phase(i)).sin_cos();
+                    (a + y * cos, b + y * sin)
+                });
+            a.hypot(b)
+        };
+        let played = 20.0 * (mag(3.0) / mag(1.0)).log10();
+        assert!(
+            (traced - played).abs() < 0.05,
+            "trace {traced} vs playback {played}"
+        );
+        // The cap carries over to the trace's config.
+        let (traced_cfg, through) = trace_config(&cfg, trace).unwrap();
+        assert!(!through);
+        let offset = |c: &HarmonicsAnalysisConfig| {
+            let r = crate::harmonics::drive_readout(c).unwrap();
+            r.layers.iter().find(|l| l.layer == last).unwrap().offset_db
+        };
+        assert_eq!(offset(&traced_cfg), offset(&cfg));
+    }
+
+    fn driven_tube(drive_db: f64) -> HarmonicsAnalysisConfig {
+        let mut cfg = HarmonicsAnalysisConfig::from_preset("se_triode_high_mu").unwrap();
+        if let audivane_protocol::HarmonicsLayer::Chebyshev(c) = &mut cfg.layers[0] {
+            c.drive_db = drive_db;
+        }
+        cfg.drive_follows_volume = Some(audivane_protocol::DriveFollow::new(-20.0));
+        cfg
+    }
+
+    #[test]
+    fn the_spectrum_cache_keys_on_applied_drive_and_layer_membership() {
+        let tube = driven_tube(-12.0);
+        let mut tape_held = driven_tube(-6.0);
+        tape_held.layers.insert(
+            0,
+            HarmonicsAnalysisConfig::from_preset("tape_master")
+                .unwrap()
+                .layers[0]
+                .clone(),
+        );
+        let mut tape_driven = tape_held.clone();
+        tape_driven.volume_position = Some(VolumePosition { first_following: 0 });
+        let cases = [
+            (&tube, -26.0, 2),
+            (&tube, -14.0, 2),
+            (&tape_held, -10.0, 3),
+            (&tape_driven, -10.0, 3),
+        ];
+        let measure = |(cfg, volume, order)| {
+            let c = crate::harmonics::at_volume(cfg, volume);
+            spectrum(&c, 96_000.0, 1_000.0, 0.0, &[], WORD)
+                .unwrap()
+                .lines[0]
+                .peaks
+                .iter()
+                .find(|p| p.order == order)
+                .unwrap()
+                .level_db
+        };
+        let [quiet, loud, held_h3, driven_h3] = cases.map(measure);
+        assert!((loud - quiet - 12.0).abs() < 0.5, "{quiet} -> {loud}");
+        assert!(
+            (held_h3 - driven_h3).abs() > 1.0,
+            "{held_h3} vs {driven_h3}"
+        );
+        assert_eq!(cases.map(measure), [quiet, loud, held_h3, driven_h3]);
+    }
+
+    #[test]
+    fn a_layer_trace_keeps_its_place_relative_to_the_volume() {
+        // tape_then_tubes at a -10 dB volume: its home amp and core sit
+        // after the control, so the amp's isolated trace runs at the shared
+        // +6 dB, not at 0 (a nonzero position kept on the reindexed single
+        // layer would read as "the control after the stage").
+        let rate = 96_000.0;
+        let mut cfg = crate::harmonics::fitted_system("tape_then_tubes");
+        cfg.drive_follows_volume = Some(audivane_protocol::DriveFollow::new(-20.0));
+        let cfg = crate::harmonics::at_volume(&cfg, -10.0);
+        let trace = HarmonicsSpectrumTrace::Layer { layer: 1 };
+        let (traced, through) = trace_config(&cfg, trace).unwrap();
+        assert!(!through);
+        let trace_offset = crate::harmonics::drive_readout(&traced).unwrap().layers[0].offset_db;
+        let full = crate::harmonics::drive_readout(&cfg).unwrap();
+        assert!((trace_offset - full.layers[0].offset_db).abs() > 1.0);
+        assert!((trace_offset - full.layers[1].offset_db).abs() < 1e-9);
+        // The same layer with the control ahead of it: identical lines.
+        let mut ahead = traced.clone();
+        ahead.volume_position = Some(VolumePosition { first_following: 0 });
+        let h2 = |c: &HarmonicsAnalysisConfig| {
+            spectrum(
+                c,
+                rate,
+                1_000.0,
+                0.0,
+                &[HarmonicsSpectrumTrace::Stage],
+                WORD,
+            )
+            .unwrap()
+            .lines[0]
+                .peaks
+                .iter()
+                .find(|p| p.order == 2)
+                .unwrap()
+                .level_db
+        };
+        // The old reading (control after the stage) is a different line.
+        let mut after = traced.clone();
+        after.volume_position = Some(VolumePosition { first_following: 1 });
+        let (traced, ahead, after) = (h2(&traced), h2(&ahead), h2(&after));
+        assert!((traced - ahead).abs() < 0.01, "{traced} vs {ahead}");
+        assert!((traced - after).abs() > 1.0, "{traced} vs {after}");
     }
 }

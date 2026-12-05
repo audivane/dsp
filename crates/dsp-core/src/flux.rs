@@ -32,11 +32,14 @@
 //! before `P` and the excess passes with unity slope, matching
 //! [`crate::harmonics::Harmonics`].
 
+use crate::flux_transformer::{XfCore, XfState};
 use crate::{Complex64, db_to_lin, lin_to_db};
 use audivane_protocol::FluxLayer;
+use audivane_protocol::output_stage::OutputStage;
 pub use audivane_protocol::{
-    FLUX_MAX_BOOST_DB, FLUX_MAX_CALIBRATION_HZ, FLUX_MAX_CORNER_HZ, FLUX_MAX_H3_DB,
-    FLUX_MIN_CALIBRATION_HZ, FLUX_MIN_CORNER_HZ, FLUX_MIN_H3_DB,
+    FLUX_MAX_BOOST_DB, FLUX_MAX_CALIBRATION_HZ, FLUX_MAX_CALIBRATION_LEVEL_DB, FLUX_MAX_CORNER_HZ,
+    FLUX_MAX_H3_DB, FLUX_MIN_CALIBRATION_HZ, FLUX_MIN_CALIBRATION_LEVEL_DB, FLUX_MIN_CORNER_HZ,
+    FLUX_MIN_H3_DB,
 };
 use std::f64::consts::{LN_2, PI};
 use std::fmt;
@@ -118,6 +121,12 @@ pub struct FluxConfig {
     pub target_h3_db: f64,
     /// Reference sine frequency in Hz for `target_h3_db`.
     pub calibration_hz: f64,
+    /// Level of the calibration sine, dBFS.
+    pub calibration_level_db: f64,
+    /// The transformer form's core (`None`: record head).
+    pub transformer: Option<audivane_protocol::TransformerCore>,
+    /// Calibrate THD rather than H3 (transformer form).
+    pub calibration_thd: bool,
 }
 
 impl Default for FluxConfig {
@@ -128,6 +137,9 @@ impl Default for FluxConfig {
             max_boost_db: 24.0,
             target_h3_db: -40.0,
             calibration_hz: 40.0,
+            calibration_level_db: 0.0,
+            transformer: None,
+            calibration_thd: false,
         }
     }
 }
@@ -146,6 +158,9 @@ impl From<&FluxLayer> for FluxConfig {
             max_boost_db: l.max_boost_db,
             target_h3_db: l.target_h3_db,
             calibration_hz: l.calibration_hz,
+            calibration_level_db: l.calibration_level_db,
+            transformer: l.transformer,
+            calibration_thd: l.calibration_thd,
         }
     }
 }
@@ -270,7 +285,7 @@ fn adaa1_d0_stateless(t_prev: f64, t: f64) -> f64 {
 
 /// Per-channel processing state.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ChannelState {
+pub(crate) struct HeadState {
     /// TDF-II state of `P`.
     pre_z1: f64,
     /// TDF-II state of `P⁻¹`.
@@ -288,7 +303,6 @@ struct PeriodicProbe {
     p3f: f64,
     cos_cur: [f64; CAL_HALF_POINTS],
     cos_prev: [f64; CAL_HALF_POINTS],
-    cos1: [f64; CAL_HALF_POINTS],
     sin1: [f64; CAL_HALF_POINTS],
     cos3: [f64; CAL_HALF_POINTS],
     sin3: [f64; CAL_HALF_POINTS],
@@ -302,7 +316,6 @@ impl PeriodicProbe {
         let m_full = (2 * CAL_HALF_POINTS) as f64;
         let mut cos_cur = [0.0; CAL_HALF_POINTS];
         let mut cos_prev = [0.0; CAL_HALF_POINTS];
-        let mut cos1 = [0.0; CAL_HALF_POINTS];
         let mut sin1 = [0.0; CAL_HALF_POINTS];
         let mut cos3 = [0.0; CAL_HALF_POINTS];
         let mut sin3 = [0.0; CAL_HALF_POINTS];
@@ -312,7 +325,6 @@ impl PeriodicProbe {
             let (s3, c3) = (3.0 * th).sin_cos();
             cos_cur[i] = c1;
             cos_prev[i] = (th - w).cos();
-            cos1[i] = c1;
             sin1[i] = s1;
             cos3[i] = c3;
             sin3[i] = s3;
@@ -322,7 +334,6 @@ impl PeriodicProbe {
             p3f,
             cos_cur,
             cos_prev,
-            cos1,
             sin1,
             cos3,
             sin3,
@@ -345,7 +356,7 @@ impl PeriodicProbe {
             let t1 = g_au * self.cos_cur[i];
             let t0 = g_au * self.cos_prev[i];
             let d = adaa1_d0_stateless(t0, t1) * inv_g;
-            d1_re += d * self.cos1[i];
+            d1_re += d * self.cos_cur[i];
             d1_im -= d * self.sin1[i];
             d3_re += d * self.cos3[i];
             d3_im -= d * self.sin3[i];
@@ -377,6 +388,7 @@ fn solve_drive(
     pre: &FirstOrder,
     calibration_hz: f64,
     target_h3_db: f64,
+    level: f64,
     output_rate: f64,
 ) -> Result<f64, FluxError> {
     let probe = PeriodicProbe::new(pre, calibration_hz, output_rate);
@@ -388,7 +400,7 @@ fn solve_drive(
 
     // Small-signal cubic approximation: H3 ≈ (g² / 12) * |P(f)|³ / |P(3f)|.
     let target_lin = db_to_lin(target_h3_db);
-    let g0 = (12.0 * target_lin * probe.p3f / probe.pf.powi(3)).sqrt();
+    let g0 = (12.0 * target_lin * probe.p3f / probe.pf.powi(3)).sqrt() / level;
     if !g0.is_finite() || g0 <= 0.0 {
         return Err(FluxError::Uncalibratable(
             "invalid initial drive estimate".into(),
@@ -397,13 +409,13 @@ fn solve_drive(
 
     // Bracket on the monotonically rising branch of H3(g).
     let mut lo = g0 * 0.25;
-    let mut h_lo = probe.h3_dbc(lo, 1.0);
+    let mut h_lo = probe.h3_dbc(lo, level);
     for _ in 0..64 {
         if h_lo <= target_h3_db {
             break;
         }
         lo *= 0.25;
-        h_lo = probe.h3_dbc(lo, 1.0);
+        h_lo = probe.h3_dbc(lo, level);
     }
     if h_lo > target_h3_db {
         return Err(FluxError::Uncalibratable(format!(
@@ -415,14 +427,14 @@ fn solve_drive(
     let mut prev_h = h_lo;
     let mut reached = false;
     for _ in 0..64 {
-        let h_hi = probe.h3_dbc(hi, 1.0);
+        let h_hi = probe.h3_dbc(hi, level);
         if h_hi >= target_h3_db {
             reached = true;
             break;
         }
         // ADAA's half-sample residual causes H3(g) to peak and turn over at
         // extreme saturation; stop if we passed the peak.
-        if h_hi <= prev_h || hi * probe.pf > 1e4 {
+        if h_hi <= prev_h || hi * probe.pf * level > 1e4 {
             return Err(FluxError::Uncalibratable(format!(
                 "target {target_h3_db:.2} dBc exceeds maximum achievable H3 (~{:.2} dBc)",
                 prev_h.max(h_hi)
@@ -441,7 +453,7 @@ fn solve_drive(
     let (mut l_lo, mut l_hi) = (lo.ln(), hi.ln());
     for _ in 0..64 {
         let l_mid = 0.5 * (l_lo + l_hi);
-        let h_mid = probe.h3_dbc(l_mid.exp(), 1.0);
+        let h_mid = probe.h3_dbc(l_mid.exp(), level);
         if h_mid < target_h3_db {
             l_lo = l_mid;
         } else {
@@ -449,7 +461,7 @@ fn solve_drive(
         }
     }
     let drive = (0.5 * (l_lo + l_hi)).exp();
-    let achieved = probe.h3_dbc(drive, 1.0);
+    let achieved = probe.h3_dbc(drive, level);
     if !drive.is_finite() || drive <= 0.0 || (achieved - target_h3_db).abs() > 1e-3 {
         return Err(FluxError::Uncalibratable(format!(
             "solver converged to {achieved:.4} dBc for target {target_h3_db:.4} dBc"
@@ -532,8 +544,8 @@ fn residual_max(g: f64, u_max: f64, lambda: f64) -> f64 {
 /// stays `<= 3.5` for arbitrary boost and drive, while approaching `1` as
 /// `g -> 0` or `g -> ∞`.
 ///
-/// Returns the best split `(λ, B(λ))`, without the rounding margin (see
-/// [`FluxCore::peak_bound`]). `B(λ) − 1` bounds the residual path
+/// Returns the best split `(λ, B(λ))` before applying the rounding margin.
+/// `B(λ) − 1` bounds the residual path
 /// `|(P⁻¹ r)[n]|`, so the distortion path alone is `−(λ/2)(x[n] + x[n−1])`
 /// plus at most `B(λ) − 1`.
 fn certified_split(
@@ -628,10 +640,10 @@ fn certified_split(
     (lam_out.clamp(0.0, 1.0), best_b)
 }
 
-/// The distortion path of a flux layer, `P⁻¹(ADAA₁(D)(P x))`, without the
-/// direct path or output scale: what the harmonics stage sums per layer.
+/// The record-head form's distortion path, `P⁻¹(ADAA₁(D)(P x))`, without
+/// the direct path or output scale: what the harmonics stage sums per layer.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FluxCore {
+pub(crate) struct HeadCore {
     pre: FirstOrder,
     de: FirstOrder,
     drive: f64,
@@ -640,17 +652,25 @@ pub(crate) struct FluxCore {
     /// `−(λ/2)(x[n] + x[n−1])` plus a residual of at most `B(λ) − 1` for
     /// inputs within full scale.
     split: (f64, f64),
+    /// What [`Self::scaled`] certifies a new split from: the shelf's corner
+    /// and boost, and the rate.
+    corner_hz: f64,
+    max_boost_db: f64,
+    rate: f64,
 }
 
-impl FluxCore {
+impl HeadCore {
     /// No distortion (a disabled layer).
     #[cfg(test)]
-    const OFF: Self = Self {
+    pub(crate) const OFF: Self = Self {
         pre: FirstOrder::IDENTITY,
         de: FirstOrder::IDENTITY,
         drive: 0.0,
         inv_drive: 0.0,
         split: (0.0, 1.0),
+        corner_hz: 100.0,
+        max_boost_db: 0.0,
+        rate: 48_000.0,
     };
 
     /// Calibrate a flux layer at `output_rate` (validated; off the audio
@@ -666,6 +686,7 @@ impl FluxCore {
             &pre,
             config.calibration_hz,
             config.target_h3_db,
+            db_to_lin(config.calibration_level_db),
             output_rate,
         )?;
         let split = certified_split(
@@ -682,11 +703,36 @@ impl FluxCore {
             drive,
             inv_drive: 1.0 / drive,
             split,
+            corner_hz: config.corner_hz,
+            max_boost_db: config.max_boost_db,
+            rate: output_rate,
         })
     }
 
+    /// The same layer driven `scale` times harder (`tanh(g h u)/(g h)`):
+    /// what a gain `h` in front of the saturator and its inverse after give,
+    /// with its own certified split (off the audio thread). Used by the
+    /// harmonics stage's drive follow ([`crate::harmonics::follow`]).
+    pub(crate) fn scaled(&self, scale: f64) -> Self {
+        let drive = self.drive * scale;
+        let split = certified_split(
+            &self.pre,
+            &self.de,
+            self.corner_hz,
+            self.max_boost_db,
+            self.rate,
+            drive,
+        );
+        Self {
+            drive,
+            inv_drive: 1.0 / drive,
+            split,
+            ..*self
+        }
+    }
+
     /// Certified peak bound `B >= 1` of `x + P⁻¹(ADAA₁(D)(P x))` alone
-    /// (as [`certified_peak_bound`]).
+    /// from [`certified_split`], with a rounding margin.
     #[cfg(test)]
     fn peak_bound(&self) -> f64 {
         let b = self.split.1;
@@ -702,7 +748,7 @@ impl FluxCore {
 
     /// One sample of the distortion path for the clamped input `xc`.
     #[inline(always)]
-    pub(crate) fn tick(&self, st: &mut ChannelState, xc: f64) -> f64 {
+    pub(crate) fn tick(&self, st: &mut HeadState, xc: f64) -> f64 {
         let (pre, de) = (&self.pre, &self.de);
         let g = self.drive;
         // Pre-emphasis low shelf P (TDF-II).
@@ -749,7 +795,7 @@ impl FluxCore {
     }
 }
 
-impl FluxCore {
+impl HeadCore {
     /// Steady-state complex amplitudes `[DC, H1, …, H15]` of the distortion
     /// path alone for the input `level · cos(2π f n / fs)` (cosine phase, as
     /// the harmonics readouts measure), evaluated over one period as the
@@ -793,6 +839,115 @@ impl FluxCore {
     }
 }
 
+/// Per-channel state of a flux layer (either form).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ChannelState {
+    head: HeadState,
+    xf: XfState,
+}
+
+/// A flux layer's core: the record-head form ([`HeadCore`]) or the
+/// voltage-driven transformer ([`crate::flux_transformer`]).
+#[derive(Clone, Debug)]
+pub(crate) enum FluxCore {
+    Head(HeadCore),
+    Transformer(XfCore),
+}
+
+impl FluxCore {
+    /// Calibrate a flux layer at `output_rate`, unlinked (validated; off the
+    /// audio thread).
+    pub(crate) fn try_new(config: &FluxConfig, output_rate: f64) -> Result<Self, FluxError> {
+        Self::try_new_linked(config, output_rate, None)
+    }
+
+    /// [`Self::try_new`] with the output stage a linked transformer core
+    /// drives (its load's flux path; `None`: unlinked, the core with its own
+    /// winding, [`crate::flux_transformer`]).
+    pub(crate) fn try_new_linked(
+        config: &FluxConfig,
+        output_rate: f64,
+        stage: Option<&OutputStage>,
+    ) -> Result<Self, FluxError> {
+        let Some(t) = &config.transformer else {
+            return HeadCore::try_new(config, output_rate).map(Self::Head);
+        };
+        if !output_rate.is_finite() || output_rate <= 0.0 {
+            return Err(FluxError::InvalidSampleRate);
+        }
+        validate_config(config, output_rate)?;
+        XfCore::try_new(
+            t,
+            config.corner_hz,
+            config.calibration_hz,
+            config.target_h3_db,
+            db_to_lin(config.calibration_level_db),
+            config.calibration_thd,
+            output_rate,
+            stage,
+        )
+        .map(Self::Transformer)
+        .map_err(FluxError::Uncalibratable)
+    }
+
+    /// The same layer driven `scale` times harder (as [`HeadCore::scaled`]).
+    pub(crate) fn scaled(&self, scale: f64) -> Self {
+        match self {
+            Self::Head(h) => Self::Head(h.scaled(scale)),
+            Self::Transformer(x) => Self::Transformer(x.scaled(scale)),
+        }
+    }
+
+    /// `(λ, R)`: the path is `−(λ/2)(x[n] + x[n−1])` plus at most `R`.
+    pub(crate) fn split(&self) -> (f64, f64) {
+        match self {
+            Self::Head(h) => h.split(),
+            Self::Transformer(x) => (0.0, x.residual()),
+        }
+    }
+
+    /// One sample of the distortion path for the clamped input `xc`.
+    #[inline(always)]
+    pub(crate) fn tick(&self, st: &mut ChannelState, xc: f64) -> f64 {
+        match self {
+            Self::Head(h) => h.tick(&mut st.head, xc),
+            Self::Transformer(x) => x.tick(&mut st.xf, xc),
+        }
+    }
+
+    /// [`Self::tick`] for the input `g` times the clamped one, the output
+    /// times `gout` (the drive follow's gains): a transformer core keeps its
+    /// limits at `g` (module docs of [`crate::flux_transformer`], "Bound").
+    #[inline(always)]
+    pub(crate) fn tick_gain(&self, st: &mut ChannelState, xc: f64, g: f64, gout: f64) -> f64 {
+        match self {
+            Self::Head(h) => h.tick(&mut st.head, g * xc) * gout,
+            Self::Transformer(x) => x.tick_gain(&mut st.xf, g * xc, g) * gout,
+        }
+    }
+
+    /// End of a block on one channel.
+    #[inline]
+    pub(crate) fn end_block(&self, st: &mut ChannelState) {
+        if let Self::Transformer(x) = self {
+            x.end_block(&mut st.xf);
+        }
+    }
+
+    /// Steady-state `[DC, H1, …, H15]` of the path (cosine phase).
+    pub(crate) fn tone_harmonics(
+        &self,
+        freq_hz: f64,
+        rate: f64,
+        level: f64,
+    ) -> crate::harmonics::ToneSpectrum {
+        match self {
+            Self::Head(h) => h.tone_harmonics(freq_hz, rate, level),
+            Self::Transformer(x) => x.tone_harmonics(freq_hz, rate, level),
+        }
+    }
+}
+
 fn validate_config(config: &FluxConfig, output_rate: f64) -> Result<(), FluxError> {
     if !config.corner_hz.is_finite()
         || !(FLUX_MIN_CORNER_HZ..=FLUX_MAX_CORNER_HZ).contains(&config.corner_hz)
@@ -818,6 +973,17 @@ fn validate_config(config: &FluxConfig, output_rate: f64) -> Result<(), FluxErro
             config.target_h3_db
         )));
     }
+    let lv = config.calibration_level_db;
+    if !lv.is_finite()
+        || !(FLUX_MIN_CALIBRATION_LEVEL_DB..=FLUX_MAX_CALIBRATION_LEVEL_DB).contains(&lv)
+    {
+        return Err(FluxError::InvalidParameter(format!(
+            "calibration_level_db must be in {FLUX_MIN_CALIBRATION_LEVEL_DB}..={FLUX_MAX_CALIBRATION_LEVEL_DB} dBFS (got {lv})"
+        )));
+    }
+    if let Some(t) = &config.transformer {
+        t.validate().map_err(FluxError::InvalidParameter)?;
+    }
     if !config.calibration_hz.is_finite()
         || !(FLUX_MIN_CALIBRATION_HZ..=FLUX_MAX_CALIBRATION_HZ).contains(&config.calibration_hz)
         || 3.0 * config.calibration_hz >= 0.45 * output_rate
@@ -835,34 +1001,42 @@ fn validate_config(config: &FluxConfig, output_rate: f64) -> Result<(), FluxErro
 const FLUSH_BELOW: f64 = 7.888_609_052_210_118e-31;
 
 #[cfg(test)]
+#[path = "flux_link_tests.rs"]
+mod link_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::Stage;
-    use crate::harmonics::{Harmonics, HarmonicsError};
+    use crate::harmonics::{Harmonics, HarmonicsAnalysisConfig, HarmonicsError};
 
-    use audivane_protocol::{HarmonicsConfig, HarmonicsLayer};
+    use audivane_protocol::HarmonicsLayer;
 
     /// A lone flux layer of `cfg` in the harmonics stage (as the layer
     /// ships), with its core for the core's own numbers.
     #[derive(Clone)]
     struct Lone {
         stage: Harmonics,
-        core: FluxCore,
+        core: HeadCore,
         enabled: bool,
-        state: Vec<ChannelState>,
+        state: Vec<HeadState>,
     }
 
     /// The harmonics config with `cfg` as its only layer.
-    fn lone_config(cfg: &FluxConfig) -> HarmonicsConfig {
-        HarmonicsConfig {
+    fn lone_config(cfg: &FluxConfig) -> HarmonicsAnalysisConfig {
+        HarmonicsAnalysisConfig {
             enabled: true,
             layers: vec![HarmonicsLayer::Flux(FluxLayer {
+                calibration_thd: false,
                 enabled: cfg.enabled,
                 preset: None,
                 corner_hz: cfg.corner_hz,
                 max_boost_db: cfg.max_boost_db,
                 target_h3_db: cfg.target_h3_db,
                 calibration_hz: cfg.calibration_hz,
+                calibration_level_db: cfg.calibration_level_db,
+                transformer: cfg.transformer,
+                follow_output: None,
             })],
             ..Default::default()
         }
@@ -870,17 +1044,17 @@ mod tests {
 
     impl Lone {
         fn try_new(cfg: &FluxConfig, rate: f64, channels: usize) -> Result<Self, HarmonicsError> {
-            let stage = Harmonics::try_new(&lone_config(cfg), rate, channels)?;
+            let stage = Harmonics::try_analysis(&lone_config(cfg), rate, channels)?;
             let core = if cfg.enabled {
-                FluxCore::try_new(cfg, rate).map_err(|e| HarmonicsError::Flux(0, e))?
+                HeadCore::try_new(cfg, rate).map_err(|e| HarmonicsError::Flux(0, e))?
             } else {
-                FluxCore::OFF
+                HeadCore::OFF
             };
             Ok(Self {
                 stage,
                 core,
                 enabled: cfg.enabled,
-                state: vec![ChannelState::default(); channels],
+                state: vec![HeadState::default(); channels],
             })
         }
 
@@ -906,7 +1080,7 @@ mod tests {
         }
 
         fn loudness_change_db(cfg: &FluxConfig) -> Result<f64, HarmonicsError> {
-            Harmonics::loudness_change_db(&lone_config(cfg))
+            Harmonics::analysis_loudness_change_db(&lone_config(cfg))
         }
     }
 
@@ -1007,6 +1181,9 @@ mod tests {
         ];
         for (rate, corner_hz, max_boost_db, calibration_hz, target_h3_db) in cases {
             let cfg = FluxConfig {
+                calibration_thd: false,
+                calibration_level_db: 0.0,
+                transformer: None,
                 enabled: true,
                 corner_hz,
                 max_boost_db,
@@ -1038,6 +1215,9 @@ mod tests {
     fn output_stays_within_full_scale_for_sines_steps_and_low_freq_square() {
         let configs = [
             FluxConfig {
+                calibration_thd: false,
+                calibration_level_db: 0.0,
+                transformer: None,
                 enabled: true,
                 corner_hz: 100.0,
                 max_boost_db: 0.0,
@@ -1045,6 +1225,9 @@ mod tests {
                 calibration_hz: 40.0,
             },
             FluxConfig {
+                calibration_thd: false,
+                calibration_level_db: 0.0,
+                transformer: None,
                 enabled: true,
                 corner_hz: 100.0,
                 max_boost_db: 12.0,
@@ -1052,6 +1235,9 @@ mod tests {
                 calibration_hz: 40.0,
             },
             FluxConfig {
+                calibration_thd: false,
+                calibration_level_db: 0.0,
+                transformer: None,
                 enabled: true,
                 corner_hz: 100.0,
                 max_boost_db: 24.0,
@@ -1059,6 +1245,9 @@ mod tests {
                 calibration_hz: 40.0,
             },
             FluxConfig {
+                calibration_thd: false,
+                calibration_level_db: 0.0,
+                transformer: None,
                 enabled: true,
                 corner_hz: 200.0,
                 max_boost_db: 30.0,
@@ -1066,6 +1255,9 @@ mod tests {
                 calibration_hz: 40.0,
             },
             FluxConfig {
+                calibration_thd: false,
+                calibration_level_db: 0.0,
+                transformer: None,
                 enabled: true,
                 corner_hz: 500.0,
                 max_boost_db: 24.0,

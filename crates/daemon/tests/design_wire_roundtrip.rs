@@ -9,9 +9,7 @@
 //!    survive the wire round trip intact.
 //! 3. Build a [`Chain`] from the round-tripped config and compare its upsampler
 //!    kernel/runtime inputs (captured via `test_support::capture`), latency and
-//!    two-channel impulse response against the preset's own build at 0 dB
-//!    output headroom, verifying that a non-zero `output.headroom_db` appears
-//!    only as the `scale_output` factor (`10^(-headroom_db / 20)`).
+//!    two-channel impulse response against the preset's own build.
 
 mod common;
 
@@ -25,12 +23,6 @@ use audivane_protocol::{
 use common::Harness;
 use serde_json::{Value, json};
 
-const HEADROOM_DB: f64 = 3.5;
-
-fn db_to_lin(db: f64) -> f64 {
-    10.0_f64.powf(db / 20.0)
-}
-
 #[test]
 fn every_catalogue_design_round_trips_over_the_wire_bit_exact() {
     let harness = Harness::start("design-wire-roundtrip");
@@ -43,7 +35,6 @@ fn every_catalogue_design_round_trips_over_the_wire_bit_exact() {
     let output = OutputConfig {
         bits: 32,
         dither: DitherKind::None,
-        headroom_db: 0.0,
     };
 
     for name in names {
@@ -88,13 +79,10 @@ fn every_catalogue_design_round_trips_over_the_wire_bit_exact() {
             preset: Some(name.to_string()),
             design: None,
         };
-        let make_spec = |upsampler: UpsamplerConfig, headroom_db: f64| ChainSpec {
+        let make_spec = |upsampler: UpsamplerConfig| ChainSpec {
             config: ChainConfig {
                 upsampler,
-                output: OutputConfig {
-                    headroom_db,
-                    ..output
-                },
+                output,
                 ..ChainConfig::neutral()
             },
             sample_rate: 44_100,
@@ -103,9 +91,8 @@ fn every_catalogue_design_round_trips_over_the_wire_bit_exact() {
             irs: None,
         };
 
-        let (preset_chain, preset_records) = capture(|| Chain::try_new(make_spec(preset_up, 0.0)));
-        let (wire_chain, wire_records) =
-            capture(|| Chain::try_new(make_spec(rt_up.clone(), HEADROOM_DB)));
+        let (preset_chain, preset_records) = capture(|| Chain::try_new(make_spec(preset_up)));
+        let (wire_chain, wire_records) = capture(|| Chain::try_new(make_spec(rt_up.clone())));
         let mut preset_chain = preset_chain.unwrap_or_else(|e| panic!("{name} preset build: {e}"));
         let mut wire_chain = wire_chain.unwrap_or_else(|e| panic!("{name} wire build: {e}"));
 
@@ -124,13 +111,12 @@ fn every_catalogue_design_round_trips_over_the_wire_bit_exact() {
             "{name}: kernel/runtime inputs differ"
         );
 
-        // Verify headroom shows up only as the `scale_output` factor on output.
+        // The same impulse response.
         let mut inp = vec![0.0_f32; 256 * 2];
         inp[0] = 0.5;
         inp[1] = -0.25;
         let mut out_preset = vec![0_i32; 256 * 4 * 2];
         let mut out_wire = vec![0_i32; 256 * 4 * 2];
-        let want_scale = db_to_lin(-HEADROOM_DB);
         // Clock through enough blocks to see non-zero response on short filters too.
         for block in 0..4 {
             let src = if block == 0 {
@@ -140,13 +126,7 @@ fn every_catalogue_design_round_trips_over_the_wire_bit_exact() {
             };
             preset_chain.process_f32(src, &mut out_preset);
             wire_chain.process_f32(src, &mut out_wire);
-            for (&a, &b) in out_preset.iter().zip(&out_wire) {
-                let expected = (f64::from(a) * want_scale).round() as i64;
-                assert!(
-                    (i64::from(b) - expected).abs() <= 2,
-                    "{name}: output scale mismatch: preset={a} wire={b} expected={expected}"
-                );
-            }
+            assert_eq!(out_preset, out_wire, "{name}: output differs");
         }
 
         // Sanity: Named::of agrees on the design.

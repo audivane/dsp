@@ -11,7 +11,14 @@ export type ConvolutionSafety = {
  */
 max_boost_db: number, 
 /**
- * Warn when a row has more than 0 dB of gain below this frequency, Hz
+ * The most a measured binaural crossfeed's rows may boost, dB
+ * (0..=30, default 20). An uncompensated HRTF carries the ear's own
+ * 2.3 to 2.5 kHz resonance, which a room filter does not, so its rows
+ * sit higher than the room cap allows; a set over this is refused.
+ */
+binaural_max_boost_db: number, 
+/**
+ * Warn when a row has more than 0.1 dB of gain below this frequency, Hz
  * (5..=60, default 20): a sub's driver has limited excursion there.
  */
 subsonic_hz: number, };

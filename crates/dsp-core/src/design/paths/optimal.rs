@@ -67,13 +67,12 @@ pub fn estimate_db(n: usize, pass: f64, stop: f64) -> f64 {
 /// The deepest automatic budget of an equiripple design, dB, as the engine
 /// measures it: the exchange levels its error down to a ripple of about
 /// 1e-10 on short kernels and loses its alternation below
-/// (`measure_limits`; with the 2 to 1 passband weight the passband ripple
-/// is half as deep again, and 1791 taps x8, about 165 dB, no longer
-/// converges).
+/// that level. In calibration, with a 2 to 1 passband weight, a
+/// 1791-tap design at 8× targeting about 165 dB did not converge.
 pub const EQUIRIPPLE_MAX_DB: f64 = audivane_protocol::design::EQUIRIPPLE_MAX_DB;
 
 /// The deepest automatic budget of a least-squares design, dB: its solve
-/// floors at 137 to 153 dB (`measure_limits`).
+/// measured a floor of 137 to 153 dB in calibration.
 pub const LEAST_SQUARES_MAX_DB: f64 = audivane_protocol::design::LEAST_SQUARES_MAX_DB;
 
 /// The longest least-squares design, taps.

@@ -3,8 +3,9 @@
 //! ([`super::ab_side::apply_patch`]) and re-applied on every edit of chain
 //! A, so the follower keeps following A wherever its patch does not reach.
 //!
-//! Without a patch a follower plays chain A as before. A/B stays on the
-//! master: a follower's config never carries it.
+//! Without a patch a follower plays chain A without its Harmonics path (a
+//! sub through the mains' amp is rarely wanted; its patch can add one). A/B
+//! stays on the master: a follower's config never carries it.
 
 use super::ab_side;
 use audivane_protocol::ChainConfig;
@@ -18,12 +19,22 @@ pub fn patch_path(i: usize) -> String {
 /// Follower `i`'s chain: chain A of `cfg`, with its patch when it has one,
 /// or why the patch does not apply.
 ///
-/// The master's room-calibration item (tagged `calibration`) never reaches
-/// a follower: it is left out of the chain A a follower inherits, before
-/// its own patch (a calibrated follower's patch carries its own part).
-pub fn chain(cfg: &EngineConfig, f: &FollowerConfig, i: usize) -> Result<ChainConfig, String> {
+/// The master's room-calibration item (tagged `calibration`) and its
+/// Harmonics path never reach a follower: both are left out of the chain A
+/// a follower inherits, before its own patch (a calibrated follower's patch
+/// carries its own part; a patch may give it a Harmonics path of its own).
+fn inherited_chain(cfg: &EngineConfig) -> ChainConfig {
     let mut base = cfg.chain.clone();
     base.convolution.retain(|c| !c.calibration);
+    base.harmonics = None;
+    if let Some(upsampler) = &cfg.follower_upsampler {
+        base.upsampler = upsampler.clone();
+    }
+    base
+}
+
+pub fn chain(cfg: &EngineConfig, f: &FollowerConfig, i: usize) -> Result<ChainConfig, String> {
+    let base = inherited_chain(cfg);
     match &f.chain_patch {
         None => Ok(base),
         Some(patch) => {
@@ -50,10 +61,15 @@ pub fn config(cfg: &EngineConfig, f: &FollowerConfig) -> EngineConfig {
         .unwrap_or(0);
     let mut out = cfg.clone();
     out.ab = None;
+    out.follower_upsampler = None;
+    out.auto_solver_landing = None;
     out.output_channels = f.output_channels;
     match chain(cfg, f, i) {
         Ok(c) => out.chain = c,
-        Err(e) => log::warn!("follower {}: its chain patch is not applied: {e}", f.device),
+        Err(e) => {
+            log::warn!("follower {}: its chain patch is not applied: {e}", f.device);
+            out.chain = inherited_chain(cfg);
+        }
     }
     out
 }
@@ -95,10 +111,10 @@ mod tests {
         let mut cfg = cfg_with(Some(
             json!({"convolution": [], "limiter": {"mode": "limit"}}),
         ));
-        cfg.chain.output.headroom_db = 3.0;
+        cfg.chain.output.bits = 20;
         let f = cfg.outputs.followers[0].clone();
         let own = config(&cfg, &f);
-        assert_eq!(own.chain.output.headroom_db, 3.0, "A's edit reaches it");
+        assert_eq!(own.chain.output.bits, 20, "A's edit reaches it");
         assert_eq!(differing(&cfg, &f), vec!["limiter".to_string()]);
         // An edit of A that the patch overrides does not.
         cfg.chain.limiter.mode = audivane_protocol::LimiterMode::AutoHeadroom;
@@ -106,5 +122,20 @@ mod tests {
             config(&cfg, &f).chain.limiter.mode,
             audivane_protocol::LimiterMode::Limit
         );
+    }
+
+    #[test]
+    fn a_follower_plays_no_harmonics_unless_its_patch_gives_it_a_path() {
+        let mut h = audivane_protocol::harmonics_system("set_amp")
+            .unwrap()
+            .to_config();
+        h.enabled = true;
+        let mut cfg = cfg_with(None);
+        cfg.chain.harmonics = Some(h.clone());
+        let f = cfg.outputs.followers[0].clone();
+        assert_eq!(config(&cfg, &f).chain.harmonics, None);
+        let own = cfg_with(Some(json!({ "harmonics": h })));
+        let f = own.outputs.followers[0].clone();
+        assert_eq!(config(&own, &f).chain.harmonics, Some(h));
     }
 }

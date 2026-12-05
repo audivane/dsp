@@ -4,7 +4,7 @@
 # first with ./make-source.sh, then `makepkg -si` (see README.md).
 
 pkgname=audivane-dsp
-pkgver=0.11.2
+pkgver=0.12.0
 pkgrel=1
 pkgdesc="Bit-perfect system-wide DSP engine for PipeWire, with CLI and desktop UI"
 arch=(x86_64)
@@ -47,7 +47,7 @@ prepare() {
   # build()/check() stay offline.
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 
-  # The Tauri app (app/) is developed in parallel; it may be absent.
+  # Install the app's frontend dependencies when the source includes the UI.
   if [[ -f app/package.json ]]; then
     (cd app && npm ci)
   fi
@@ -64,7 +64,7 @@ build() {
 
   # Tauri UI: app/src-tauri is a workspace member producing audivane-dsp-ui.
   # Build the frontend first (tauri embeds app/dist at compile time), then
-  # the Rust side. Skipped while the app is still being written.
+  # the Rust side.
   if [[ -d app/src-tauri ]]; then
     (cd app && npm run build)
     # `custom-protocol` = the `gui` binary serving the embedded app/dist (not devUrl).
@@ -92,8 +92,11 @@ package() {
   install -Dm755 "$bin/avdsp" "$pkgdir/usr/bin/avdsp"
   if [[ -x "$ws/target/release-ui/audivane-dsp-ui" ]]; then
     install -Dm755 "$ws/target/release-ui/audivane-dsp-ui" "$pkgdir/usr/bin/audivane-dsp-ui"
+    # Match the desktop entry name to the UI binary's Wayland app ID.
+    install -Dm644 "$ws/packaging/arch/audivane-dsp-ui.desktop" \
+      "$pkgdir/usr/share/applications/audivane-dsp-ui.desktop"
   else
-    echo "==> audivane-dsp-ui not built: app/src-tauri is not in this source tree yet." >&2
+    echo "==> audivane-dsp-ui was not built; packaging the engine and CLI." >&2
   fi
 
   # --- systemd user unit ---------------------------------------------------
@@ -105,12 +108,7 @@ package() {
   sed -i 's#^ExecStart=.*#ExecStart=/usr/bin/audivane-dsp --foreground#' \
     "$pkgdir/usr/lib/systemd/user/audivane-dsp.service"
 
-  # --- desktop entry and icons ---------------------------------------------
-  # The file name must equal the window's Wayland app ID (the binary name,
-  # audivane-dsp-ui), or KDE/GNOME cannot find the icon and show a generic one.
-  install -Dm644 "$ws/packaging/arch/audivane-dsp-ui.desktop" \
-    "$pkgdir/usr/share/applications/audivane-dsp-ui.desktop"
-
+  # --- icons --------------------------------------------------------------
   install -Dm644 assets/brand/audivane-dsp-icon.svg \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/audivane-dsp.svg"
   # Pre-rendered PNGs from the brand kit (assets/brand/icons), so the package

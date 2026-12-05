@@ -1,12 +1,13 @@
-// Volume settings (not the level): where the volume is applied, the ceiling,
-// what the desktop slider does, and the guard against apps getting louder.
+// Volume settings (not the level): the ceiling, what the desktop slider
+// does, and the guard against apps getting louder. The volume is digital;
+// the DAC's mixer is never written.
 // Written with get_config + set_config, like `avdsp ctl volume`, with the level,
 // balance and mute left out: those stay with the top bar's guarded writes.
 // Each box checks the engine's bounds before anything is sent.
 
-import type { BlockedVolumeChange, GuardMode, SinkVolumePolicy, VolumeConfig, VolumeMode } from "../api/types";
+import type { BlockedVolumeChange, GuardMode, SinkVolumePolicy, VolumeConfig } from "../api/types";
 import { fmtDb, fmtInt } from "../lib/format";
-import { softwareMixerAttenuated, volumeFieldProblem, volumeModeChange } from "../lib/volumeSettings";
+import { hardwareMuteText, volumeFieldProblem } from "../lib/volumeSettings";
 import { store, useApp } from "../store/store";
 import { Seg } from "../components/Seg";
 import { InlineError, NumField } from "../components/StageParts";
@@ -43,51 +44,10 @@ export function VolumeSettings() {
   return (
     <div className="panel vol-panel" aria-labelledby="vol-title">
       <h2 id="vol-title">Volume</h2>
-      <div className="row">
-        <span className="k" title="Where the master volume is applied: in the DAC's own volume control (keeps the full digital resolution and bit-perfect Direct), in software (64-bit float before dither), or both.">
-          Volume control
-        </span>
-        <Seg<VolumeMode>
-          label="Volume control"
-          value={vol.mode}
-          onChange={(mode) => set((v) => volumeModeChange(v, mode, status?.hardware_db))}
-          options={[
-            ["auto", "Auto", "Use the DAC's hardware volume when it has one, otherwise software."],
-            ["software", "Software", "Always digital, in the engine. The DAC's own volume stays where it is, or at the fixed level below."],
-            ["hardware", "Hardware", "Always the DAC's volume control. If it has none, the engine falls back to software and says so."],
-            ["hybrid", "Hybrid", "The DAC sits at a fixed level and software lowers from there; only louder than that raises the DAC. Needs a DAC level."],
-          ]}
-        />
-        {status?.hardware_unavailable && (
-          <span className="notice warn" role="status">
-            This DAC has no hardware volume control: the volume is digital.
-          </span>
-        )}
-      </div>
-      {(vol.mode === "software" || vol.mode === "hybrid") && (
-        <div className="row">
-          <label className="k" htmlFor="vol-hw" title={vol.mode === "hybrid" ? "The level the DAC stays at for every volume at or below it, −120 to 0 dB. Required in hybrid." : "A fixed level the engine sets the DAC to when it opens it, −120 to 0 dB. Leave empty to leave the DAC alone."}>
-            DAC level
-          </label>
-          <NumField
-            id="vol-hw"
-            label="DAC hardware level in dB"
-            value={vol.hardware_db}
-            unit="dB"
-            placeholder={vol.mode === "hybrid" ? "required" : "leave alone"}
-            check={(v) => volumeFieldProblem("hardware", v, vol.mode)}
-            onCommit={(v) => set((x) => ({ ...x, hardware_db: v }))}
-          />
-          {status?.hardware_unavailable && <span className="hint">No hardware control on this DAC: this level has no effect.</span>}
-        </div>
-      )}
-      {softwareMixerAttenuated(vol, status?.hardware_db) && status?.hardware_db != null && (
-        <div className="notice warn" role="status">
-          <span>The DAC mixer is still at {fmtDb(status.hardware_db, 1)} dB, doubling attenuation.</span>
-          <button type="button" className="btn small" onClick={() => set((x) => ({ ...x, hardware_db: 0 }))}>
-            Set DAC to 0 dB
-          </button>
-        </div>
+      {hardwareMuteText(status) && (
+        <p className="hint" role="status">
+          {hardwareMuteText(status)}
+        </p>
       )}
       <div className="row">
         <label className="k" htmlFor="vol-ceiling" title="The loudest the master volume can ever go, −120 to 0 dB, from any source (this app, the desktop, the command line). Empty: no ceiling.">

@@ -126,14 +126,6 @@ export function monotoneTangents(xs: readonly number[], ys: readonly number[]): 
   return m;
 }
 
-/** Point on the monotone cubic between points `i` and `i + 1` at `t` in 0..1 (for tests). */
-export function monotoneAt(xs: readonly number[], ys: readonly number[], m: readonly number[], i: number, t: number): number {
-  const h = xs[i + 1] - xs[i];
-  const t2 = t * t;
-  const t3 = t2 * t;
-  return (2 * t3 - 3 * t2 + 1) * ys[i] + (t3 - 2 * t2 + t) * h * m[i] + (-2 * t3 + 3 * t2) * ys[i + 1] + (t3 - t2) * h * m[i + 1];
-}
-
 /** Center frequency in Hz for log spectrum bin `i`. */
 export function spectrumBinFreq(index: number, fMinHz: number, binsPerOctave: number): number {
   return fMinHz * Math.pow(2, index / binsPerOctave);

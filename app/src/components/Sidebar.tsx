@@ -51,6 +51,7 @@ export function Sidebar() {
   const presetsCap = useApp((s) => s.caps.presets);
   const [convOpen, setConvOpen] = useState(true);
   const harmonicsPresets = useApp((s) => s.harmonicsPresets);
+  const harmonicsCircuitPresets = useApp((s) => s.harmonicsCircuitPresets);
   // Layer names for the harmonics summary.
   const harmonicsOn = !!cfg?.chain.harmonics?.enabled;
   useEffect(() => {
@@ -162,8 +163,9 @@ export function Sidebar() {
         </div>
       )}
       <Item id="ups" stage name="Upsampling" sub={upsamplingSummary(ups, upsLive)} power={ups.target !== "off"} onPower={() => st.setUpsamplingEnabled(ups.target === "off")} />
-      <StageItem id="harmonics" sub={harmonicsSummary(cfg.chain.harmonics, harmonicsPresets ?? undefined)} on={on.harmonics} />
-      <StageItem id="limiter" sub={clipNoLimiter ? "Off · the output clipped" : limiterSummary(cfg.chain.limiter, cfg.chain.output.headroom_db)} on={on.limiter} />
+      <StageItem id="harmonics" sub={harmonicsSummary(cfg.chain.harmonics, harmonicsPresets ?? undefined, harmonicsCircuitPresets ?? undefined)} on={on.harmonics} />
+      {/* The output limiter always runs: no power button. */}
+      <Item id="limiter" stage name={STAGE_NAME.limiter} sub={clipNoLimiter ? "Off · the output clipped" : limiterSummary(cfg.chain.limiter)} power />
       <Item id="out" name="Output" sub={outputSummary(cfg, status?.format)} />
       {bypass && <p className="bypass-note">Bypass is on: all stages are skipped.</p>}
       <div className="side-label">Setup</div>

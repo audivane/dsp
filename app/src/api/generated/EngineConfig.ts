@@ -19,7 +19,7 @@ import type { VolumeConfig } from "./VolumeConfig";
  */
 export type EngineConfig = { 
 /**
- * ALSA device, e.g. `hw:Loopback,0,0` or `hw:CARD=DAC,DEV=0`.
+ * ALSA device, e.g. `hw:Loopback,0,0` or `hw:CARD=USB,DEV=0`.
  */
 device: string, 
 /**
@@ -53,7 +53,8 @@ active_preset: string | null,
  */
 active_part_presets?: { [key in PresetPart]?: string }, ab: AbConfig | null, rate: RatePolicy, 
 /**
- * Graph quantum at 48 kHz (scaled for other rates). Larger = more
+ * Target buffer duration in 48 kHz frames. At the graph rate the
+ * engine requests the nearest power of two in frames. Larger = more
  * efficient long filters, more latency.
  */
 quantum: number, routing: RoutingMode, volume: VolumeConfig, 
@@ -79,6 +80,11 @@ outputs: OutputsConfig,
  * followers).
  */
 channel_workers: boolean, 
+/**
+ * Main stereo DSP stage overlap, in source frames. 0 disables the
+ * extra buffering. Applied delay and availability are in `Status`.
+ */
+stage_overlap_frames?: number, 
 /**
  * Room-correction guards on the convolution (this machine's, not part
  * of presets). Left out of the file at its defaults.

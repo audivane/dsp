@@ -68,7 +68,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 4 {
         eprintln!(
-            "usage: render_preset <preset> <source_rate> <ratio> <in.f64> <out.f64> [--block N] [--flush N]\n       render_preset <preset> <source_rate> <ratio> --kernel <out.f64>"
+            "usage: render_preset <preset> <source_rate> <ratio> <in.f64> <out.f64> [--block N] [--flush N] [--s32]\n       render_preset <preset> <source_rate> <ratio> --kernel <out.f64>"
         );
         std::process::exit(2);
     }
@@ -156,7 +156,6 @@ fn main() {
         let cfg = OutputConfig {
             bits: 32,
             dither: DitherKind::None,
-            headroom_db: 0.0,
         };
         let mut q = Quantizer::new(&cfg, 1, 0);
         let mut ints = vec![0i32; output.len()];

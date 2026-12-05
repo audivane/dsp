@@ -61,13 +61,6 @@ pub fn db_to_fraction(db: f64, min_db: f64, max_db: f64) -> f64 {
     pos.clamp(0.0, 1.0)
 }
 
-/// Perceptual bar percentage (`0..=100`) for a level in dB.
-pub fn db_to_percent(db: f64, min_db: f64, max_db: f64) -> i32 {
-    (db_to_fraction(db, min_db, max_db) * 100.0)
-        .round()
-        .clamp(0.0, 100.0) as i32
-}
-
 /// What Plasma's OSD should show for a volume change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Display {

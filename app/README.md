@@ -180,8 +180,8 @@ $R bash -lc "cd $W/app && CARGO_TARGET_DIR=$W/target/arch npx tauri build --no-b
   target, dither guidance) is in `lib/effects.ts` and `lib/tilt.ts`.
 - Harmonics page (`views/HarmonicsView.tsx`, with `HarmonicsExplain`,
   `HarmonicsLivePanel` and `HarmonicsSpectrumPlot`): a stage is a list of
-  layers (Chebyshev curve, flux, tape hysteresis) added in parallel or run
-  in series. The Layers panel offers the built-in systems on top
+  layers (Chebyshev curve, flux, tape hysteresis) in a chain, each fed by
+  the one above it. The Layers panel offers the built-in systems on top
   (`harmonics_systems`: whole stages; loading one asks before replacing the
   layers), then each layer's preset (`harmonics_presets`), its parameters
   and an explainer behind each control (`HarmonicsExplain`). Readouts come
@@ -203,7 +203,7 @@ $R bash -lc "cd $W/app && CARGO_TARGET_DIR=$W/target/arch npx tauri build --no-b
   a level per part (`bundle_gain`, back to the bundle's with the reset);
   the daemon keeps the tagged item and `store.convolution()` leaves it out
   of the editable list.
-- Output channels (`components/OutputPairPicker.tsx`): the master's
+- Output channels (`views/OutputPairPicker.tsx`): the master's
   channel pair on the Device page and each follower's in its card
   (`set_device` / `set_follower` with `output_channels`).
 - Tone (`views/TonePanel.tsx`, in the EQ page): the bass and treble
@@ -426,9 +426,9 @@ plus the **predicted** measurement + current EQ in a stronger stroke.
   edit that passes the check is sent at once; one that does not stays a
   draft ("Not applied", Discard changes) and is not sent. The plots measure
   what runs (`upsampler_response`).
-  The upsampler has no headroom of its own: the fixed cut
-  (`output.headroom_db`) is on the Limiter view, with a slider and a
-  number field; it works with the limiter off too.
+  The Limiter view's Virtual DAC headroom can learn a gain cut for peaks
+  from EQ, convolution and the upsampler. Auto applies the cut before
+  Harmonics when enabled, or at the end of the chain otherwise.
 - CPU limits: a design this computer cannot run in real time is
   refused by the engine ("Too heavy for this CPU at 768 kHz: ..."), shown
   under the controls like any refusal. When the engine falls back after an

@@ -1,55 +1,17 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import type { LimiterConfig, LimiterMode } from "../api/types";
-import { LIMITER_CEILING, LIMITER_LOOKAHEAD, LIMITER_MODES, LIMITER_RELEASE, defaultLimiter, limiterDelay, limiterEventLabel, limiterMeterState, RollingMax } from "../lib/effects";
-import { clamp, fmtDb, fmtInt, fmtRate } from "../lib/format";
+import { LIMITER_CEILING, LIMITER_LOOKAHEAD, LIMITER_RELEASE, defaultLimiter, limiterDelay, limiterEventLabel, limiterMeterState, RollingMax } from "../lib/effects";
+import { fmtDb, fmtInt, fmtRate } from "../lib/format";
 import { meterStore } from "../store/meters";
 import { store, useApp } from "../store/store";
 import { Seg } from "../components/Seg";
-import { InlineError, MissingNotice, NumField, StageHead, useStageMissing } from "../components/StageParts";
+import { InlineError, MissingNotice, StageHead, useStageMissing } from "../components/StageParts";
 import { ValueSlider } from "../components/ValueSlider";
 import { ClipWarning } from "../components/ClipWarning";
-import { StepSlider } from "../components/StepSlider";
+import { useDacHeadroom, useHeadroomCovered } from "../components/useLimiterMeter";
 
 const GR_RANGE_DB = 12;
 const PEAK_HOLD_MS = 3000;
-const HEADROOM_RANGE = { min: 0, max: 12, step: 0.5 } as const;
-
-/** The fixed output headroom (`output.headroom_db`): a cut before the volume
- *  that works with the limiter off too, so it is never dimmed by its power. */
-function HeadroomRow() {
-  const st = store();
-  const value = useApp((s) => s.config?.chain.output.headroom_db);
-  const [draft, setDraft] = useState<number | null>(null);
-  if (value === undefined) return null;
-  const set = (v: number) => st.setOutput({ headroom_db: Math.round(clamp(v, 0, 12) * 10) / 10 });
-  return (
-    <div className="row">
-      <label className="k" htmlFor="out-headroom" title="A fixed level cut before the volume and the limiter, 0 to 12 dB. It leaves room for peaks rebuilt between samples (loud masters reach about +3 dB). Works with the limiter off too.">
-        Headroom
-      </label>
-      <StepSlider
-        id="out-headroom"
-        className="headroom-slider"
-        label="Headroom slider"
-        value={value}
-        range={HEADROOM_RANGE}
-        format={(v) => `${v.toFixed(1)} dB`}
-        onDraft={setDraft}
-        onCommit={set}
-      />
-      <NumField
-        label="Headroom"
-        unit="dB"
-        value={draft ?? value}
-        title="Turns the processed signal down by this much, 0 to 12 dB. 0 dB changes nothing; above 0 turns processing on."
-        check={(v) => (v === null ? "Enter a number" : v < 0 || v > 12 ? "0 to 12 dB" : null)}
-        onCommit={(v) => v !== null && set(v)}
-      />
-      <span className="hint">Always on, even with the limiter off.</span>
-    </div>
-  );
-}
-
 /**
  * Gain reduction from `Meters.limiter`: the bar is the window's reduction
  * now, the marker the largest over the last 3 s; next to it the applied
@@ -61,7 +23,6 @@ function ReductionMeter({ mode }: { mode: LimiterMode }) {
   const peak = useRef<HTMLSpanElement>(null);
   const now = useRef<HTMLDivElement>(null);
   const held = useRef<HTMLDivElement>(null);
-  const headroom = useRef<HTMLDivElement>(null);
   const events = useRef<HTMLDivElement>(null);
   const state = useRef<HTMLSpanElement>(null);
   useEffect(() => {
@@ -92,7 +53,6 @@ function ReductionMeter({ mode }: { mode: LimiterMode }) {
       }
       text(now.current, meter.inPath ? `${fmtDb(-gr, 1)} dB` : "-");
       text(held.current, meter.inPath ? `${fmtDb(-hold, 1)} dB` : "-");
-      text(headroom.current, meter.inPath ? `${fmtDb(-(lim!.headroom_db ?? 0), 1)} dB` : "-");
       text(events.current, lim ? fmtInt(lim.events) : "-");
       text(state.current, meter.text);
     };
@@ -102,7 +62,7 @@ function ReductionMeter({ mode }: { mode: LimiterMode }) {
   return (
     <div className="gr">
       <div className="gr-head">
-        <span className="k" title={`Gain reduction: how far the limiter is pulling the level down now (bar) and the most in the last ${PEAK_HOLD_MS / 1000} s (marker). Scale 0 to ${GR_RANGE_DB} dB.`}>
+        <span className="k" title={`Gain reduction: how far the limiter alone is pulling the level down now (bar) and the most in the last ${PEAK_HOLD_MS / 1000} s (marker). The virtual DAC headroom is applied before it and not counted. Scale 0 to ${GR_RANGE_DB} dB.`}>
           Gain reduction
         </span>
         <span className="hint" ref={state} aria-live="polite" />
@@ -125,15 +85,11 @@ function ReductionMeter({ mode }: { mode: LimiterMode }) {
           <div className="k">Peak</div>
           <div className="v" ref={held}>-</div>
         </div>
-        <div className="fact" title="Auto headroom: the level drop applied now (what the music needs minus what the volume already takes off). Limit mode keeps it at 0.">
-          <div className="k">Applied headroom</div>
-          <div className="v" ref={headroom}>-</div>
-        </div>
         <div
           className="fact"
           title={
             mode === "auto_headroom"
-              ? "Headroom steps since the engine started: each time the level had to come down another 0.5 dB."
+              ? "Virtual DAC headroom steps since the engine started: each time the output's learned need rose 0.5 dB and pulled the level down (a step the volume already covers does not count)."
               : "Onsets since the engine started: each time limiting began after the gain had recovered."
           }
         >
@@ -145,6 +101,68 @@ function ReductionMeter({ mode }: { mode: LimiterMode }) {
   );
 }
 
+/**
+ * The virtual DAC headroom: a gain held down for overs from EQ, room
+ * correction and the upsampler, at the start of Harmonics (the chain's end
+ * without it), given back by the volume where it sits before the virtual
+ * DAC and a cut at any volume elsewhere. Auto is the limiter's
+ * `auto_headroom` mode, Off its `limit` mode.
+ */
+function DacHeadroomPanel({ mode, disabled }: { mode: LimiterMode; disabled: boolean }) {
+  const st = store();
+  const { learned, applied } = useDacHeadroom();
+  const volume = useApp((s) => s.status?.volume?.volume_db ?? null);
+  const harmonics = useApp((s) => !!s.config?.chain.harmonics?.enabled);
+  const covered = useHeadroomCovered();
+  const giveBack = covered ? "The volume gives it back."
+    : "With the Harmonics volume at a pot, a device's pot or after the path, the volume does not give it back: it is a cut that makes hot tracks quieter.";
+  const auto = mode === "auto_headroom";
+  const back = Math.max(0, learned - applied);
+  return (
+    <div className="panel">
+      <div className="panel-title">
+        <h2>Virtual DAC headroom</h2>
+      </div>
+      <p className="lede">
+        Turns the signal down {harmonics ? "at the start of Harmonics" : "at the end of the chain"} when room correction or EQ push peaks over full scale, in 0.5 dB steps learned from the music. The output learns it once for everything it plays, so edits, presets and A/B keep it until the stream stops. {giveBack}
+      </p>
+      <div className="row">
+        <span className="k">Mode</span>
+        <Seg<"auto" | "off">
+          label="Virtual DAC headroom"
+          value={auto ? "auto" : "off"}
+          disabled={disabled}
+          onChange={(v) => st.setLimiterMode(v === "auto" ? "auto_headroom" : "limit")}
+          options={[
+            ["auto", "Auto", `Learn what the music needs and hold the level that much lower for the rest of the stream (no pumping). ${giveBack}`],
+            ["off", "Off", "No headroom: overs reach the output limiter, which holds them at the ceiling."],
+          ]}
+        />
+      </div>
+      {auto && (
+        <div className="row">
+          <span className="k">Now</span>
+          <span className="bignum mono">{learned.toFixed(1)} dB</span>
+          <span className="hint">
+            {learned <= 0 ? "The output has learned nothing on this stream yet."
+              : !covered ? "cut at any volume: hot tracks play this much quieter"
+              : applied <= 0.05 ? "all given back by the volume"
+                : back > 0.05 ? `${back.toFixed(1)} dB given back, ${applied.toFixed(1)} dB cut now`
+                  : `cut now: given back once the volume is below ${fmtDb(-learned, 1)} dB`}
+          </span>
+        </div>
+      )}
+      {auto && covered && learned > 0 && volume !== null && volume > -learned && (
+        <p className="lede small">With the volume near its top there is not enough to give back, so a loud master plays up to {learned.toFixed(1)} dB lower there.</p>
+      )}
+      <p className="lede small">
+        Whether an amp clips is set per path on the{" "}
+        <button type="button" className="link-btn inline" onClick={() => st.setView("harmonics")}>Harmonics page</button> (Amp protection).
+      </p>
+    </div>
+  );
+}
+
 export function LimiterView() {
   const st = store();
   useApp((s) => s.config?.chain.limiter);
@@ -152,31 +170,20 @@ export function LimiterView() {
   const outputRate = useApp((s) => s.status?.output_rate || s.status?.graph_rate || 0);
   const missing = useStageMissing("limiter");
   const lim: LimiterConfig = st.stage("limiter") ?? defaultLimiter();
-  const on = lim.mode !== "off";
   const delay = limiterDelay(lim.lookahead_ms, outputRate);
   const edit = (fn: (c: LimiterConfig) => LimiterConfig, mode: "drag" | "commit" = "commit") => st.editStage("limiter", (c) => fn(c ?? defaultLimiter()), mode);
-  const offMode = useApp((s) => s.limiterOffMode);
   return (
     <section className="view" aria-labelledby="lim-title">
-      <StageHead id="lim-title" title="Limiter" part={missing ? undefined : "output"} on={on} onPower={missing ? undefined : () => st.setStageEnabled("limiter", !on)} />
+      <StageHead id="lim-title" title="Limiter" part={missing ? undefined : "output"} on />
       {missing && <MissingNotice id="limiter" />}
       {!missing && <ClipWarning />}
+      <div className="lim-cols">
       <div className="panel">
-        <HeadroomRow />
-      </div>
-      <div className="panel">
-        <div className="row">
-          <span className="k" title="What the stage does with peaks above the ceiling.">
-            Mode
-          </span>
-          <Seg<LimiterMode>
-            label="Limiter mode"
-            value={lim.mode === "off" ? (offMode ?? "auto_headroom") : lim.mode}
-            disabled={missing}
-            onChange={(mode) => st.setLimiterMode(mode)}
-            options={LIMITER_MODES.filter((m) => m.mode !== "off").map((m) => [m.mode, m.label, m.title] as [LimiterMode, string, string])}
-          />
+        <div className="panel-title">
+          <h2>Output limiter</h2>
+          <span className="hint">Always on, last in the chain</span>
         </div>
+        <p className="lede">Keeps the DAC under the ceiling. It runs after Harmonics and the A/B mix, on every path; Direct and DSP off bypass it.</p>
         <div className="row">
           <label className="k" htmlFor="lim-ceiling" title="The highest level allowed into the DAC, −6 to 0 dBTP (true peak: between samples too). −0.5 leaves room for the DAC's own filter.">
             Ceiling
@@ -232,12 +239,14 @@ export function LimiterView() {
             onEnd={() => st.endStageDrag("limiter")}
           />
           <span className="hint" title="ceil(output rate × look-ahead): whole frames at the rate the DAC runs at">
-            {on ? "Adds" : "Would add"} {delay.ms.toFixed(2)} ms
+            Adds {delay.ms.toFixed(2)} ms
             {outputRate ? ` (${fmtInt(delay.frames)} frames at ${fmtRate(outputRate)})` : ""}
           </span>
         </div>
         <InlineError slot="limiter" />
         <ReductionMeter mode={lim.mode} />
+      </div>
+      <DacHeadroomPanel mode={lim.mode} disabled={missing} />
       </div>
     </section>
   );

@@ -31,6 +31,10 @@ pub struct AbHop {
     pub a: f64,
     /// B's, over the same frames.
     pub b: f64,
+    /// The output limiter reduced the gain during the hop: what plays is
+    /// then quieter than the side's level, and an offset cannot match a
+    /// limited side.
+    pub limited: bool,
 }
 
 /// Per-side K-weighted hop energies (see the module docs).
@@ -42,6 +46,8 @@ pub struct AbHopMeter {
     hop_frames: usize,
     count: usize,
     sum: [f64; 2],
+    /// The output limiter reduced the gain during the hop in progress.
+    limited: bool,
     epoch: u32,
     ring: [AbHop; HOP_RING],
     head: usize,
@@ -64,6 +70,7 @@ impl AbHopMeter {
             hop_frames: ((HOP_SECONDS * fs).round() as usize).max(1),
             count: 0,
             sum: [0.0; 2],
+            limited: false,
             epoch: 0,
             ring: [AbHop::default(); HOP_RING],
             head: 0,
@@ -91,6 +98,34 @@ impl AbHopMeter {
     /// Meter `frames` frames of both sides (planar, time-aligned). Does
     /// nothing while stopped. Allocation-free.
     pub fn push(&mut self, a: &[Vec<f64>], b: &[Vec<f64>], frames: usize) {
+        self.push_scaled(a, b, frames, [1.0, 1.0]);
+    }
+
+    /// [`Self::push`], each side as if multiplied by `gain` (linear): the
+    /// K-weighting is linear, so its energy scales by the square.
+    pub fn push_scaled(&mut self, a: &[Vec<f64>], b: &[Vec<f64>], frames: usize, gain: [f64; 2]) {
+        self.push_frames(a, b, frames, |side, _| gain[side]);
+    }
+
+    /// [`Self::push`], frame `i` of each side as if multiplied by
+    /// `gains[side][i]` (linear; gains that ramp within the block).
+    pub fn push_gains(
+        &mut self,
+        a: &[Vec<f64>],
+        b: &[Vec<f64>],
+        frames: usize,
+        gains: [&[f64]; 2],
+    ) {
+        self.push_frames(a, b, frames, |side, i| gains[side][i]);
+    }
+
+    fn push_frames(
+        &mut self,
+        a: &[Vec<f64>],
+        b: &[Vec<f64>],
+        frames: usize,
+        gain: impl Fn(usize, usize) -> f64,
+    ) {
         if self.epoch == 0 {
             return;
         }
@@ -103,10 +138,11 @@ impl AbHopMeter {
                 let mut finite = true;
                 for (chan, state) in chans.iter().zip(self.state.iter_mut()).take(channels) {
                     let st = &mut state[side];
-                    for &x in &chan[done..done + take] {
+                    for (i, &x) in chan[done..done + take].iter().enumerate() {
                         let y = biquad_step(&self.shelf, &mut st[0], x);
                         let y = biquad_step(&self.high_pass, &mut st[1], y);
-                        sum += y * y;
+                        let g = gain(side, done + i);
+                        sum += y * y * g * g;
                     }
                     finite &= st.iter().flatten().all(|v| v.is_finite());
                 }
@@ -130,10 +166,20 @@ impl AbHopMeter {
                     epoch: self.epoch,
                     a: self.sum[0] / n,
                     b: self.sum[1] / n,
+                    limited: self.limited,
                 });
                 self.count = 0;
                 self.sum = [0.0; 2];
+                self.limited = false;
             }
+        }
+    }
+
+    /// The output limiter reduced the gain on the frames just metered: the
+    /// hop in progress says so. Allocation-free.
+    pub fn note_limited(&mut self) {
+        if self.epoch != 0 {
+            self.limited = true;
         }
     }
 
@@ -164,6 +210,7 @@ impl AbHopMeter {
         self.state.fill([[[0.0; 2]; 2]; 2]);
         self.count = 0;
         self.sum = [0.0; 2];
+        self.limited = false;
     }
 }
 

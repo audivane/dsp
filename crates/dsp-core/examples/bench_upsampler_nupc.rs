@@ -40,10 +40,9 @@ fn lcg(seed: &mut u64) -> f64 {
     ((*seed >> 11) as f64) / ((1u64 << 53) as f64) - 0.5
 }
 
-/// `scaled_quantum(1024, rate)`: the chain block at `rate`.
+/// The default chain block at `rate`.
 fn chain_block(rate: u32) -> usize {
-    let raw = (1024 * u64::from(rate) / 48_000).clamp(32, 8192) as usize;
-    (1usize << raw.ilog2()).clamp(512, 8192)
+    audivane_protocol::chain_max_block(1024, rate)
 }
 
 struct Stats {

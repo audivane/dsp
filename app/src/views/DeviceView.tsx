@@ -3,6 +3,7 @@ import type { BypassResampler, DeviceLostAction, RateConflict } from "../api/typ
 import { formatBits, rateSupportNote, usedBits } from "../lib/deviceCaps";
 import { rateChips, type RateChip } from "../lib/rates";
 import { fmtRate, fmtRateShort, fmtSampleFormat } from "../lib/format";
+import { bufferLabel } from "../lib/bufferSize";
 import { store, useApp } from "../store/store";
 import { DevicePicker } from "../components/TopBar";
 import { Seg } from "../components/Seg";
@@ -12,6 +13,7 @@ import { TraySettings } from "./TraySettings";
 import { FollowersPanel } from "./FollowersPanel";
 import { nameOf } from "../lib/devices";
 import { OutputPairPicker } from "./OutputPairPicker";
+import { DeviceAdvanced } from "./DeviceAdvanced";
 
 /** "Use as default" for one chip; Escape, a click elsewhere or Tab closes it. */
 function RateMenu({ chip, x, y, onClose }: { chip: RateChip; x: number; y: number; onClose: () => void }) {
@@ -57,6 +59,7 @@ function RateChips() {
   const st = store();
   const cfg = useApp((s) => s.config);
   const status = useApp((s) => s.status);
+  const devices = useApp((s) => s.devices);
   const listRef = useRef<HTMLSpanElement>(null);
   const [menu, setMenu] = useState<{ rate: number; x: number; y: number } | null>(null);
   if (!cfg) return null;
@@ -65,6 +68,8 @@ function RateChips() {
     playable: status?.playable_rates,
     state: status?.state,
     graphRate: status?.graph_rate,
+    // Only followers that play: one switched off stops nothing.
+    followers: (status?.outputs?.followers ?? []).filter((f) => f.enabled).map((f) => ({ name: nameOf(devices, f.device), rates: f.playable_rates ?? [] })),
   });
   // Opens under the chip (mouse or keyboard alike), so it never hides the others in the row.
   const openMenu = (chip: RateChip, el: HTMLElement) => {
@@ -76,32 +81,42 @@ function RateChips() {
   const menuChip = menu ? chips.find((c) => c.rate === menu.rate) : undefined;
   return (
     <span className="rate-list" role="group" aria-label="Allowed sample rates" ref={listRef}>
-      {chips.map((c) => (
-        <button
-          key={c.rate}
-          type="button"
-          className={"rate-chip" + (c.unsupported ? " unsupported" : "") + (c.playing ? " playing" : "")}
-          aria-pressed={c.enabled}
-          aria-haspopup={c.enabled ? "menu" : undefined}
-          aria-label={`${fmtRate(c.rate)}${c.isDefault ? ", default" : ""}${c.playing ? ", playing" : ""}${c.unsupported ? (c.enabled ? ", kept, converted by PipeWire on this device" : ", not played by this device") : ""}`}
-          title={c.title}
-          disabled={!c.canToggle}
-          onClick={() => c.canToggle && st.toggleAllowedRate(c.rate)}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            openMenu(c, e.currentTarget);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+      {chips.map((c) => {
+        const blocked = c.unsupported || c.followersBlocked.length > 0;
+        const why = c.unsupported
+          ? c.enabled
+            ? ", kept, converted by PipeWire on this device"
+            : ", not played by this device"
+          : c.followersBlocked.length > 0
+            ? ", a device that also plays cannot run it"
+            : "";
+        return (
+          <button
+            key={c.rate}
+            type="button"
+            className={"rate-chip" + (blocked ? " unsupported" : "") + (c.playing ? " playing" : "")}
+            aria-pressed={c.enabled}
+            aria-haspopup={c.enabled ? "menu" : undefined}
+            aria-label={`${fmtRate(c.rate)}${c.isDefault ? ", default" : ""}${c.playing ? ", playing" : ""}${why}`}
+            title={c.title}
+            disabled={!c.canToggle}
+            onClick={() => c.canToggle && st.toggleAllowedRate(c.rate)}
+            onContextMenu={(e) => {
               e.preventDefault();
               openMenu(c, e.currentTarget);
-            }
-          }}
-        >
-          {c.isDefault && <span className="def-dot" aria-hidden="true" />}
-          {fmtRateShort(c.rate)}
-        </button>
-      ))}
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+                e.preventDefault();
+                openMenu(c, e.currentTarget);
+              }
+            }}
+          >
+            {c.isDefault && <span className="def-dot" aria-hidden="true" />}
+            {fmtRateShort(c.rate)}
+          </button>
+        );
+      })}
       {menu && menuChip && <RateMenu chip={menuChip} x={menu.x} y={menu.y} onClose={() => setMenu(null)} />}
     </span>
   );
@@ -122,7 +137,7 @@ export function DeviceView() {
   if (!cfg) return null;
   const dev = devices.length ? st.currentDevice() : undefined;
   const released = status?.state === "idle";
-  const hw = status?.volume ? (status.volume.hardware ? "Yes" : "No (digital)") : "-";
+  const hw = status?.volume ? (status.volume.hardware_muted ? "Muted on the DAC" : "Untouched (volume is digital)") : "-";
   const effectiveRates = status?.effective_rates ?? [];
   const rateNote = rateSupportNote(cfg.rate.allowed_rates, effectiveRates);
   // An engine without the setting sends no field (older than this option).
@@ -142,6 +157,7 @@ export function DeviceView() {
       <div className="view-head">
         <h1 id="dev-title">Device</h1>
       </div>
+      <div className="dev-cols">
       <div className="panel">
         <div className="row">
           <span className="k">Output device</span>
@@ -214,12 +230,14 @@ export function DeviceView() {
             <div className="v">{status?.output_rate ? fmtRate(status.output_rate) : "-"}</div>
           </div>
           <div className="fact">
-            <div className="k">Hardware volume</div>
+            <div className="k">DAC mixer</div>
             <div className="v">{hw}</div>
           </div>
           <div className="fact">
-            <div className="k">Quantum</div>
-            <div className="v">{cfg.quantum}</div>
+            <div className="k">Buffer size</div>
+            <div className="v" title="Target time per engine cycle. Change it under Advanced.">
+              {bufferLabel(cfg.quantum)}
+            </div>
           </div>
           <div className="fact">
             <div className="k">Engine</div>
@@ -320,10 +338,14 @@ export function DeviceView() {
             The self-test could not run. {test.error}
           </div>
         )}
+        <DeviceAdvanced />
       </div>
-      <FollowersPanel />
-      <VolumeSettings />
-      <TraySettings />
+      <div className="dev-col">
+        <FollowersPanel />
+        <VolumeSettings />
+        <TraySettings />
+      </div>
+      </div>
     </section>
   );
 }

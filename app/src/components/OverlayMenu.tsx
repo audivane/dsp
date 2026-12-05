@@ -3,7 +3,7 @@
 // reference frequency, and the credits for the built-in data.
 
 import { useEffect, useRef, useState } from "react";
-import { fmtDb, parseNumber } from "../lib/format";
+import { fmtDb } from "../lib/format";
 import {
   BUILTIN_TARGETS,
   OVERLAY_COLOURS,
@@ -15,6 +15,7 @@ import {
   type OverlayKind,
 } from "../lib/overlays";
 import { store, useApp } from "../store/store";
+import { NumberInput } from "./NumberInput";
 import { Download, Eye, EyeOff, Layers, Trash } from "./Icons";
 
 const KIND_SHORT: Record<OverlayKind, string> = { target: "target", bounds: "band", measurement: "meas." };
@@ -35,16 +36,6 @@ const NEXT_COLOUR = (colour: string) => {
 
 function OverlayRow({ o }: { o: Overlay }) {
   const st = store();
-  const [offset, setOffset] = useState<string | null>(null);
-  const commitOffset = () => {
-    const t = offset;
-    setOffset(null);
-    if (t === null) return;
-    const v = parseNumber(t);
-    if (v === null) return;
-    const db = Math.round(Math.max(-60, Math.min(60, v)) * 10) / 10;
-    if (db !== o.offsetDb) st.updateOverlay(o.id, { offsetDb: db });
-  };
   return (
     <div className={"ov-row" + (o.visible ? "" : " off")}>
       <button
@@ -80,13 +71,15 @@ function OverlayRow({ o }: { o: Overlay }) {
         </button>
       )}
       <label className="ov-offset" title="Offset in dB: shifts the whole curve up or down (it stays normalised at the reference frequency)">
-        <input
-          value={offset ?? fmtDb(o.offsetDb, 1, false)}
-          onChange={(e) => setOffset(e.target.value)}
-          onBlur={commitOffset}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") (e.target as HTMLInputElement).blur();
-            else if (e.key === "Escape") setOffset(null);
+        <NumberInput
+          value={o.offsetDb}
+          min={-60}
+          max={60}
+          step={0.5}
+          format={(v) => fmtDb(v, 1, false)}
+          onCommit={(v) => {
+            const db = Math.round(v * 10) / 10;
+            if (db !== o.offsetDb) st.updateOverlay(o.id, { offsetDb: db });
           }}
           aria-label={`${o.name} offset in dB`}
         />
@@ -108,9 +101,8 @@ export function OverlayMenu() {
   const [alignLeft, setAlignLeft] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const [builtin, setBuiltin] = useState(BUILTIN_TARGETS[0]?.name ?? "__flat");
-  const [tilt, setTilt] = useState("-0.7");
+  const [tilt, setTilt] = useState(-0.7);
   const [kind, setKind] = useState<OverlayKind>("measurement");
-  const [refText, setRefText] = useState<string | null>(null);
   const panel = useRef<HTMLDivElement>(null);
   const file = useRef<HTMLInputElement>(null);
 
@@ -133,12 +125,7 @@ export function OverlayMenu() {
       return;
     }
     if (builtin === "__tilt") {
-      const v = parseNumber(tilt);
-      if (v === null || Math.abs(v) > 12) {
-        st.toast("Type a tilt in dB per octave, between −12 and +12.", "error");
-        return;
-      }
-      st.addOverlay(tiltTarget(Math.round(v * 10) / 10));
+      st.addOverlay(tiltTarget(tilt));
       return;
     }
     const t = BUILTIN_TARGETS.find((x) => x.name === builtin);
@@ -155,14 +142,6 @@ export function OverlayMenu() {
       return;
     }
     st.importOverlay(await list[0].text(), list[0].name, kind);
-  };
-
-  const commitRef = () => {
-    const t = refText;
-    setRefText(null);
-    if (t === null) return;
-    const hz = parseRefHz(t);
-    if (hz !== null) st.setOverlayRef(hz);
   };
 
   const groups = new Map<string, string[]>();
@@ -211,7 +190,7 @@ export function OverlayMenu() {
             </select>
             {builtin === "__tilt" && (
               <label className="ov-tilt" title="A straight line of this many dB per octave through 0 dB at 1 kHz">
-                <input value={tilt} onChange={(e) => setTilt(e.target.value)} aria-label="Tilt in dB per octave" />
+                <NumberInput value={tilt} min={-12} max={12} step={0.1} format={(v) => fmtDb(v, 1, false)} onCommit={(v) => setTilt(Math.round(v * 10) / 10)} aria-label="Tilt in dB per octave" />
                 <span>dB/oct</span>
               </label>
             )}
@@ -248,14 +227,10 @@ export function OverlayMenu() {
           <div className="ov-foot">
             <label className="ov-ref" title="Every overlay is shifted to sit on 0 dB at this frequency">
               <span>0 dB at</span>
-              <input
-                value={refText ?? String(refHz)}
-                onChange={(e) => setRefText(e.target.value)}
-                onBlur={commitRef}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") (e.target as HTMLInputElement).blur();
-                  else if (e.key === "Escape") setRefText(null);
-                }}
+              <NumberInput
+                value={refHz}
+                parse={parseRefHz}
+                onCommit={(hz) => st.setOverlayRef(hz)}
                 aria-label="Reference frequency in Hz"
               />
               <span>Hz</span>
