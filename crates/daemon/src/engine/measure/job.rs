@@ -2,7 +2,10 @@
 //! thread reads.
 
 use audivane_protocol::ipc::MeasureChain;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
 /// Why the audio thread ended a measurement early.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,12 +33,14 @@ pub enum MeasureFault {
     /// (`active`: its compensation pad, as its chain or the master's
     /// compensation moved).
     Muted = 9,
-    /// `active`: the main device's chain missed a worker deadline or the
+    /// `active`: a measured device's chain missed a worker deadline or the
     /// inline fallback exceeded the block's budget.
     Worker = 10,
     /// A routed device's chain was swapped while the run played there
     /// (`active`: any swap; `bypass`: one that changed its latency).
     ChainSwap = 11,
+    OverCeiling = 12,
+    Precondition = 13,
 }
 
 impl MeasureFault {
@@ -52,6 +57,8 @@ impl MeasureFault {
             9 => Self::Muted,
             10 => Self::Worker,
             11 => Self::ChainSwap,
+            12 => Self::OverCeiling,
+            13 => Self::Precondition,
             _ => Self::None,
         }
     }
@@ -76,7 +83,11 @@ impl MeasureFault {
                 "a routed follower was muted while it played the file (its chain compensation moved)"
             }
             Self::Worker => {
-                "the main device's chain missed a worker or inline fallback deadline during the run"
+                "a measured device's chain missed a worker or inline fallback deadline during the run"
+            }
+            Self::OverCeiling => "the measurement exceeded its PCM output ceiling",
+            Self::Precondition => {
+                "the main device or calibration changed while the measurement was arming"
             }
             Self::ChainSwap => {
                 "a routed device's chain changed during the run (a chain swap: settings were edited)"
@@ -193,6 +204,9 @@ pub struct MeasureDevice {
     pub last_frame: AtomicU64,
     /// The DAC has played up to `last_frame` (or the device never started).
     pub done: AtomicBool,
+    /// The old PCM stream was dropped, so its queued samples cannot play.
+    pub(crate) output_gone: AtomicBool,
+    pub(super) chain_ready: AtomicBool,
     /// Its output frame carrying file frame 0 (`f64` bits; NaN unset).
     pub start_frame: AtomicU64,
     /// When that frame leaves the queue, `CLOCK_MONOTONIC_RAW` ns (0 unset).
@@ -207,6 +221,10 @@ pub struct MeasureDevice {
     pub tail_frames: AtomicU64,
     /// Samples clamped at [`CEILING`](super::params::CEILING).
     pub clamped: AtomicU64,
+    pub(super) peak: AtomicU32,
+    pub(super) first_output: AtomicU64,
+    pub(super) over_at: AtomicU64,
+    pub(super) over_peak: AtomicU32,
     pub fault: AtomicU8,
     /// The DAC readings from the device's first touched frame until it
     /// drained (empty: not recorded; [`Self::with_readings`]).
@@ -236,12 +254,18 @@ impl MeasureDevice {
             stim_over: AtomicBool::new(false),
             last_frame: AtomicU64::new(f64::NAN.to_bits()),
             done: AtomicBool::new(false),
+            output_gone: AtomicBool::new(false),
+            chain_ready: AtomicBool::new(false),
             start_frame: AtomicU64::new(f64::NAN.to_bits()),
             start_time_ns: AtomicU64::new(0),
             chain_frames: AtomicU64::new(0f64.to_bits()),
             queue_frames: AtomicU64::new(f64::NAN.to_bits()),
             tail_frames: AtomicU64::new(0f64.to_bits()),
             clamped: AtomicU64::new(0),
+            peak: AtomicU32::new(0),
+            first_output: AtomicU64::new(u64::MAX),
+            over_at: AtomicU64::new(u64::MAX),
+            over_peak: AtomicU32::new(0),
             fault: AtomicU8::new(0),
             readings: Readings::default(),
         }
@@ -315,8 +339,8 @@ impl MeasureDevice {
 
     /// Nothing of the run is left on this device: drained, or (`ending`)
     /// never started.
-    pub fn finished(&self, ending: bool) -> bool {
-        self.done.load(Ordering::Acquire) || (ending && !self.started.load(Ordering::Acquire))
+    pub fn finished(&self, disarmed: bool) -> bool {
+        disarmed || self.done.load(Ordering::Acquire) || self.output_gone.load(Ordering::Acquire)
     }
 
     /// The run ends before this device touched a frame: it is over here.
@@ -367,12 +391,19 @@ pub struct MeasureJob {
     /// stays `f32`-exact (a crossfade rounded to `f32`), so a chain that
     /// passes the source unchanged passes the file unchanged too.
     pub f32_exact: bool,
+    /// An explicit ceiling in left-justified PCM units.
+    pub ceiling: Option<i32>,
+    pub(crate) expect_main: Option<String>,
+    pub(crate) expect_calibration: Option<u64>,
+    pub(crate) arm_guard: std::sync::OnceLock<super::ArmGuard>,
     pub devices: Vec<MeasureDevice>,
     /// The source frame file frame 0 plays at (`i64::MIN` until the
     /// master arms).
     pub s0: AtomicI64,
+    /// Pending, armed, or disarmed before either audio path could start.
+    arm_state: AtomicU8,
     /// Stop (the file fades out).
-    pub cancel: AtomicBool,
+    pub cancel: Arc<AtomicBool>,
     /// Every device is done (or the control side gave up): lift the mute.
     pub release: AtomicBool,
     /// The master's mute is back at unity after the run (or never fell).
@@ -403,13 +434,36 @@ impl MeasureJob {
             graph_rate,
             master_device: None,
             f32_exact,
+            ceiling: None,
+            expect_main: None,
+            expect_calibration: None,
+            arm_guard: std::sync::OnceLock::new(),
             devices,
             s0: AtomicI64::new(i64::MIN),
-            cancel: AtomicBool::new(false),
+            arm_state: AtomicU8::new(0),
+            cancel: Arc::new(AtomicBool::new(false)),
             release: AtomicBool::new(false),
             released: AtomicBool::new(false),
             fault: AtomicU8::new(0),
         }
+    }
+
+    /// Set an explicit ceiling on the control thread, after validating dBFS.
+    pub fn with_ceiling_dbfs(mut self, db: f64) -> Self {
+        self.ceiling = Some((10.0_f64.powf(db / 20.0) * 2_147_483_648.0).floor() as i32);
+        self
+    }
+
+    pub(super) fn try_arm(&self) -> bool {
+        self.arm_state
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub(crate) fn disarm_unstarted(&self) -> bool {
+        self.arm_state
+            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
+            != Err(1)
     }
 
     pub fn s0(&self) -> Option<u64> {

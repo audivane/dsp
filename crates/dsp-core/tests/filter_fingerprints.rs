@@ -349,7 +349,7 @@ fn context(rate: u32, ratio: RateRatio, pipelines: usize, channels: usize) -> Bu
 /// rules, then at a rational ratio the cost budget): `ok` or the refusal's
 /// class.
 fn preset_check(p: FilterPreset, rate: u32, ratio: RateRatio, pipelines: usize) -> &'static str {
-    match design::feasibility(
+    match design::feasibility_single(
         &catalogue::design(p),
         &context(rate, ratio, pipelines, CHANNELS),
     ) {
@@ -378,7 +378,7 @@ fn build_alone(
     channels: usize,
 ) -> Result<Box<dyn UpsamplerRuntime>, Refusal> {
     let cx = context(rate, ratio, PIPELINES[0], channels);
-    design::upsampler(named, &cx, 0.0).map(|rt| rt.expect("not a unity ratio"))
+    design::upsampler::direct(named, &cx, 0.0).map(|rt| rt.expect("not a unity ratio"))
 }
 
 /// The status from the two checks: the first refusal, `cost4` for a case
@@ -835,7 +835,7 @@ fn run_chain(inner: &Design, rate: u32, ratio: RateRatio) -> Outcome {
         max_block: MAX_BLOCK,
         irs: None,
     };
-    let ((built, records), bytes) = measure(|| capture(|| Chain::try_new(spec)));
+    let ((built, records), bytes) = measure(|| capture(|| Chain::try_new_resample_only(spec)));
     let mut memory = Memory {
         build: bytes,
         ..Memory::default()
@@ -1389,7 +1389,7 @@ fn estimate(case: &Case, gate: bool) -> u64 {
         Design::Preset(p) => match catalogue::design(*p) {
             FilterDesign::Kernel(_) => {
                 let cx = context(case.source_rate, case.ratio, PIPELINES[0], CHANNELS);
-                let Ok(plan) = design::feasibility(&catalogue::design(*p), &cx) else {
+                let Ok(plan) = design::feasibility_single(&catalogue::design(*p), &cx) else {
                     return 1 << 20;
                 };
                 let n = plan.grid_taps;
@@ -2231,4 +2231,38 @@ fn tier_a_fingerprints_rational_48_family() {
 #[ignore = "tier B: about half an hour; run before and after every filter refactor step"]
 fn tier_b_fingerprints() {
     run_tier("b", matrix::tier_b(), true, 1);
+}
+
+/// Cross-family pairs beyond the direct phase-table limit, through the
+/// ordinary playback constructor and the external-grid response.
+#[test]
+fn tier_a_fractional_bridge_landings() {
+    for (source, output) in [
+        (44_100, 1_536_000),
+        (44_100, 3_072_000),
+        (88_200, 3_072_000),
+        (96_000, 44_100),
+        (768_000, 44_100),
+    ] {
+        let ratio = RateRatio::from_rates(source, output);
+        let cx = context(source, ratio, 4, CHANNELS);
+        let named = Named {
+            design: catalogue::recommended(),
+            preset: None,
+        };
+        let p = design::upsampler::prepare(&named, &cx)
+            .unwrap_or_else(|e| panic!("{source} to {output}: {e}"));
+        if !audivane_protocol::ratio::direct_rational_geometry(ratio) {
+            assert!(p.plan.bridge.is_some());
+        }
+        let mut rt = design::build(&p, &cx, 0.0).unwrap().unwrap();
+        assert_eq!(rt.ratio(), ratio);
+        let test_frames = ratio.down as usize + MAX_BLOCK * 4;
+        let (impulses, _) = probe_impulses(&*rt, false);
+        let response = run_impulses(&mut *rt, CHANNELS, &impulses, test_frames);
+        assert!(response[0].iter().all(|x| x.is_finite()));
+        assert!(response[0].iter().any(|x| *x != 0.0));
+        let integer_only = Named::preset(FilterPreset::BlockFft);
+        assert!(design::upsampler(&integer_only, &cx, 0.0).is_err());
+    }
 }

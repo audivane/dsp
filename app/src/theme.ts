@@ -1,12 +1,11 @@
-// Skin choice (System / Midnight / Graphite / Light), persisted per viewer.
+// Skin choice (System / Dark / Light), persisted per viewer.
 
 import { useSyncExternalStore } from "react";
 
-export type Skin = "system" | "midnight" | "graphite" | "light";
+export type Skin = "system" | "dark" | "light";
 export const SKINS: { id: Skin; label: string }[] = [
   { id: "system", label: "System" },
-  { id: "midnight", label: "Midnight" },
-  { id: "graphite", label: "Graphite" },
+  { id: "dark", label: "Dark" },
   { id: "light", label: "Light" },
 ];
 
@@ -17,11 +16,17 @@ let current: Skin = read();
 function read(): Skin {
   try {
     const v = localStorage.getItem(KEY);
-    if (v === "system" || v === "midnight" || v === "graphite" || v === "light") return v;
+    // Midnight was renamed Dark and Graphite was retired: both move to Dark
+    // and the new name is saved.
+    if (v === "midnight" || v === "graphite") {
+      localStorage.setItem(KEY, "dark");
+      return "dark";
+    }
+    if (v === "system" || v === "dark" || v === "light") return v;
   } catch {
     /* ignore */
   }
-  return "graphite";
+  return "dark";
 }
 
 function prefersDark(): boolean {
@@ -33,7 +38,7 @@ function prefersDark(): boolean {
 }
 
 export function resolvedSkin(s: Skin = current): Exclude<Skin, "system"> {
-  return s === "system" ? (prefersDark() ? "graphite" : "light") : s;
+  return s === "system" ? (prefersDark() ? "dark" : "light") : s;
 }
 
 function apply() {

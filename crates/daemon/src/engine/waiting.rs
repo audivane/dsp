@@ -65,6 +65,11 @@ impl WaitingEngine {
 }
 
 /// User-facing text for an engine that could not start on `device`.
+/// The waiting engine's reason where the OS has no output driver yet
+/// ([`super::HAS_OUTPUT_DRIVER`]).
+pub const NO_ENGINE_TEXT: &str = "No audio engine on this platform yet. Settings, presets and \
+     filters can be edited; nothing plays.";
+
 pub fn start_error_text(device: &str, present: bool, err: &str) -> String {
     if present {
         format!("Cannot open output device {device}: {err}")
@@ -120,6 +125,7 @@ impl Engine for WaitingEngine {
             quantum: audivane_protocol::scaled_quantum(cfg.quantum, cfg.rate.default_rate),
             latency_ms: 0.0,
             filter_latency_ms: 0.0,
+            fractional_bridges: [None; 2],
             conv_latency_ms: 0.0,
             xruns: 0,
             dsp_load: 0.0,

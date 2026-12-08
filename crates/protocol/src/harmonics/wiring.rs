@@ -481,6 +481,64 @@ pub struct HarmonicsApproximation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub circuit_fit: Option<HarmonicsFitCalibration>,
+    /// The device's input gain while this approximation plays, dB
+    /// ([`HARMONICS_INPUT_GAIN_DB`]; `None`: the device's own,
+    /// [`HarmonicsAmplifier::input_gain_db`]). Picking a stock approximation
+    /// sets it so a full-scale Source reaches the curve's edge, and the
+    /// device's own gain stays the circuit's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub input_gain_db: Option<f64>,
+    /// The circuit's sub-sonic high-pass at the device input (coupling
+    /// capacitors, a DC servo, and a transformer's low corner where the
+    /// output network has none), measured from the circuit. `None`: not
+    /// measured, nothing filtered (a fit made before it existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub input_high_pass: Option<HarmonicsInputHighPass>,
+}
+
+/// Fewest and most hertz of an input high-pass corner
+/// ([`HarmonicsInputHighPass::corners_hz`]).
+pub const HARMONICS_INPUT_HIGH_PASS_HZ: std::ops::RangeInclusive<f64> = 0.01..=50.0;
+/// The lowest corner a measurement places, Hz: where the Approximation
+/// already rolls off as much as its circuit, a section here still keeps DC
+/// from its layers within seconds and changes 1 Hz by under 0.01 dB. A fit
+/// from before measured corners existed loads with it.
+pub const HARMONICS_INPUT_HIGH_PASS_FLOOR_HZ: f64 = 0.05;
+/// Most first-order sections of an input high-pass.
+pub const HARMONICS_INPUT_HIGH_PASS_SECTIONS: usize = 4;
+
+/// A cascade of first-order high-pass sections at an Approximation's input:
+/// each `s / (s + 2π f_c)`, so DC is blocked exactly and the music above
+/// the corners passes at unity. Empty: measured, and the circuit passes DC.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(deny_unknown_fields)]
+pub struct HarmonicsInputHighPass {
+    /// Each section's corner, Hz ([`HARMONICS_INPUT_HIGH_PASS_HZ`], at most
+    /// [`HARMONICS_INPUT_HIGH_PASS_SECTIONS`]).
+    pub corners_hz: Vec<f64>,
+}
+
+impl HarmonicsInputHighPass {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.corners_hz.len() > HARMONICS_INPUT_HIGH_PASS_SECTIONS {
+            return Err(format!(
+                "corners_hz holds at most {HARMONICS_INPUT_HIGH_PASS_SECTIONS} corners"
+            ));
+        }
+        for &hz in &self.corners_hz {
+            if !(hz.is_finite() && HARMONICS_INPUT_HIGH_PASS_HZ.contains(&hz)) {
+                return Err(format!(
+                    "corners_hz must be between {} and {} Hz (got {hz})",
+                    HARMONICS_INPUT_HIGH_PASS_HZ.start(),
+                    HARMONICS_INPUT_HIGH_PASS_HZ.end()
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Calibration of the fitted path and the source of its parameters.
@@ -658,11 +716,11 @@ impl HarmonicsDevice {
         }
     }
 
-    /// The device's input gain (its sensitivity), dB (0 on anything but an
-    /// amplifier).
+    /// The device's input gain (its sensitivity) with its active model, dB
+    /// (0 on anything but an amplifier).
     pub fn input_gain_db(&self) -> f64 {
         match &self.kind {
-            HarmonicsDeviceKind::Amplifier(amp) => amp.input_gain_db,
+            HarmonicsDeviceKind::Amplifier(amp) => amp.input_gain_db_for(amp.active_model),
             _ => 0.0,
         }
     }
@@ -702,6 +760,8 @@ impl HarmonicsDevice {
                     output_network: None,
                     pp_supply: None,
                     circuit_fit: None,
+                    input_gain_db: None,
+                    input_high_pass: None,
                 }),
             })),
         }
@@ -1025,16 +1085,24 @@ impl HarmonicsDevice {
                         "trim_db must be between {HARMONICS_TRIM_MIN_DB} and 0 dB"
                     ));
                 }
-                if (amp.trim_db != 0.0 || amp.input_gain_db != 0.0) && self.is_recording() {
+                let fit_gain = amp.approximation.as_ref().and_then(|fit| fit.input_gain_db);
+                if (amp.trim_db != 0.0 || amp.input_gain_db != 0.0 || fit_gain.is_some())
+                    && self.is_recording()
+                {
                     return Err("a recording device has no trim or input gain".into());
                 }
                 amp.pot.validate("pot.ohm")?;
-                if !HARMONICS_INPUT_GAIN_DB.contains(&amp.input_gain_db) {
-                    return Err(format!(
-                        "input_gain_db must be between {} and {} dB",
-                        HARMONICS_INPUT_GAIN_DB.start(),
-                        HARMONICS_INPUT_GAIN_DB.end()
-                    ));
+                for (field, gain) in [
+                    ("input_gain_db", Some(amp.input_gain_db)),
+                    ("approximation.input_gain_db", fit_gain),
+                ] {
+                    if gain.is_some_and(|gain| !HARMONICS_INPUT_GAIN_DB.contains(&gain)) {
+                        return Err(format!(
+                            "{field} must be between {} and {} dB",
+                            HARMONICS_INPUT_GAIN_DB.start(),
+                            HARMONICS_INPUT_GAIN_DB.end()
+                        ));
+                    }
                 }
                 amp.validate(output)?;
                 true
@@ -1081,6 +1149,19 @@ impl HarmonicsDevice {
 }
 
 impl HarmonicsAmplifier {
+    /// The input gain while `model` plays, dB: an approximation's own
+    /// ([`HarmonicsApproximation::input_gain_db`]) or the device's.
+    pub fn input_gain_db_for(&self, model: HarmonicsModelKind) -> f64 {
+        match model {
+            HarmonicsModelKind::Approximation => self
+                .approximation
+                .as_ref()
+                .and_then(|fit| fit.input_gain_db)
+                .unwrap_or(self.input_gain_db),
+            HarmonicsModelKind::Circuit => self.input_gain_db,
+        }
+    }
+
     fn validate(&self, output: &HarmonicsOutputJack) -> Result<(), String> {
         let present = match self.active_model {
             HarmonicsModelKind::Circuit => self.circuit.is_some(),
@@ -1131,6 +1212,11 @@ impl HarmonicsAmplifier {
                     0.0,
                     1e6,
                 )?;
+            }
+            if let Some(high_pass) = &approx.input_high_pass {
+                high_pass
+                    .validate()
+                    .map_err(|e| format!("approximation.input_high_pass.{e}"))?;
             }
             if let Some(network) = &approx.output_network {
                 network

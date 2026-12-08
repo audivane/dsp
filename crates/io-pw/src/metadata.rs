@@ -39,6 +39,8 @@ pub struct PersistedKeyEntry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsRestoreFile {
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_cookie: Option<u32>,
     pub keys: BTreeMap<String, PersistedKeyEntry>,
 }
 
@@ -75,6 +77,7 @@ fn is_managed_key(key: &str) -> bool {
 pub struct MetadataTracker {
     restore_path: PathBuf,
     snapshot_synced: bool,
+    server_cookie: Option<u32>,
     dirty: bool,
     live: BTreeMap<String, Option<MetadataValue>>,
     originals: BTreeMap<String, Option<MetadataValue>>,
@@ -92,6 +95,7 @@ impl MetadataTracker {
         Self {
             restore_path,
             snapshot_synced: false,
+            server_cookie: None,
             dirty: false,
             live: BTreeMap::new(),
             originals: BTreeMap::new(),
@@ -99,6 +103,10 @@ impl MetadataTracker {
             owned: BTreeMap::new(),
             pending_self_writes: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn set_server_cookie(&mut self, cookie: u32) {
+        self.server_cookie = Some(cookie);
     }
 
     pub fn restore_path(&self) -> &Path {
@@ -178,6 +186,7 @@ impl MetadataTracker {
             }
             if let Err(e) = Self::persist_snapshot(
                 &self.restore_path,
+                self.server_cookie,
                 &self.originals,
                 &self.last_written,
                 &self.owned,
@@ -196,7 +205,9 @@ impl MetadataTracker {
         self.snapshot_synced = true;
         let mut recovery_ops = Vec::new();
 
-        if let Some(prev) = self.read_restore_file() {
+        if let Some(prev) = self.read_restore_file()
+            && !matches!((prev.server_cookie, self.server_cookie), (Some(old), Some(current)) if old != current)
+        {
             log::warn!(
                 "Found stale PipeWire metadata restore file at {}; recovering original settings",
                 self.restore_path.display()
@@ -307,6 +318,7 @@ impl MetadataTracker {
         if !ops.is_empty() {
             Self::persist_snapshot(
                 &self.restore_path,
+                self.server_cookie,
                 &cand_originals,
                 &cand_last_written,
                 &cand_owned,
@@ -375,6 +387,7 @@ impl MetadataTracker {
 
     fn persist_snapshot(
         restore_path: &Path,
+        server_cookie: Option<u32>,
         originals: &BTreeMap<String, Option<MetadataValue>>,
         last_written: &BTreeMap<String, Option<MetadataValue>>,
         owned_map: &BTreeMap<String, bool>,
@@ -402,6 +415,7 @@ impl MetadataTracker {
         }
         let payload = SettingsRestoreFile {
             version: RESTORE_FILE_VERSION,
+            server_cookie,
             keys,
         };
         let json = serde_json::to_string_pretty(&payload).map_err(std::io::Error::other)?;
@@ -460,6 +474,28 @@ mod tests {
         ));
         let path = dir.join("settings-restore.json");
         (dir, path)
+    }
+
+    #[test]
+    fn a_new_server_can_start_with_the_old_written_value_and_keep_it() {
+        let (dir, path) = temp_restore_path("new-server");
+        let key = "clock.force-rate";
+        let ty = "Spa:String:JSON";
+        let mut first = MetadataTracker::with_path(path.clone());
+        first.set_server_cookie(101);
+        first.on_property(0, Some(key), Some(ty), Some("0"));
+        assert!(first.complete_initial_sync_and_recover().is_empty());
+        first.plan_writes(&[(key, ty, "48000")]).unwrap();
+
+        let mut next = MetadataTracker::with_path(path.clone());
+        next.set_server_cookie(102);
+        next.on_property(0, Some(key), Some(ty), Some("48000"));
+        assert!(next.complete_initial_sync_and_recover().is_empty());
+        next.plan_writes(&[(key, ty, "96000")]).unwrap();
+        let restore = next.plan_restore();
+        assert_eq!(restore.len(), 1);
+        assert_eq!(restore[0].value.as_deref(), Some("48000"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

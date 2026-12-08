@@ -233,6 +233,7 @@ impl Daemon {
             graph.shutdown();
         }
         self.engine.shutdown();
+        self.service.measurement_engine_closed();
         self.service.stop_persist();
     }
 }
@@ -245,7 +246,7 @@ const VOLUME_IDLE_WAIT: Duration = Duration::from_millis(200);
 /// guarded rises.
 fn spawn_volume_thread(
     service: Arc<Service>,
-    rx: mpsc::Receiver<audivane_io_pw::SinkVolumeRequest>,
+    rx: mpsc::Receiver<audivane_io_core::sink_volume::SinkVolumeRequest>,
     stop: Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
     let spawned = std::thread::Builder::new()
@@ -324,7 +325,7 @@ fn spawn_identity_thread(service: Arc<Service>, stop: Arc<AtomicBool>) -> Option
 const DEVICE_WATCH_TICK: Duration = Duration::from_millis(200);
 
 /// When the output device goes while something plays through Audivane:
-/// pause the players (MPRIS) if `device_lost` is `pause`. Only the
+/// pause the players if `device_lost` is `pause`. Only the
 /// transition into waiting counts, so a start-up without the device, or a
 /// device that stays away, pauses nothing.
 #[derive(Debug, Default)]
@@ -372,6 +373,9 @@ fn spawn_device_thread(service: Arc<Service>, stop: Arc<AtomicBool>) -> Option<J
                 if watch.observe(snap.state, snap.waiting_for_device, action, Instant::now()) {
                     // The streams still linked to our sinks: their players
                     // are the ones to pause (the sinks stay up meanwhile).
+                    #[cfg(windows)]
+                    let streams = service.graph().map(|graph| graph.pause_candidates());
+                    #[cfg(not(windows))]
                     let streams = service.graph().map(|graph| {
                         graph
                             .facts()
@@ -385,9 +389,11 @@ fn spawn_device_thread(service: Arc<Service>, stop: Arc<AtomicBool>) -> Option<J
                             .collect::<Vec<_>>()
                     });
                     let paused = crate::control::mpris::pause_playing(streams.as_deref());
+                    #[cfg(not(windows))]
                     if paused.is_empty() {
-                        log::info!("output device gone; no MPRIS player to pause");
-                    } else {
+                        log::info!("output device gone; no player to pause");
+                    }
+                    if !paused.is_empty() {
                         log::info!("output device gone; paused {}", paused.join(", "));
                     }
                 }

@@ -35,7 +35,8 @@ pub struct RealEngine {
     spectrum: Mutex<Option<SpectrumWorker>>,
     harmonics_live: Mutex<Option<harmonics_live::HarmonicsLiveWorker>>,
     chain_generation: Arc<AtomicU64>,
-    driver: EngineDriverHandle,
+    fractional_rungs: Arc<std::sync::atomic::AtomicU32>,
+    driver: PlatformDriver,
     device_name: Mutex<String>,
     reaper_stop: Arc<AtomicBool>,
     reaper_paused: Arc<AtomicBool>,
@@ -45,6 +46,7 @@ pub struct RealEngine {
     varispeed_applied: Arc<varispeed::VarispeedApplied>,
     /// The master's measurement slot (`measure_play`).
     measure_slot: Arc<measure::MeasureSlot>,
+    measure_revision: Arc<measure::Revision>,
     /// Old measurement jobs an audio thread had not handed back when their
     /// run ended: the reaper drops each once it has.
     measure_retired: Arc<Mutex<Vec<Arc<measure::MeasureJob>>>>,
@@ -55,7 +57,7 @@ pub struct RealEngine {
 #[derive(Clone, Debug, PartialEq)]
 pub struct VarispeedStatus {
     pub applied: varispeed::VarispeedAppliedSnapshot,
-    pub driver: audivane_io_pw::varispeed_rt::VarispeedDriverSnapshot,
+    pub driver: audivane_io_core::varispeed_rt::VarispeedDriverSnapshot,
     pub rt_load_max: f64,
     pub error: Option<String>,
 }
@@ -70,13 +72,13 @@ pub struct VarispeedStatus {
 /// state (`1.0` while inactive).
 fn build_varispeed_status(
     applied: varispeed::VarispeedAppliedSnapshot,
-    driver: audivane_io_pw::varispeed_rt::VarispeedDriverSnapshot,
+    driver: audivane_io_core::varispeed_rt::VarispeedDriverSnapshot,
     host_enabled: bool,
     host_requested: f64,
     error: Option<String>,
 ) -> audivane_protocol::ipc::VarispeedStatus {
-    use audivane_io_pw::varispeed_rt::VarispeedHold;
-    use audivane_io_pw::varispeed_sched::{CapReason, HeldReason};
+    use audivane_io_core::varispeed_rt::VarispeedHold;
+    use audivane_io_core::varispeed_sched::{CapReason, HeldReason};
     use audivane_protocol::ipc::{
         VARISPEED_MAX_SPEED, VarispeedCapReason, VarispeedHeldReason, VarispeedOverloadHold,
         VarispeedStatus as WireVarispeedStatus,
@@ -279,7 +281,13 @@ impl RealEngine {
             .map_err(|_| EngineError::new(RpcError::INTERNAL, "engine builder lock poisoned"))?;
         let drv_snap = self.driver.snapshot();
         let ab_changed = st.cfg.ab != cfg.ab;
-        let force_reopen = st.apply_config_at_landing(
+        let change = if kind == ApplyKind::CalibrationReload {
+            Some(measure::RevisionChange::Bundle)
+        } else {
+            measure::RevisionChange::between(&st.cfg, cfg)
+        };
+        let previous = change.map(|_| self.measure_revision.begin());
+        let applied = st.apply_config_at_landing(
             cfg,
             &self.mirror,
             drv_snap.state,
@@ -288,7 +296,14 @@ impl RealEngine {
             Some(&self.driver),
             landing,
             kind,
-        )?;
+        );
+        if let Some(previous) = previous
+            && applied.is_err()
+        {
+            self.measure_revision.end(previous, None);
+        }
+        let applied = applied?;
+        let force_reopen = applied.force_reopen;
 
         log::debug!(
             "engine apply: gen={} built_gen={} force_reopen={force_reopen} rate={} dsp_enabled={} target={:?}",
@@ -308,6 +323,15 @@ impl RealEngine {
         }
         let drv_cfg = to_driver_config(cfg);
         self.driver.update_config(drv_cfg, force_reopen);
+        // A reload that reuses the master leaves any earlier requirement in place.
+        if kind == ApplyKind::CalibrationReload
+            && let Some(generation) = applied.master_generation
+        {
+            self.measure_revision.require_main_generation(generation);
+        }
+        if let Some(previous) = previous {
+            self.measure_revision.end(previous, change);
+        }
         drop(st);
         Ok(())
     }
@@ -420,6 +444,10 @@ impl Engine for RealEngine {
         self.apply_inner(cfg, None, ApplyKind::Edit)
     }
 
+    fn apply_calibration_reload(&self, cfg: &EngineConfig) -> Result<(), EngineError> {
+        self.apply_inner(cfg, None, ApplyKind::CalibrationReload)
+    }
+
     fn apply_internal(&self, cfg: &EngineConfig) -> Result<(), EngineError> {
         self.apply_inner(cfg, None, ApplyKind::Internal)
     }
@@ -468,6 +496,7 @@ impl Engine for RealEngine {
                 "A/B is not configured",
             ));
         }
+        let previous = (st.ab_side != side).then(|| self.measure_revision.begin());
         st.ab_side = side;
         // The offset as the pair applies it (with the sides' calibrations).
         let gains = if self
@@ -491,12 +520,25 @@ impl Engine for RealEngine {
         };
         // The pair restarts its own counts on the select.
         self.meters.reset_ab_overs();
-        st.push_cmd(
+        let result = st.push_cmd(
             RtDspCmd::AbSelect { side, crossfade_ms },
             Some(&self.driver),
-        )?;
+        );
+        if let Some(previous) = previous {
+            self.measure_revision
+                .end(previous, Some(measure::RevisionChange::Selection));
+        }
+        result?;
 
         Ok(ab_status(side, gains.unwrap_or_default()))
+    }
+
+    fn windows_endpoint_status(&self) -> Option<audivane_protocol::ipc::WindowsEndpointStatus> {
+        self.driver.windows_endpoint_status()
+    }
+
+    fn direct_precision_limited(&self) -> bool {
+        self.driver.direct_precision_limited()
     }
 
     fn snapshot(&self) -> EngineSnapshot {
@@ -560,7 +602,17 @@ impl Engine for RealEngine {
             .mirror
             .load_calibration_held_generation
             .load(Ordering::Acquire);
+        let fractional_rungs = self.fractional_rungs.load(Ordering::Acquire);
+        let fractional_bridges = if dsp_active && drv.active_sink == Some(SinkChoice::Dsp) {
+            [fractional_rungs & 0xff, fractional_rungs >> 8].map(|rung| {
+                audivane_dsp_core::design::fractional::Bridge::new(drv.graph_rate, drv.ratio, rung)
+                    .map(|bridge| bridge.wire())
+            })
+        } else {
+            [None; 2]
+        };
         EngineSnapshot {
+            fractional_bridges,
             state: drv.state,
             device,
             error: drv
@@ -769,6 +821,13 @@ impl Engine for RealEngine {
             .map_err(|e| EngineError::new(RpcError::IO, format!("acquire_device failed: {e}")))
     }
 
+    fn follower_device_caps(
+        &self,
+        device: &str,
+    ) -> Option<Arc<audivane_protocol::ipc::DeviceCapabilities>> {
+        self.builder.lock().ok()?.followers.device_caps(device)
+    }
+
     fn cpu_rates(&self) -> Option<&'static audivane_dsp_core::cpu_bench::KernelRates> {
         Some(crate::control::cpu_budget::machine())
     }
@@ -843,12 +902,34 @@ impl Engine for RealEngine {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn pipewire_reconnecting(&self) -> bool {
+        self.driver.pipewire_reconnecting()
+    }
+
     fn needs_restart(&self) -> bool {
         self.driver.audio_thread_ended()
     }
 
     fn outputs(&self) -> Option<OutputsStatus> {
         self.builder.lock().ok().map(|st| st.outputs_status())
+    }
+
+    fn calibration_revision(&self) -> u64 {
+        let _builder = self.builder.lock().unwrap_or_else(|e| e.into_inner());
+        self.measure_revision.epoch()
+    }
+
+    fn calibration_status_revision(
+        &self,
+        cfg: &audivane_protocol::ipc::CalibrationConfig,
+    ) -> Option<u64> {
+        let st = self.builder.lock().ok()?;
+        (st.cfg.calibration.as_ref() == Some(cfg)).then(|| self.measure_revision.epoch())
+    }
+
+    fn calibration_change_message(&self, expected: u64) -> &'static str {
+        self.measure_revision.change_message(expected)
     }
 
     fn measure_post(&self, job: Option<Arc<measure::MeasureJob>>) -> Result<(), EngineError> {
@@ -858,7 +939,7 @@ impl Engine for RealEngine {
             .map_err(|_| EngineError::new(RpcError::INTERNAL, "engine builder lock poisoned"))?;
         match job {
             Some(job) => {
-                if let Some(want) = &job.master_device {
+                if let Some(want) = job.expect_main.as_ref().or(job.master_device.as_ref()) {
                     let now = self
                         .device_name
                         .lock()
@@ -866,33 +947,44 @@ impl Engine for RealEngine {
                         .unwrap_or_default();
                     if *want != now {
                         return Err(EngineError::new(
-                            RpcError::BAD_STATE,
+                            RpcError::STALE_REVISION,
                             format!("the main device changed ({want} to {now})"),
                         ));
                     }
                 }
-                for d in &job.devices {
-                    if let Some(f) = &d.follower
-                        && st.followers.controls(f).is_none()
+                let epoch = self.measure_revision.epoch();
+                if let Some(expected) = job.expect_calibration {
+                    if expected != epoch {
+                        return Err(EngineError::new(
+                            RpcError::STALE_REVISION,
+                            self.measure_revision.change_message(expected),
+                        ));
+                    }
+                    if st.cfg.calibration.as_ref().is_none_or(|c| !c.enabled)
+                        || st.ab_side != AbSide::A
                     {
                         return Err(EngineError::new(
-                            RpcError::BAD_STATE,
-                            format!("{f} is not a running follower"),
+                            RpcError::STALE_REVISION,
+                            "the loaded calibration is not selected and enabled",
                         ));
                     }
                 }
+                if job.expect_main.is_some() || job.expect_calibration.is_some() {
+                    let _ = job.arm_guard.set(measure::ArmGuard {
+                        epoch,
+                        revision: Arc::clone(&self.measure_revision),
+                        pending_main_swap: Arc::clone(&st.has_pending_swap),
+                        calibration: job.expect_calibration.is_some(),
+                    });
+                }
+                st.followers
+                    .post_measurement(&job)
+                    .map_err(|e| EngineError::new(RpcError::IO, e))?;
                 let master = job
                     .devices
                     .iter()
                     .position(|d| d.follower.is_none())
                     .unwrap_or(measure::NO_DEVICE);
-                for (i, d) in job.devices.iter().enumerate() {
-                    if let Some(f) = &d.follower
-                        && let Some(c) = st.followers.controls(f)
-                    {
-                        c.measure_slot().post(Some((Arc::clone(&job), i)));
-                    }
-                }
                 // The master last: it arms and picks the start, which the
                 // followers then find.
                 self.measure_slot.post(Some((job, master)));

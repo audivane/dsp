@@ -1,9 +1,12 @@
 //! The job: wait for the engine and the followers, then build each device's
 //! buffer.
 
-use super::{Run, STOPPED};
+use super::{Run, RunFailure};
 use crate::engine::measure::{MeasureDevice, MeasureJob};
-use audivane_protocol::ipc::{MeasureChain, MeasureDeviceTiming};
+use audivane_protocol::ipc::{
+    FollowerState, MeasureCeilingPreflight, MeasureChain, MeasureDeviceTiming, MeasureErrorCode,
+    MeasureErrorReason,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,14 +17,41 @@ use super::super::ready::{ReadyGate, readiness};
 
 impl Run {
     /// Wait for the engine and the followers, then build the job.
-    pub(super) fn prepare(&self) -> Result<Arc<MeasureJob>, String> {
+    pub(super) fn prepare(&self) -> Result<Arc<MeasureJob>, RunFailure> {
         let mut gate = ReadyGate::new(Instant::now());
         let plan = loop {
             if self.stopped() {
-                return Err(STOPPED.into());
+                return Err(RunFailure::cancelled());
             }
             let snap = self.engine.snapshot();
+            if snap.device != self.master && !snap.device.is_empty() {
+                return Err(RunFailure::precondition(
+                    MeasureErrorReason::MainDevice,
+                    format!(
+                        "the main device changed ({} to {})",
+                        self.master, snap.device
+                    ),
+                ));
+            }
+            if snap.waiting_for_device {
+                return Err(RunFailure::new(
+                    MeasureErrorCode::DeviceLost,
+                    format!("the main device {} is unavailable", self.master),
+                ));
+            }
             let outputs = self.engine.outputs().unwrap_or_default();
+            if let Some(lost) = outputs.followers.iter().find(|f| {
+                f.state == FollowerState::Lost
+                    && self
+                        .routes
+                        .iter()
+                        .any(|(dev, _)| dev.as_deref() == Some(&f.device))
+            }) {
+                return Err(RunFailure::new(
+                    MeasureErrorCode::DeviceLost,
+                    format!("follower {} is unavailable", lost.device),
+                ));
+            }
             let check = readiness(&snap, &outputs, &self.routes, self.req.chain)?;
             if let Some(plan) = gate.step(Instant::now(), check)? {
                 break plan;
@@ -56,7 +86,7 @@ impl Run {
                 plan.graph_rate.max(plan.output_rate),
                 projected >> 20,
                 MAX_SAMPLES >> 20
-            ));
+            ).into());
         }
         let limit = max_peak_dbfs(self.req.chain);
         let mut devices = Vec::new();
@@ -78,6 +108,10 @@ impl Run {
                     self.wav.rate
                 ));
             }
+            if self.stopped() {
+                return Err(RunFailure::cancelled());
+            }
+            let mut prepared_peak = f64::NEG_INFINITY;
             let mut routes = Vec::new();
             for &(channel, src) in chans {
                 let x = &self.wav.channels[src];
@@ -87,19 +121,23 @@ impl Run {
                     x.clone()
                 };
                 let p = peak_dbfs(&samples);
+                prepared_peak = prepared_peak.max(p);
                 if p > limit {
                     return Err(format!(
                         "after resampling to {rate} Hz the file peaks at {p:.2} dBFS on {name} channel {channel}, above {limit} dBFS"
-                    ));
+                    ).into());
                 }
                 total += samples.len();
                 if total > MAX_SAMPLES {
                     return Err(format!(
                         "the file is too long for {rate} Hz (more than {} M samples for every device together)",
                         MAX_SAMPLES >> 20
-                    ));
+                    ).into());
                 }
                 routes.push((channel, samples));
+            }
+            if master_bypass && self.req.mute_others {
+                self.check_bypass_ceiling(name, prepared_peak)?;
             }
             timing.push(MeasureDeviceTiming {
                 device: name.clone(),
@@ -118,6 +156,8 @@ impl Run {
                 clamped_samples: 0,
                 drained: false,
                 continuity: None,
+                peak_dbfs: None,
+                over_ceiling: None,
             });
             let readings = readings_capacity(
                 self.req.lead_in_ms,
@@ -141,6 +181,12 @@ impl Run {
             devices,
         );
         job.master_device = Some(plan.master);
+        job.expect_main = self.expect_main.clone();
+        job.expect_calibration = self.expect_calibration;
+        job.cancel = Arc::clone(&self.state.stop);
+        if let Some(db) = self.ceiling_dbfs {
+            job = job.with_ceiling_dbfs(db);
+        }
         let job = Arc::new(job);
         self.set(|s| {
             s.graph_rate_hz = plan.graph_rate;
@@ -148,5 +194,48 @@ impl Run {
             s.notes = notes;
         });
         Ok(job)
+    }
+
+    /// The main bypass is a prepared device-rate file plus bounded noise at
+    /// the live digital volume. Its preflight is conservative; the final
+    /// output check still governs after any change to the volume or format.
+    fn check_bypass_ceiling(&self, device: &str, file_peak_dbfs: f64) -> Result<(), RunFailure> {
+        let Some(ceiling_dbfs) = self.ceiling_dbfs else {
+            return Ok(());
+        };
+        let snapshot = self.engine.snapshot();
+        let (Some(volume), Some(format)) = (snapshot.volume, snapshot.format) else {
+            return Ok(());
+        };
+        if volume.muted {
+            return Ok(());
+        }
+        let noise = self
+            .req
+            .keepalive_db
+            .map_or(0.0, |db| 10.0_f64.powf(db / 20.0) * 3.0_f64.sqrt());
+        let peak = (10.0_f64.powf(file_peak_dbfs / 20.0) + noise)
+            * 10.0_f64.powf(volume.software_db / 20.0);
+        let margin = 2.0 * 2.0_f64.powi(1 - format.bits() as i32);
+        let estimated_peak_dbfs = 20.0 * (peak + margin).log10();
+        if estimated_peak_dbfs <= ceiling_dbfs {
+            return Ok(());
+        }
+        let by_db = estimated_peak_dbfs - ceiling_dbfs;
+        self.set(|status| {
+            status.ceiling_preflight = Some(MeasureCeilingPreflight {
+                device: device.into(),
+                ceiling_dbfs,
+                estimated_peak_dbfs,
+                by_db,
+                gain_db: volume.software_db,
+            })
+        });
+        Err(RunFailure::new(
+            MeasureErrorCode::OverCeiling,
+            format!(
+                "{device}: bypass may exceed the {ceiling_dbfs:.2} dBFS ceiling by {by_db:.2} dB"
+            ),
+        ))
     }
 }

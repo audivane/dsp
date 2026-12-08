@@ -1,5 +1,9 @@
 //! Direct ALSA `hw:` output, DAC clock source, `ReserveDevice1` D-Bus
 //! ownership, and `rtkit` real-time thread promotion.
+//!
+//! Linux only; the crate is empty elsewhere.
+
+#![cfg(target_os = "linux")]
 
 pub mod caps;
 pub mod error;
@@ -13,7 +17,7 @@ pub use caps::{PROBE_FORMATS, plan_open, probe_pcm, probe_rates, ratio_ladder};
 pub use error::{AlsaError, Result};
 pub use mixer::{
     MixerApplyOutcome, MixerElementCandidate, PREFERRED_PLAYBACK_CONTROLS, PlaybackChannel,
-    apply_playback_volume, select_playback_element,
+    PlaybackVolume, apply_playback_volume, playback_volume, select_playback_element,
 };
 pub use pcm::{
     AlsaConfig, AlsaOutput, FORMAT_PREFERENCE, NegotiatedParams, OpenPcm, RatioOpen,

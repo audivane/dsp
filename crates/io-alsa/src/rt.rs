@@ -71,7 +71,8 @@ static AUDIO_DEMOTIONS: AtomicU64 = AtomicU64::new(0);
 /// refused.
 static AUDIO_DEMOTION_FAILURES: AtomicU64 = AtomicU64::new(0);
 /// Most helper threads the handler demotes by id.
-pub const MAX_HELPER_THREADS: usize = 8;
+// Three main workers, plus the playback thread and worker of three followers.
+pub const MAX_HELPER_THREADS: usize = 9;
 /// Registered helper threads ([`register_helper_thread`]); 0: a free entry.
 static HELPER_TIDS: [AtomicI32; MAX_HELPER_THREADS] =
     [const { AtomicI32::new(0) }; MAX_HELPER_THREADS];

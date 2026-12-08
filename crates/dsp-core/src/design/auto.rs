@@ -507,6 +507,7 @@ struct CacheKey {
     up: u32,
     down: u32,
     target: u64,
+    reference: u64,
 }
 
 /// Entries are small (design parameters, not kernels). One validation adds
@@ -608,6 +609,41 @@ pub fn automatic_design_for(
     searched_for(cfg, ratio).0
 }
 
+/// Search the real primary grid with the external lower Nyquist.
+pub(crate) fn primary_design(
+    cfg: &ManualConfig,
+    ratio: RateRatio,
+    reference: f64,
+) -> (Result<UpsamplerDesign, String>, u64) {
+    if reference == f64::from(ratio.up) {
+        return searched_for(cfg, ratio);
+    }
+    let cfg = &normalised(cfg);
+    let target = match automatic_target(cfg) {
+        Ok(a) => a,
+        Err(e) => return (Err(e), 0),
+    };
+    let key = CacheKey {
+        window: cfg.window,
+        phase: cfg.phase,
+        phase_mix: cfg.phase_mix.to_bits(),
+        pass: cfg.band.passband_end.to_bits(),
+        stop: cfg.band.stopband_start.to_bits(),
+        up: ratio.up,
+        down: ratio.down,
+        target: target.to_bits(),
+        reference: reference.to_bits(),
+    };
+    if let Some(hit) = cache().lock().ok().and_then(|mut c| c.get(&key)) {
+        return hit;
+    }
+    let result = charged(|| measure_on_grid(cfg, ratio, reference));
+    if let Ok(mut c) = cache().lock() {
+        c.insert(key, result.clone());
+    }
+    result
+}
+
 /// The largest construction workspace the search of [`automatic_design_for`]
 /// at `ratio` is charged (each candidate's design and measurement, with the
 /// plan the search still holds), cached with its result: what a build that
@@ -643,6 +679,7 @@ fn searched_for(cfg: &ManualConfig, ratio: RateRatio) -> Searched {
         up: ratio.up,
         down: ratio.down,
         target: a.to_bits(),
+        reference: 0,
     };
     if let Some(hit) = cache().lock().ok().and_then(|mut c| c.get(&key)) {
         return hit;
@@ -912,17 +949,42 @@ pub fn automatic_design_uncached_for(
     cfg: &ManualConfig,
     ratio: RateRatio,
 ) -> Result<UpsamplerDesign, String> {
+    measure_on_grid(cfg, ratio, ratio.up.max(ratio.down) as f64)
+}
+
+fn measure_on_grid(
+    cfg: &ManualConfig,
+    ratio: RateRatio,
+    reference: f64,
+) -> Result<UpsamplerDesign, String> {
     let a = automatic_target(cfg)?;
-    let estimate = automatic_estimate_for(cfg, ratio)?;
+    let span = reference.ceil() as usize;
     let mut manual = cfg.clone();
     manual.auto_taps = None;
     manual.cutoff_mode = audivane_protocol::CutoffMode::Band;
     manual.band.attenuation_db = a + AUTO_BETA_MARGIN_DB;
-    let mut d = searched_band(&manual, ratio)?;
+    let (estimate, mut d) = if reference == ratio.up.max(ratio.down) as f64 {
+        (
+            automatic_estimate_for(cfg, ratio)?,
+            searched_band(&manual, ratio)?,
+        )
+    } else {
+        let estimate = band_design_for(cfg.window, &manual.band, span)
+            .map_err(|e| e.to_string())?
+            .taps;
+        let mut d = searched_band(&manual, ratio)?;
+        d.cutoff *= f64::from(ratio.up) / reference;
+        (estimate, d)
+    };
     if ratio.is_unity() {
         return Ok(d);
     }
-    let grid = DesignGrid::for_ratio(cfg, ratio);
+    let grid = DesignGrid {
+        gain: ratio.up as usize,
+        scale: span,
+        pass: cfg.band.passband_end / (2.0 * reference),
+        stop: cfg.band.stopband_start / (2.0 * reference),
+    };
     let (pass, stop, gain) = (grid.pass, grid.stop, grid.gain as f64);
     let bound = 10.0_f64.powf(-(a + AUTO_MEASURE_MARGIN_DB) / 20.0);
     let kmax = grid.max_half_spans();

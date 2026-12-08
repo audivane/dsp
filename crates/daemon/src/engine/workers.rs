@@ -13,16 +13,16 @@
 //!
 //! Only the main output's DSP chains (single and A/B) use it, built on the
 //! control thread and run on the one audio thread. Direct, DSP off and the
-//! engine's resample-only chain stay single-threaded, as do followers (each
-//! on its own thread, chain A only).
+//! engine's resample-only chain stay single-threaded. Each eligible follower
+//! uses its own stereo pool.
 
 use super::processor::ActiveChain;
+use crate::platform::rt::{self as thread_rt, RunGuard};
 use audivane_dsp_core::workers::{LanePool, WorkerHook};
-use audivane_io_alsa::RunGuard;
 use audivane_protocol::ipc::EngineConfig;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 /// Threads a block of the engine's chains runs on (the audio thread
 /// included) when workers are on: one per channel, as far as the machine
@@ -120,7 +120,7 @@ impl Drop for Guard {
             slot.store(0, Ordering::Release);
         }
         if let Some(tid) = self.tid {
-            audivane_io_alsa::unregister_helper_thread(tid);
+            thread_rt::unregister_helper_thread(tid);
         }
     }
 }
@@ -129,7 +129,7 @@ impl Drop for Guard {
 /// (as the audio thread: without rtkit it runs at normal priority), and
 /// its overload guard.
 fn start(index: usize) -> Guard {
-    let tid = audivane_io_alsa::register_helper_thread();
+    let tid = thread_rt::register_helper_thread();
     if tid.is_none() {
         log::warn!(
             "channel worker {}: no room in the overload guard's registry",
@@ -140,7 +140,7 @@ fn start(index: usize) -> Guard {
     // the signal handler's registry to demote them under overload.
     if index == 0 || tid.is_some() {
         if let Some(slot) = WORKER_TIDS.get(index) {
-            slot.store(audivane_io_alsa::current_tid(), Ordering::Release);
+            slot.store(thread_rt::current_tid(), Ordering::Release);
         }
         promote(index);
     }
@@ -155,14 +155,14 @@ fn promote(index: usize) {
     if cfg!(test) {
         return;
     }
-    match audivane_io_alsa::promote_current_thread_rt(super::DEFAULT_RT_PRIORITY) {
+    match thread_rt::promote_current_thread_rt(super::DEFAULT_RT_PRIORITY) {
         Ok(prio) => log::info!(
             "channel worker {} at {} priority {prio}",
             index + 1,
-            audivane_io_alsa::thread_policy_name(0)
+            thread_rt::thread_policy_name(0)
         ),
         Err(e) => log::warn!(
-            "channel worker {}: no real-time priority via rtkit (continuing without): {e}",
+            "channel worker {}: no real-time priority (continuing without): {e}",
             index + 1
         ),
     }
@@ -208,26 +208,38 @@ const PROMOTE_RETRY: Duration = Duration::from_secs(30);
 /// ([`log_changes`]). A few system calls; an rtkit call only when the two
 /// differ.
 pub(crate) fn tick() {
+    tick_master_workers();
+    let workers = {
+        let mut workers = FOLLOWER_WORKERS.lock().unwrap();
+        workers.retain(|worker| worker.strong_count() > 0);
+        workers.iter().filter_map(Weak::upgrade).collect::<Vec<_>>()
+    };
+    for worker in workers {
+        worker.tick();
+    }
+}
+
+fn tick_master_workers() {
     log_changes();
     if cfg!(test) || POOL.get().and_then(Option::as_ref).is_none() {
         return;
     }
-    let audio = audivane_io_alsa::audio_thread_tid();
+    let audio = thread_rt::audio_thread_tid();
     if audio <= 0 {
         // No stream: the workers are idle, asleep; leave them as they are.
         return;
     }
-    let audio_rt = audivane_io_alsa::thread_is_realtime(audio);
+    let audio_rt = thread_rt::thread_is_realtime(audio);
     static RETRY_AT: [AtomicU64; TRACKED] = [const { AtomicU64::new(0) }; TRACKED];
     for (i, slot) in WORKER_TIDS.iter().enumerate() {
         let tid = slot.load(Ordering::Acquire);
         if tid <= 0 {
             continue;
         }
-        let rt = audivane_io_alsa::thread_is_realtime(tid);
+        let rt = thread_rt::thread_is_realtime(tid);
         if !audio_rt && rt {
-            match audivane_io_alsa::demote_thread(tid) {
-                audivane_io_alsa::Demotion::Failed => {
+            match thread_rt::demote_thread(tid) {
+                thread_rt::Demotion::Failed => {
                     log::warn!(
                         "channel worker {}: cannot demote it with the audio thread",
                         i + 1
@@ -240,7 +252,7 @@ pub(crate) fn tick() {
             if now < RETRY_AT[i].load(Ordering::Relaxed) {
                 continue;
             }
-            match audivane_io_alsa::promote_thread_rt(tid, super::DEFAULT_RT_PRIORITY) {
+            match thread_rt::promote_thread_rt(tid, super::DEFAULT_RT_PRIORITY) {
                 Ok(prio) => log::info!(
                     "channel worker {}: real-time again at priority {prio}, with the audio thread",
                     i + 1
@@ -303,6 +315,302 @@ fn log_changes() {
     }
 }
 
+/// The master may use these threads at a compatible landing even when
+/// its current chain cannot split or engage stage overlap.
+pub(crate) fn master_worker_reservation(cfg: &EngineConfig, cores: usize) -> usize {
+    if !cfg.dsp_enabled || !cfg.channel_workers || cores < 2 {
+        return 0;
+    }
+    1 + if cfg.stage_overlap_frames > 0 && cfg.ab.is_none() && cores >= 4 {
+        2
+    } else {
+        0
+    }
+}
+
+pub(super) fn follower_worker_devices(
+    cfg: &EngineConfig,
+    cores: usize,
+    master_workers: usize,
+) -> impl Iterator<Item = &str> {
+    let reserved = 1 + master_workers + cfg.outputs.followers.len();
+    let spare = if cfg.dsp_enabled && cfg.channel_workers {
+        cores.saturating_sub(reserved)
+    } else {
+        0
+    };
+    cfg.outputs
+        .followers
+        .iter()
+        .filter(|f| f.enabled && f.device != cfg.device)
+        .take(spare)
+        .map(|f| f.device.as_str())
+}
+
+static FOLLOWER_WORKERS: Mutex<Vec<Weak<FollowerWorker>>> = Mutex::new(Vec::new());
+
+const OPENING: u8 = 1;
+const PLAYING: u8 = 2;
+const PICKUP: u8 = 4;
+const DEMOTING: u8 = 8;
+
+/// One follower's worker, with its priority following that follower's PCM
+/// loop. Only control threads touch the priority state.
+pub(crate) struct FollowerWorker {
+    pool: Arc<LanePool>,
+    worker_tid: Arc<AtomicI32>,
+    assigned: Arc<AtomicBool>,
+    reservation: AtomicU8,
+    prepare_requested: AtomicBool,
+    owner: AtomicI32,
+    #[cfg(test)]
+    test_realtime: AtomicBool,
+    priority: Arc<Mutex<FollowerPriority>>,
+}
+
+#[derive(Default)]
+struct FollowerPriority {
+    retry_at: Option<Instant>,
+    seen: [u64; 3],
+}
+
+struct FollowerGuard {
+    run: RunGuard,
+    tid: Option<i32>,
+    worker_tid: Arc<AtomicI32>,
+    priority: Arc<Mutex<FollowerPriority>>,
+}
+
+/// Reserve a worker from PCM open through playback. A demotion already in
+/// flight can finish, but dispatch stays inline until it does.
+pub(super) struct FollowerWorkerOpen<'a>(&'a FollowerWorker);
+
+impl Drop for FollowerWorkerOpen<'_> {
+    fn drop(&mut self) {
+        self.0
+            .reservation
+            .fetch_and(!(OPENING | PLAYING), Ordering::AcqRel);
+    }
+}
+
+impl FollowerWorkerOpen<'_> {
+    pub(super) fn playing(&self) {
+        // Only the PCM thread changes these two bits. Switch in one
+        // operation so the reservation never looks idle during handoff.
+        self.0
+            .reservation
+            .fetch_xor(OPENING | PLAYING, Ordering::AcqRel);
+    }
+}
+
+impl WorkerHook for FollowerGuard {
+    fn between_jobs(&mut self) {
+        self.run.check();
+    }
+}
+
+impl Drop for FollowerGuard {
+    fn drop(&mut self) {
+        let _ = thread_rt::demote_current_thread();
+        let _state = self.priority.lock().unwrap();
+        self.worker_tid.store(0, Ordering::Release);
+        if let Some(tid) = self.tid {
+            thread_rt::unregister_helper_thread(tid);
+        }
+    }
+}
+
+impl FollowerWorker {
+    pub(super) fn spawn() -> std::io::Result<Arc<Self>> {
+        let priority = Arc::new(Mutex::new(FollowerPriority::default()));
+        let worker_priority = Arc::clone(&priority);
+        let worker_tid = Arc::new(AtomicI32::new(0));
+        let started_tid = Arc::clone(&worker_tid);
+        let pool = LanePool::spawn(1, move |_| {
+            let tid = thread_rt::register_helper_thread();
+            if let Some(tid) = tid {
+                started_tid.store(tid, Ordering::Release);
+                if !cfg!(test)
+                    && let Err(e) =
+                        thread_rt::promote_current_thread_rt(super::follower::FOLLOWER_RT_PRIORITY)
+                {
+                    log::warn!("follower channel worker: no real-time priority: {e}");
+                }
+            }
+            FollowerGuard {
+                run: RunGuard::default(),
+                tid,
+                worker_tid: Arc::clone(&started_tid),
+                priority: Arc::clone(&worker_priority),
+            }
+        })?;
+        if cfg!(test) {
+            pool.set_min_wait(Duration::from_secs(60));
+        }
+        let worker = Arc::new(Self {
+            pool,
+            worker_tid,
+            assigned: Arc::new(AtomicBool::new(true)),
+            reservation: AtomicU8::new(0),
+            prepare_requested: AtomicBool::new(false),
+            owner: AtomicI32::new(0),
+            #[cfg(test)]
+            test_realtime: AtomicBool::new(true),
+            priority,
+        });
+        FOLLOWER_WORKERS
+            .lock()
+            .unwrap()
+            .push(Arc::downgrade(&worker));
+        Ok(worker)
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine) fn with_test_pool(pool: Arc<LanePool>) -> Self {
+        Self {
+            pool,
+            worker_tid: Arc::new(AtomicI32::new(0)),
+            assigned: Arc::new(AtomicBool::new(true)),
+            reservation: AtomicU8::new(0),
+            prepare_requested: AtomicBool::new(false),
+            owner: AtomicI32::new(0),
+            test_realtime: AtomicBool::new(true),
+            priority: Arc::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine) fn set_test_realtime(&self, ready: bool) {
+        self.test_realtime.store(ready, Ordering::Release);
+    }
+
+    pub(super) fn prepare_for_open(&self) -> FollowerWorkerOpen<'_> {
+        self.reservation.fetch_or(OPENING, Ordering::AcqRel);
+        self.reservation.fetch_and(!PICKUP, Ordering::AcqRel);
+        self.prepare_requested.store(true, Ordering::Release);
+        FollowerWorkerOpen(self)
+    }
+
+    pub(super) fn set_assigned(&self, assigned: bool) {
+        self.assigned.store(assigned, Ordering::Release);
+        if !assigned {
+            self.set_pending_pickup(false);
+        }
+    }
+
+    pub(super) fn set_pending_pickup(&self, pending: bool) {
+        if pending {
+            self.reservation.fetch_or(PICKUP, Ordering::AcqRel);
+            self.prepare_requested.store(true, Ordering::Release);
+        } else {
+            self.reservation.fetch_and(!PICKUP, Ordering::AcqRel);
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine) fn pending_pickup(&self) -> bool {
+        self.reservation.load(Ordering::Acquire) & PICKUP != 0
+    }
+
+    pub(super) fn attach(&self, chain: &mut audivane_dsp_core::chain::Chain) -> bool {
+        self.assigned.load(Ordering::Acquire)
+            && chain.attach_follower_workers(&self.pool, &self.assigned)
+    }
+
+    /// Sample once per PCM period. The playback reservation keeps the tick
+    /// from deciding to demote a ready worker between this check and dispatch.
+    pub(super) fn ready(&self) -> bool {
+        self.assigned.load(Ordering::Acquire)
+            && self.pool.is_started()
+            && self.reservation.load(Ordering::Acquire) & DEMOTING == 0
+            && self.is_realtime()
+    }
+
+    fn claim_idle_demotion(&self) -> bool {
+        self.reservation
+            .compare_exchange(0, DEMOTING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn finish_idle_demotion(&self) {
+        self.reservation.fetch_and(!DEMOTING, Ordering::Release);
+    }
+
+    fn is_realtime(&self) -> bool {
+        #[cfg(test)]
+        return self.test_realtime.load(Ordering::Acquire);
+        #[cfg(not(test))]
+        {
+            let tid = self.worker_tid.load(Ordering::Acquire);
+            tid > 0 && thread_rt::thread_is_realtime(tid)
+        }
+    }
+
+    /// Publish before promotion and clear after demotion, before the PCM
+    /// thread can exit. The tick uses this TID only to read its policy.
+    pub(super) fn set_owner(&self, owner: Option<i32>) {
+        self.owner.store(owner.unwrap_or(0), Ordering::Release);
+    }
+
+    /// The detached worker can change owners once every build and lane
+    /// using it has retired.
+    pub(super) fn idle(&self) -> bool {
+        Arc::strong_count(&self.pool) == 1 && self.pool.is_idle(0)
+    }
+
+    fn tick(&self) {
+        let mut state = self.priority.lock().unwrap();
+        let now = Instant::now();
+        let stats = self.pool.stats();
+        let counts = [
+            stats.late_blocks.load(Ordering::Relaxed),
+            stats.inline_runs.load(Ordering::Relaxed),
+            stats.panics.load(Ordering::Relaxed),
+        ];
+        let [late, inline, panics] = std::array::from_fn(|i| counts[i].wrapping_sub(state.seen[i]));
+        if late > 0 || inline > 0 {
+            log::info!("follower channel worker: {late} late block(s), {inline} inline lane(s)");
+        }
+        if panics > 0 {
+            log::error!(
+                "follower channel worker: {panics} lane panic(s), chain silent until rebuilt"
+            );
+        }
+        state.seen = counts;
+        if cfg!(test) || !self.pool.is_started() {
+            return;
+        }
+        let tid = self.worker_tid.load(Ordering::Acquire);
+        if tid <= 0 {
+            return;
+        }
+        let reservation = self.reservation.load(Ordering::Acquire);
+        let owner = self.owner.load(Ordering::Acquire);
+        let owner_rt = owner > 0
+            && thread_rt::thread_is_realtime(owner)
+            && self.owner.load(Ordering::Acquire) == owner;
+        if self.prepare_requested.swap(false, Ordering::AcqRel) {
+            state.retry_at = None;
+        }
+        let wants_rt = owner_rt
+            || (self.assigned.load(Ordering::Acquire) && reservation & (OPENING | PICKUP) != 0);
+        let worker_rt = thread_rt::thread_is_realtime(tid);
+        if !wants_rt && worker_rt && self.claim_idle_demotion() {
+            if matches!(thread_rt::demote_thread(tid), thread_rt::Demotion::Failed) {
+                log::warn!("follower channel worker: could not demote while idle");
+            }
+            self.finish_idle_demotion();
+        } else if wants_rt
+            && !worker_rt
+            && state.retry_at.is_none_or(|at| now >= at)
+            && let Err(e) = thread_rt::promote_thread_rt(tid, super::follower::FOLLOWER_RT_PRIORITY)
+        {
+            state.retry_at = Some(now + PROMOTE_RETRY);
+            log::warn!("follower channel worker: could not promote with the playback thread: {e}");
+        }
+    }
+}
+
 /// A channel worker's start as the engine's (real-time through rtkit, the
 /// `SIGXCPU` registration and the run guard between jobs), for the Class AB
 /// research harness's own pool. At the end of the file so the production
@@ -310,4 +618,74 @@ fn log_changes() {
 #[cfg(feature = "classab-research")]
 pub(crate) fn research_worker_start(index: usize) -> impl WorkerHook {
     start(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use audivane_protocol::ipc::{EngineConfig, FollowerConfig};
+
+    fn follower_has_worker(cfg: &EngineConfig, device: &str, cores: usize) -> bool {
+        follower_worker_devices(cfg, cores, master_worker_reservation(cfg, cores))
+            .any(|d| d == device)
+    }
+
+    #[test]
+    fn follower_open_reservation_excludes_idle_demotion_through_playback() {
+        let pool = LanePool::spawn(1, |_| ()).unwrap();
+        assert!(pool.wait_started(Duration::from_secs(2)));
+        let worker = FollowerWorker::with_test_pool(pool);
+
+        assert!(worker.claim_idle_demotion());
+        let open = worker.prepare_for_open();
+        assert!(!worker.ready());
+        open.playing();
+        assert!(!worker.ready());
+        worker.finish_idle_demotion();
+        assert!(worker.ready());
+        assert!(!worker.claim_idle_demotion());
+        drop(open);
+        assert!(worker.claim_idle_demotion());
+        worker.finish_idle_demotion();
+
+        let open = worker.prepare_for_open();
+        assert!(!worker.claim_idle_demotion());
+        drop(open);
+    }
+
+    #[test]
+    fn follower_workers_use_only_spare_cores_in_config_order() {
+        let a = "hw:CARD=USB,DEV=1";
+        let b = "hw:CARD=USB,DEV=0";
+        let c = "hw:CARD=USB,DEV=2";
+        let mut cfg = EngineConfig {
+            dsp_enabled: true,
+            channel_workers: true,
+            ..Default::default()
+        };
+        cfg.outputs.followers = vec![FollowerConfig::new(a)];
+        assert!(!follower_has_worker(&cfg, a, 2));
+        assert!(follower_has_worker(&cfg, a, 4));
+        cfg.outputs.followers.push(FollowerConfig::new(b));
+        assert!(!follower_has_worker(&cfg, a, 4));
+        assert!(follower_has_worker(&cfg, a, 5));
+        assert!(!follower_has_worker(&cfg, b, 5));
+        cfg.outputs.followers[0].enabled = false;
+        assert!(follower_has_worker(&cfg, b, 5));
+        cfg.outputs.followers[0].enabled = true;
+        cfg.outputs.followers.push(FollowerConfig::new(c));
+        cfg.stage_overlap_frames = 256;
+        assert!(!follower_has_worker(&cfg, a, 7));
+        assert!(follower_has_worker(&cfg, a, 8));
+        assert!(!follower_has_worker(&cfg, b, 8));
+        assert!(
+            [a, b, c]
+                .into_iter()
+                .all(|d| follower_has_worker(&cfg, d, 10))
+        );
+        cfg.stage_overlap_frames = 0;
+        assert!(follower_worker_devices(&cfg, 7, 3).next().is_none());
+        cfg.channel_workers = false;
+        assert!(!follower_has_worker(&cfg, a, 10));
+    }
 }

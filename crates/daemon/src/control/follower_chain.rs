@@ -8,8 +8,9 @@
 //! stays on the master: a follower's config never carries it.
 
 use super::ab_side;
-use audivane_protocol::ChainConfig;
-use audivane_protocol::ipc::{EngineConfig, FollowerConfig};
+use audivane_io_core::output_plan::{FORMAT_PREFERENCE, plan_modes};
+use audivane_protocol::ipc::{DeviceCapabilities, EngineConfig, FollowerConfig, OutputChannels};
+use audivane_protocol::{ChainConfig, RateRatio, SampleFormat};
 
 /// Where follower `i`'s patch sits in the config, for error messages.
 pub fn patch_path(i: usize) -> String {
@@ -60,6 +61,9 @@ pub fn config(cfg: &EngineConfig, f: &FollowerConfig) -> EngineConfig {
         .position(|g| g.device == f.device)
         .unwrap_or(0);
     let mut out = cfg.clone();
+    out.device.clone_from(&f.device);
+    out.device_identity.clone_from(&f.identity);
+    out.formats = FORMAT_PREFERENCE.to_vec();
     out.ab = None;
     out.follower_upsampler = None;
     out.auto_solver_landing = None;
@@ -72,6 +76,36 @@ pub fn config(cfg: &EngineConfig, f: &FollowerConfig) -> EngineConfig {
         }
     }
     out
+}
+
+fn min_channels(pair: Option<OutputChannels>) -> u32 {
+    audivane_io_core::output_plan::min_device_channels(2, pair.as_ref().map_or(&[], |p| &p.0))
+}
+
+/// The probe view the PCM open uses to order the follower's ladder.
+pub(crate) fn output_view(
+    caps: &DeviceCapabilities,
+    pair: Option<OutputChannels>,
+) -> DeviceCapabilities {
+    caps.for_output(min_channels(pair), &FORMAT_PREFERENCE)
+}
+
+/// The ratio and format the PCM would open from this probe. With no
+/// usable channel mode, the PCM tries the ladder without a plan.
+pub(crate) fn probed_landing(
+    caps: &DeviceCapabilities,
+    cfg: &EngineConfig,
+    rate: u32,
+    ladder: &[RateRatio],
+) -> Option<Result<(RateRatio, SampleFormat), audivane_io_core::output_plan::Unsupported>> {
+    plan_modes(
+        caps,
+        min_channels(cfg.output_channels),
+        rate,
+        ladder,
+        &FORMAT_PREFERENCE,
+    )
+    .map(|plan| plan.map(|(_, ratio, format)| (ratio, format)))
 }
 
 /// The top-level fields where follower `f`'s chain differs from chain A

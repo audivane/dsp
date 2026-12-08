@@ -11,7 +11,7 @@ use pipewire as pw;
 use pw::spa;
 use spa::param::audio::{AudioFormat, AudioInfoRaw};
 use spa::pod::Pod;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::rc::Rc;
@@ -38,13 +38,13 @@ pub(crate) struct ClientNodeEntry {
     pub(crate) name: String,
     /// Start order while running (see `RateArbiter::update_since`).
     pub(crate) since: Option<u64>,
-    pub(crate) _node: pw::node::Node,
-    pub(crate) _listener: pw::node::NodeListener,
+    _listener: pw::node::NodeListener,
+    _node: pw::node::Node,
 }
 
 pub(crate) struct LinkEntry {
-    pub(crate) _link: pw::link::Link,
-    pub(crate) _listener: pw::link::LinkListener,
+    _listener: pw::link::LinkListener,
+    _link: pw::link::Link,
 }
 
 pub(crate) fn apply_metadata_writes_with<F>(
@@ -141,6 +141,7 @@ pub(crate) fn node_latency(frames: u32, rate: u32) -> String {
 
 pub(crate) struct RegistryTracker {
     pub(crate) shared: Arc<SharedEngineState>,
+    pub(crate) settings_ready: bool,
     pub(crate) cmd_efd: Arc<EventFd>,
     pub(crate) policy: RatePolicy,
     pub(crate) forced_rate: u32,
@@ -149,7 +150,7 @@ pub(crate) struct RegistryTracker {
     pub(crate) format_rate: Rc<Cell<Option<u32>>>,
     pub(crate) dsp_stream: pw::stream::StreamRc,
     pub(crate) direct_stream: pw::stream::StreamRc,
-    pub(crate) metadata: Option<(u32, pw::metadata::Metadata, pw::metadata::MetadataListener)>,
+    pub(crate) metadata: Option<(u32, pw::metadata::MetadataListener, pw::metadata::Metadata)>,
     pub(crate) meta_tracker: MetadataTracker,
     pub(crate) rate_following_disabled: bool,
     pub(crate) clients: HashMap<u32, ClientNodeEntry>,
@@ -181,6 +182,7 @@ impl RegistryTracker {
     ) -> Self {
         Self {
             shared,
+            settings_ready: false,
             cmd_efd,
             policy,
             forced_rate: initial_rate,
@@ -200,6 +202,92 @@ impl RegistryTracker {
             last_rate_log: None,
             direct_rates: None,
         }
+    }
+
+    // The tracker owns the listeners, so their callbacks borrow it weakly.
+    pub(crate) fn track_settings(
+        tracker: &Rc<RefCell<Self>>,
+        id: u32,
+        meta: pw::metadata::Metadata,
+    ) {
+        let weak = Rc::downgrade(tracker);
+        let listener = meta
+            .add_listener_local()
+            .property(move |subject, key, type_, value| {
+                if let Some(tracker) = weak.upgrade() {
+                    tracker
+                        .borrow_mut()
+                        .meta_tracker
+                        .on_property(subject, key, type_, value);
+                }
+                0
+            })
+            .register();
+        tracker.borrow_mut().metadata = Some((id, listener, meta));
+    }
+
+    pub(crate) fn track_client(
+        tracker: &Rc<RefCell<Self>>,
+        id: u32,
+        node: pw::node::Node,
+        name: String,
+        rate_exempt: bool,
+    ) {
+        let weak = Rc::downgrade(tracker);
+        let listener = node
+            .add_listener_local()
+            .info(move |info| {
+                if let Some(tracker) = weak.upgrade() {
+                    let running = matches!(info.state(), pw::node::NodeState::Running);
+                    let parsed_rate = info
+                        .props()
+                        .and_then(|p| p.get("node.rate"))
+                        .and_then(parse_node_rate);
+                    tracker
+                        .borrow_mut()
+                        .on_client_info(id, running, parsed_rate);
+                }
+            })
+            .register();
+        tracker.borrow_mut().clients.insert(
+            id,
+            ClientNodeEntry {
+                running: false,
+                native_rate: None,
+                rate_exempt,
+                name,
+                since: None,
+                _listener: listener,
+                _node: node,
+            },
+        );
+    }
+
+    pub(crate) fn track_link(tracker: &Rc<RefCell<Self>>, id: u32, link: pw::link::Link) {
+        let weak = Rc::downgrade(tracker);
+        let listener = link
+            .add_listener_local()
+            .info(move |info| {
+                if let Some(tracker) = weak.upgrade() {
+                    let out_node = info.output_node_id();
+                    let in_node = info.input_node_id();
+                    log::debug!(
+                        "link {id}: {out_node} -> {in_node} state={:?}",
+                        info.state()
+                    );
+                    let mut tracker = tracker.borrow_mut();
+                    tracker.links_by_id.insert(id, (out_node, in_node));
+                    tracker.recompute_routing_and_rate();
+                }
+            })
+            .register();
+        tracker.borrow_mut().links.insert(
+            id,
+            LinkEntry {
+                _listener: listener,
+                _link: link,
+            },
+        );
     }
 
     pub(crate) fn driver_switching(&self) -> bool {
@@ -266,7 +354,7 @@ impl RegistryTracker {
     }
 
     pub(crate) fn send_metadata_ops(&self, ops: &[MetadataOp]) {
-        let Some((_, ref meta, _)) = self.metadata else {
+        let Some((_, _, ref meta)) = self.metadata else {
             return;
         };
         for op in ops {
@@ -274,13 +362,15 @@ impl RegistryTracker {
         }
     }
 
-    pub(crate) fn on_initial_metadata_synced(&mut self) {
-        let recovery_ops = self.meta_tracker.complete_initial_sync_and_recover();
-        if !recovery_ops.is_empty() {
-            self.send_metadata_ops(&recovery_ops);
+    /// Returns true when recovery writes need a second barrier before the
+    /// current session may replace the restore journal with its own.
+    pub(crate) fn recover_initial_settings(&mut self) -> bool {
+        if self.metadata.is_none() || self.meta_tracker.is_snapshot_synced() {
+            return false;
         }
-        let init = self.forced_rate;
-        self.apply_policy_to_metadata(Some(init));
+        let recovery_ops = self.meta_tracker.complete_initial_sync_and_recover();
+        self.send_metadata_ops(&recovery_ops);
+        !recovery_ops.is_empty()
     }
 
     pub(crate) fn apply_policy_to_metadata(&mut self, set_force_rate: Option<u32>) {
@@ -299,7 +389,7 @@ impl RegistryTracker {
             self.forced_rate
         };
 
-        if self.metadata.is_none() || !self.meta_tracker.is_snapshot_synced() {
+        if self.metadata.is_none() || !self.settings_ready {
             self.sync_streams_rate(target_force);
             return;
         }
@@ -319,7 +409,7 @@ impl RegistryTracker {
                 ("clock.force-rate", "Spa:String:JSON", &force_str),
             ],
             |ops| {
-                if let Some((_, meta, _)) = meta_ref {
+                if let Some((_, _, meta)) = meta_ref {
                     for op in ops {
                         meta.set_property(0, &op.key, op.type_name.as_deref(), op.value.as_deref());
                     }
@@ -617,6 +707,67 @@ pub(crate) fn update_stream_format_rate(stream: &pw::stream::Stream, channels: u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registered_callbacks_do_not_keep_a_session_tracker_alive() {
+        use std::os::unix::net::UnixStream;
+
+        // Create client-side PipeWire objects without a real server or DAC.
+        pw::init();
+        let main_loop = pw::main_loop::MainLoopRc::new(None).unwrap();
+        let context = pw::context::ContextRc::new(&main_loop, None).unwrap();
+        let context_weak = context.downgrade();
+        let (client, _peer) = UnixStream::pair().unwrap();
+        let core = context.connect_fd_rc(client.into(), None).unwrap();
+        let props = pw::properties::PropertiesBox::new();
+        let dsp = pw::stream::StreamRc::new(
+            core.clone(),
+            "test dsp",
+            pw::properties::PropertiesBox::new(),
+        )
+        .unwrap();
+        let direct = pw::stream::StreamRc::new(
+            core.clone(),
+            "test direct",
+            pw::properties::PropertiesBox::new(),
+        )
+        .unwrap();
+        let config = EngineDriverConfig::default();
+        let tracker = Rc::new(RefCell::new(RegistryTracker::new(
+            Arc::new(SharedEngineState::new(&config)),
+            Arc::new(EventFd::new().unwrap()),
+            config.rate_policy,
+            48_000,
+            config.quantum,
+            config.channels,
+            dsp,
+            direct,
+        )));
+        RegistryTracker::track_settings(
+            &tracker,
+            1,
+            core.create_object("metadata", &props).unwrap(),
+        );
+        RegistryTracker::track_client(
+            &tracker,
+            2,
+            core.create_object("adapter", &props).unwrap(),
+            "test".into(),
+            false,
+        );
+        RegistryTracker::track_link(
+            &tracker,
+            3,
+            core.create_object("link-factory", &props).unwrap(),
+        );
+
+        let tracker_weak = Rc::downgrade(&tracker);
+        drop(tracker);
+        drop(core);
+        drop(context);
+        assert!(tracker_weak.upgrade().is_none());
+        assert!(context_weak.upgrade().is_none());
+    }
 
     #[test]
     fn request_tracks_rate_moves_and_config_edits() {

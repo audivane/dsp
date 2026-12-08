@@ -53,7 +53,15 @@
 //! H_d(z) = Σ_real r_i / (1 − p_i z⁻¹) + Σ_pairs 2 Re(R_i / (1 − p_i z⁻¹)) + Σ_{m<5} c_m z⁻ᵐ
 //! ```
 //!
-//! with its residues and taps by linear least squares on its target. Every
+//! with its residues and taps by linear least squares on its target. Where
+//! the network blocks DC (a transformer's primary, a feedback loop's bass
+//! roll-off) the least squares is held to `H_d(1) = 0`: the first tap is
+//! minus every other term at `z = 1`, so DC is blocked however the fit
+//! spends its freedom below the 2 Hz the target starts at (to rounding).
+//! A pole so fast that the taps already hold its response (a circuit
+//! pole far above Nyquist, matched at 192 kHz) is then left to the taps:
+//! its column and theirs are the same to rounding, and with DC pinned the
+//! least squares would trade huge cancelling coefficients. Every
 //! realisation is held to three checks: its magnitude within [`FIT_TOL_DB`]
 //! of the circuit's over 20 Hz to 20 kHz, its phase within [`FIT_TOL_DEG`]
 //! of its reference there, and from 20 kHz to Nyquist a ceiling: at most
@@ -127,6 +135,9 @@ const NORM_LO_HZ: f64 = 200.0;
 const NORM_HI_HZ: f64 = 5_000.0;
 /// Highest pole frequency matched at a rate, × the rate.
 const MATCH_MAX: f64 = 0.45;
+/// A realised pole's tail past the taps, relative to its residue, under
+/// which a network that blocks DC leaves it to the taps ([`digital`]).
+const FAST_POLE: f64 = 1e-9;
 /// The ceiling above the band: the circuit's gain there, and the largest
 /// in the band, plus this, dB.
 const CEILING_DB: f64 = 1.0;
@@ -421,6 +432,13 @@ impl Response {
         }
     }
 
+    /// The network blocks DC: a transformer's primary inductance shunts
+    /// it, or a feedback loop's own bass roll-off does. Its realisation
+    /// then has an exact zero at DC (module docs, "Realisation").
+    pub fn blocks_dc(&self) -> bool {
+        self.el.primary_h.is_some() || self.el.loop_hp_hz.is_some_and(|hp| hp > 0.0)
+    }
+
     /// The normalised response at `f` Hz: what the stage applies.
     pub fn target(&self, f: f64) -> Complex64 {
         self.raw(f) * self.norm
@@ -527,6 +545,16 @@ impl OutputFilter {
     /// Poles of the realised filter.
     pub fn poles(&self) -> usize {
         self.real.len() + 2 * self.pairs.len()
+    }
+
+    /// Every coefficient: taps, residues and section coefficients.
+    #[cfg(test)]
+    pub(crate) fn coefficients(&self) -> impl Iterator<Item = f64> + '_ {
+        self.taps
+            .iter()
+            .copied()
+            .chain(self.real.iter().map(|&(r, _)| r))
+            .chain(self.pairs.iter().flat_map(|q| [q.b0, q.b1]))
     }
 
     /// The realised response at `f` Hz.
@@ -973,7 +1001,7 @@ impl Analog {
             }
         };
         if !(rate >= CIRCUIT_FROM_HZ && self.realise_circuit(resp, rate, &check, &mut keep)) {
-            realise_min_phase(&target, rate, &check, &mut keep);
+            realise_min_phase(&target, rate, &check, resp.blocks_dc(), &mut keep);
         }
         let (_, mut filter) = best.ok_or("the response could not be fitted")?;
         filter.certify_l1();
@@ -1020,7 +1048,7 @@ impl Analog {
                 .filter(|a| a.im * OMEGA_REF < MATCH_MAX * TAU * rate)
                 .map(|&a| (a * k).exp())
                 .collect();
-            let mut filter = digital(real, pairs, rate, &freqs, &t, &w);
+            let mut filter = digital(real, pairs, rate, &freqs, &t, &w, resp.blocks_dc());
             let e = check.measure(&filter, &check.circuit);
             filter.set_errors(e, OutputPhaseReference::Circuit);
             keep(e, filter);
@@ -1043,6 +1071,7 @@ fn realise_min_phase(
     target: &dyn Fn(f64) -> Complex64,
     rate: f64,
     check: &Check,
+    dc_zero: bool,
     mut keep: impl FnMut(Errors, OutputFilter),
 ) {
     const N: usize = 500;
@@ -1097,7 +1126,7 @@ fn realise_min_phase(
             .iter()
             .map(|&a| (k + a) / (k - a))
             .collect();
-        let mut filter = digital(real, pairs, rate, &freqs, &t, &w);
+        let mut filter = digital(real, pairs, rate, &freqs, &t, &w, dc_zero);
         let e = check.measure(&filter, &phase);
         filter.set_errors(e, OutputPhaseReference::MinimumPhase);
         keep(e, filter);
@@ -1119,7 +1148,7 @@ pub(crate) fn fit_min_phase(
 ) -> Result<OutputFilter, String> {
     let check = Check::new(target, rate);
     let mut best: Option<(f64, OutputFilter)> = None;
-    realise_min_phase(target, rate, &check, |e, filter| {
+    realise_min_phase(target, rate, &check, false, |e, filter| {
         let score = e.score();
         if score.is_finite() && best.as_ref().is_none_or(|(b, _)| score < *b) {
             best = Some((score, filter));
@@ -1138,6 +1167,7 @@ pub(crate) fn fit_min_phase(
 
 /// The filter on digital poles `real` and `pairs` (upper half) at `rate`:
 /// residues and taps by least squares on `t` at `freqs` Hz, weights `w`.
+#[allow(clippy::too_many_arguments)]
 fn digital(
     real: Vec<f64>,
     pairs: Vec<Complex64>,
@@ -1145,11 +1175,25 @@ fn digital(
     freqs: &[f64],
     t: &[Complex64],
     w: &[f64],
+    dc_zero: bool,
 ) -> OutputFilter {
+    // With DC pinned, a pole so fast that the taps hold its response (its
+    // tail past them under [`FAST_POLE`] of its residue) is dropped: its
+    // column is the taps' own to rounding, and the least squares would
+    // trade huge cancelling coefficients between them (rounding noise
+    // tens of dB up at 192 kHz). The taps take its place.
+    let (real, pairs) = if dc_zero {
+        let slow = |m: f64| m.powi(TAPS as i32) >= FAST_POLE;
+        (
+            real.into_iter().filter(|p| slow(p.abs())).collect(),
+            pairs.into_iter().filter(|p| slow(p.norm())).collect(),
+        )
+    } else {
+        (real, pairs)
+    };
     let cols = real.len() + 2 * pairs.len() + TAPS;
     let j = Complex64::new(0.0, 1.0);
-    let coef = fit_basis(t, w, cols, |i, row| {
-        let zi = Complex64::from_polar(1.0, -TAU * freqs[i] / rate);
+    let basis = |zi: Complex64, row: &mut [Complex64]| {
         let mut c = 0;
         for &p in &real {
             row[c] = 1.0 / (1.0 - p * zi);
@@ -1166,7 +1210,34 @@ fn digital(
             *slot = zk;
             zk *= zi;
         }
-    });
+    };
+    let at = |i: usize| Complex64::from_polar(1.0, -TAU * freqs[i] / rate);
+    let first_tap = cols - TAPS;
+    let coef = if dc_zero {
+        // `H(1) = 0`: the first tap is minus every other term at `z = 1`,
+        // so each other column is its basis less its value there.
+        let mut at_one = vec![Complex64::new(0.0, 0.0); cols];
+        basis(Complex64::new(1.0, 0.0), &mut at_one);
+        let reduced = fit_basis(t, w, cols - 1, |i, row| {
+            let mut full = vec![Complex64::new(0.0, 0.0); cols];
+            basis(at(i), &mut full);
+            let others = full.iter().zip(&at_one).enumerate();
+            for (slot, (_, (v, one))) in row.iter_mut().zip(others.filter(|(k, _)| *k != first_tap))
+            {
+                *slot = v - one;
+            }
+        });
+        let mut coef = reduced;
+        let tap0 = -coef
+            .iter()
+            .zip(at_one.iter().enumerate().filter(|(k, _)| *k != first_tap))
+            .map(|(c, (_, one))| c * one.re)
+            .sum::<f64>();
+        coef.insert(first_tap, tap0);
+        coef
+    } else {
+        fit_basis(t, w, cols, |i, row| basis(at(i), row))
+    };
     let mut c = 0;
     let real_sections: Vec<(f64, f64)> = real
         .iter()

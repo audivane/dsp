@@ -112,7 +112,7 @@ pub fn normalize_rates(rate: &mut RatePolicy) -> Option<String> {
             .copied()
             .filter(|r| ALLOWED_RATES.contains(r))
             .collect();
-        if let Some(next) = audivane_io_pw::rate_caps::nearest_rate(rate.default_rate, &usable) {
+        if let Some(next) = audivane_io_core::rate_caps::nearest_rate(rate.default_rate, &usable) {
             note = Some(format!(
                 "rate.default_rate {} is not allowed; using {next}",
                 rate.default_rate

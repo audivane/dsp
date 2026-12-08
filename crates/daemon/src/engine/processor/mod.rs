@@ -1,5 +1,5 @@
 //! Real-time audio processor (`DaemonProcessor`) implementing
-//! `audivane_io_pw::EngineAudioProcessor`.
+//! `audivane_io_core::driver::EngineAudioProcessor`.
 //!
 //! Runs strictly allocation-free and lock-free on the ALSA RT thread:
 //! - Lock-free `rtrb` command queue receives rebuilt `Chain` / `AbChain` objects,
@@ -57,9 +57,10 @@ const RECYCLE_STASH_CAP: usize = 4;
 /// on their way ([`RtDspCmd::LoadCalibration`]).
 pub(crate) const LOAD_LANDED: usize = 4;
 
-/// Real-time audio processor bridging `EngineDriverHandle` and `dsp-core`.
+/// Real-time audio processor bridging `PlatformDriver` and `dsp-core`.
 pub struct DaemonProcessor {
     active_chain: ActiveChain,
+    fractional_rungs: Arc<AtomicU32>,
     active_generation: u64,
     cap_landing: Option<crate::control::overload::class_ab::CapLanding>,
     active_generation_atomic: Arc<AtomicU64>,
@@ -170,6 +171,7 @@ impl DaemonProcessor {
         let scratch_len = scratch_max_block * max_ratio.max(16) * channels.max(1);
         let rate = initial_rate.max(8_000);
         Self {
+            fractional_rungs: Arc::new(AtomicU32::new(initial_chain.fractional_rungs())),
             active_chain: initial_chain,
             active_generation: 0,
             cap_landing: None,
@@ -464,6 +466,10 @@ impl DaemonProcessor {
             || self.newest_queued_seq.max(self.active_swap_seq),
             |seq| seq.load(Ordering::Acquire),
         )
+    }
+
+    pub fn fractional_rungs_handle(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.fractional_rungs)
     }
 
     pub fn active_generation_handle(&self) -> Arc<AtomicU64> {

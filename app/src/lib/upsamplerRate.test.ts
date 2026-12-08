@@ -1,3 +1,4 @@
+import { fractionalRungs, unreachableSources } from "./upsamplerRate";
 import { describe, expect, it } from "vitest";
 import type { SampleFormat } from "../api/types";
 import { dacHighRateBlock, dacRateBlock, dacRates, rateRatioOf, resolveRateRatio } from "./upsamplerRate";
@@ -46,3 +47,15 @@ describe("high output rates (x32, x64)", () => {
   });
 });
 
+
+describe("fractional bridge geometry", () => {
+  it("offers the formerly over-term MHz pairs", () => {
+    expect(unreachableSources({ rate: 3072000 }, [44100, 88200])).toEqual([]);
+    expect(fractionalRungs(44100, { up: 10240, down: 147 })[0]).toMatchObject({
+      rung: 4,
+      intermediate_rate: 176400,
+      ratio: { up: 2560, down: 147 },
+      delay_intermediate_frames: 17,
+    });
+  });
+});

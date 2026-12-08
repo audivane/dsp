@@ -196,8 +196,15 @@ pub(crate) fn print_design_check(check: &audivane_protocol::ipc::DesignCheck) {
         let cpu = plan
             .cpu_load
             .map_or_else(String::new, |l| format!(", CPU {:.1} %", 100.0 * l));
+        let path = plan.bridge.map_or_else(String::new, |bridge| {
+            let output = p.ratio.output_rate(p.source_rate).unwrap_or(p.source_rate);
+            format!(
+                ", x{} to {} Hz to {output} Hz",
+                plan.grid_up, bridge.intermediate_rate
+            )
+        });
         println!(
-            "{} Hz ({}): {taps}, design memory {:.1} MB, resident {:.1} MB{cpu}",
+            "{} Hz ({}): {taps}{path}, design memory {:.1} MB, resident {:.1} MB{cpu}",
             p.source_rate,
             p.ratio,
             plan.workspace_bytes as f64 / 1e6,
@@ -241,6 +248,18 @@ pub(crate) fn print_upsampler_response(response: &audivane_protocol::ipc::Upsamp
         println!("impulse:   [1.0]");
         return;
     }
+    if let Some(plan) = &response.plan
+        && let Some(bridge) = plan.bridge
+    {
+        println!(
+            "path:      {} Hz x{} to {} Hz to {} Hz ({} bridge taps)",
+            response.source_rate,
+            plan.grid_up,
+            bridge.intermediate_rate,
+            response.output_rate,
+            bridge.taps,
+        );
+    }
     println!(
         "samples:   leak {:.1} dB at the input sample instants{}",
         response.sample_leak_db,
@@ -252,9 +271,10 @@ pub(crate) fn print_upsampler_response(response: &audivane_protocol::ipc::Upsamp
     );
     if response.preset.is_none() {
         println!(
-            "cutoff:    {:.6} of source Nyquist ({:.1} Hz)",
+            "cutoff:    {:.6} of the lower Nyquist ({:.1} Hz)",
             response.effective_cutoff,
-            response.effective_cutoff * f64::from(response.source_rate) / 2.0
+            response.effective_cutoff * f64::from(response.source_rate.min(response.output_rate))
+                / 2.0
         );
     }
     println!(

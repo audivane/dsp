@@ -27,6 +27,7 @@ fn slow_machine() -> &'static KernelRates {
         fft: vec![(2048, 4.0e-9), (32768, 4.0e-9)],
         mul_add: 0.3e9,
         quantizer: KernelRates::floor().quantizer,
+        bridge_profile: KernelRates::floor().bridge_profile,
         elapsed: Duration::ZERO,
     }))
 }

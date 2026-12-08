@@ -4,7 +4,7 @@
 
 use super::*;
 use audivane_dsp_core::chain::{Chain, ChainSpec};
-use audivane_io_pw::EngineAudioProcessor;
+use audivane_io_core::driver::EngineAudioProcessor;
 use audivane_protocol::ipc::SinkChoice;
 use audivane_protocol::{ChainConfig, DitherKind, RateRatio, harmonics_system};
 use std::sync::Arc;

@@ -18,12 +18,12 @@
 //!   says which is which (`assign_devices`).
 //!
 //! Each output's card name is pinned to its device
-//! ([`audivane_io_alsa::identity::set_pins`]), so the engine does not open
+//! ([`crate::platform::devices::set_pins`]), so the engine does not open
 //! a name that now belongs to another DAC in the moment before this runs.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use audivane_io_alsa::identity::{CardFacts, Pin, card_token};
+use crate::platform::devices::{self, CardFacts, Pin, card_token};
 use audivane_protocol::ipc::{DeviceIdentity, DeviceInfo, EngineConfig, UnresolvedDevice};
 
 /// The master's name in [`UnresolvedDevice::output`] and `assign_devices`.
@@ -364,13 +364,13 @@ pub fn reconcile(cfg: &mut EngineConfig, cards: &[CardFacts]) -> Outcome {
 /// among the cards now (an old config gains its identities here), pin
 /// them, and say whether the config changed (to be saved).
 pub fn reconcile_at_start(cfg: &mut EngineConfig) -> bool {
-    let cards = audivane_io_alsa::identity::scan_cards(&Default::default());
+    let cards = devices::scan_cards(&Default::default());
     let before = cfg.clone();
     let outcome = reconcile(cfg, &cards);
     for note in &outcome.notes {
         log::info!("{note}");
     }
-    audivane_io_alsa::identity::set_pins(outcome.pins);
+    devices::set_pins(outcome.pins);
     *cfg != before
 }
 

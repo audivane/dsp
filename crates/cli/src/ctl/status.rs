@@ -217,6 +217,9 @@ pub(crate) fn print_status(
     if !status.outputs.followers.is_empty() {
         print_outputs(&status.outputs);
     }
+    if let Some(note) = &status.direct_note {
+        println!("direct:     {note}");
+    }
     if let Some(error) = &status.error {
         println!("error:      {error}");
     }
@@ -293,7 +296,9 @@ pub(crate) fn print_status(
 /// The state as `status` prints it: "waiting for device" while the
 /// configured device is not there.
 pub(crate) fn status_state(status: &audivane_protocol::ipc::Status) -> &'static str {
-    if status.waiting_for_device {
+    if status.pipewire_reconnecting {
+        "waiting for PipeWire"
+    } else if status.waiting_for_device {
         "waiting for device"
     } else {
         state_name(status.state)

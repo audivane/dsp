@@ -4,6 +4,7 @@
 // CPU on the mock's machine). Mock only: the real engine's plan is priced
 // with the machine's measured kernel rates.
 
+import { fractionalRungs, pastTermLimit } from "../lib/upsamplerRate";
 import type { DesignAdvice, DesignCheck, DesignFix, DesignPlan, FieldError, FilterDesign, Length, RateNote, RateRatio, Window } from "./types";
 import { catalogueDesign } from "./mockCatalogue";
 import { polyphaseSeconds } from "../lib/polyphasePlan";
@@ -14,7 +15,8 @@ export { bandPassbandEnd };
 
 type Kernel = Extract<FilterDesign, { kind: "windowed_sinc" | "lanczos" | "optimal" }>;
 
-const MAX_PER_INPUT = 65535;
+const MAX_PER_INPUT = 4_194_304;
+const MAX_LOBES = 65535;
 const BAND_RANGE: [number, number] = [55, 225];
 const REFLECT_BETA: [number, number] = [2, 20];
 const NW_RANGE: [number, number] = [1, 10];
@@ -168,7 +170,7 @@ export function checkAll(d: FilterDesign, maxKernelTaps: number): FieldError[] {
     checkWindow(c, "rates.fallback_window.window", fb.window, k);
   }
   if (k.kind === "lanczos") {
-    c.count("lobes", k.lobes, 1, MAX_PER_INPUT);
+    c.count("lobes", k.lobes, 1, MAX_LOBES);
     if (path !== "fir" && path !== "fir_after") c.fail("numerics.path", "the Lanczos kernel is built on the fir paths");
     if (k.preserve_samples) c.fail("preserve_samples", "a Lanczos kernel's zeros are off the input grid");
     return c.errors;
@@ -268,17 +270,23 @@ function ladder(out: number): number {
 }
 
 /** Grid taps of a kernel at a rate, and whether that is exact. */
-function kernelTaps(k: Kernel, rate: number, r: RateRatio, autoDb: number): { taps: number; exact: boolean } {
-  const L = r.up;
-  const M = r.down;
-  const out = (rate * L) / M;
+function kernelTaps(k: Kernel, rate: number, r: RateRatio, autoDb: number, rung?: number): { taps: number; exact: boolean } {
+  const L = rung ?? r.up;
+  const M = rung === undefined ? r.down : (rung * r.down) / r.up;
+  const out = (rate * r.up) / r.down;
+  const reference = Math.max(L, M);
+  const perInput = (taps: number) => {
+    if (rung === undefined || r.up >= r.down || k.decimation.length !== "scale") return taps;
+    const scaled = Math.ceil((k.decimation.base_taps ?? taps) * r.down / r.up);
+    return scaled % 2 !== 0 ? scaled : scaled + (k.decimation.odd === "up" ? 1 : -1);
+  };
   let n: number;
   let exact = true;
   if (k.kind === "lanczos") n = (2 * k.lobes + 1) * L;
   else if (k.kind === "optimal") {
     const l = k.length;
-    if (l.rule === "fixed") n = l.taps * M;
-    else if (l.rule === "per_input") n = stepAt(l.taps, rate) * L;
+    if (l.rule === "fixed") n = Math.round(l.taps * M);
+    else if (l.rule === "per_input") n = perInput(stepAt(l.taps, rate)) * L;
     else {
       // Kaiser's equiripple estimate, a quarter longer for least squares;
       // from the depth its branches' DC needs when deeper.
@@ -293,14 +301,14 @@ function kernelTaps(k: Kernel, rate: number, r: RateRatio, autoDb: number): { ta
     const l = k.length;
     switch (l.rule) {
       case "fixed":
-        n = l.taps * M;
+        n = Math.round(l.taps * M);
         break;
       case "per_input":
-        n = stepAt(l.taps, rate) * L;
+        n = perInput(stepAt(l.taps, rate)) * L;
         break;
       case "output_span": {
         const span = l.taps === "ladder" ? ladder(out) : l.taps;
-        n = Math.max(1, Math.floor(span / L) - 1) * L;
+        n = Math.max(1, Math.floor(span / (rung === undefined ? L : r.up / r.down)) - 1) * L;
         break;
       }
       default: {
@@ -309,7 +317,7 @@ function kernelTaps(k: Kernel, rate: number, r: RateRatio, autoDb: number): { ta
         // The band is of the lower Nyquist (`design::band_rate`).
         const delta = Math.max(0.005, band.stopband_start - bandPassbandEnd(band, bandRate(rate, r)));
         const gauss = k.window.type === "gaussian" ? 2 : 1;
-        n = 2 * Math.ceil(((atten - 7.95) / (14.36 * delta)) * gauss) * Math.max(L, M) + 1;
+        n = 2 * Math.ceil(((atten - 7.95) / (14.36 * delta)) * gauss) * Math.ceil(reference) + 1;
         exact = l.rule === "band";
       }
     }
@@ -368,17 +376,42 @@ function ratioRule(d: FilterDesign, r: RateRatio): [string, string] | null {
 
 function plan(d: FilterDesign, rate: number, r: RateRatio, ctx: MockCheckContext): DesignPlan {
   const kernel = d.kind === "windowed_sinc" || d.kind === "lanczos" || d.kind === "optimal";
-  const { taps, exact } = kernel ? kernelTaps(d as Kernel, rate, r, ctx.autoDb) : { taps: 0, exact: true };
+  let { taps, exact } = kernel ? kernelTaps(d as Kernel, rate, r, ctx.autoDb) : { taps: 0, exact: true };
   const out = (rate * r.up) / r.down;
+  const block = ctx.block(rate);
   let cpu: number;
+  let selected: ReturnType<typeof fractionalRungs>[number] | undefined;
   if (!kernel) cpu = (2 * out * (d.kind === "interpolator" && d.method === "table_sinc" ? 127 : 40)) / 5e9;
   else if (r.down === 1) {
-    const block = ctx.block(rate);
     cpu = 2 * polyphaseSeconds(taps, r.up, Math.min(1024, block), block, rate);
-  } else cpu = (2 * out * Math.ceil(taps / r.up)) / 5e9;
+  } else {
+    const macs = out * Math.ceil(taps / r.up);
+    cpu = 2 * macs / 5e9;
+    let best = !pastTermLimit(r) && taps <= RATIONAL_MAX_GRID && macs * ctx.pipelines <= RATIONAL_MAX_MACS ? cpu : Infinity;
+    for (const bridge of fractionalRungs(rate, r)) {
+      const k = kernelTaps(d as Kernel, rate, r, ctx.autoDb, bridge.rung);
+      const optimalLimit = d.kind === "optimal" ? OPTIMAL_MAX_TAPS[d.method] : ctx.maxKernelTaps;
+      if (k.taps > Math.min(optimalLimit, ctx.maxKernelTaps)) continue;
+      const bridgeLoad = bridge.ratio.up === 1 ? out / 1e9 : out * (2 * bridge.delay_intermediate_frames + 1) / 1e9;
+      const cost = 2 * (polyphaseSeconds(k.taps, bridge.rung, Math.min(1024, block), block, rate) + bridgeLoad);
+      if (cost < best) {
+        best = cost;
+        cpu = cost;
+        taps = k.taps;
+        exact = k.exact;
+        selected = bridge;
+      }
+    }
+  }
   return {
-    grid_up: r.up,
-    grid_down: r.down,
+    ...(selected ? { bridge: {
+      ratio: selected.ratio,
+      intermediate_rate: selected.intermediate_rate,
+      taps: selected.taps,
+      delay_intermediate_frames: selected.delay_intermediate_frames,
+    } } : {}),
+    grid_up: selected?.rung ?? r.up,
+    grid_down: selected ? 1 : r.down,
     grid_taps: taps,
     grid_taps_exact: exact,
     workspace_bytes: Math.max(65536, taps * 8 * (kernel && d.phase.type !== "linear" ? 64 : 4)),
@@ -420,7 +453,8 @@ function rateRefusal(d: FilterDesign, rate: number, r: RateRatio, ctx: MockCheck
     }
   }
   if (p.grid_taps > ctx.maxKernelTaps) return [field, `the design does not run at ${ratioText(r)}: its kernel would have ${p.grid_taps} taps, more than ${ctx.maxKernelTaps}; use a lower ratio or a shorter design`];
-  if (r.down > 1 && p.grid_taps > 0) {
+  if (r.down > 1 && p.grid_taps > 0 && !p.bridge) {
+    if (pastTermLimit(r)) return [field, `the ${ratioText(r)} filter has no supported playback geometry at this length`];
     const macs = ((rate * r.up) / r.down) * Math.ceil(p.grid_taps / r.up) * ctx.pipelines;
     if (p.grid_taps > RATIONAL_MAX_GRID) return [field, `the ${ratioText(r)} kernel needs ${p.grid_taps} taps, more than ${RATIONAL_MAX_GRID}`];
     if (macs > RATIONAL_MAX_MACS) return [field, `the ${ratioText(r)} kernel needs ${Math.round(macs / 1e6)} M multiply-adds per second with the ${ctx.pipelines} pipelines that can run at once, more than the ${RATIONAL_MAX_MACS / 1e6} M budget`];

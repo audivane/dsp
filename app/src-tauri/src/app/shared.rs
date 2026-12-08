@@ -43,6 +43,7 @@ pub(crate) struct Shared {
     /// What the StatusNotifier watcher says (is there a tray at all).
     pub(crate) tray_host: Mutex<TrayHost>,
     /// Wheel deltas over the tray icon, gathered into whole notches.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) wheel: Mutex<WheelAccumulator>,
     /// Started with `--hidden` and not shown since.
     pub(crate) hidden_at_start: AtomicBool,

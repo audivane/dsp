@@ -59,6 +59,7 @@ pub struct RationalResampler {
     step_int: usize,
     step_frac: usize,
     kernels: Kernels,
+    select_samples: bool,
 }
 
 impl RationalResampler {
@@ -114,6 +115,14 @@ impl RationalResampler {
             step_int: m / l,
             step_frac: m % l,
             kernels: Kernels::detect(),
+            select_samples: false,
+        }
+    }
+
+    pub(crate) fn configure_bridge(&mut self, optimized: bool) {
+        self.select_samples = self.l == 1 && self.taps == 1;
+        if optimized && let Some(kernels) = Kernels::short() {
+            self.kernels = kernels;
         }
     }
 
@@ -217,6 +226,7 @@ impl RationalResampler {
                 step_int: self.step_int,
                 step_frac: self.step_frac,
                 kernels: self.kernels,
+                select_samples: self.select_samples,
             })
             .collect()
     }
@@ -244,6 +254,17 @@ impl RationalResampler {
             );
         }
         if n_in == 0 {
+            return;
+        }
+        if self.select_samples {
+            for (x, y) in input.iter().zip(output.iter_mut()) {
+                let start = self.lead.min(n_in);
+                for (src, dst) in x[start..].iter().step_by(self.m).zip(y.iter_mut()) {
+                    *dst = src * self.coeffs[0];
+                }
+            }
+            self.lead = self.lead + n_out * self.m - n_in;
+            self.pos = (self.pos + n_in as u64) % self.m as u64;
             return;
         }
         let t = self.taps;

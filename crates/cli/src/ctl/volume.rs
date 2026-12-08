@@ -151,3 +151,50 @@ pub(crate) fn volume_dispatch(client: &mut Client, args: VolumeArgs, json: bool)
     }
     Ok(0)
 }
+
+/// `avdsp ctl hw-volume [DB] [--device D]`: show the DACs' hardware
+/// levels, or set one (the master's by default).
+pub(crate) fn hw_volume(
+    client: &mut Client,
+    db: Option<f64>,
+    device: Option<String>,
+    json: bool,
+) -> CtlResult<i32> {
+    let value = match db {
+        Some(level_db) => {
+            let device = match device {
+                Some(d) => d,
+                None => {
+                    let cfg: EngineConfig = serde_json::from_value(client.call(Call::GetConfig)?)?;
+                    cfg.device
+                }
+            };
+            let v = client.call(Call::SetHardwareVolume { device, level_db })?;
+            serde_json::Value::Array(vec![v])
+        }
+        None => client.call(Call::GetHardwareVolume)?,
+    };
+    if json {
+        print_json(&value)?;
+        return Ok(0);
+    }
+    let all: Vec<audivane_protocol::ipc::HardwareVolume> = serde_json::from_value(value)?;
+    for v in &all {
+        println!("{}", format_hw_volume(v));
+    }
+    Ok(0)
+}
+
+pub(crate) fn format_hw_volume(v: &audivane_protocol::ipc::HardwareVolume) -> String {
+    let on = v.outputs.join(", ");
+    match (v.level_db, v.min_db, v.max_db) {
+        (Some(level), Some(min), Some(max)) if v.available => format!(
+            "{on}: {level:.2} dB ({}, {min:.1} to {max:.1} dB)",
+            v.control.as_deref().unwrap_or("mixer"),
+        ),
+        _ => format!(
+            "{on}: unavailable ({})",
+            v.reason.as_deref().unwrap_or("no reason given")
+        ),
+    }
+}

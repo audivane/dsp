@@ -130,4 +130,30 @@ mod tests {
         assert!(ext[0][2 * len - 1..].iter().all(|&x| x == 1.0));
         assert!(f.is_open());
     }
+
+    #[test]
+    fn padding_reported_as_a_gap_keeps_the_fade_in_pending() {
+        let len = 8;
+        let mut f = SourceFade::open(len);
+        let mut ext = vec![vec![1.0; len + 32]];
+        assert!(f.apply(&mut ext, len, 32, 20, true));
+        // Calls of padding only (a source's end): the fade-in waits.
+        for _ in 0..4 {
+            let mut ext = vec![vec![0.0; len + 32]];
+            assert!(f.apply(&mut ext, len, 32, 0, true));
+            assert!(ext[0].iter().all(|&x| x == 0.0));
+        }
+        // The next real frames ramp in from silence.
+        let mut ext = vec![vec![1.0; len + 32]];
+        f.apply(&mut ext, len, 32, 32, false);
+        assert!(ext[0][len] > 0.0 && ext[0][len] < 0.1);
+        assert!(f.is_open());
+        // Padding not reported as a gap is the fade-in's frames: after
+        // `len` of it, real frames come in at full gain.
+        let mut ext = vec![vec![1.0; len + 32]];
+        assert!(f.apply(&mut ext, len, 32, 20, true));
+        let mut ext = vec![vec![0.0; len + 32]];
+        assert!(!f.apply(&mut ext, len, 32, 0, false));
+        assert!(f.is_open());
+    }
 }

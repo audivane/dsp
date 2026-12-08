@@ -1,12 +1,12 @@
 // One-line summaries for the sidebar and facts, from daemon state.
 
-import type { ConvolutionConfig, DesignPlan, EngineConfig, FilterPreset, RateRatio, RateTarget, UpsamplerConfig } from "../api/types";
+import type { ConvolutionConfig, DesignPlan, EngineConfig, FilterPreset, FractionalBridge, RateRatio, RateTarget, UpsamplerConfig } from "../api/types";
 import type { IrInfo } from "../api/transport";
 import { convList, irPaths } from "./chain";
 import { presetSummary } from "./filterPresets";
 import { RECOMMENDED_PRESET, designSummary, planLatencyMs } from "./filterDesign";
 import { RECOMMENDED_LABEL, isRecommendedUpsampler } from "./upsamplerRecommended";
-import { fmtSampleFormat, fmtTaps } from "./format";
+import { fmtRate, fmtSampleFormat, fmtTaps } from "./format";
 
 /** "×4" for integer ratios, "160/147" otherwise. */
 export function rateRatioText(r: RateRatio): string {
@@ -38,9 +38,15 @@ export function resolveRatio(t: RateTarget, rate: number): number {
   return r;
 }
 
+type RunningUpsampling = { graphRate: number; outputRate: number; ratio: RateRatio; bridge?: FractionalBridge | null };
+
 /** The rate part of the Upsampling summary: "×8", "44.1→48k", "up to 768k". */
-function rateSummary(t: RateTarget, running: { graphRate: number; outputRate: number; ratio: RateRatio } | null): string {
+function rateSummary(t: RateTarget, running: RunningUpsampling | null): string {
   if (running && isResampling(running.ratio) && running.graphRate > 0) {
+    if (running.bridge) {
+      const fi = running.bridge.intermediate_rate;
+      return `${fmtRate(running.graphRate)} ×${fi / running.graphRate} to ${fmtRate(fi)} to ${fmtRate(running.outputRate)}`;
+    }
     if (running.ratio.down === 1) return `×${running.ratio.up}`;
     return `${running.graphRate / 1000}→${running.outputRate / 1000}k`;
   }
@@ -53,7 +59,7 @@ function rateSummary(t: RateTarget, running: { graphRate: number; outputRate: nu
  * is what the engine runs now (status), shown instead of the target when
  * known.
  */
-export function upsamplingSummary(u: UpsamplerConfig, running: { graphRate: number; outputRate: number; ratio: RateRatio } | null = null): string {
+export function upsamplingSummary(u: UpsamplerConfig, running: RunningUpsampling | null = null): string {
   if (u.target === "off") return "Off";
   const rate = rateSummary(u.target, running);
   if (isRecommendedUpsampler(u)) return `${RECOMMENDED_LABEL} · ${rate}`;

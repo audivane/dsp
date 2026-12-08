@@ -16,11 +16,19 @@
 //! - `carrier`: the silent stream that keeps the graph running,
 //! - `run`: the service's handle, the run's thread and its job.
 
+#[cfg(target_os = "linux")]
+mod carrier;
+#[cfg(windows)]
+#[path = "carrier/windows.rs"]
+mod carrier;
+#[cfg(not(any(target_os = "linux", windows)))]
+#[path = "carrier/unsupported.rs"]
 mod carrier;
 mod check;
 mod continuity;
 mod limits;
 mod ready;
+mod registry;
 mod run;
 mod wav;
 
@@ -32,5 +40,5 @@ pub use limits::{
     KEEPALIVE_DB, LEAD_IN_MS, MAX_PEAK_BYPASS_DBFS, MAX_PEAK_DBFS, MAX_SAMPLES, MAX_SECONDS,
     max_peak_dbfs,
 };
-pub use run::Measurer;
+pub use registry::Measurer;
 pub use wav::{Wav, read_wav};

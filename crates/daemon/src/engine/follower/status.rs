@@ -75,6 +75,10 @@ pub struct FollowerStatus {
     timing_identity: AtomicU64,
     period_timing: AtomicU64,
     pub(super) config_generation: AtomicU32,
+    playing: AtomicU64,
+    rejected: AtomicU64,
+    pub(super) worker_pending: AtomicBool,
+    pub(super) worker_can_reopen: AtomicBool,
     missed_pcm: AtomicU64,
     reduced_written: AtomicU64,
     auto_solver_at_open: AtomicU64,
@@ -213,6 +217,30 @@ const TIMING_REDUCED: u64 = 1 << 43;
 const LOAD_SHIFT: u32 = 44;
 
 impl FollowerStatus {
+    pub(super) fn publish_playing(&self, identity: PlaybackIdentity) {
+        self.playing.store(identity.bits(), Ordering::Release);
+    }
+
+    pub(super) fn playing(&self) -> PlaybackIdentity {
+        PlaybackIdentity::from_bits(self.playing.load(Ordering::Acquire))
+    }
+
+    pub(super) fn reject(&self, identity: PlaybackIdentity) {
+        self.rejected.store(identity.bits(), Ordering::Release);
+    }
+
+    pub(super) fn rejected(&self, identity: PlaybackIdentity) -> bool {
+        let rejected = self.rejected.load(Ordering::Acquire);
+        rejected != 0 && rejected == identity.bits()
+    }
+
+    pub(super) fn requested(&self, open: u32) -> PlaybackIdentity {
+        PlaybackIdentity {
+            open,
+            config: self.config_generation.load(Ordering::Acquire),
+        }
+    }
+
     pub(super) fn record_period_timing(&self, identity: PlaybackIdentity, timing: PeriodTiming) {
         let pack = |x: f64| ((x * LOAD_SCALE) as u64).min(SHARE_MASK);
         let packed = TIMING_VALID
@@ -354,13 +382,7 @@ impl FollowerStatus {
             device_rate: self.device_rate.load(r) as u32,
             period: self.period.load(r) as u32,
             class_ab_work_cap: self.class_ab_cap.applied(
-                crate::control::overload::class_ab::CapLanding::follower(
-                    PlaybackIdentity {
-                        open,
-                        config: self.config_generation.load(r),
-                    }
-                    .bits(),
-                ),
+                crate::control::overload::class_ab::CapLanding::follower(self.playing().bits()),
             ),
             auto_solver_rate_hz: Some(solver as u32)
                 .filter(|&hz| hz != 0 && (solver >> 32) as u32 == open),

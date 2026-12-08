@@ -1,0 +1,29 @@
+{
+  "$schema": "../../app/node_modules/@tauri-apps/cli/config.schema.json",
+  "bundle": {
+    "targets": ["nsis"],
+    "publisher": "Audivane",
+    "category": "Music",
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.png", "icons/icon.ico"],
+    "resources": {
+      "../../target/windows-installer/stage/bin/audivane-dsp.exe": "bin/audivane-dsp.exe",
+      "../../target/windows-installer/stage/bin/audivane-dsp-supervisor.exe": "bin/audivane-dsp-supervisor.exe",
+      "../../target/windows-installer/stage/bin/avdsp.exe": "bin/avdsp.exe",
+      "../../target/windows-installer/stage/licenses/LICENSE.txt": "licenses/LICENSE.txt",
+      "../../target/windows-installer/stage/licenses/THIRD_PARTY_LICENSES.txt": "licenses/THIRD_PARTY_LICENSES.txt",
+      "../../target/windows-installer/stage/licenses/OFL-IBM-Plex.txt": "licenses/OFL-IBM-Plex.txt",
+      "../../target/windows-installer/stage/licenses/OFL-Geist.txt": "licenses/OFL-Geist.txt",
+      "../../target/windows-installer/stage/licenses/font-licensing.md": "licenses/font-licensing.md",
+      "../../target/windows-installer/stage/licenses/targets-SOURCES.md": "licenses/targets-SOURCES.md",
+      "../../target/windows-installer/stage/licenses/research-targets-SOURCES.md": "licenses/research-targets-SOURCES.md",
+      "../../target/windows-installer/stage/docs/control-plane.md": "docs/control-plane.md"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "installerHooks": "../../packaging/windows/hooks.nsh"
+      }
+    }
+  }
+}

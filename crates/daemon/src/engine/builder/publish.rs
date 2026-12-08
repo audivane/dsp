@@ -11,7 +11,7 @@ impl BuilderState {
     pub(crate) fn push_cmd(
         &mut self,
         cmd: RtDspCmd,
-        driver: Option<&EngineDriverHandle>,
+        driver: Option<&PlatformDriver>,
     ) -> Result<(), EngineError> {
         let mut pending = Some(cmd);
         let deadline = Instant::now() + Duration::from_millis(200);

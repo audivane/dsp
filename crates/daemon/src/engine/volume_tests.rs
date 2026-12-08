@@ -13,7 +13,7 @@ fn volume_only_fast_path_skips_chain_swap_and_sets_dsp_has_effect() {
         SinkChoice::Dsp,
         SampleFormat::S32,
     );
-    audivane_io_pw::EngineAudioProcessor::poll_updates(
+    audivane_io_core::driver::EngineAudioProcessor::poll_updates(
         &mut h.proc,
         SinkChoice::Dsp,
         48_000,
@@ -44,7 +44,7 @@ fn volume_only_fast_path_skips_chain_swap_and_sets_dsp_has_effect() {
     assert_eq!(h.state.built_generation, h.state.config_generation);
     assert!(h.mirror.dsp_has_effect.load(Ordering::Acquire));
 
-    audivane_io_pw::EngineAudioProcessor::poll_updates(
+    audivane_io_core::driver::EngineAudioProcessor::poll_updates(
         &mut h.proc,
         SinkChoice::Dsp,
         48_000,
@@ -70,7 +70,7 @@ fn volume_only_fast_path_skips_chain_swap_and_sets_dsp_has_effect() {
     let mut direct_f32 = vec![0.0_f32; 512 * 2];
     i32_to_f32(&expected_i32, &mut direct_f32);
     let mut direct_out = vec![0_i32; 512 * 2];
-    audivane_io_pw::EngineAudioProcessor::process_block(
+    audivane_io_core::driver::EngineAudioProcessor::process_block(
         &mut h.proc,
         SinkChoice::Direct,
         &direct_f32,
@@ -104,14 +104,14 @@ fn one_block_peak_db(h: &mut BuilderProcHarness) -> f64 {
         })
         .collect();
     let mut out = vec![0_i32; n * 2];
-    audivane_io_pw::EngineAudioProcessor::poll_updates(
+    audivane_io_core::driver::EngineAudioProcessor::poll_updates(
         &mut h.proc,
         SinkChoice::Dsp,
         48_000,
         RateRatio::ONE,
         true,
     );
-    audivane_io_pw::EngineAudioProcessor::process_block(
+    audivane_io_core::driver::EngineAudioProcessor::process_block(
         &mut h.proc,
         SinkChoice::Dsp,
         &inp,

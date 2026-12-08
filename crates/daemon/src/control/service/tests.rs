@@ -61,6 +61,7 @@ impl Engine for MockEngine {
             quantum: cfg.quantum,
             latency_ms: 0.0,
             filter_latency_ms: 0.0,
+            fractional_bridges: [None; 2],
             conv_latency_ms: 0.0,
             xruns: 0,
             dsp_load: 0.0,
@@ -242,6 +243,52 @@ fn targeted_setters_leave_the_rest_of_the_config_alone() {
     let err = service.dispatch(Call::SetFormats(Vec::new())).unwrap_err();
     assert_eq!(err.code, RpcError::INVALID_PARAMS);
     assert_eq!(service.config().formats, formats);
+}
+
+/// Discovery selects a device only while none is set: one the user picked
+/// between discovery's check and its edit stays.
+#[test]
+fn discovery_does_not_replace_a_device_the_user_picked() {
+    let (service, engine) = service();
+    // A device is set: nothing changes.
+    assert!(!service.adopt_device_if_empty("x".into()).unwrap());
+    assert_eq!(service.config().device, "hw:0,0");
+    let empty = Service::new(
+        Arc::clone(&engine) as Arc<dyn Engine>,
+        EngineConfig {
+            device: String::new(),
+            ..EngineConfig::default()
+        },
+        None,
+        None,
+        None,
+        ShutdownFlag::new(),
+    );
+    // Discovery saw no device and probed one; the user picks another first.
+    empty
+        .dispatch(Call::SetDevice {
+            device: "hw:CARD=USB,DEV=0".into(),
+            output_channels: None,
+        })
+        .unwrap();
+    assert!(!empty.adopt_device_if_empty("hw:9,0".into()).unwrap());
+    assert_eq!(empty.config().device, "hw:CARD=USB,DEV=0");
+    assert_eq!(engine.config.lock().unwrap().device, "hw:CARD=USB,DEV=0");
+
+    let fresh = Service::new(
+        Arc::clone(&engine) as Arc<dyn Engine>,
+        EngineConfig {
+            device: String::new(),
+            ..EngineConfig::default()
+        },
+        None,
+        None,
+        None,
+        ShutdownFlag::new(),
+    );
+    assert!(fresh.adopt_device_if_empty("hw:9,0".into()).unwrap());
+    assert_eq!(fresh.config().device, "hw:9,0");
+    assert_eq!(engine.config.lock().unwrap().device, "hw:9,0");
 }
 
 /// `ab_blind` hides the side from every reply and from status, refuses
@@ -484,6 +531,7 @@ fn followed_sink_volume_drives_the_config_through_the_ceiling() {
     assert_eq!(service.config().volume.max_volume_db, Some(-6.0));
 }
 
+#[cfg(not(windows))]
 #[test]
 fn direct_sink_volume_is_refused_and_its_mute_is_the_engine_mute() {
     let (service, _engine) = service();
@@ -499,6 +547,47 @@ fn direct_sink_volume_is_refused_and_its_mute_is_the_engine_mute() {
     assert!(cfg.volume.muted);
     let last = service.status().volume.unwrap().last_blocked.unwrap();
     assert_eq!(last.reason, BlockReason::DirectBitPerfect);
+}
+
+#[cfg(windows)]
+#[test]
+fn direct_sink_volume_follows_the_ceiling_and_guard_and_shares_mute() {
+    let (service, engine) = service();
+    follow(&service, |v| {
+        v.volume_db = -12.0;
+        v.max_volume_db = Some(-6.0);
+    });
+    service.on_sink_volume(SinkVolumeRequest {
+        sink: SinkChoice::Direct,
+        volume_db: Some(0.0),
+        balance_db: None,
+        muted: Some(true),
+    });
+    let cfg = service.config();
+    assert_eq!(cfg.volume.volume_db, -6.0);
+    assert!(cfg.volume.muted);
+    let last = service.status().volume.unwrap().last_blocked.unwrap();
+    assert_eq!(last.reason, BlockReason::Capped);
+    assert_eq!(
+        last.source,
+        VolumeSource::Sink {
+            sink: SinkChoice::Direct
+        }
+    );
+
+    follow(&service, |v| v.guard.mode = GuardMode::Lock);
+    service.on_sink_volume(SinkVolumeRequest {
+        sink: SinkChoice::Direct,
+        volume_db: Some(-20.0),
+        balance_db: None,
+        muted: Some(false),
+    });
+    let cfg = service.config();
+    assert_eq!(cfg.volume.volume_db, -6.0);
+    assert!(!cfg.volume.muted);
+    assert_eq!(engine.config.lock().unwrap().volume, cfg.volume);
+    let last = service.status().volume.unwrap().last_blocked.unwrap();
+    assert_eq!(last.reason, BlockReason::Locked);
 }
 
 /// An engine that validates as the real one does (the convolution

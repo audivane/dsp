@@ -320,3 +320,74 @@ fn the_bound_is_the_l1_norm() {
         );
     }
 }
+
+/// A network that blocks DC (a transformer's primary, or a feedback
+/// loop's bass roll-off) is realised with an exact zero at DC at every
+/// rate: a held input settles to under -180 dB (rounding), where the free
+/// least squares left a few percent, and the 192 kHz circuit fits' fast
+/// poles leave no huge cancelling coefficients (rounding noise in the
+/// sections). One that passes DC keeps passing it.
+#[test]
+fn a_dc_blocking_network_blocks_dc_when_realised() {
+    let mut feedback = stage(3.0, 8.0, Some(3.0), None, curve(ported, true));
+    feedback.feedback = Some(audivane_protocol::output_stage::OutputFeedback {
+        db: 20.0,
+        open_loop_low_hz: 1.0,
+    });
+    // set_amp's transformer into an electrostatic: at 192 kHz its circuit
+    // fit has a pole far above Nyquist.
+    let mut set_amp = crate::harmonics::fitted_system("set_amp")
+        .output_stage
+        .unwrap();
+    set_amp.load = Some(audivane_protocol::output_stage::LoadRef::Archetype {
+        id: "electrostatic".into(),
+    });
+    let stages = [
+        set_amp,
+        stage(
+            3.0,
+            8.0,
+            Some(2.5),
+            Some((33_000.0, 0.707)),
+            curve(ported, true),
+        ),
+        stage(
+            0.8,
+            8.0,
+            Some(6.0),
+            Some((146_000.0, 0.75)),
+            curve(fullrange, true),
+        ),
+        feedback,
+    ];
+    let jobs: Vec<_> = stages
+        .iter()
+        .flat_map(|s| RATES.iter().map(move |&rate| (s, rate)))
+        .collect();
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let handles: Vec<_> = jobs
+            .iter()
+            .map(|&(s, rate)| {
+                scope.spawn(move || {
+                    assert!(Response::new(s).unwrap().blocks_dc());
+                    let f = filter(s, rate).unwrap();
+                    let dc = f.response(0.0).norm();
+                    let mid = f.response(1_000.0).norm();
+                    let largest = f.coefficients().fold(0.0, |m: f64, c| m.max(c.abs()));
+                    (dc > 1e-9 * mid || largest > 1e3).then(|| {
+                        format!("{rate}: DC at {dc:e} of {mid}, coefficients up to {largest:e}")
+                    })
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().unwrap())
+            .collect()
+    });
+    assert!(failures.is_empty(), "{failures:#?}");
+    let open = stage(0.27, 8.0, None, None, curve(ported, true));
+    assert!(!Response::new(&open).unwrap().blocks_dc());
+    let f = filter(&open, 48_000.0).unwrap();
+    assert!(f.response(0.0).norm() > 0.5 * f.response(1_000.0).norm());
+}

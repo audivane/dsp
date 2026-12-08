@@ -60,7 +60,7 @@ pub(crate) fn recipe(
     if k.decimation == Decimation::Keep {
         return unsupported("an unscaled decimation length");
     }
-    let mut taps = length::per_input(k, grid.up, source_rate)?;
+    let mut taps = length::on_grid(k, grid, source_rate)?;
     let (mut cutoff, window) = match &k.shape {
         Shape::Optimal { .. } => return unsupported("an optimal design"),
         Shape::Lanczos { lobes } => (catalogue::FC_NYQUIST, fir::Window::Lanczos { a: *lobes }),
@@ -79,7 +79,7 @@ pub(crate) fn recipe(
     };
     if grid.decimating {
         taps = length::decimated(taps, &k.decimation, grid);
-        cutoff *= grid.ratio.as_f64();
+        cutoff *= grid.external_ratio().as_f64();
     }
     Ok(Recipe {
         taps,

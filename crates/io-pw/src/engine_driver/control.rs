@@ -214,6 +214,17 @@ impl SentRatePolicies {
     }
 }
 
+struct PendingPipeWireStream {
+    reply: mpsc::Receiver<Result<SendRawStream>>,
+    dsp_cons: rtrb::Consumer<f32>,
+    direct_cons: rtrb::Consumer<f32>,
+}
+
+struct PipeWireRecovery {
+    backoff: crate::reconnect::RetryBackoff,
+    pending: Option<PendingPipeWireStream>,
+}
+
 /// The control thread's state: its loop's locals gathered on one struct,
 /// each phase of the loop a method over them.
 struct ControlThread {
@@ -261,6 +272,7 @@ struct ControlThread {
     /// An acquire whose open the engine refused as superseded (its config
     /// moved to another device meanwhile): redone with the queued config.
     reacquire_pending: bool,
+    pipewire_recovery: Option<PipeWireRecovery>,
 }
 
 impl ControlThread {
@@ -356,6 +368,7 @@ impl ControlThread {
             pending_release_waiters: Vec::new(),
             pending_acquire_waiters: Vec::new(),
             reacquire_pending: false,
+            pipewire_recovery: None,
         }
     }
 
@@ -390,6 +403,7 @@ impl ControlThread {
 
         // 3. Process RT events (NeedReopen / ReleasedIdle / Resumed / RecycleBuffers / FatalError).
         self.drain_rt_events();
+        self.retry_pipewire();
 
         self.tick();
     }
@@ -552,22 +566,24 @@ impl ControlThread {
                 last_rate: self.last_graph_rate,
             });
         }
-        if std::mem::take(&mut self.reacquire_pending) {
+        if !self.shared.pipewire_reconnecting() && std::mem::take(&mut self.reacquire_pending) {
             // The device change a superseded acquire waited for:
             // the new device is opened from scratch, no reopen.
             self.reacquire_pending = self.perform_acquire();
-        } else if self.reopen_gate.ctrl_request_reopen(
+        } else {
+            self.request_reopen(force_reopen);
+        }
+    }
+
+    fn request_reopen(&mut self, force_reopen: bool) {
+        if self.reopen_gate.ctrl_request_reopen(
             force_reopen,
             self.released_externally || self.awaiting_release_teardown,
             self.shared.state(),
         ) {
             self.shared.set_state(EngineState::Switching);
-            push_or_queue_rt_cmd(
-                &mut self.pending_rt_cmds,
-                &mut self.ctrl_to_rt_tx,
-                &self.cmd_efd,
-                RtControlCmd::SuspendForReopen,
-            );
+            self.shared.reopen_requested.store(true, Ordering::Release);
+            self.cmd_efd.signal();
         }
     }
 
@@ -637,7 +653,9 @@ impl ControlThread {
     }
 
     fn on_acquire_device(&mut self, reply_tx: mpsc::SyncSender<Result<()>>) {
-        if self.reacquire_pending {
+        if self.shared.pipewire_reconnecting() && !self.released_externally {
+            let _ = reply_tx.send(Err(PwError::Init("Waiting for PipeWire".into())));
+        } else if self.reacquire_pending {
             // Already acquiring (waiting for the device change).
             self.pending_acquire_waiters.push(reply_tx);
         } else if self.awaiting_release_teardown {
@@ -678,6 +696,15 @@ impl ControlThread {
                 RtEvent::Resumed => {
                     finish_waiters(&mut self.pending_acquire_waiters, || Ok(()));
                 }
+                RtEvent::PipeWireParked => {
+                    if !self.released_externally {
+                        self.pipewire_recovery
+                            .get_or_insert_with(|| PipeWireRecovery {
+                                backoff: crate::reconnect::RetryBackoff::new(Instant::now()),
+                                pending: None,
+                            });
+                    }
+                }
                 RtEvent::RecycleBuffers {
                     old_fds,
                     old_dsp_cons,
@@ -695,6 +722,77 @@ impl ControlThread {
                 }
                 RtEvent::FatalError { msg } => self.on_fatal_error(msg),
             }
+        }
+    }
+
+    fn retry_pipewire(&mut self) {
+        if self.shared.stop.load(Ordering::Acquire)
+            || self.released_externally
+            || self.awaiting_release_teardown
+        {
+            return;
+        }
+        if !self.shared.pipewire_reconnecting() {
+            self.pipewire_recovery = None;
+            return;
+        }
+        let Some(recovery) = self.pipewire_recovery.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        if let Some(pending) = recovery.pending.as_ref() {
+            match pending.reply.try_recv() {
+                Ok(Ok(stream)) => {
+                    let pending = recovery
+                        .pending
+                        .take()
+                        .expect("pending PipeWire connection");
+                    self.pipewire_recovery = None;
+                    push_or_queue_rt_cmd(
+                        &mut self.pending_rt_cmds,
+                        &mut self.ctrl_to_rt_tx,
+                        &self.cmd_efd,
+                        RtControlCmd::ReplacePipeWireStream {
+                            stream,
+                            dsp_cons: pending.dsp_cons,
+                            direct_cons: pending.direct_cons,
+                        },
+                    );
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                    recovery.pending = None;
+                    recovery.backoff.failed(now);
+                }
+            }
+            return;
+        }
+        if !recovery.backoff.remaining(now).is_zero() {
+            return;
+        }
+        let ring_samples = (RING_ALLOC_FRAMES * self.channels).max(32 * 1024);
+        let (dsp_prod, dsp_cons) = rtrb::RingBuffer::new(ring_samples);
+        let (direct_prod, direct_cons) = rtrb::RingBuffer::new(ring_samples);
+        let (reply_tx, reply) = mpsc::sync_channel(1);
+        let mut config = self.config.clone();
+        if let Some(effective) = self.backend.effective.clone() {
+            config.rate_policy = effective;
+        }
+        match self.pw_tx.send(PwMsg::Reconnect {
+            config: Box::new(config),
+            last_rate: self.last_graph_rate,
+            dsp_prod,
+            direct_prod,
+            reply_tx,
+        }) {
+            Ok(()) => {
+                recovery.pending = Some(PendingPipeWireStream {
+                    reply,
+                    dsp_cons,
+                    direct_cons,
+                })
+            }
+            Err(_) => recovery.backoff.failed(now),
         }
     }
 
@@ -726,6 +824,8 @@ impl ControlThread {
             );
         }
         let awaiting_cfg = self.reopen_gate.ctrl_take_awaiting_cfg();
+        // A rate-driven reopen can service the latest output edit too.
+        self.shared.reopen_requested.store(false, Ordering::Release);
 
         let eff_rate = if awaiting_cfg && !self.config.rate_policy.follow_source {
             self.backend
@@ -932,6 +1032,8 @@ impl ControlThread {
 
     fn on_released_idle(&mut self, old_alsa: Option<Box<AlsaOutput>>, old_fds: Vec<libc::pollfd>) {
         drop(old_fds);
+        self.pipewire_recovery = None;
+        self.shared.reopen_requested.store(false, Ordering::Release);
         // Released on request: no longer waiting for the device
         // (taking it back opens it from scratch).
         end_waiting(&self.shared, &mut self.lost, &self.config.device);
@@ -965,6 +1067,10 @@ impl ControlThread {
             },
         );
 
+        if self.shared.state() == EngineState::Idle {
+            let loss = self.shared.pipewire_loss.load(Ordering::Acquire);
+            self.shared.pipewire_ready.store(loss, Ordering::Release);
+        }
         if should_acquire {
             self.reacquire_pending = self.perform_acquire();
         }
@@ -1297,4 +1403,141 @@ pub(crate) fn maybe_grow_buffers(
         None
     };
     (dsp_in, direct_in, out)
+}
+
+#[cfg(test)]
+mod pipewire_recovery_tests {
+    use super::*;
+
+    fn parked_control(
+        config: &EngineDriverConfig,
+    ) -> (
+        ControlThread,
+        rtrb::Consumer<RtControlCmd>,
+        pw::channel::Receiver<PwMsg>,
+    ) {
+        let shared = Arc::new(SharedEngineState::new(config));
+        let cmd_efd = Arc::new(EventFd::new().unwrap());
+        let ctrl_efd = Arc::new(EventFd::new().unwrap());
+        let (_req_tx, req_rx) = mpsc::channel();
+        let (rt_cmds, read_cmds) = rtrb::RingBuffer::new(8);
+        let (mut rt_events, read_events) = rtrb::RingBuffer::new(8);
+        let (pw_tx, pw_rx) = pw::channel::channel();
+        let mut control = ControlThread::new(
+            config.clone(),
+            config.desired_dsp(0),
+            crate::lifecycle::BypassHeld::NONE,
+            config.channels as usize,
+            config.rate_policy.default_rate,
+            RateRatio::ONE,
+            None,
+            config.rate_policy.clone(),
+            None,
+            false,
+            Arc::clone(&shared),
+            cmd_efd,
+            ctrl_efd,
+            req_rx,
+            rt_cmds,
+            read_events,
+            pw_tx,
+            None,
+        );
+
+        assert!(record_connection_loss(
+            &shared,
+            &std::cell::Cell::new(false),
+            pw::core::PW_ID_CORE,
+            -libc::EPIPE,
+        ));
+        assert!(rt_events.push(RtEvent::PipeWireParked).is_ok());
+        control.drain_rt_events();
+        (control, read_cmds, pw_rx)
+    }
+
+    #[test]
+    fn release_and_quit_preempt_a_due_reconnect() {
+        let (mut control, mut read_cmds, _pw_rx) = parked_control(&EngineDriverConfig::default());
+        let shared = Arc::clone(&control.shared);
+        let recovery = control.pipewire_recovery.as_mut().unwrap();
+        recovery.backoff =
+            crate::reconnect::RetryBackoff::new(Instant::now() - Duration::from_secs(1));
+        assert!(control.lifecycle.output_held);
+
+        shared.stop.store(true, Ordering::Release);
+        control.retry_pipewire();
+        assert!(
+            control
+                .pipewire_recovery
+                .as_ref()
+                .unwrap()
+                .pending
+                .is_none()
+        );
+
+        shared.stop.store(false, Ordering::Release);
+        shared.release_requested.store(true, Ordering::Release);
+        control.check_external_release();
+        let (reply, _result) = mpsc::sync_channel(1);
+        control.on_release_device(reply);
+        control.retry_pipewire();
+        assert!(control.awaiting_release_teardown);
+        assert!(matches!(
+            read_cmds.pop(),
+            Ok(RtControlCmd::SuspendForRelease)
+        ));
+        assert!(
+            control
+                .pipewire_recovery
+                .as_ref()
+                .unwrap()
+                .pending
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn device_edit_between_pipewire_reply_and_rt_handoff_requests_reopen() {
+        let config = EngineDriverConfig::default();
+        let (mut control, mut read_cmds, _pw_rx) = parked_control(&config);
+        let shared = Arc::clone(&control.shared);
+
+        let (reply_tx, reply) = mpsc::sync_channel(1);
+        let (_dsp_prod, dsp_cons) = rtrb::RingBuffer::new(8);
+        let (_direct_prod, direct_cons) = rtrb::RingBuffer::new(8);
+        let raw = SendRawStream(std::ptr::NonNull::dangling(), 1);
+        reply_tx.send(Ok(raw)).unwrap();
+        control.pipewire_recovery.as_mut().unwrap().pending = Some(PendingPipeWireStream {
+            reply,
+            dsp_cons,
+            direct_cons,
+        });
+        control.retry_pipewire();
+        assert!(matches!(
+            read_cmds.pop(),
+            Ok(RtControlCmd::ReplacePipeWireStream { .. })
+        ));
+
+        let mut next = config;
+        next.device = "hw:CARD=USB,DEV=0".into();
+        control.on_update_config(Box::new(next), true);
+        assert!(
+            !shared.take_output_reopen(true),
+            "the audio thread is still parked"
+        );
+        assert!(matches!(
+            read_cmds.pop(),
+            Ok(RtControlCmd::UpdateDesiredDsp(_))
+        ));
+
+        // Simulate the RT thread installing the queued stream.
+        shared.pipewire_ready.store(1, Ordering::Release);
+        assert!(!shared.pipewire_reconnecting());
+        control.retry_pipewire();
+        assert!(
+            shared.take_output_reopen(false),
+            "reopen before the first playback iteration"
+        );
+        assert!(!shared.take_output_reopen(false));
+    }
 }

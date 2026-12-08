@@ -7,7 +7,7 @@ use audivane_protocol::RateRatio;
 use audivane_protocol::SampleFormat;
 use audivane_protocol::ipc::DeviceCapabilities;
 
-use crate::caps::{describe_pcm, plan_open, to_alsa_format};
+use crate::caps::{describe_pcm, to_alsa_format};
 use crate::error::{AlsaError, Result};
 
 use super::channels::{channel_counts, channel_map_error, map_text};
@@ -29,7 +29,7 @@ pub struct NegotiatedParams {
     pub buffer_frames: u32,
 }
 /// Plan an open from the probe: the narrowest mode of at least
-/// `min_channels` channels where [`plan_open`] finds a ratio of `ladder`
+/// `min_channels` channels where [`crate::caps::plan_open`] finds a ratio of `ladder`
 /// and one of `formats`, wider ones only when it finds none; `Ok` holds
 /// that mode as a view (`channels`, `rates`). `None` when the probe has no
 /// usable mode for the pair (the open goes blind); `Err` the narrowest
@@ -41,25 +41,8 @@ pub fn plan_modes(
     ladder: &[RateRatio],
     formats: &[SampleFormat],
 ) -> Option<Result<(DeviceCapabilities, RateRatio, SampleFormat)>> {
-    let mut first = None;
-    for m in caps
-        .modes_for(min_channels)
-        .into_iter()
-        .filter(|m| !m.rates.is_empty())
-    {
-        let view = DeviceCapabilities {
-            channels: m.channels,
-            rates: m.rates,
-            ..caps.clone()
-        };
-        match plan_open(&view, source_rate, ladder, formats) {
-            Ok((ratio, format)) => return Some(Ok((view, ratio, format))),
-            Err(e) => {
-                first.get_or_insert(e);
-            }
-        }
-    }
-    first.map(Err)
+    audivane_io_core::output_plan::plan_modes(caps, min_channels, source_rate, ladder, formats)
+        .map(|plan| plan.map_err(AlsaError::from))
 }
 /// [`walk_ladder`] at each of `counts` in turn: the next (wider) count
 /// only when every ladder entry at the narrower one was refused for good
@@ -130,26 +113,9 @@ fn walk_ladder<T>(
     }
     (Err(last_err), refused, transient)
 }
-/// What an open with a ratio ladder took, and what a blind open (no probe)
-/// saw fail before it: `refused` for a capability error (a parameter the
-/// device does not support), `transient` for anything a later attempt may
-/// get past ([`AlsaError::is_capability`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RatioOpen {
-    pub ratio: RateRatio,
-    pub refused: Vec<RateRatio>,
-    pub transient: Vec<RateRatio>,
-}
 
-impl RatioOpen {
-    /// An open at `ratio` that saw nothing fail.
-    pub fn at(ratio: RateRatio) -> Self {
-        Self {
-            ratio,
-            ..Self::default()
-        }
-    }
-}
+pub use audivane_io_core::output_plan::RatioOpen;
+
 /// The hardware-parameter steps of one open attempt, over a fresh
 /// configuration space per format candidate ([`choose_format`]): the real
 /// device ([`PcmSpace`]) or, in tests, a scripted one.

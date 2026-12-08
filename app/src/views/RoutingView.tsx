@@ -78,6 +78,7 @@ export function RoutingView() {
   const routing = useApp((s) => s.config?.routing);
   const streams = useApp((s) => s.streams);
   const normalOutput = useApp((s) => s.status?.normal_output);
+  const routingNote = useApp((s) => s.status?.routing_note);
   const effectiveRates = useApp((s) => s.status?.effective_rates);
   const directRates = useApp((s) => s.status?.direct_rates);
   const deviceCaps = useApp((s) => s.status?.device_caps);
@@ -105,6 +106,11 @@ export function RoutingView() {
           ? "Only the apps you choose play through Audivane. Everything else uses your normal output. A choice below is remembered for that app."
           : "All audio plays through Audivane DSP. Move a stream to Direct for bit-perfect playback beside it."}
       </p>
+      {routingNote && (
+        <p className="hint" role="status">
+          {routingNote}
+        </p>
+      )}
       <div className="panel">
         <h2>Playing now</h2>
         {directNote && <p className="hint">{directNote}</p>}

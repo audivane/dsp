@@ -309,17 +309,25 @@ pub fn half_width_bins(w: &Window, a: f64, n: usize) -> Option<f64> {
 /// The half transition of an `n`-tap kernel with `w` on a grid of `r`
 /// samples per lower-rate sample, as a fraction of the lower Nyquist.
 pub fn half_width(w: &Window, a: f64, n: usize, r: usize) -> Option<f64> {
-    half_width_bins(w, a, n).map(|x| x * 2.0 * r.max(1) as f64 / n.max(1) as f64)
+    half_width_exact(w, a, n, r as f64)
+}
+
+pub(crate) fn half_width_exact(w: &Window, a: f64, n: usize, r: f64) -> Option<f64> {
+    half_width_bins(w, a, n).map(|x| x * 2.0 * r.max(1.0) / n.max(1) as f64)
 }
 
 /// The fewest taps (at least 2, at most `max`) on a grid of `r` samples per
 /// lower-rate sample whose half transition at `-a` dB fits in `w`
 /// (fraction of the lower Nyquist). `None` when no length does.
 pub fn taps_for(win: &Window, a: f64, r: usize, w: f64, max: usize) -> Option<usize> {
+    taps_for_exact(win, a, r as f64, w, max)
+}
+
+pub(crate) fn taps_for_exact(win: &Window, a: f64, r: f64, w: f64, max: usize) -> Option<usize> {
     if w.is_nan() || w <= 0.0 {
         return None;
     }
-    let fits = |n: usize| half_width(win, a, n, r).is_some_and(|h| h <= w);
+    let fits = |n: usize| half_width_exact(win, a, n, r).is_some_and(|h| h <= w);
     if max < 2 {
         return None;
     }

@@ -3,4 +3,4 @@
 /**
  * Where a measurement is.
  */
-export type MeasureState = "idle" | "preparing" | "lead_in" | "playing" | "tail" | "done" | "stopped" | "error";
+export type MeasureState = "idle" | "reserved" | "cancelled" | "preparing" | "lead_in" | "playing" | "tail" | "done" | "stopped" | "error";

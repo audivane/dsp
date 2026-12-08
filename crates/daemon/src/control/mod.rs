@@ -13,15 +13,34 @@ pub mod cpu_budget;
 pub mod daemon;
 pub mod device_identity;
 pub mod follower_chain;
+#[cfg(target_os = "linux")]
 pub mod graph;
+#[cfg(windows)]
+#[path = "graph/windows.rs"]
+pub mod graph;
+#[cfg(not(any(target_os = "linux", windows)))]
+#[path = "graph/unsupported.rs"]
+pub mod graph;
+pub mod hardware_volume;
 pub mod ipc;
 pub mod measure;
+pub mod media_session;
+#[cfg(target_os = "linux")]
+pub mod mpris;
+#[cfg(windows)]
+#[path = "mpris/windows.rs"]
+pub mod mpris;
+#[cfg(not(any(target_os = "linux", windows)))]
+#[path = "mpris/unsupported.rs"]
 pub mod mpris;
 pub mod overload;
 pub mod passthrough;
 pub mod persist;
+pub mod players;
 pub mod presets;
 pub mod service;
+pub mod sessions;
+pub mod stream_level;
 pub mod volume_guard;
 
 pub use daemon::{Daemon, DaemonOptions};

@@ -3,8 +3,8 @@
 // when `this` comes from ThisType.
 
 import { ALLOWED_SOURCE_RATES, bandRationalProblem, manualRationalProblem, minimumPhaseBlockReason, nyquistStopBlockReason } from "../../lib/upsamplerLimits";
-import { MAX_OUTPUT_RATE, resolveRateRatio } from "../../lib/upsamplerRate";
-import { MAX_RATIONAL_TERM, MOCK_LIMITS, RATES_HIGH } from "./fixtures";
+import { fractionalRungs, MAX_OUTPUT_RATE, pastTermLimit, resolveRateRatio } from "../../lib/upsamplerRate";
+import { MOCK_LIMITS, RATES_HIGH } from "./fixtures";
 import { RECOMMENDED_PRESET, fromUpsamplerConfig } from "../../lib/upsamplerAdapter";
 import { checkDesign as mockCheckDesign } from "../mockDesignCheck";
 import { normalizeAbWithChainA, ratioStr } from "./model";
@@ -155,7 +155,7 @@ export const validationMethods = {
     const rational = ALLOWED_SOURCE_RATES.map((rate) => ({ rate, r: resolveRateRatio(t, rate) })).filter(({ r }) => r.up !== r.down);
     const checked = rational.filter(({ rate, r }) => r.down === 1 || allowedRates.includes(rate));
     for (const { rate, r } of checked) {
-      if (r.up > MAX_RATIONAL_TERM || r.down > MAX_RATIONAL_TERM) this.bad(`${f}.target: at ${rate} Hz the ratio ${r.up}/${r.down} has a term above ${MAX_RATIONAL_TERM}`);
+      if (r.down !== 1 && pastTermLimit(r, rate)) this.bad(`${f}.target: at ${rate} Hz the ratio ${r.up}/${r.down} has no supported playback geometry`);
     }
     const hint = (rate: number) => `(or remove ${rate} Hz from rate.allowed_rates)`;
     const MAX_GRID = 1_048_576;
@@ -181,7 +181,8 @@ export const validationMethods = {
         if (need) this.bad(`${f}.preset: at ${rate} Hz, filter preset ${u.preset} does not run at ${ratioStr(r)}: it needs ${need}`);
         if (r.down === 1) continue;
         const { gridTaps, macs } = presetRationalCost(preset, rate, r, pipelines);
-        if (gridTaps > MAX_GRID || macs > 800e6) {
+        const staged = fractionalRungs(rate, r).some(({ rung }) => (gridTaps / r.up) * rung <= MOCK_LIMITS.max_kernel_taps);
+        if (!staged && (pastTermLimit(r) || gridTaps > MAX_GRID || macs > 800e6)) {
           this.bad(`${f}.preset: at ${rate} Hz, ${u.preset} needs ${gridTaps} taps on the ${r.up}x grid: use a shorter preset or a lower output rate ${hint(rate)}`);
         }
       }

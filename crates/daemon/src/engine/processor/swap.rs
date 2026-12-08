@@ -5,6 +5,7 @@
 use super::block::{chunk_in_cap, out_rate};
 use super::chain::{ActiveChain, DspIn, handover_budget, warm_ring_cap};
 use super::{DaemonProcessor, PlayMode};
+use crate::control::cpu_budget::RT_BUDGET;
 use audivane_dsp_core::gain::StereoGainRamp;
 use audivane_protocol::RateRatio;
 use audivane_protocol::ipc::{AbSide, SinkChoice};
@@ -13,10 +14,6 @@ use std::sync::atomic::Ordering;
 
 const SWAP_CROSSFADE_MS: usize = 10;
 const SWAP_FADE_HALF_MS: usize = 5;
-// A second similar path should fit with margin. Fall back if warm-up's
-// actual combined cost later approaches the deadline.
-const OVERLAP_LOAD: f64 = 0.40;
-const WARMUP_LOAD_LIMIT: f64 = 0.85;
 
 /// Active chain-swap state machine. At most two chains render a block on
 /// the RT thread:
@@ -104,6 +101,13 @@ impl OutFade {
         self.from + (1.0 - self.from) * (1.0 - Self::down(self.pos as f64 / self.len as f64))
     }
 
+    pub(crate) fn hold_out(&self, out: &mut [i32], channels: usize) {
+        let gain = self.out_gain();
+        for frame in out.chunks_exact_mut(channels) {
+            scale_frame(frame, gain);
+        }
+    }
+
     /// Fade `out` (interleaved) down. A block that reaches the end goes to
     /// silence at its own last frame (so the switch is at a block edge).
     /// Returns whether it reached silence.
@@ -150,6 +154,17 @@ impl SerialFadeIn {
             warm_frames,
             fade: OutFade::new(fade_in_len, 0.0),
         }
+    }
+
+    pub(crate) fn recover(fade_out: OutFade) -> Self {
+        Self {
+            warm_frames: 0,
+            fade: OutFade::new(fade_out.frames(), fade_out.out_gain()),
+        }
+    }
+
+    pub(crate) fn restart(&mut self, chain: &mut ActiveChain, ring_cap: usize) {
+        *self = Self::new(chain, chain.cold_warm_frames(ring_cap), self.fade.frames());
     }
 
     pub(crate) fn apply(
@@ -518,6 +533,10 @@ impl DaemonProcessor {
             // A chain installed (a measurement faults on it), its fade
             // heard as a swap ([`Self::chain_swapping`]).
             self.chain_installs = self.chain_installs.wrapping_add(1);
+            self.fractional_rungs.store(
+                new_chain.fractional_rungs(),
+                std::sync::atomic::Ordering::Release,
+            );
             let old = std::mem::replace(&mut self.active_chain, new_chain);
             self.set_active_swap(generation, swap_seq);
             self.push_recycle(old);
@@ -527,15 +546,19 @@ impl DaemonProcessor {
 
         let needs_serial = self.active_chain.needs_serial_circuit_handover()
             || new_chain.needs_serial_circuit_handover();
-        let can_overlap = self.processing_load.is_some_and(|load| load < OVERLAP_LOAD)
+        // Estimate a second similar path from the measured single-chain load.
+        let can_overlap = self
+            .processing_load
+            .is_some_and(|load| 2.0 * load <= RT_BUDGET)
             && !self.active_chain.uses_stage_overlap()
             && !new_chain.uses_stage_overlap();
-        if same_kind
-            && if load_edit {
-                !can_overlap
-            } else {
-                needs_serial
-            }
+        if self.active_chain.staged_swap_exceeds_budget(&new_chain)
+            || same_kind
+                && if load_edit {
+                    !can_overlap
+                } else {
+                    needs_serial
+                }
         {
             self.begin_serial_swap(new_chain, generation, swap_seq, actual_ratio);
             return;
@@ -584,7 +607,7 @@ impl DaemonProcessor {
     pub(super) fn check_warmup_budget(&mut self, ratio: RateRatio) {
         if self
             .last_processing_load
-            .is_none_or(|load| load < WARMUP_LOAD_LIMIT)
+            .is_none_or(|load| load <= RT_BUDGET)
             || !matches!(&self.swap_phase, SwapPhase::Warming { new_chain, .. }
                 if new_chain.load_edit_from(&self.active_chain))
         {
@@ -737,6 +760,10 @@ impl DaemonProcessor {
         incoming.set_limiter_audible(true);
         self.meters.clear_ab_headroom();
         self.chain_installs = self.chain_installs.wrapping_add(1);
+        self.fractional_rungs.store(
+            incoming.fractional_rungs(),
+            std::sync::atomic::Ordering::Release,
+        );
         std::mem::replace(&mut self.active_chain, incoming)
     }
 

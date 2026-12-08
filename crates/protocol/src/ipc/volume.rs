@@ -24,8 +24,8 @@ pub struct VolumeConfig {
     /// any path (IPC, desktop, config file) makes the engine exceed it.
     #[serde(default)]
     pub max_volume_db: Option<f64>,
-    /// What a volume change on our PipeWire sinks (desktop slider, media
-    /// keys, `wpctl`) does.
+    /// What a volume change on an Audivane endpoint (desktop slider, media
+    /// keys, `wpctl` on Linux) does.
     #[serde(default)]
     pub sink_volume: SinkVolumePolicy,
     /// Protection against app streams (and the sink) suddenly getting louder.
@@ -33,19 +33,17 @@ pub struct VolumeConfig {
     pub guard: VolumeGuard,
 }
 
-/// What a volume change on our PipeWire sinks does.
+/// How the desktop volume controls on Audivane endpoints are handled.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "snake_case")]
 pub enum SinkVolumePolicy {
-    /// PipeWire scales the samples itself (`f32`, before the engine) and the
-    /// engine does not know about it.
+    /// PipeWire applies its own gain on Linux. On Windows the Audivane
+    /// endpoint slider has no effect on playback.
     #[default]
     Ignore,
-    /// The `audivane_dsp` sink volume drives the engine volume; PipeWire
-    /// passes the samples at unity, and the engine's volume is shown on the
-    /// sink. `audivane_direct` is held at unity (its mute is the engine
-    /// mute).
+    /// Both Windows endpoints drive and display the engine volume. On Linux
+    /// the DSP sink does so and Direct stays at unity. Both share engine mute.
     Follow,
 }
 
@@ -106,8 +104,8 @@ pub struct VolumeStatus {
     pub max_db: f64,
     /// The master DAC's own playback switch is off (an older Audivane
     /// may have left it so): nothing plays until it is turned on in the
-    /// system mixer. Audivane never writes the DAC's mixer; it only reads
-    /// the switch when it opens the DAC.
+    /// system mixer. Audivane never writes the switch; it only reads it
+    /// when it opens the DAC.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
     pub hardware_muted: bool,
@@ -221,6 +219,44 @@ pub enum BlockReason {
     Capped,
     /// `guard: limit` is raising it gradually.
     Slewed,
-    /// `audivane_direct` stays at unity so it stays bit-perfect.
+    /// On Linux, `audivane_direct` stays at unity so it stays bit-perfect.
     DirectBitPerfect,
+}
+
+// ------------------------------------------------------- hardware volume
+
+/// One DAC's own hardware level (`get_hardware_volume`,
+/// `set_hardware_volume`): its mixer's playback volume element, read live.
+/// Independent of the software volume (and of a follower's
+/// `follow_volume`); Audivane stores none of it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct HardwareVolume {
+    /// The output it is addressed by in `set_hardware_volume`: the first
+    /// of `outputs`.
+    pub device: String,
+    /// The configured outputs on this card, the master first: they share
+    /// one mixer, so one level.
+    pub outputs: Vec<String>,
+    /// The card has a volume element in dB that Audivane can set.
+    pub available: bool,
+    /// Why it is not available, one short line (`available: false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub reason: Option<String>,
+    /// The mixer element's name (`PCM`, `Master`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub control: Option<String>,
+    /// The card's level, dB (its quietest channel), on a card step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub level_db: Option<f64>,
+    /// The element's audible range, dB (a mute step is not part of it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub min_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub max_db: Option<f64>,
 }

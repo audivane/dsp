@@ -2,9 +2,9 @@
 // (Serde defaults), and the rate plans its device ladders try.
 
 import { DEFAULT_CUSTOM_FIELDS, RECOMMENDED_PRESET, legacyToDesign } from "../../lib/upsamplerAdapter";
-import { DEVICES, HD650, IR_DIR, MAX_RATIONAL_TERM, MOCK_LIMITS, RATES_44, RATES_48, RATES_HIGH, clone } from "./fixtures";
+import { DEVICES, HD650, IR_DIR, MOCK_LIMITS, RATES_44, RATES_48, RATES_HIGH, clone } from "./fixtures";
 import { DaemonError, ErrorCode } from "../transport";
-import { MAX_INTEGER_RATIO, rateRatioOf, resolveRateRatio } from "../../lib/upsamplerRate";
+import { MAX_INTEGER_RATIO, pastTermLimit, rateRatioOf, resolveRateRatio } from "../../lib/upsamplerRate";
 import { autoPreampDb } from "../../lib/eqmath";
 import { bandCount, convList, deepEqual, emptyEq, eqIsActive, normalizeEq } from "../../lib/chain";
 import { catalogueDesign } from "../mockCatalogue";
@@ -147,24 +147,25 @@ export function ratioCandidates(chain: ChainConfig, rate: number, caps: DeviceCa
   const t = chain.upsampler.target;
   const want = resolveRateRatio(t, rate);
   const pName = chain.upsampler.preset;
-  const buildable = (r: RateRatio) => !pName || pName === RECOMMENDED_PRESET || presetRatioNeed(pName as FilterPreset, r, MOCK_LIMITS.max_kernel_taps) === null;
+  const buildable = (r: RateRatio) => (r.down === 1 || !pastTermLimit(r, rate))
+    && (!pName || pName === RECOMMENDED_PRESET || presetRatioNeed(pName as FilterPreset, r, MOCK_LIMITS.max_kernel_taps) === null);
   if (want.down !== 1) return [want, ONE].filter(buildable);
   if (t !== "off" && "max_rate_any" in t && caps) {
     const cap = t.max_rate_any;
     const plays = (r: number) => devicePlaysAt(caps, r, formats) !== null;
     const same: RateRatio[] = [];
     for (let k = MAX_INTEGER_RATIO; k >= 2; k--) if (rate * k <= cap && plays(rate * k)) same.push({ up: k, down: 1 });
-    const fam = (r: number) => (r % 11025 === 0 ? 44100 : 48000);
-    const other = [...RATES_44, ...RATES_48, ...RATES_HIGH]
-      .filter((r) => fam(r) !== fam(rate) && r > rate && r <= cap && plays(r))
+    const fractional = [...RATES_44, ...RATES_48, ...RATES_HIGH]
+      .filter((r) => r !== rate && r <= cap && plays(r))
       .sort((a, b) => b - a)
       .map((r) => rateRatioOf(rate, r))
-      .filter((r) => r.up <= MAX_RATIONAL_TERM && r.down <= MAX_RATIONAL_TERM)
-      .filter(buildable);
+      .filter((r) => r.down !== 1 && buildable(r));
+    const other = fractional.filter((r) => r.up > r.down);
+    const below = fractional.filter((r) => r.up < r.down);
     const sameBest = same.length ? rate * same[0].up : rate;
     const otherBest = other.length ? outRate(rate, other[0]) : 0;
     const cross = other.length > 0 && (same.length === 0 || otherBest >= 2 * sameBest);
-    return cross ? [other[0], ...same, ...other.slice(1), ONE] : [...same, ...other, ONE];
+    return cross ? [...other, ...same, ONE, ...below] : [...same, ...other, ONE, ...below];
   }
   return ladder(want.up).map((k) => ({ up: k, down: 1 }));
 }

@@ -10,7 +10,7 @@ use super::*;
 use audivane_dsp_core::chain::Chain;
 use audivane_dsp_core::chain::ChainSpec;
 use audivane_dsp_core::matrix::{ConvIrs, FilterMatrix};
-use audivane_io_pw::EngineAudioProcessor;
+use audivane_io_core::driver::EngineAudioProcessor;
 use audivane_protocol::RateRatio;
 use audivane_protocol::ipc::SinkChoice;
 use audivane_protocol::{Band, ChainConfig, ConvolutionConfig, EqProfile, FilterType};
@@ -871,4 +871,92 @@ fn the_fade_bound_holds_for_random_edits_1() {
     // one with a zero bound (0), the widest bound (51), and three refused
     // edits, the slowest to land among them (57).
     adversarial(1, &[0, 3, 7, 30, 33, 51, 57], false);
+}
+
+#[test]
+fn integer_ab_eq_edit_above_the_overlap_budget_warms_alongside() {
+    use audivane_dsp_core::{ab_level::AbLevel, chain::AbChain};
+    use audivane_protocol::{RateTarget, UpsamplerConfig};
+
+    let build = |gain_db| {
+        let side = || ChainSpec {
+            config: ChainConfig {
+                eq: Some(EqProfile {
+                    preamp_db: gain_db,
+                    ..Default::default()
+                }),
+                upsampler: UpsamplerConfig {
+                    target: RateTarget::Ratio(2),
+                    ..Default::default()
+                },
+                ..ChainConfig::neutral()
+            },
+            sample_rate: RATE,
+            channels: 2,
+            max_block: BLOCK,
+            irs: None,
+        };
+        let mut chain = ActiveChain::Ab(Box::new(
+            AbChain::new(side(), side(), AbLevel::fixed(0.0)).unwrap(),
+        ));
+        chain.set_swap_load(0.5);
+        chain
+    };
+    let (mut proc, mut rig) = processor(build(0.0));
+    let ratio = RateRatio::integer(2);
+    assert!(proc.is_dsp_live(SinkChoice::Dsp, ratio, true));
+    proc.begin_swap(build(-1.0), 1, 1, true, SinkChoice::Dsp, ratio, true);
+    assert!(matches!(proc.swap_phase, SwapPhase::Warming { .. }));
+    assert!(rig.recycle_rx.pop().is_err());
+}
+
+#[test]
+fn staged_eq_edit_above_the_overlap_budget_takes_over_in_place() {
+    use audivane_dsp_core::resample::ManualConfig;
+    use audivane_protocol::{RateTarget, TapsUnit};
+
+    let output = 2_822_400;
+    let ratio = RateRatio::from_rates(RATE, output);
+    let build = |gain_db, taps| {
+        let upsampler = ManualConfig {
+            target: RateTarget::Rate(output),
+            taps,
+            taps_unit: TapsUnit::Input,
+            ..Default::default()
+        }
+        .into_upsampler_config()
+        .unwrap();
+        let mut chain = ActiveChain::Single(Box::new(Chain::new(ChainSpec {
+            config: ChainConfig {
+                eq: Some(EqProfile {
+                    preamp_db: gain_db,
+                    ..Default::default()
+                }),
+                upsampler,
+                convolution: vec![ConvolutionConfig {
+                    matrix: None,
+                    ..calibration()
+                }],
+                ..ChainConfig::neutral()
+            },
+            sample_rate: RATE,
+            channels: 2,
+            max_block: BLOCK,
+            irs: Some(ConvIrs::Channels(vec![vec![1.0]])),
+        })));
+        assert_ne!(chain.fractional_rungs(), 0);
+        chain.set_swap_load(0.5);
+        chain
+    };
+    let (mut proc, mut rig) = processor(build(0.0, 512));
+    assert!(proc.is_dsp_live(SinkChoice::Dsp, ratio, true));
+    proc.begin_swap(build(-0.2, 512), 1, 1, true, SinkChoice::Dsp, ratio, true);
+    assert_eq!(proc.active_generation(), 1);
+    assert!(proc.active_chain.upstream_fading());
+    assert!(matches!(proc.swap_phase, SwapPhase::Idle));
+    assert!(rig.recycle_rx.pop().is_ok());
+    let mut next = build(-0.2, 640);
+    assert!(proc.active_chain.staged_swap_exceeds_budget(&next));
+    next.set_swap_load(0.4);
+    assert!(!proc.active_chain.staged_swap_exceeds_budget(&next));
 }

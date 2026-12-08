@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { HarmonicsConfig } from "../api/types";
+import type { HarmonicsConfig, HarmonicsLayer } from "../api/types";
 import { MOCK_HARMONICS_SYSTEMS } from "../api/mockHarmonics";
 import { configFromSystem, defaultHarmonics, loadsOf, stageModified, stageSystem } from "./effects";
-import { blankHarmonics, blankPath, configFromPath, newAmplifier, newLoadBox, pathFromConfig, knobIndex, renamePathDevice, terminalLoad, wiringProblem } from "./harmonicsDevices";
+import { blankHarmonics, blankPath, configFromPath, edgeInputGainDb, fullScaleInputV, newAmplifier, playingInputGainDb, withEdgeGain, newLoadBox, pathFromConfig, knobIndex, renamePathDevice, terminalLoad, wiringProblem } from "./harmonicsDevices";
 
 const line = () => pathFromConfig(defaultHarmonics())!.devices[0];
 const power = () => ({ ...newAmplifier("speaker"), approximation: { layers: [], output_network: { nominal_ohm: 8 } } });
@@ -120,5 +120,40 @@ describe("Harmonics graph editor", () => {
     expect(path).toBeDefined();
     expect(wiringProblem(path!.devices, knobIndex(path!.devices, config.volume_position))).toBeUndefined();
     expect(configFromPath(path!, config)).toEqual(config);
+  });
+
+  it("puts a full-scale Source at a picked curve's edge", () => {
+    const path = blankPath(true);
+    const pre = { ...newAmplifier("line"), output: { ...newAmplifier("line").output, nominal_peak_v: 1.29 } };
+    const power = newAmplifier("speaker");
+    const box = { ...newLoadBox(), pad_db: 20 };
+    path.devices = [pre, power, box, newAmplifier("line")];
+    // Right after the Source: its own full scale, as a new amp has.
+    expect(edgeInputGainDb(path, 0, path.source.peak_v)).toBe(0);
+    // After a preamp: that amp's output reference.
+    expect(fullScaleInputV(path, 1)).toBe(1.29);
+    expect(edgeInputGainDb(path, 1, 1.7)).toBeCloseTo(2.39, 2);
+    expect(10 ** (edgeInputGainDb(path, 1, 1.7) / 20) * 1.29).toBeLessThanOrEqual(1.7);
+    // After a load box: the amp before it, less the pad.
+    expect(fullScaleInputV(path, 3)).toBeCloseTo(power.output.nominal_peak_v / 10, 12);
+    // Within the protocol's range.
+    expect(edgeInputGainDb(path, 1, 1e6)).toBe(40);
+  });
+
+  it("gives a picked stock curve its own input gain and keeps the circuit's", () => {
+    const path = blankPath(true);
+    path.source.peak_v = 6;
+    const curve = { kind: "chebyshev", amount: 1, drive_db: 0 } as unknown as HarmonicsLayer;
+    // A new amp from the picker: 6 V into a 2.83 V input sits at the edge.
+    const added = withEdgeGain(path, 0, { ...newAmplifier("line"), approximation: { layers: [curve] } });
+    expect(10 ** (playingInputGainDb(added) / 20) * 6).toBeLessThanOrEqual(added.input.nominal_peak_v);
+    expect(10 ** (playingInputGainDb(added) / 20) * 6).toBeGreaterThan(added.input.nominal_peak_v * 0.999);
+    // A circuit amp keeps its own gain for the circuit.
+    const circuitAmp = { ...added, input_gain_db: 12, active_model: "circuit" as const };
+    expect(playingInputGainDb(circuitAmp)).toBe(12);
+    expect(playingInputGainDb({ ...circuitAmp, active_model: "approximation" })).toBe(added.approximation!.input_gain_db);
+    // Only a single stock curve is calibrated.
+    const two = { ...newAmplifier("line"), approximation: { layers: [curve, curve] } };
+    expect(withEdgeGain(path, 0, two)).toBe(two);
   });
 });

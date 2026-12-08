@@ -116,11 +116,15 @@ export function StatusBar() {
   const src = feeding[0];
   const npText = np && (np.title || np.artist) ? [np.player.replace(/^org\.mpris\.MediaPlayer2\./, "").replace(/^\w/, (c) => c.toUpperCase()), [np.artist, np.title].filter(Boolean).join(" · ")].join(" · ") : null;
   const load = Math.round(status.dsp_load * 100);
+  const waiting = status.pipewire_reconnecting || status.waiting_for_device;
+  const stateText = status.pipewire_reconnecting
+    ? "Waiting for PipeWire"
+    : status.waiting_for_device ? "Waiting for device" : STATE_TEXT[status.state];
   return (
     <footer className={"status" + (limiting ? " limiting" : "")} aria-label="Engine status">
       <span className="state">
-        <span className={"led " + (status.waiting_for_device ? "warn" : LED[status.state])} />
-        <span>{status.waiting_for_device ? "Waiting for device" : STATE_TEXT[status.state]}</span>
+        <span className={"led " + (waiting ? "warn" : LED[status.state])} />
+        <span>{stateText}</span>
       </span>
       {npText && (
         <span className="np" title={npText}>

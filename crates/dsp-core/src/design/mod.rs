@@ -37,6 +37,7 @@ pub mod check;
 pub mod claim;
 pub(crate) mod ddouble;
 pub mod explain;
+pub mod fractional;
 pub mod grid;
 pub mod length;
 pub mod paths;
@@ -252,6 +253,8 @@ pub struct Prepared {
     pub plan: Plan,
     /// The kernel of a kernel design; `None` for the runtime kinds.
     pub kernel: Option<Kernel>,
+    /// Bridge coefficients, when the kernel runs on an integer primary grid.
+    pub bridge_taps: Option<Vec<f64>>,
     /// What the safety gate measured ([`safety`]), including the
     /// bounded-input peak.
     pub safety: safety::Safety,
@@ -383,6 +386,13 @@ pub fn grid_taps(
 /// (`paths::standard::feasibility`). An automatic `match_output` budget
 /// is resolved against `cx.output` first.
 pub fn feasibility(d: &FilterDesign, cx: &BuildContext) -> Result<Plan, DesignError> {
+    if !cx.ratio.is_integer() {
+        return fractional::plan(d, cx, false, None);
+    }
+    feasibility_single(d, cx)
+}
+
+pub fn feasibility_single(d: &FilterDesign, cx: &BuildContext) -> Result<Plan, DesignError> {
     let d = &d.with_output(&cx.output);
     if let Some(k) = standard(d) {
         return paths::standard::feasibility(d, k, cx);
@@ -473,6 +483,13 @@ pub(crate) fn kernel(
 /// The same as [`feasibility`] for a design without an automatic length.
 /// Off the real-time thread.
 pub fn searched_feasibility(d: &FilterDesign, cx: &BuildContext) -> Result<Plan, DesignError> {
+    if !cx.ratio.is_integer() {
+        return fractional::plan(d, cx, true, None);
+    }
+    searched_single(d, cx)
+}
+
+pub fn searched_single(d: &FilterDesign, cx: &BuildContext) -> Result<Plan, DesignError> {
     let d = &d.with_output(&cx.output);
     match standard(d) {
         Some(k)
@@ -488,7 +505,7 @@ pub fn searched_feasibility(d: &FilterDesign, cx: &BuildContext) -> Result<Plan,
         }
         _ => match general(d) {
             Some(k) => novel_feasibility(d, k, cx, true),
-            None => feasibility(d, cx),
+            None => feasibility_single(d, cx),
         },
     }
 }
@@ -564,6 +581,13 @@ pub fn prototype(
 /// Check `d` in `cx` ([`feasibility`]) and design its kernel. Off the
 /// real-time thread.
 pub fn prepare(d: &FilterDesign, cx: &BuildContext) -> Result<Prepared, DesignError> {
+    if !cx.ratio.is_integer() {
+        return fractional::prepare(d, cx);
+    }
+    prepare_single(d, cx)
+}
+
+pub fn prepare_single(d: &FilterDesign, cx: &BuildContext) -> Result<Prepared, DesignError> {
     let d = d.with_output(&cx.output);
     let (plan, kernel) = if let Some(k) = standard(&d) {
         let (plan, kernel) = paths::standard::prepare(&d, k, cx)?;
@@ -576,7 +600,7 @@ pub fn prepare(d: &FilterDesign, cx: &BuildContext) -> Result<Prepared, DesignEr
         };
         (plan, Some(kernel))
     } else {
-        let plan = feasibility(&d, cx)?;
+        let plan = feasibility_single(&d, cx)?;
         match &d {
             FilterDesign::Kernel(_) => (plan, Some(kernel(&d, cx.source_rate, cx.ratio)?)),
             _ => (plan, None),
@@ -595,6 +619,7 @@ pub fn prepare(d: &FilterDesign, cx: &BuildContext) -> Result<Prepared, DesignEr
         ratio: cx.ratio,
         plan,
         kernel,
+        bridge_taps: None,
         safety,
     })
 }
@@ -674,6 +699,19 @@ pub fn build(
     let ratio = p.ratio;
     let (channels, max_block) = (cx.channels, cx.max_block);
     let mut rt: Box<dyn UpsamplerRuntime> = match (&p.design, &p.kernel) {
+        (FilterDesign::Kernel(_), Some(k)) if let Some(bridge) = p.plan.bridge => {
+            let primary =
+                Upsampler::from_kernel(&k.taps, bridge.rung as usize, k.delay, channels, max_block);
+            Box::new(fractional::Staged::new(
+                ratio,
+                bridge,
+                primary,
+                k.delay_exact,
+                p.bridge_taps.as_deref().expect("prepared bridge"),
+                channels,
+                max_block,
+            ))
+        }
         (FilterDesign::Kernel(_), Some(k)) if ratio.is_integer() => Box::new(
             Upsampler::from_kernel(&k.taps, ratio.up as usize, k.delay, channels, max_block),
         ),

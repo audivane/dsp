@@ -1,5 +1,5 @@
 use super::*;
-use audivane_io_pw::EngineAudioProcessor;
+use audivane_io_core::driver::EngineAudioProcessor;
 use audivane_protocol::{HarmonicsVolumePosition, LoadRef, harmonics_system};
 use std::sync::atomic::AtomicU32;
 

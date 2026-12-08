@@ -3,7 +3,7 @@
 
 use super::inject::{Injector, PostKeepalive};
 use super::job::{MeasureDevice, MeasureFault, MeasureJob};
-use super::params::{CEILING, XFADE_MS, clamp_i32, rc};
+use super::params::{CEILING, XFADE_MS, rc};
 use super::slot::MeasureSlot;
 use audivane_protocol::RateRatio;
 use audivane_protocol::ipc::MeasureChain;
@@ -70,6 +70,23 @@ impl FollowerMeasure {
     pub fn tracking(&self) -> Option<(MeasureChain, u64)> {
         let (job, d, s0) = self.armed()?;
         d.last_frame().is_none().then_some((job.chain, s0))
+    }
+
+    /// Report whether the accepted configuration has reached this output.
+    /// A guarded run still checks this before any of its input reaches the chain.
+    pub fn check_guard(&self, ready: bool, rejected: bool) {
+        if let Some((job, i)) = self.inj.posted()
+            && let Some(d) = job.devices.get(i)
+            && let Some(guard) = job.arm_guard.get()
+        {
+            let current = guard.current() == guard.epoch;
+            d.chain_ready.store(ready && current, Ordering::Release);
+            if (guard.calibration && rejected)
+                || (job.s0().is_some() && (!current || (guard.calibration && !ready)))
+            {
+                d.set_fault(MeasureFault::Precondition);
+            }
+        }
     }
 
     /// The injection runs: the master armed, not fed yet. Faults the run
@@ -163,18 +180,19 @@ impl FollowerMeasure {
     }
 
     /// Clamp `out` (interleaved) at [`CEILING`], counting.
-    pub fn clamp_output(&self, out: &mut [i32]) {
-        if let Some(d) = self.inj.device() {
-            d.count_clamps(clamp_i32(out));
+    pub fn clamp_output(&self, out: &mut [i32], first: u64, channels: usize, bits: u32) {
+        if let Some((job, d, _)) = self.armed() {
+            d.guard_output(job.ceiling, out, first, channels, bits);
         }
     }
 
     /// Clamp one tapped sample at [`CEILING`], counting.
     pub fn ceiling(&self, x: f64) -> f64 {
-        if x.abs() > CEILING {
-            if let Some(d) = self.inj.device() {
-                d.count_clamps(1);
-            }
+        if x.abs() > CEILING
+            && let Some((job, d, _)) = self.armed()
+            && job.ceiling.is_none()
+        {
+            d.count_clamps(1);
             x.clamp(-CEILING, CEILING)
         } else {
             x

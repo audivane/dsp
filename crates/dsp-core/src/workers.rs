@@ -322,12 +322,19 @@ impl LanePool {
         self.slots.len()
     }
 
+    /// Whether every worker's start hook has returned. Does not wait.
+    pub fn is_started(&self) -> bool {
+        self.slots
+            .iter()
+            .all(|slot| slot.ready.load(Ordering::Acquire))
+    }
+
     /// Wait (polling, off the audio thread) until every worker's start hook
     /// has returned, at most `timeout`. Returns whether they all have.
     pub fn wait_started(&self, timeout: Duration) -> bool {
         let until = Instant::now() + timeout;
         loop {
-            if self.slots.iter().all(|s| s.ready.load(Ordering::Acquire)) {
+            if self.is_started() {
                 return true;
             }
             if Instant::now() >= until {
@@ -400,7 +407,7 @@ impl LanePool {
                 std::hint::spin_loop();
                 continue;
             }
-            futex::wait(&slot.done, seen, Some(deadline - now));
+            futex::wait(&slot.done, seen, Some(deadline));
         }
     }
 
@@ -520,27 +527,57 @@ fn worker_loop(slot: &Slot, stats: &PoolStats, hook: &mut impl WorkerHook) {
 #[cfg(target_os = "linux")]
 mod futex {
     use std::sync::atomic::AtomicU32;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    /// Sleep while `word` holds `expected`, at most `timeout`; returns on a
-    /// wake, a timeout, a signal, or at once when the word moved.
-    pub(super) fn wait(word: &AtomicU32, expected: u32, timeout: Option<Duration>) {
-        let ts = timeout.map(|t| libc::timespec {
-            tv_sec: t.as_secs().min(i64::MAX as u64) as libc::time_t,
-            tv_nsec: t.subsec_nanos() as libc::c_long,
-        });
-        let ts_ptr = ts
-            .as_ref()
-            .map_or(std::ptr::null(), |t| t as *const libc::timespec);
+    /// Convert Rust's monotonic deadline to the absolute kernel clock.
+    fn monotonic_deadline(deadline: Instant) -> Option<libc::timespec> {
+        let mut sampled = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock_gettime writes to a live timespec.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut sampled) } != 0 {
+            return None;
+        }
+        // Sample Instant second. A preemption between the two reads can
+        // shorten this wait, but it cannot extend it past the deadline.
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        let absolute =
+            Duration::new(sampled.tv_sec as u64, sampled.tv_nsec as u32).saturating_add(remaining);
+        Some(libc::timespec {
+            tv_sec: absolute.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
+            tv_nsec: absolute.subsec_nanos() as libc::c_long,
+        })
+    }
+
+    /// Sleep while `word` holds `expected`, at most until `deadline`.
+    pub(super) fn wait(word: &AtomicU32, expected: u32, deadline: Option<Instant>) {
         // SAFETY: a futex wait on a live, aligned u32 of this process.
         unsafe {
-            libc::syscall(
-                libc::SYS_futex,
-                word.as_ptr(),
-                libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
-                expected,
-                ts_ptr,
-            );
+            if let Some(deadline) = deadline {
+                let Some(ts) = monotonic_deadline(deadline) else {
+                    return;
+                };
+                // WAIT_BITSET uses an absolute CLOCK_MONOTONIC deadline
+                // without FUTEX_CLOCK_REALTIME. Wake still matches any waiter.
+                libc::syscall(
+                    libc::SYS_futex,
+                    word.as_ptr(),
+                    libc::FUTEX_WAIT_BITSET | libc::FUTEX_PRIVATE_FLAG,
+                    expected,
+                    &raw const ts,
+                    std::ptr::null::<u32>(),
+                    libc::FUTEX_BITSET_MATCH_ANY,
+                );
+            } else {
+                libc::syscall(
+                    libc::SYS_futex,
+                    word.as_ptr(),
+                    libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
+                    expected,
+                    std::ptr::null::<libc::timespec>(),
+                );
+            }
         }
     }
 
@@ -558,17 +595,65 @@ mod futex {
     }
 }
 
-/// Elsewhere (the desktop app builds dsp-core, but only the Linux engine
-/// runs workers): a short sleep for a wait, nothing for a wake.
-#[cfg(not(target_os = "linux"))]
+/// Windows: `WaitOnAddress`/`WakeByAddressAll`, the futex equivalent.
+/// Its timeout is whole milliseconds, so a bounded wait sleeps the whole
+/// milliseconds left and yields through the last one: never past the
+/// deadline because of rounding. Only a stuck or late worker reaches that
+/// tail; a normal hand-back wakes the waiter.
+#[cfg(windows)]
 mod futex {
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::Duration;
+    use std::time::Instant;
+    use windows_sys::Win32::System::Threading::{INFINITE, WaitOnAddress, WakeByAddressAll};
 
-    pub(super) fn wait(word: &AtomicU32, expected: u32, timeout: Option<Duration>) {
+    /// Sleep while `word` holds `expected`, at most until `deadline`; returns on a
+    /// wake, a timeout, a spurious wake, or at once when the word moved.
+    pub(super) fn wait(word: &AtomicU32, expected: u32, deadline: Option<Instant>) {
+        let ms = match deadline.map(|at| at.saturating_duration_since(Instant::now())) {
+            None => INFINITE,
+            Some(t) => {
+                let whole = t.as_millis().min(u128::from(INFINITE - 1)) as u32;
+                if whole == 0 {
+                    if word.load(Ordering::SeqCst) == expected {
+                        std::thread::yield_now();
+                    }
+                    return;
+                }
+                whole
+            }
+        };
+        // SAFETY: both pointers refer to live, aligned u32s for the call's
+        // duration; WaitOnAddress compares 4 bytes.
+        unsafe {
+            WaitOnAddress(
+                word.as_ptr().cast(),
+                (&raw const expected).cast(),
+                std::mem::size_of::<u32>(),
+                ms,
+            );
+        }
+    }
+
+    /// Wake every thread sleeping on `word`.
+    pub(super) fn wake(word: &AtomicU32) {
+        // SAFETY: wakes waiters on a live address of this process.
+        unsafe { WakeByAddressAll(word.as_ptr().cast()) }
+    }
+}
+
+/// Elsewhere: a short sleep for a wait, nothing for a wake. No engine runs
+/// workers there.
+#[cfg(not(any(target_os = "linux", windows)))]
+mod futex {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+
+    pub(super) fn wait(word: &AtomicU32, expected: u32, deadline: Option<Instant>) {
         if word.load(Ordering::SeqCst) == expected {
             let nap = Duration::from_micros(50);
-            std::thread::sleep(timeout.map_or(nap, |t| t.min(nap)));
+            std::thread::sleep(deadline.map_or(nap, |at| {
+                at.saturating_duration_since(Instant::now()).min(nap)
+            }));
         }
     }
 

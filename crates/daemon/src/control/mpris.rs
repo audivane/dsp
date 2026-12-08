@@ -17,6 +17,8 @@
 //!
 //! Values may be integers or numeric strings.
 
+pub use super::players::StreamOwner;
+use super::players::{PlayerSnapshot, Tracker};
 use audivane_protocol::ipc::NowPlaying;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -119,16 +121,6 @@ fn watch(shared: Arc<Shared>, interval: Duration) {
                 .max(Duration::from_millis(10)),
         );
     }
-}
-
-/// A stream on Audivane's sinks, as [`pause_playing`] matches players
-/// against it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct StreamOwner {
-    /// `application.process.id`.
-    pub pid: Option<u32>,
-    /// `application.process.binary` and `application.name`.
-    pub names: Vec<String>,
 }
 
 /// Whether the player `bus_name` (owned by process `player_pid`) plays one
@@ -236,63 +228,6 @@ async fn player_pid(connection: &Connection, name: &str) -> Option<u32> {
         .await
         .ok()?;
     reply.body().deserialize::<u32>().ok()
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-struct PlayerSnapshot {
-    name: String,
-    /// `Playing`, `Paused`, `Stopped`, or empty when it could not be read.
-    status: String,
-    now: Option<NowPlaying>,
-}
-
-#[derive(Debug, Default)]
-struct Tracker {
-    current: Option<String>,
-    statuses: HashMap<String, String>,
-    /// Players in the order they last started playing (oldest first).
-    order: Vec<String>,
-}
-
-impl Tracker {
-    /// Feed one poll and return the track that should be reported.
-    fn update(&mut self, players: Vec<PlayerSnapshot>) -> Option<NowPlaying> {
-        for player in &players {
-            let was_playing = self.statuses.get(&player.name).map(String::as_str);
-            if player.status == "Playing" && was_playing != Some("Playing") {
-                self.order.retain(|name| name != &player.name);
-                self.order.push(player.name.clone());
-                self.current = Some(player.name.clone());
-            }
-        }
-        let present = |name: &String| players.iter().any(|p| &p.name == name);
-        if self
-            .current
-            .as_ref()
-            .is_some_and(|current| !present(current))
-        {
-            // The current player went away: fall back to the most recently
-            // playing player that is still on the bus.
-            self.current = self.order.iter().rev().find(|name| present(name)).cloned();
-        }
-        if self.current.is_none() {
-            // Nothing has played since we started: show any player we can
-            // read, so a paused track still appears in the UI.
-            self.current = players
-                .iter()
-                .find(|p| p.now.is_some())
-                .map(|p| p.name.clone());
-        }
-        self.statuses = players
-            .iter()
-            .map(|p| (p.name.clone(), p.status.clone()))
-            .collect();
-        let current = self.current.as_deref()?;
-        players
-            .iter()
-            .find(|p| p.name == current)
-            .and_then(|p| p.now.clone())
-    }
 }
 
 async fn poll(connection: &Connection) -> Vec<PlayerSnapshot> {

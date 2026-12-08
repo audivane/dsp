@@ -19,6 +19,7 @@ pub fn upsampler_load(
     source_rate: u32,
     ratio: RateRatio,
     max_block: usize,
+    pipelines: usize,
 ) -> Result<f64, String> {
     if ratio.is_unity() || up.target == RateTarget::Off {
         return Ok(0.0);
@@ -30,11 +31,16 @@ pub fn upsampler_load(
         ratio,
         channels: CHANNELS,
         max_block,
-        pipelines: 1,
+        pipelines,
         output: audivane_protocol::OutputConfig::default(),
         workspace: design::budget::design_workspace(),
     };
-    let work = design::budget::callback(d, &cx).map_err(|e| match (named.preset, d) {
+    let work = if ratio.is_integer() {
+        design::budget::callback(d, &cx)
+    } else {
+        design::fractional::plan(d, &cx, true, Some(rates)).map(|plan| plan.callback)
+    }
+    .map_err(|e| match (named.preset, d) {
         (Some(p), FilterDesign::Cascade(_) | FilterDesign::Interpolator(_))
         | (Some(p), FilterDesign::BlockFft(_)) => {
             format!("{} runs at integer ratios only", p.name())
@@ -76,7 +82,7 @@ pub(super) fn candidate_formats(
     output_rate: u32,
 ) -> Vec<SampleFormat> {
     let formats: &[SampleFormat] = if cfg.formats.is_empty() {
-        &audivane_io_alsa::FORMAT_PREFERENCE
+        &audivane_io_core::output_plan::FORMAT_PREFERENCE
     } else {
         &cfg.formats
     };
@@ -88,8 +94,8 @@ pub(super) fn candidate_formats(
 /// Threads the upsamplers of `cfg` run on, as admission prices them: one
 /// per channel with channel workers on (as far as the machine has cores
 /// and the pool's threads started), else one. One as well while any
-/// follower is enabled: a follower runs chain A whole on its own thread,
-/// so that thread is the busiest.
+/// follower is enabled, to keep the conservative master configuration
+/// budget. Follower landings always price both channels on one thread.
 pub fn lanes(cfg: &EngineConfig) -> usize {
     if !cfg.channel_workers || followers_enabled(cfg) {
         1

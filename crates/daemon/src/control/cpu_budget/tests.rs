@@ -27,6 +27,7 @@ fn slow_machine() -> KernelRates {
         fft: vec![(2048, 4.0e-9), (32768, 4.0e-9)],
         mul_add: 0.3e9,
         quantizer: KernelRates::floor().quantizer,
+        bridge_profile: KernelRates::floor().bridge_profile,
         elapsed: std::time::Duration::ZERO,
     }
 }
@@ -264,6 +265,7 @@ fn scaled(k: &KernelRates, f: f64) -> KernelRates {
         fft: k.fft.iter().map(|&(n, s)| (n, s / f)).collect(),
         mul_add: k.mul_add * f,
         quantizer: k.quantizer.iter().map(|&(d, r)| (d, r * f)).collect(),
+        bridge_profile: k.bridge_profile,
         elapsed: k.elapsed,
     }
 }
@@ -406,4 +408,133 @@ fn rates_over_budget_fall_back_per_rate() {
     // DSP off: nothing.
     let (_, rows) = plan_rates(Some(&rates), &off, None, None, &[]);
     assert!(rows.is_empty());
+}
+
+#[test]
+fn a_new_follower_is_checked_at_its_probed_ratio_and_format() {
+    use audivane_protocol::SampleFormat;
+    use audivane_protocol::ipc::{
+        ChannelMode, DeviceCapabilities, FollowerConfig, FormatCapability, OutputChannels,
+        RateCapability,
+    };
+
+    let mut old = base();
+    old.device = "hw:CARD=Master,DEV=0".into();
+    old.formats = vec![SampleFormat::S16];
+    old.rate.allowed_rates = vec![44_100];
+    old.chain.upsampler.target = RateTarget::MaxRateAny(3_072_000);
+    let mut follower = FollowerConfig::new("hw:CARD=USB,DEV=0");
+    follower.output_channels = Some(OutputChannels([2, 3]));
+    let mut next = old.clone();
+    next.outputs.followers.push(follower.clone());
+    let supported = |rate, format| RateCapability {
+        rate,
+        formats: vec![FormatCapability {
+            format,
+            sbits: None,
+        }],
+    };
+    let caps = DeviceCapabilities {
+        device: follower.device.clone(),
+        modes: vec![
+            ChannelMode {
+                channels: 2,
+                rates: vec![supported(1_536_000, SampleFormat::S16)],
+            },
+            ChannelMode {
+                channels: 4,
+                rates: vec![supported(3_072_000, SampleFormat::S24)],
+            },
+        ],
+        ..Default::default()
+    };
+    let projected = crate::control::follower_chain::config(&next, &follower);
+    assert_eq!(
+        crate::engine::follower_landings(&projected, Some(&caps)),
+        vec![(
+            44_100,
+            RateRatio::from_rates(44_100, 3_072_000),
+            Some(SampleFormat::S24)
+        )]
+    );
+    assert_eq!(
+        crate::engine::follower_landings(&projected, None),
+        vec![(44_100, RateRatio::integer(64), None)]
+    );
+    let incomplete = DeviceCapabilities {
+        device: follower.device.clone(),
+        ..Default::default()
+    };
+    assert_eq!(
+        crate::engine::follower_landings(&projected, Some(&incomplete)),
+        vec![(44_100, RateRatio::integer(64), None)]
+    );
+    let mut rates = slow_machine();
+    rates.fft = vec![(2048, 1e-7), (32768, 1e-7)];
+    let error = admit_follower(&rates, &old, &next, &follower, Some(&caps)).unwrap_err();
+    assert!(error.contains("3072 kHz"), "{error}");
+    assert!(admit_follower(&rates, &next, &next, &follower, Some(&caps)).is_ok());
+    assert!(next.channel_workers);
+    assert_eq!(lanes(&next), 1, "the master retains its conservative price");
+    next.channel_workers = false;
+    assert_eq!(
+        admit_follower(&rates, &old, &next, &follower, Some(&caps)).unwrap_err(),
+        error
+    );
+}
+
+#[test]
+fn long_deep_decimation_with_ab_and_a_follower_exceeds_admission() {
+    use audivane_protocol::design::{
+        ArithmeticPath, Cutoff, FilterDesign, Length, Sampling, Shape, Stepped, Window,
+    };
+    use audivane_protocol::ipc::{AbConfig, FollowerConfig};
+
+    let mut old = base();
+    old.quantum = 512;
+    old.rate.allowed_rates = vec![768_000];
+    old.rate.default_rate = 768_000;
+    let mut cfg = old.clone();
+    cfg.outputs
+        .followers
+        .push(FollowerConfig::new("hw:CARD=USB,DEV=0"));
+    let FilterDesign::Kernel(mut kernel) = design::catalogue::recommended() else {
+        unreachable!()
+    };
+    kernel.numerics.path = ArithmeticPath::Fir;
+    let mut rates = KernelRates::floor();
+    // Keep the synthetic profile fast enough for the recorded pre-review
+    // estimate to admit the long design and the first correction to admit
+    // the two near-gate cases.
+    let scale = 16.0;
+    rates.dot.iter_mut().for_each(|(_, r)| *r *= scale);
+    rates.spectral.iter_mut().for_each(|(_, r)| *r *= scale);
+    rates.fft.iter_mut().for_each(|(_, s)| *s /= scale);
+    for (quantum, taps) in [(512, 524_288), (512, 196_608), (256, 393_216)] {
+        cfg.quantum = quantum;
+        kernel.shape = Shape::WindowedSinc {
+            window: Window::Dpss {
+                nw: Some(8.0),
+                sampling: Sampling::Symmetric,
+            },
+            length: Length::PerInput(Stepped::Fixed(taps)),
+            cutoff: Cutoff::Fraction(Stepped::Fixed(0.95)),
+        };
+        cfg.chain.upsampler = UpsamplerConfig {
+            target: RateTarget::Rate(44_100),
+            design: Some(audivane_protocol::StoredDesign::new(FilterDesign::Kernel(
+                kernel.clone(),
+            ))),
+            preset: None,
+        };
+        cfg.ab = Some(AbConfig::chain(cfg.chain.clone()));
+        let error = admit(&rates, &old, &cfg, None, Some(768_000)).unwrap_err();
+        assert!(error.contains("Too heavy"), "{error}");
+    }
+    cfg.quantum = 512;
+    cfg.chain.upsampler = super::cost::fallback_upsamplers(&cfg.chain.upsampler)[0]
+        .1
+        .clone();
+    cfg.ab = Some(AbConfig::chain(cfg.chain.clone()));
+    assert!(admit(&rates, &old, &cfg, None, Some(768_000)).is_ok());
 }

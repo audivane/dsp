@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::engine::measure::{MeasureFault, MeasureJob};
-use audivane_protocol::ipc::MeasureContinuity;
+use audivane_protocol::ipc::{EngineState, MeasureContinuity, MeasureState};
 
 use super::super::continuity::{continuity, continuity_note};
 use super::super::limits::{ARM_TIMEOUT, DRAIN_MARGIN, RELEASE_TIMEOUT, STALL_TIMEOUT};
@@ -14,6 +14,7 @@ impl Run {
         self.set(|s| {
             s.state = state;
             s.source_frame = job.s0();
+            let ceiling_dbfs = s.ceiling_dbfs;
             let mut progress = f64::INFINITY;
             for (t, d) in s.devices.iter_mut().zip(&job.devices) {
                 let pos = d.pos.load(Ordering::Relaxed);
@@ -31,6 +32,8 @@ impl Run {
                 t.start_time_ns = (ts != 0).then_some(ts);
                 t.chain_latency_frames = d.chain();
                 t.clamped_samples = d.clamped.load(Ordering::Relaxed);
+                t.peak_dbfs = d.peak_dbfs();
+                t.over_ceiling = d.over_ceiling(ceiling_dbfs);
                 t.drained = d.done.load(Ordering::Acquire);
                 if let Some(q) = d.queue() {
                     t.queue_frames = q;
@@ -46,7 +49,7 @@ impl Run {
     /// the longest processing and queue (an estimate until read), and a
     /// margin.
     fn drain_budget(&self, job: &MeasureJob) -> Duration {
-        let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        let s = self.state.lock();
         let longest = job
             .devices
             .iter()
@@ -65,34 +68,55 @@ impl Run {
     /// Follow a posted job to its end: the state it ended in. It ends once
     /// every device's DAC has played the measurement out (or the run gave
     /// up on one), and the master's mute is back up.
-    pub(super) fn follow(&self, job: &Arc<MeasureJob>) -> Result<MeasureState, String> {
+    pub(super) fn follow(&self, job: &Arc<MeasureJob>) -> Result<MeasureState, RunFailure> {
         let posted = Instant::now();
         let mut last_progress = (Instant::now(), i64::MIN);
         let mut stall: Option<String> = None;
         // When the injection ended everywhere (or the run began to end).
         let mut fed_at: Option<Instant> = None;
         let mut release_at: Option<Instant> = None;
-        let mut undrained: Vec<String> = Vec::new();
+        let mut drain_timed_out = false;
         loop {
             std::thread::sleep(Duration::from_millis(10));
-            let snap = self.engine.snapshot();
-            if self.stopped() {
-                job.cancel.store(true, Ordering::Release);
-            }
-            let ending = job.ending();
-            let armed = job.s0().is_some();
-            if !armed && !ending && posted.elapsed() > ARM_TIMEOUT {
-                // Nothing played (the mute never fell).
-                return Err(format!(
-                    "the engine did not start the measurement within {} s ({:?} on {:?})",
-                    ARM_TIMEOUT.as_secs(),
-                    snap.state,
-                    snap.active_sink
+            if self.state.engine_closed.load(Ordering::Acquire) {
+                self.publish(job, MeasureState::Tail);
+                self.set(|s| s.output_ended = Some(true));
+                return Err(RunFailure::new(
+                    MeasureErrorCode::DeviceLost,
+                    "the daemon closed the measurement output",
                 ));
             }
-            let fed = job.devices.iter().all(|d| {
-                d.fed.load(Ordering::Acquire) || (ending && !d.started.load(Ordering::Acquire))
-            });
+            let snap = self.engine.snapshot();
+            if snap.format.is_none()
+                && matches!(snap.state, EngineState::Error | EngineState::Idle)
+                && job.s0().is_some()
+            {
+                if let Some(d) = job.devices.iter().find(|d| d.follower.is_none()) {
+                    d.output_gone.store(true, Ordering::Release);
+                }
+                job.set_fault(MeasureFault::Interrupted);
+            }
+            let ending = job.ending();
+            let disarmed = ending && job.disarm_unstarted();
+            let armed = job.s0().is_some();
+            // Claim the pending arm before reporting that nothing played.
+            if !armed && !ending && posted.elapsed() > ARM_TIMEOUT && job.disarm_unstarted() {
+                let message = format!(
+                    "the engine did not arm the measurement within {} s ({:?} on {:?})",
+                    ARM_TIMEOUT.as_secs(),
+                    snap.state,
+                    snap.active_sink,
+                );
+                return Err(if job.expect_calibration.is_some() {
+                    RunFailure::precondition(MeasureErrorReason::Calibration, message)
+                } else {
+                    RunFailure::new(MeasureErrorCode::PlaybackFailed, message)
+                });
+            }
+            let fed = job
+                .devices
+                .iter()
+                .all(|d| d.fed.load(Ordering::Acquire) || d.finished(disarmed));
             // Progress: the slowest device's position must move while it
             // injects (the audio thread stopped: a lost device, a stop).
             let pos = job
@@ -118,18 +142,21 @@ impl Run {
             }
             match release_at {
                 None => {
-                    let drained = job.devices.iter().all(|d| d.finished(ending));
+                    let drained = job.devices.iter().all(|d| d.finished(disarmed));
                     // (Read again each time: a follower knows its tail once
                     // its start reached the output.)
                     let late = fed_at.is_some_and(|t| t.elapsed() >= self.drain_budget(job));
-                    if drained || late {
-                        if !drained {
-                            undrained = self.undrained(job, ending);
-                            log::warn!(
-                                "measure: {} did not drain; lifting the mute anyway",
-                                undrained.join(", ")
-                            );
-                        }
+                    if late && !drained && !drain_timed_out {
+                        drain_timed_out = true;
+                        self.state.drain_unconfirmed();
+                        log::warn!(
+                            "measure: {} did not drain",
+                            self.undrained(job, disarmed).join(", ")
+                        );
+                    }
+                    // Keep an explicit guard on the tail until the samples
+                    // have drained or the old output has been dropped.
+                    if drained || (late && job.ceiling.is_none()) {
                         job.release.store(true, Ordering::Release);
                         release_at = Some(Instant::now());
                     }
@@ -138,11 +165,14 @@ impl Run {
                     if job.released.load(Ordering::Acquire) || t.elapsed() > RELEASE_TIMEOUT {
                         self.publish(job, MeasureState::Tail);
                         self.check_continuity(job);
+                        let undrained = self.undrained(job, disarmed);
                         self.set(|s| {
+                            s.output_ended = Some(undrained.is_empty());
+                            let ceiling_dbfs = s.ceiling_dbfs.unwrap_or(-1.0);
                             for t in &s.devices {
                                 if t.clamped_samples > 0 {
                                     let n = format!(
-                                        "{}: {} samples were clamped at -1 dBFS",
+                                        "{}: {} samples were clamped at {ceiling_dbfs} dBFS",
                                         t.device, t.clamped_samples
                                     );
                                     s.notes.push(n);
@@ -151,19 +181,36 @@ impl Run {
                         });
                         let fault = job.any_fault();
                         return if let Some(e) = stall {
-                            Err(e)
-                        } else if fault != MeasureFault::None {
-                            Err(fault.text().to_string())
-                        } else if !undrained.is_empty() {
-                            Err(format!(
-                                "{} did not finish playing the file within {:.1} s of its end",
-                                undrained.join(", "),
-                                self.drain_budget(job).as_secs_f64()
+                            Err(RunFailure::new(MeasureErrorCode::DeviceLost, e))
+                        } else if fault == MeasureFault::Precondition {
+                            let message = job.expect_calibration.map_or(fault.text(), |expected| {
+                                self.engine.calibration_change_message(expected)
+                            });
+                            Err(RunFailure::precondition(
+                                self.precondition_reason(&snap.device),
+                                message,
                             ))
+                        } else if fault != MeasureFault::None {
+                            let code = match fault {
+                                MeasureFault::OverCeiling => MeasureErrorCode::OverCeiling,
+                                MeasureFault::Interrupted => MeasureErrorCode::DeviceLost,
+                                _ => MeasureErrorCode::PlaybackFailed,
+                            };
+                            Err(RunFailure::new(code, fault.text()))
+                        } else if !undrained.is_empty() || drain_timed_out {
+                            let message = if undrained.is_empty() {
+                                "measurement output drained after its deadline".to_string()
+                            } else {
+                                format!(
+                                    "{} did not finish playing the file within {:.1} s of its end",
+                                    undrained.join(", "),
+                                    self.drain_budget(job).as_secs_f64()
+                                )
+                            };
+                            Err(RunFailure::new(MeasureErrorCode::StopUnconfirmed, message))
                         } else if job.cancel.load(Ordering::Acquire) {
                             Ok(MeasureState::Stopped)
                         } else {
-                            self.publish(job, MeasureState::Done);
                             Ok(MeasureState::Done)
                         };
                     }
@@ -190,7 +237,7 @@ impl Run {
     /// its notes.
     fn check_continuity(&self, job: &MeasureJob) {
         let checks: Vec<Option<MeasureContinuity>> = {
-            let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            let s = self.state.lock();
             job.devices
                 .iter()
                 .zip(&s.devices)
@@ -224,12 +271,12 @@ impl Run {
     }
 
     /// The devices still playing the measurement out.
-    fn undrained(&self, job: &MeasureJob, ending: bool) -> Vec<String> {
-        let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+    fn undrained(&self, job: &MeasureJob, disarmed: bool) -> Vec<String> {
+        let s = self.state.lock();
         job.devices
             .iter()
             .zip(&s.devices)
-            .filter(|(d, _)| !d.finished(ending))
+            .filter(|(d, _)| !d.finished(disarmed))
             .map(|(_, t)| t.device.clone())
             .collect()
     }

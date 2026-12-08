@@ -11,12 +11,16 @@ default-members = [
     "crates/daemon",
     "crates/dsp-core",
     "crates/io-alsa",
+    "crates/io-core",
     "crates/io-pw",
+    "crates/io-wasapi",
+    "crates/io-win",
+    "crates/platform",
     "crates/protocol",
 ]
 
 [workspace.package]
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 authors = ["Triet"]
@@ -28,6 +32,10 @@ audivane-dsp-brir = { path = "crates/brir" }
 audivane-protocol = { path = "crates/protocol" }
 audivane-io-pw = { path = "crates/io-pw" }
 audivane-io-alsa = { path = "crates/io-alsa" }
+audivane-io-core = { path = "crates/io-core" }
+audivane-io-wasapi = { path = "crates/io-wasapi" }
+audivane-io-win = { path = "crates/io-win" }
+audivane-platform = { path = "crates/platform" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 rustfft = "6"

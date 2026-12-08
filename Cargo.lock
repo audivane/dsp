@@ -322,7 +322,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audivane-dsp-brir"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "audivane-dsp-core",
  "audivane-protocol",
@@ -332,11 +332,12 @@ dependencies = [
 
 [[package]]
 name = "audivane-dsp-cli"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "audivane-dsp-brir",
  "audivane-dsp-core",
+ "audivane-platform",
  "audivane-protocol",
  "clap",
  "hound",
@@ -346,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "audivane-dsp-core"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "audivane-protocol",
  "cc",
@@ -354,17 +355,22 @@ dependencies = [
  "realfft",
  "rustfft",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "audivane-dsp-daemon"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "audivane-dsp-brir",
  "audivane-dsp-core",
  "audivane-io-alsa",
+ "audivane-io-core",
  "audivane-io-pw",
+ "audivane-io-wasapi",
+ "audivane-io-win",
+ "audivane-platform",
  "audivane-protocol",
  "clap",
  "env_logger",
@@ -376,15 +382,19 @@ dependencies = [
  "rustfft",
  "serde",
  "serde_json",
+ "windows",
+ "windows-core",
+ "windows-sys 0.61.2",
  "zbus 6.2.1",
 ]
 
 [[package]]
 name = "audivane-dsp-ui"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "audivane-dsp-core",
  "audivane-dsp-daemon",
+ "audivane-platform",
  "audivane-protocol",
  "env_logger",
  "futures-channel",
@@ -405,15 +415,17 @@ dependencies = [
  "tauri-plugin-window-state",
  "tempfile",
  "webkit2gtk",
+ "windows-sys 0.61.2",
  "zbus 6.2.1",
 ]
 
 [[package]]
 name = "audivane-io-alsa"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "alsa",
  "alsa-sys",
+ "audivane-io-core",
  "audivane-protocol",
  "libc",
  "log",
@@ -422,10 +434,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "audivane-io-core"
+version = "0.13.0"
+dependencies = [
+ "audivane-protocol",
+ "log",
+ "rtrb",
+ "serde",
+]
+
+[[package]]
 name = "audivane-io-pw"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "audivane-io-alsa",
+ "audivane-io-core",
  "audivane-protocol",
  "libc",
  "log",
@@ -437,13 +460,61 @@ dependencies = [
 ]
 
 [[package]]
+name = "audivane-io-wasapi"
+version = "0.13.0"
+dependencies = [
+ "anyhow",
+ "audivane-io-core",
+ "audivane-protocol",
+ "env_logger",
+ "hound",
+ "log",
+ "sha2",
+ "thiserror 2.0.21",
+ "windows",
+]
+
+[[package]]
+name = "audivane-io-win"
+version = "0.13.0"
+dependencies = [
+ "anyhow",
+ "audivane-io-core",
+ "audivane-io-wasapi",
+ "audivane-platform",
+ "audivane-protocol",
+ "audivane-win-driver-contract",
+ "env_logger",
+ "hound",
+ "log",
+ "rtrb",
+ "sha2",
+ "windows",
+ "windows-core",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "audivane-platform"
+version = "0.13.0"
+dependencies = [
+ "libc",
+ "uds_windows",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "audivane-protocol"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "serde",
  "serde_json",
  "ts-rs",
 ]
+
+[[package]]
+name = "audivane-win-driver-contract"
+version = "0.1.0"
 
 [[package]]
 name = "autocfg"

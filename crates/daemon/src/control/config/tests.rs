@@ -7,6 +7,7 @@ use super::store::*;
 use super::upsampler::*;
 use super::validate::*;
 use super::*;
+use audivane_protocol::FilterPhase;
 
 use audivane_protocol::ipc::{AbConfig, AppRule, SinkChoice};
 use audivane_protocol::{
@@ -374,6 +375,12 @@ fn invalid_values_are_reported_with_field_names() {
     set_m(&mut cfg, &m);
     assert!(validate(&cfg).is_ok());
     m.taps = MAX_TAPS / 16 + 1;
+    set_m(&mut cfg, &m);
+    assert!(
+        validate(&cfg).is_ok(),
+        "the rate ladder can use a smaller integer ratio"
+    );
+    m.target = RateTarget::Ratio(16);
     set_m(&mut cfg, &m);
     assert!(validate(&cfg).is_err());
     cfg.chain.upsampler = UpsamplerConfig::default();
@@ -891,7 +898,7 @@ fn bypass_mask_covers_the_native_moves_and_follows_the_mode() {
     };
     assert_eq!(
         bypass_buildable_rate_pairs(&pipewire),
-        audivane_io_pw::RatePairMask::NONE
+        audivane_io_core::lifecycle::RatePairMask::NONE
     );
 }
 
@@ -1059,7 +1066,7 @@ fn qualification_custom_designs_build_at_their_published_rate_pairs() {
 }
 
 fn published_rate_pairs() -> impl Iterator<Item = (u32, u32)> {
-    use audivane_io_pw::lifecycle::MASK_OUTPUT_RATES;
+    use audivane_io_core::lifecycle::MASK_OUTPUT_RATES;
     ALLOWED_RATES
         .iter()
         .flat_map(|&i| MASK_OUTPUT_RATES.iter().map(move |&o| (i, o)))
@@ -1067,11 +1074,8 @@ fn published_rate_pairs() -> impl Iterator<Item = (u32, u32)> {
 }
 
 #[test]
-fn preset_rate_masks_match_feasibility_and_the_driver_term_limit() {
+fn preset_rate_masks_match_feasibility_and_playback_geometry() {
     let pairs: Vec<_> = published_rate_pairs().collect();
-    // The presets' mask is their feasibility, within the driver's term
-    // limit (the fingerprint tiers prepare every such pair).
-    let term = audivane_io_pw::lifecycle::MAX_RATIONAL_TERM;
     for &p in audivane_protocol::FilterPreset::ALL {
         let up = UpsamplerConfig {
             preset: Some(p.name().to_string()),
@@ -1082,8 +1086,7 @@ fn preset_rate_masks_match_feasibility_and_the_driver_term_limit() {
             let mask = buildable_rate_pairs(&up, pipelines);
             for &(input, output) in &pairs {
                 let r = RateRatio::from_rates(input, output);
-                let ok = r.up <= term
-                    && r.down <= term
+                let ok = audivane_protocol::ratio::rational_geometry(input, r)
                     && design::feasibility(
                         &catalogue::design(p),
                         &design_context(input, r, pipelines),
@@ -1093,17 +1096,19 @@ fn preset_rate_masks_match_feasibility_and_the_driver_term_limit() {
             }
         }
     }
-    // 44.1 kHz to 3.072 MHz is 10240/147: past the term limit, never
-    // offered (halfband_tiny is feasible there, and its kernel fails
-    // the gate's DC check).
-    let tiny = audivane_dsp_core::resample::ManualConfig {
-        preset: Some(audivane_protocol::FilterPreset::HalfbandTiny),
+    let recommended = UpsamplerConfig {
         target: RateTarget::MaxRateAny(audivane_protocol::MAX_OUTPUT_RATE),
-        ..Default::default()
+        preset: Some(catalogue::RECOMMENDED.to_string()),
+        design: None,
+    };
+    let mask = buildable_rate_pairs(&recommended, rational_pipelines(false));
+    for (input, output) in [
+        (44_100, 1_536_000),
+        (44_100, 3_072_000),
+        (88_200, 3_072_000),
+    ] {
+        assert!(mask.allows(input, output));
     }
-    .into_upsampler_config()
-    .unwrap();
-    assert!(!buildable_rate_pairs(&tiny, rational_pipelines(false)).allows(44_100, 3_072_000));
 }
 
 /// Custom designs over the length rules, phases and windows the mask

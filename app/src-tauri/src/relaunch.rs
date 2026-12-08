@@ -4,8 +4,13 @@
 //! `exec`: same PID, same session or autostart unit, with every descriptor of
 //! the old image (its tray item, its single-instance D-Bus name) closed before
 //! the new image starts.
+//!
+//! Linux only in effect: elsewhere there is no package upgrade to notice
+//! (`installed_path` fails, so nothing is ever relaunched); the installer
+//! restarts the app there.
 
 use std::ffi::{OsStr, OsString};
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -27,6 +32,7 @@ pub struct FileId {
 }
 
 impl FileId {
+    #[cfg(target_os = "linux")]
     pub fn of(path: &Path) -> std::io::Result<FileId> {
         let m = std::fs::metadata(path)?;
         Ok(FileId {
@@ -37,6 +43,11 @@ impl FileId {
         })
     }
 
+    #[cfg(not(target_os = "linux"))]
+    pub fn of(_path: &Path) -> std::io::Result<FileId> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
     fn same_inode(&self, other: &FileId) -> bool {
         self.dev == other.dev && self.ino == other.ino
     }
@@ -45,6 +56,9 @@ impl FileId {
 /// `/proc/self/exe` read as a link: the path the binary was started from,
 /// without the " (deleted)" the kernel adds once that file was replaced.
 pub fn installed_path(link: &Path) -> std::io::Result<PathBuf> {
+    if cfg!(not(target_os = "linux")) {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
     let target = std::fs::read_link(link)?;
     Ok(strip_deleted(target))
 }
@@ -69,8 +83,15 @@ pub fn replacement(running: &Path, path: &Path) -> Option<FileId> {
     runnable(path).then_some(now)
 }
 
+/// Never: there is no relaunch outside Linux.
+#[cfg(not(target_os = "linux"))]
+fn runnable(_path: &Path) -> bool {
+    false
+}
+
 /// A regular file this user may execute, starting with the ELF magic (an
 /// empty or half-written file has not got it yet).
+#[cfg(target_os = "linux")]
 fn runnable(path: &Path) -> bool {
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
@@ -115,6 +136,7 @@ pub fn relaunch_args(old: &[OsString], hidden: bool) -> Vec<OsString> {
 /// `execve` itself, not `execvp`: that one runs a file the kernel refuses
 /// (`ENOEXEC`) through `/bin/sh`, which would end the app instead of
 /// failing. Returns only on failure.
+#[cfg(target_os = "linux")]
 pub fn exec(exe: &Path, args: &[OsString], env: &[(&str, Option<OsString>)]) -> std::io::Error {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -162,6 +184,12 @@ pub fn exec(exe: &Path, args: &[OsString], env: &[(&str, Option<OsString>)]) -> 
     std::io::Error::last_os_error()
 }
 
+/// No `exec` outside Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn exec(_exe: &Path, _args: &[OsString], _env: &[(&str, Option<OsString>)]) -> std::io::Error {
+    std::io::ErrorKind::Unsupported.into()
+}
+
 /// The processes whose parent is `pid` (from `/proc/<n>/stat`).
 pub fn child_pids(pid: u32) -> Vec<u32> {
     let Ok(dir) = std::fs::read_dir("/proc") else {
@@ -200,6 +228,7 @@ pub fn parse_pids(s: &str) -> Vec<u32> {
 /// connection to the old image closed): after `exec` they are still this
 /// process's children and nothing else waits for them. Waits on each PID by
 /// name, so the new image's own children are left alone.
+#[cfg(target_os = "linux")]
 pub fn reap(pids: Vec<u32>) {
     if pids.is_empty() {
         return;
@@ -219,10 +248,15 @@ pub fn reap(pids: Vec<u32>) {
         });
 }
 
+/// No old image to reap outside Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn reap(_pids: Vec<u32>) {}
+
 /// Wait (up to `limit`) until nobody owns the session-bus name `name`: the old
 /// image's single-instance name, released when `exec` closed its connection.
 /// The bus may see that a moment later; asking too early would hand this
 /// launch to the old instance, gone.
+#[cfg(target_os = "linux")]
 pub fn wait_name_free(name: &str, limit: std::time::Duration) {
     zbus::block_on(async {
         let Some(Ok(conn)) = crate::dbus_util::timeout(limit, zbus::Connection::session()).await
@@ -242,7 +276,11 @@ pub fn wait_name_free(name: &str, limit: std::time::Duration) {
     });
 }
 
-#[cfg(test)]
+/// No single-instance D-Bus name outside Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn wait_name_free(_name: &str, _limit: std::time::Duration) {}
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

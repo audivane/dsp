@@ -82,7 +82,7 @@ pub(crate) fn ab_cuts(ab: &audivane_protocol::ipc::AbConfig) -> bool {
 /// of playing nothing without a word.
 pub(crate) fn bypass_muted_error(
     meters: &MeterBank,
-    drv: &audivane_io_pw::EngineDriverSnapshot,
+    drv: &audivane_io_core::driver::EngineDriverSnapshot,
 ) -> Option<String> {
     (drv.state == EngineState::Playing && meters.bypass_muted()).then(|| {
         format!(
@@ -109,6 +109,48 @@ pub(crate) fn desired_ratio_for(cfg: &EngineConfig, rate: u32) -> RateRatio {
     to_driver_config(cfg)
         .desired_dsp(0)
         .resolve_ratio_for(SinkChoice::Dsp, rate)
+}
+
+/// Follower ladder with its own device capabilities and chain A or patch.
+pub(crate) fn follower_ladder_for(
+    cfg: &EngineConfig,
+    rate: u32,
+    caps: Option<&audivane_protocol::ipc::DeviceCapabilities>,
+) -> Vec<RateRatio> {
+    to_driver_config(cfg).desired_dsp(0).ratio_ladder_for(
+        SinkChoice::Dsp,
+        rate,
+        caps,
+        &audivane_io_core::output_plan::FORMAT_PREFERENCE,
+    )
+}
+
+/// A follower has to use the master's graph rate. Its own probe picks
+/// only the PCM landing, including the device's channel mode and format.
+pub(crate) fn follower_landings(
+    cfg: &EngineConfig,
+    caps: Option<&audivane_protocol::ipc::DeviceCapabilities>,
+) -> Vec<(u32, RateRatio, Option<SampleFormat>)> {
+    use crate::control::follower_chain::{output_view, probed_landing};
+    use audivane_io_core::output_plan::FORMAT_PREFERENCE;
+
+    let caps = caps.filter(|c| c.device == cfg.device);
+    let view = caps.map(|c| output_view(c, cfg.output_channels));
+    let desired = to_driver_config(cfg).desired_dsp(0);
+    cfg.rate
+        .allowed_rates
+        .iter()
+        .copied()
+        .filter_map(|rate| {
+            let ladder =
+                desired.ratio_ladder_for(SinkChoice::Dsp, rate, view.as_ref(), &FORMAT_PREFERENCE);
+            match caps.and_then(|c| probed_landing(c, cfg, rate, &ladder)) {
+                Some(Ok((ratio, format))) => Some((rate, ratio, Some(format))),
+                Some(Err(_)) => None,
+                None => ladder.first().copied().map(|ratio| (rate, ratio, None)),
+            }
+        })
+        .collect()
 }
 
 /// The ratio a follower asks its device for at `rate`: the top of the
@@ -142,7 +184,7 @@ pub(crate) fn warm_dsp_ratio(
 /// `rate` would land, as the driver predicts it from what the last open
 /// found (`key`): the first ladder entry the device plays in a configured
 /// format, or, without a probe, the first one the last open did not see
-/// refused ([`audivane_io_pw::lifecycle::DesiredDspConfig::open_landing`]).
+/// refused ([`audivane_io_core::lifecycle::DesiredDspConfig::open_landing`]).
 pub(crate) fn open_landing(
     drv: &EngineDriverConfig,
     rate: u32,
@@ -232,7 +274,7 @@ pub(crate) fn sink_view(
 /// Where the engine would land the DSP sink for `cfg` on a device with
 /// `caps`: `(graph rate, ratio)` for every graph rate the driver would
 /// offer, from the driver's own rate policy and ratio ladder
-/// ([`audivane_io_pw::predicted_dsp_landings`]). The CPU admission check
+/// ([`audivane_io_core::driver::predicted_dsp_landings`]). The CPU admission check
 /// prices designs at these landings; the overload fallback only takes a
 /// step whose config has one. Empty: nothing would play.
 pub fn predicted_landings(
@@ -240,7 +282,7 @@ pub fn predicted_landings(
     caps: Option<&audivane_protocol::ipc::DeviceCapabilities>,
 ) -> Result<Vec<(u32, RateRatio)>, String> {
     let caps = caps.filter(|c| c.device == cfg.device);
-    audivane_io_pw::predicted_dsp_landings(&to_driver_config(cfg), caps)
+    audivane_io_core::driver::predicted_dsp_landings(&to_driver_config(cfg), caps)
 }
 
 /// `cfg` previewing upsampler `up` with DSP on, and the probe of its
@@ -252,7 +294,7 @@ pub(crate) fn preview_config<'a>(
     caps: Option<&'a audivane_protocol::ipc::DeviceCapabilities>,
 ) -> Option<(EngineConfig, &'a audivane_protocol::ipc::DeviceCapabilities)> {
     let caps = caps.filter(|c| c.device == cfg.device)?;
-    audivane_io_pw::lifecycle::DeviceRates::playable(Some(caps), &cfg.formats)?;
+    audivane_io_core::lifecycle::DeviceRates::playable(Some(caps), &cfg.formats)?;
     let mut cfg = cfg.clone();
     cfg.dsp_enabled = true;
     cfg.chain.upsampler = up.clone();
@@ -274,7 +316,7 @@ pub fn preview_landings(
 pub(crate) const BEST_FOR_DAC_CAP: u32 = 768_000;
 
 /// Where the engine plays a stream at each of `rates` with upsampler `up`
-/// (DSP on) on the probed device ([`audivane_io_pw::predicted_dsp_landing`]),
+/// (DSP on) on the probed device ([`audivane_io_core::driver::predicted_dsp_landing`]),
 /// with a "Best for DAC" alternative where `up`'s target lands 1:1 or is
 /// converted and that one would upsample. Empty without a probe.
 pub fn source_landings(
@@ -283,7 +325,7 @@ pub fn source_landings(
     caps: Option<&audivane_protocol::ipc::DeviceCapabilities>,
     rates: &[u32],
 ) -> Vec<audivane_protocol::ipc::SourceLanding> {
-    use audivane_io_pw::DspLanding;
+    use audivane_io_core::driver::DspLanding;
     use audivane_protocol::ipc::{BestForDac, SourceLanding};
     let Some((preview, caps)) = preview_config(cfg, up, caps) else {
         return Vec::new();
@@ -310,7 +352,9 @@ pub fn source_landings(
     };
     let mut out = Vec::new();
     for &rate in rates {
-        let Ok(landing) = audivane_io_pw::predicted_dsp_landing(&driver, Some(caps), rate) else {
+        let Ok(landing) =
+            audivane_io_core::driver::predicted_dsp_landing(&driver, Some(caps), rate)
+        else {
             return Vec::new();
         };
         let (ratio, converted_to) = match landing {
@@ -322,7 +366,7 @@ pub fn source_landings(
             .then(|| best_for(&preview))
             .flatten()
             .and_then(|(target, alt)| {
-                match audivane_io_pw::predicted_dsp_landing(&alt, Some(caps), rate) {
+                match audivane_io_core::driver::predicted_dsp_landing(&alt, Some(caps), rate) {
                     Ok(DspLanding::Opens(r)) if !r.is_unity() => {
                         Some(BestForDac { target, ratio: r })
                     }

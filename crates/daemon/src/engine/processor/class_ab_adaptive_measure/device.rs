@@ -5,7 +5,7 @@
 use super::{Format, csv};
 use anyhow::{Context, Result, bail, ensure};
 use audivane_io_alsa::{AlsaConfig, AlsaOutput, OpenPcm};
-use audivane_io_pw::engine_driver::prefill_periods;
+use audivane_io_core::driver::prefill_periods;
 use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};

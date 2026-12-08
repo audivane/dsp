@@ -22,7 +22,7 @@ import {
 } from "../lib/harmonicsCircuitAssembly";
 import {
   amplifierInputImpedance, canCouple, circuitLevel, configFromPath, DEFAULT_LINE_LOAD, deviceIdProblem, finalLoadName, networkStage, newAmplifier,
-  knobIndex, pathFromConfig, renamePathDevice, stageNetwork, terminalLoad, wiringProblem, type Amplifier, type HarmonicsPath,
+  knobIndex, pathFromConfig, playingInputGainDb, renamePathDevice, stageNetwork, terminalLoad, wiringProblem, withEdgeGain, type Amplifier, type HarmonicsPath,
 } from "../lib/harmonicsDevices";
 import { fitterLoadName, loadGroups, loadName, loadPreset, validateOutputStage } from "../lib/outputStage";
 import {
@@ -405,7 +405,7 @@ export function SignalPath({ stage, path, origin, reidentify, presets, circuitPr
   else if (sel.startsWith("add:")) {
     const kind = sel.slice(4) as "rec" | "pre" | "power";
     const at = kind === "rec" ? groups.recording.length : kind === "pre" ? groups.addPreAt : devices.length;
-    panel = <AddPanel kind={kind} presets={layers} disabled={disabled}
+    panel = <AddPanel kind={kind} presets={layers} disabled={disabled} calibrate={(device) => withEdgeGain(path, at, device)}
       blocked={(device) => routeProblem([...devices.slice(0, at), device, ...devices.slice(at)])}
       onAdd={(device) => insertAt(at, device)} onCancel={() => choose("source")} />;
   } else {
@@ -715,7 +715,7 @@ function DevicePanel({ device, index, role, name, stage, path, position, presets
             <span className="k">Drive</span><span className="v txt">{recording ? "Fixed: part of the record" : follows ? "Follows the volume" : "Fixed"}</span>
             {!recording && <>
               <span className="k" title="The device's sensitivity, a fixed gain at its input that puts it at the drive it was designed for. Set by the system.">Input sensitivity</span>
-              <span className="v">{fmtDb(device.input_gain_db ?? 0, 1)} dB</span>
+              <span className="v">{fmtDb(playingInputGainDb(device), 1)} dB</span>
             </>}
             <span className="k">Input</span><span className="v">{fmtCircuitResistor(amplifierInputImpedance(device))}</span>
             {active_model === "approximation" && <><span className="k">Output impedance</span><span className="v">{fmtCircuitResistor(sourceOhm)}</span></>}
@@ -762,7 +762,7 @@ function DevicePanel({ device, index, role, name, stage, path, position, presets
       {adding && <div className="pn-wide">
         {adding === "approximation" && <ApproximationPicker presets={presets} onCancel={() => setAdding(null)} onPick={(layer) => {
           const { approximation } = fittedDevice(device.output.level, layer);
-          set((current) => ({ ...current, approximation, active_model: "approximation" }));
+          set((current) => withEdgeGain(path, index, { ...current, approximation, active_model: "approximation" }));
           setAdding(null);
         }} />}
         {adding === "circuit" && <HarmonicsPicker title="Build circuit model" searchLabel="Search layouts" onCancel={() => setAdding(null)}>
@@ -932,10 +932,12 @@ function CoupledInputFields({ value, disabled, end, set }: {
 
 // ---------------------------------------------------------------- add panel
 
-function AddPanel({ kind, presets, disabled, blocked, onAdd, onCancel }: {
+function AddPanel({ kind, presets, disabled, calibrate, blocked, onAdd, onCancel }: {
   kind: "rec" | "pre" | "power";
   presets: HarmonicsPreset[];
   disabled: boolean;
+  /** A new approximation amp set to play its curve's edge for a full-scale Source. */
+  calibrate: (device: Amplifier) => Amplifier;
   blocked: (device: Device) => string | undefined;
   onAdd: (device: Device) => void;
   onCancel: () => void;
@@ -978,7 +980,7 @@ function AddPanel({ kind, presets, disabled, blocked, onAdd, onCancel }: {
         </HarmonicsPicker>
       ) : family === "fitted" ? (
         <ApproximationPicker presets={presets.filter((p) => p.layer.kind !== "hysteresis")} onCancel={() => setFamily(null)}
-          blocked={(layer) => blocked(fittedDevice(level, layer))} onPick={(layer) => onAdd(fittedDevice(level, layer))} />
+          blocked={(layer) => blocked(calibrate(fittedDevice(level, layer)))} onPick={(layer) => onAdd(calibrate(fittedDevice(level, layer)))} />
       ) : (
         <HarmonicsCircuitAssembly family={family} disabled={disabled} blocked={(model) => blocked(circuitDevice(model))}
           onApply={(model) => onAdd(circuitDevice(model))} onCancel={() => setFamily(null)} />

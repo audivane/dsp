@@ -1,150 +1,35 @@
-//! The run: the service's handle on it, and the thread that builds, posts
-//! and follows the job.
+//! The worker that builds, posts and follows one measurement.
 
 mod follow;
 mod prepare;
 
-use crate::api::{Engine, EngineError};
+use crate::api::Engine;
 use crate::engine::measure::MeasureJob;
 use audivane_protocol::RateRatio;
 use audivane_protocol::ipc::{
-    EngineConfig, MeasurePlayRequest, MeasureState, MeasureStatus, RpcError,
+    MeasureErrorCode, MeasureErrorReason, MeasurePlayRequest, MeasureStatus, RpcError,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::carrier::Carrier;
-use super::check::{DeviceRoutes, check_request};
-use super::limits::{RETIRE_WAIT, bad_state, invalid};
-use super::wav::{Wav, read_wav};
+use super::check::DeviceRoutes;
+use super::limits::RETIRE_WAIT;
+use super::registry::{RunFailure, RunState};
+use super::wav::Wav;
 
-// ---------------------------------------------------------------------------
-// The run.
-
-/// What the service keeps: the status of the running (or last) run and its
-/// stop flag.
-#[derive(Default)]
-pub struct Measurer {
-    inner: Mutex<MeasurerInner>,
-}
-
-#[derive(Default)]
-struct MeasurerInner {
-    status: Arc<Mutex<MeasureStatus>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-    runs: u64,
-}
-
-/// What a run ends with when `measure_stop` ends it before it played.
-const STOPPED: &str = "stopped";
-
-fn running(s: MeasureState) -> bool {
-    matches!(
-        s,
-        MeasureState::Preparing | MeasureState::LeadIn | MeasureState::Playing | MeasureState::Tail
-    )
-}
-
-impl Measurer {
-    pub fn status(&self) -> MeasureStatus {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    /// Stop the running measurement and wait for it to end (the fade, every
-    /// device's drain and the mute's ramp): the reply is its final status.
-    pub fn stop(&self) -> MeasureStatus {
-        let thread = {
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.stop.store(true, Ordering::Release);
-            g.thread.take()
-        };
-        if let Some(t) = thread {
-            let _ = t.join();
-        }
-        self.status()
-    }
-
-    /// Check the request, load the file and start a run.
-    pub fn play(
-        &self,
-        engine: Arc<dyn Engine>,
-        cfg: EngineConfig,
-        req: MeasurePlayRequest,
-    ) -> Result<MeasureStatus, EngineError> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if running(g.status.lock().unwrap_or_else(|e| e.into_inner()).state) {
-            return Err(bad_state("a measurement is running (measure_stop ends it)"));
-        }
-        if let Some(t) = g.thread.take() {
-            let _ = t.join();
-        }
-        let channels = crate::engine::DEFAULT_CHANNELS;
-        let wav = read_wav(&req.file).map_err(invalid)?;
-        let routes = check_request(&req, &cfg, channels, &wav)?;
-        if !cfg.dsp_enabled {
-            return Err(bad_state(
-                "measure_play needs DSP on (bypass skips the chain's stages anyway)",
-            ));
-        }
-        if cfg.varispeed.enabled {
-            return Err(bad_state("measure_play needs varispeed off"));
-        }
-        g.runs += 1;
-        let frames = wav.channels[0].len() as u64;
-        let status = MeasureStatus {
-            run: g.runs,
-            state: MeasureState::Preparing,
-            error: None,
-            file: Some(req.file.clone()),
-            chain: Some(req.chain),
-            mute_others: req.mute_others,
-            keepalive_db: req.keepalive_db,
-            lead_in_ms: req.lead_in_ms,
-            file_rate_hz: wav.rate,
-            file_frames: frames,
-            duration_s: frames as f64 / f64::from(wav.rate),
-            ..MeasureStatus::default()
-        };
-        let shared = Arc::new(Mutex::new(status.clone()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let run = Run {
-            engine,
-            req,
-            wav,
-            routes,
-            status: Arc::clone(&shared),
-            stop: Arc::clone(&stop),
-            channels,
-        };
-        let thread = std::thread::Builder::new()
-            .name("audivane-measure".into())
-            .spawn(move || run.run())
-            .map_err(|e| EngineError::new(RpcError::INTERNAL, format!("measure thread: {e}")))?;
-        g.status = shared;
-        g.stop = stop;
-        g.thread = Some(thread);
-        Ok(status)
-    }
-}
-
-impl Drop for Measurer {
-    fn drop(&mut self) {
-        let _ = self.stop();
-    }
-}
-
-struct Run {
-    engine: Arc<dyn Engine>,
-    req: MeasurePlayRequest,
-    wav: Wav,
-    routes: DeviceRoutes,
-    status: Arc<Mutex<MeasureStatus>>,
-    stop: Arc<AtomicBool>,
-    channels: usize,
+pub(super) struct Run {
+    pub(super) engine: Arc<dyn Engine>,
+    pub(super) req: MeasurePlayRequest,
+    pub(super) wav: Wav,
+    pub(super) routes: DeviceRoutes,
+    pub(super) state: Arc<RunState>,
+    pub(super) expect_main: Option<String>,
+    pub(super) expect_calibration: Option<u64>,
+    pub(super) master: String,
+    pub(super) ceiling_dbfs: Option<f64>,
+    pub(super) channels: usize,
 }
 
 /// Where each device takes the file.
@@ -161,35 +46,68 @@ pub(super) struct Plan {
 
 impl Run {
     fn set(&self, f: impl FnOnce(&mut MeasureStatus)) {
-        let mut g = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.state.lock();
         f(&mut g);
     }
 
     fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Acquire)
+        self.state.stop.load(Ordering::Acquire)
     }
 
-    fn run(self) {
+    fn precondition_reason(&self, current_master: &str) -> MeasureErrorReason {
+        if !current_master.is_empty() && current_master != self.master {
+            MeasureErrorReason::MainDevice
+        } else if self
+            .expect_calibration
+            .is_some_and(|expected| self.engine.calibration_revision() != expected)
+        {
+            MeasureErrorReason::Calibration
+        } else {
+            MeasureErrorReason::Configuration
+        }
+    }
+
+    pub(super) fn run(self) {
         let carrier = match Carrier::start(self.wav.rate, self.channels as u32) {
             Ok(c) => Some(c),
             Err(e) => {
-                self.fail(format!("could not start the measurement stream: {e}"));
+                self.state
+                    .fail(format!("could not start the measurement stream: {e}").into());
                 return;
             }
         };
         let result = self.prepare().and_then(|job| {
-            if let Err(e) = self.engine.measure_post(Some(Arc::clone(&job))) {
-                return Err(e.message);
+            if self.stopped() {
+                return Err(RunFailure::cancelled());
             }
-            let r = self.follow(&job);
-            let _ = self.engine.measure_post(None);
+            self.engine
+                .measure_post(Some(Arc::clone(&job)))
+                .map_err(|e| match e.code {
+                    RpcError::STALE_REVISION | RpcError::STALE_INSTANCE => {
+                        RunFailure::precondition(
+                            self.precondition_reason(&self.engine.snapshot().device),
+                            e.message,
+                        )
+                    }
+                    RpcError::IO => RunFailure::new(MeasureErrorCode::DeviceLost, e.message),
+                    _ => RunFailure::new(MeasureErrorCode::PlaybackFailed, e.message),
+                })?;
+            let result = self.follow(&job);
+            let cleared = self.engine.measure_post(None);
             self.retire(job);
-            r
+            if let Err(e) = cleared {
+                self.set(|s| s.output_ended = Some(false));
+                return Err(RunFailure::new(
+                    MeasureErrorCode::StopUnconfirmed,
+                    e.message,
+                ));
+            }
+            result
         });
         drop(carrier);
         match result {
-            Ok(state) => self.set(|s| s.state = state),
-            Err(e) => self.fail(e),
+            Ok(state) => self.state.finish(state, None),
+            Err(e) => self.state.fail(e),
         }
     }
 
@@ -209,20 +127,5 @@ impl Run {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-    }
-
-    /// End the run with `e`: `stopped` when a stop ended it before it
-    /// played; anything else (a fault, a drain timeout, even after a stop)
-    /// is an `error` with its message.
-    fn fail(&self, e: String) {
-        if e == STOPPED && self.stopped() {
-            self.set(|s| s.state = MeasureState::Stopped);
-            return;
-        }
-        log::warn!("measure: {e}");
-        self.set(|s| {
-            s.state = MeasureState::Error;
-            s.error = Some(e);
-        });
     }
 }

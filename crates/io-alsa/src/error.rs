@@ -49,6 +49,16 @@ pub enum AlsaError {
 
 pub type Result<T> = std::result::Result<T, AlsaError>;
 
+impl From<audivane_io_core::output_plan::Unsupported> for AlsaError {
+    fn from(e: audivane_io_core::output_plan::Unsupported) -> Self {
+        Self::Unsupported {
+            device: e.device,
+            rejected: e.rejected,
+            supported: e.supported,
+        }
+    }
+}
+
 impl AlsaError {
     /// Whether the device refused for good: the parameter negotiation
     /// confirmed every candidate is outside its configuration space

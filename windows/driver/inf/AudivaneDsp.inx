@@ -1,0 +1,122 @@
+;
+; Audivane DSP virtual audio driver.
+;
+; Copyright (c) Microsoft Corporation. All rights reserved.
+; Copyright (c) 2026 Triet.
+;
+; Derived from the ACX AudioCodec sample INF (AudioCodec.inf). Licensed
+; under the Microsoft Public License (MS-PL), see LICENSE in windows/driver/.
+;
+; Stamped by the WDK (stampinf) into AudivaneDsp.inf at build time.
+;
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=MEDIA
+ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+DriverVer=01/01/2026,0.1.0.0
+CatalogFile=AudivaneDsp.cat
+PnpLockDown=1
+
+[DestinationDirs]
+DefaultDestDir=13
+
+[SourceDisksNames]
+1=%DiskId1%,,,""
+
+[SourceDisksFiles]
+AudivaneDsp.sys=1,,
+
+; ACX 1.1 needs Windows 11 22H2 (build 22621) or later.
+[Manufacturer]
+%StdMfg%=Audivane,NT$ARCH$.10.0...22621
+
+[Audivane.NT$ARCH$.10.0...22621]
+%AudivaneDsp.DeviceDesc%=AudivaneDsp_Device,ROOT\AudivaneDsp
+
+[AudivaneDsp_Device.NT]
+CopyFiles=AudivaneDsp_Device.NT.Copy
+
+[AudivaneDsp_Device.NT.Copy]
+AudivaneDsp.sys
+
+[AudivaneDsp_Device.NT.Services]
+AddService=AudivaneDsp,%SPSVCINST_ASSOCSERVICE%,AudivaneDsp_Service_Inst
+
+[AudivaneDsp_Service_Inst]
+DisplayName=%AudivaneDsp.DeviceDesc%
+ServiceType=1               ; SERVICE_KERNEL_DRIVER
+StartType=3                 ; SERVICE_DEMAND_START
+ErrorControl=1              ; SERVICE_ERROR_NORMAL
+ServiceBinary=%13%\AudivaneDsp.sys
+
+[AudivaneDsp_Device.NT.Wdf]
+KmdfService=AudivaneDsp,AudivaneDsp_wdfsect
+
+[AudivaneDsp_wdfsect]
+KmdfLibraryVersion=$KMDFVERSION$
+
+;
+; Render endpoints "Audivane DSP" and "Audivane Direct". The reference
+; strings match the circuit names in device.cpp. Windows names endpoints
+; after their form factor and the device, so scripts\endpoint-names.ps1
+; renames them "DSP" and "Direct" after installation.
+;
+[AudivaneDsp_Device.NT.Interfaces]
+AddInterface=%KSCATEGORY_AUDIO%,%KSNAME_Dsp%,AudivaneDsp.I.Dsp
+AddInterface=%KSCATEGORY_RENDER%,%KSNAME_Dsp%,AudivaneDsp.I.Dsp
+AddInterface=%KSCATEGORY_REALTIME%,%KSNAME_Dsp%,AudivaneDsp.I.Dsp
+AddInterface=%KSCATEGORY_AUDIO%,%KSNAME_Direct%,AudivaneDsp.I.Direct
+AddInterface=%KSCATEGORY_RENDER%,%KSNAME_Direct%,AudivaneDsp.I.Direct
+AddInterface=%KSCATEGORY_REALTIME%,%KSNAME_Direct%,AudivaneDsp.I.Direct
+
+[AudivaneDsp.I.Dsp]
+AddReg=AudivaneDsp.I.Dsp.AddReg,AudivaneDsp.EP.AddReg
+
+[AudivaneDsp.I.Dsp.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%AudivaneDsp.Dsp.szPname%
+
+[AudivaneDsp.I.Direct]
+AddReg=AudivaneDsp.I.Direct.AddReg,AudivaneDsp.EP.AddReg
+
+[AudivaneDsp.I.Direct.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%AudivaneDsp.Direct.szPname%
+
+; Endpoint properties shared by both endpoints.
+[AudivaneDsp.EP.AddReg]
+; Pull (event-driven) mode.
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
+HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x1
+; Default shared-mode format: IEEE float32, 48 kHz, stereo. A serialized
+; VT_BLOB property header (as Windows stores device formats) followed by a
+; WAVEFORMATEXTENSIBLE.
+HKR,EP\0,%PKEY_AudioEngine_OEMFormat%,%REG_BINARY%,41,00,00,00,01,00,00,00,fe,ff,02,00,80,bb,00,00,00,dc,05,00,08,00,20,00,16,00,20,00,03,00,00,00,03,00,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71
+
+[Strings]
+; Non-localizable
+KSNAME_Dsp="AudivaneDsp"
+KSNAME_Direct="AudivaneDirect"
+
+SPSVCINST_ASSOCSERVICE=0x00000002
+REG_BINARY=0x00000001
+
+Proxy.CLSID="{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_AUDIO="{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_RENDER="{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_REALTIME="{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
+KSNODETYPE_ANY="{00000000-0000-0000-0000-000000000000}"
+
+PKEY_AudioEndpoint_Association="{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},2"
+PKEY_AudioEndpoint_Supports_EventDriven_Mode="{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},7"
+PKEY_AudioEngine_OEMFormat="{E4870E26-3CC5-4CD2-BA46-CA0A9A70ED04},3"
+
+; Localizable
+ProviderName="Audivane"
+StdMfg="Audivane"
+DiskId1="Audivane DSP Installation Disk"
+AudivaneDsp.DeviceDesc="Audivane"
+AudivaneDsp.Dsp.szPname="Audivane DSP"
+AudivaneDsp.Direct.szPname="Audivane Direct"

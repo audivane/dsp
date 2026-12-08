@@ -580,6 +580,10 @@ impl EngineDriverHandle {
         }
     }
 
+    pub fn pipewire_reconnecting(&self) -> bool {
+        self.shared.pipewire_reconnecting()
+    }
+
     /// `true` once the ALSA thread has ended by itself: the device failed in a
     /// way that restarting the stream cannot fix (usually it was unplugged).
     /// The driver cannot play again; a new one has to be started.
@@ -626,5 +630,72 @@ impl EngineDriverHandle {
 impl Drop for EngineDriverHandle {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+impl audivane_io_core::driver::DriverHandle for EngineDriverHandle {
+    type Error = PwError;
+    type Waker = DriverWaker;
+    type BypassNotifier = BypassNotifier;
+    type SinkVolumePort = SinkVolumePort;
+
+    fn spawn<P: EngineAudioProcessor>(
+        config: EngineDriverConfig,
+        processor: P,
+        on_negotiated: Option<RatioNegotiator>,
+        before_release: Option<ReleaseHook>,
+    ) -> Result<Self> {
+        EngineDriverHandle::spawn(config, processor, on_negotiated, before_release)
+    }
+    fn snapshot(&self) -> EngineDriverSnapshot {
+        EngineDriverHandle::snapshot(self)
+    }
+    fn update_config(&self, config: EngineDriverConfig, force_reopen: bool) {
+        EngineDriverHandle::update_config(self, config, force_reopen)
+    }
+    fn release_device(&self) -> Result<()> {
+        EngineDriverHandle::release_device(self)
+    }
+    fn acquire_device(&self) -> Result<()> {
+        EngineDriverHandle::acquire_device(self)
+    }
+    fn set_varispeed_speed(&self, speed: f64, ramp_ms: f64) {
+        EngineDriverHandle::set_varispeed_speed(self, speed, ramp_ms)
+    }
+    fn set_varispeed_hold(&self, hold: crate::varispeed_rt::VarispeedHold) -> u64 {
+        EngineDriverHandle::set_varispeed_hold(self, hold)
+    }
+    fn sink_volume_requests(&self) -> mpsc::Receiver<SinkVolumeRequest> {
+        EngineDriverHandle::sink_volume_requests(self)
+    }
+    fn sink_volume_port(&self) -> SinkVolumePort {
+        EngineDriverHandle::sink_volume_port(self)
+    }
+    fn waker(&self) -> DriverWaker {
+        EngineDriverHandle::waker(self)
+    }
+    fn bypass_notifier(&self) -> BypassNotifier {
+        EngineDriverHandle::bypass_notifier(self)
+    }
+    fn wake_rt(&self) {
+        EngineDriverHandle::wake_rt(self)
+    }
+    fn output_latency_probe(&self) -> impl Fn() -> Option<Duration> + Send + Sync + 'static {
+        EngineDriverHandle::output_latency_probe(self)
+    }
+    fn state_probe(&self) -> impl Fn() -> EngineState + Send + Sync + 'static {
+        EngineDriverHandle::state_probe(self)
+    }
+    fn set_before_release(&self, hook: ReleaseHook) {
+        EngineDriverHandle::set_before_release(self, hook)
+    }
+    fn clear_chain_warning_through(&self, generation: u64) {
+        EngineDriverHandle::clear_chain_warning_through(self, generation)
+    }
+    fn audio_thread_ended(&self) -> bool {
+        EngineDriverHandle::audio_thread_ended(self)
+    }
+    fn stop(&self) {
+        EngineDriverHandle::stop(self)
     }
 }

@@ -15,6 +15,11 @@ pub trait UpsamplerRuntime: Send {
     /// Output rate / input rate.
     fn ratio(&self) -> RateRatio;
 
+    /// The integer primary rung when a fractional bridge follows it.
+    fn fractional_rung(&self) -> Option<u32> {
+        None
+    }
+
     /// Output frames the next `process` call with `n_in` input frames
     /// produces. Integer ratios: always `n_in * ratio`. Rational ratios: the
     /// output frames whose newest input frame the block delivers, a function

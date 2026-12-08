@@ -1,6 +1,7 @@
 //! Persistent daemon configuration.
 //!
 //! The file lives at `$XDG_CONFIG_HOME/audivane-dsp/config.json`
+//! (Windows: `%APPDATA%\Audivane\DSP\config.json`)
 //! (default `~/.config/audivane-dsp/config.json`; override with
 //! `audivane-dsp --config PATH`).
 //!
@@ -84,8 +85,8 @@ use audivane_protocol::{
     BINAURAL_AZIMUTH_MAX_DEG, BINAURAL_AZIMUTH_MIN_DEG, BINAURAL_ELEVATION_MAX_DEG,
     BINAURAL_ELEVATION_MIN_DEG, CROSSFEED_CUTOFF_MAX_HZ, CROSSFEED_CUTOFF_MIN_HZ,
     CROSSFEED_FEED_MAX_DB, CROSSFEED_FEED_MIN_DB, ChainConfig, CrossfeedConfig,
-    DC_BLOCK_CUTOFF_MAX_HZ, DC_BLOCK_CUTOFF_MIN_HZ, DcBlockConfig, DitherKind, FilterPhase,
-    HarmonicsConfig, OutputConfig, PitchConfig, RateRatio, RateTarget, STEREO_WIDTH_CORNER_MAX_HZ,
+    DC_BLOCK_CUTOFF_MAX_HZ, DC_BLOCK_CUTOFF_MIN_HZ, DcBlockConfig, DitherKind, HarmonicsConfig,
+    OutputConfig, PitchConfig, RateRatio, RateTarget, STEREO_WIDTH_CORNER_MAX_HZ,
     STEREO_WIDTH_CORNER_MIN_HZ, STEREO_WIDTH_MAX, STEREO_WIDTH_MIN, SampleFormat, TILT_MAX_HZ,
     TILT_MIN_HZ, TONE_MAX_DB, TiltConfig, TiltPivot, UpsamplerConfig, check_tilt_sections,
     resolve_rate_ratio,
@@ -94,6 +95,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};

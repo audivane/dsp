@@ -37,6 +37,7 @@ pub fn machine() -> &'static KernelRates {
                 ""
             }
         );
+        design::fractional::set_machine_rates(&rates);
         rates
     })
 }
@@ -70,8 +71,23 @@ fn settle_rates(first: KernelRates, mut again: impl FnMut() -> KernelRates) -> (
 
 const GIB: f64 = (1u64 << 30) as f64;
 
+/// The machine's total RAM in bytes (`GlobalMemoryStatusEx`), `None` when
+/// it cannot be read.
+#[cfg(windows)]
+pub fn total_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: the struct is zeroed with its length set, as the call needs.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return None;
+    }
+    Some(status.ullTotalPhys).filter(|&bytes| bytes > 0)
+}
+
 /// The machine's total RAM in bytes (`sysinfo`), `None` when it cannot be
 /// read.
+#[cfg(target_os = "linux")]
 pub fn total_ram() -> Option<u64> {
     // SAFETY: `sysinfo` only writes the struct it is given.
     let mut info: libc::sysinfo = unsafe { std::mem::zeroed() };

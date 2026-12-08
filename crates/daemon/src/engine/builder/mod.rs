@@ -36,6 +36,8 @@ const VARISPEED_RETIRE_WAIT: Duration = Duration::from_secs(1);
 pub(crate) struct BuilderState {
     pub(crate) cfg: EngineConfig,
     pub(crate) ir_cache: IrCache,
+    /// IRs used by the latest accepted full master build, including queued swaps.
+    pub(crate) built_convolution: Option<super::ir::ConvolutionSources>,
     pub(crate) ab_side: AbSide,
     pub(crate) ab_gains: Option<AbGains>,
     pub(crate) last_rate: u32,
@@ -104,7 +106,7 @@ pub(crate) struct BuilderState {
     /// The pair a negotiation fell back to PipeWire for while its chain is
     /// built (status says so until it is done).
     pub(crate) designing: Option<bypass_design::DesignKey>,
-    /// Tells the driver about the designs ([`audivane_io_pw::BypassNote`]):
+    /// Tells the driver about the designs ([`audivane_io_core::lifecycle::BypassNote`]):
     /// a pair's design is done (a pair that fell back to PipeWire comes
     /// back, or a failed one stays out), or the design epoch moved on (the
     /// pairs it holds back are released). Set once the driver runs.
@@ -116,7 +118,7 @@ pub(crate) struct BuilderState {
     /// section as the negotiated format caps it, quantum, bypass mode): a
     /// design requested before it no longer speaks for the driver's pairs,
     /// and the driver releases the pairs it held for one
-    /// ([`audivane_io_pw::BypassHeld::retire`]).
+    /// ([`audivane_io_core::lifecycle::BypassHeld::retire`]).
     pub(crate) design_epoch: u64,
     /// The designs the driver waits for (a negotiation fell back for them),
     /// with the epoch they were asked for in.
@@ -129,7 +131,7 @@ pub(crate) struct BuilderState {
     pub(crate) varispeed_requests: u64,
     /// The overload fallback's hold on varispeed, and the sequence the
     /// driver gave it.
-    pub(crate) varispeed_hold: audivane_io_pw::varispeed_rt::VarispeedHold,
+    pub(crate) varispeed_hold: audivane_io_core::varispeed_rt::VarispeedHold,
     pub(crate) varispeed_hold_seq: u64,
     /// Multi-device: the followers' per-device slots (chain config, tee
     /// ring) and the processor's tee slot they drive.
@@ -151,7 +153,7 @@ pub(crate) struct BuilderState {
 }
 
 /// [`BuilderState::bypass_notify`].
-pub(crate) type BypassNotify = Arc<dyn Fn(audivane_io_pw::BypassNote) + Send + Sync>;
+pub(crate) type BypassNotify = Arc<dyn Fn(audivane_io_core::lifecycle::BypassNote) + Send + Sync>;
 
 /// The resample-only chain an edit waits for ([`BuilderState::pending_resample`]).
 #[derive(Clone, Debug)]

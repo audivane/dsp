@@ -19,8 +19,8 @@ classab-research = ["audivane-io-alsa/classab-research", "audivane-io-pw/classab
 audivane-dsp-core.workspace = true
 audivane-dsp-brir.workspace = true
 audivane-protocol.workspace = true
-audivane-io-alsa.workspace = true
-audivane-io-pw.workspace = true
+audivane-io-core.workspace = true
+audivane-platform.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rustfft.workspace = true
@@ -29,14 +29,61 @@ clap.workspace = true
 hound.workspace = true
 log.workspace = true
 env_logger.workspace = true
+rtrb = "0.4"
+
+# The Linux engine: ALSA output, PipeWire sinks and graph, D-Bus (MPRIS).
+[target.'cfg(target_os = "linux")'.dependencies]
+audivane-io-alsa.workspace = true
+audivane-io-pw.workspace = true
 libc = "0.2"
 pipewire = { version = "0.10", features = ["v1_0_0"] }
-rtrb = "0.4"
 zbus = "6"
+
+# Process lifecycle (console and end-of-session handlers) and machine facts;
+# audio sessions, routing and media sessions (`windows`, whose COM
+# `implement` macro names `windows-core`).
+[target.'cfg(windows)'.dependencies]
+audivane-io-wasapi.workspace = true
+audivane-io-win.workspace = true
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Control",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Media",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+windows-core = "0.62"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [[bin]]
 name = "audivane-dsp"
 path = "src/main.rs"
+
+# What the engine's scheduled task runs on Windows (no console window;
+# restarts the engine on failure). On Linux it only points at the systemd unit.
+[[bin]]
+name = "audivane-dsp-supervisor"
+path = "src/supervisor.rs"
 
 [[example]]
 name = "classab-measure"

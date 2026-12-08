@@ -2,6 +2,7 @@
 //! the planar input a call hands it.
 
 use super::meters::{MAX_METER_CHANNELS, MeterBank};
+use crate::control::cpu_budget::RT_BUDGET;
 use crate::engine::harmonics_live::HarmonicsLiveRt;
 use audivane_dsp_core::chain::{AbChain, Chain, Side};
 use audivane_dsp_core::dac_headroom::DacHeadroom;
@@ -58,6 +59,11 @@ pub enum ActiveChain {
     Resample(Box<Chain>),
 }
 
+pub(crate) struct FollowerBlock {
+    pub complete: bool,
+    pub late: bool,
+}
+
 impl ActiveChain {
     /// The chain's circuit clip and fallback totals since its build
     /// (`None`: no circuit). Real-time safe.
@@ -74,6 +80,69 @@ impl ActiveChain {
     /// The engine bypass resampler's chain ([`Self::Resample`]).
     pub fn is_resample(&self) -> bool {
         matches!(self, Self::Resample(_))
+    }
+
+    pub(crate) fn upsampler_callbacks(&self) -> [audivane_dsp_core::design::budget::Callback; 2] {
+        use audivane_dsp_core::design::budget::Callback;
+        match self {
+            Self::Single(chain) | Self::Resample(chain) => {
+                [chain.upsampler_callback(), Callback::None]
+            }
+            Self::Ab(chain) => chain.upsampler_callbacks(),
+            Self::Bypass => [Callback::None; 2],
+        }
+    }
+
+    pub(crate) fn set_swap_load(&mut self, load: f64) {
+        match self {
+            Self::Single(chain) | Self::Resample(chain) => chain.set_swap_load(load),
+            Self::Ab(chain) => chain.set_swap_load(load),
+            Self::Bypass => {}
+        }
+    }
+
+    fn swap_load(&self) -> f64 {
+        match self {
+            Self::Single(chain) | Self::Resample(chain) => chain.swap_load(),
+            Self::Ab(chain) => chain.swap_load(),
+            Self::Bypass => 0.0,
+        }
+    }
+
+    pub(crate) fn swap_exceeds_budget(&self, next: &Self) -> bool {
+        self.swap_load() + next.swap_load() > RT_BUDGET
+    }
+
+    /// Serial handover is needed when a staged fractional filter changes
+    /// and there is too little headroom to warm both chains together.
+    pub(crate) fn staged_swap_exceeds_budget(&self, next: &Self) -> bool {
+        if self.ratio().is_integer()
+            || self.ratio() != next.ratio()
+            || !self.swap_exceeds_budget(next)
+        {
+            return false;
+        }
+        match (self, next) {
+            (Self::Single(a), Self::Single(b)) => {
+                (a.fractional_rung().is_some() || b.fractional_rung().is_some())
+                    && a.upsampler_hash() != b.upsampler_hash()
+            }
+            (Self::Single(a), Self::Ab(b)) | (Self::Ab(b), Self::Single(a)) => {
+                (a.fractional_rung().is_some() || b.fractional_rungs()[0].is_some())
+                    && a.upsampler_hash() != b.upsampler_hashes()[0]
+            }
+            (Self::Ab(a), Self::Ab(b)) => {
+                let a_staged = a.fractional_rungs();
+                let b_staged = b.fractional_rungs();
+                let a_hash = a.upsampler_hashes();
+                let b_hash = b.upsampler_hashes();
+                (0..2).any(|side| {
+                    (a_staged[side].is_some() || b_staged[side].is_some())
+                        && a_hash[side] != b_hash[side]
+                })
+            }
+            _ => false,
+        }
     }
 
     /// Connected or ordered circuits, push-pull tube circuits, raised
@@ -208,6 +277,15 @@ impl ActiveChain {
         } else {
             lat + ring + WARMUP_SETTLE_MARGIN_FRAMES
         }
+    }
+
+    pub(super) fn fractional_rungs(&self) -> u32 {
+        let [a, b] = match self {
+            Self::Single(c) => [c.fractional_rung(), None],
+            Self::Ab(ab) => ab.fractional_rungs(),
+            _ => [None, None],
+        };
+        a.unwrap_or(0) | (b.unwrap_or(0) << 8)
     }
 
     pub fn latency_out_frames(&self) -> usize {
@@ -587,6 +665,35 @@ impl ActiveChain {
         tap: Option<&mut [f32]>,
     ) -> ClipStats {
         self.process_in_with_gain_live(input, out, channels, max_chunk, gain, tap, None)
+    }
+
+    /// Render a follower's chunk and report output availability and pressure.
+    pub(crate) fn process_follower(
+        &mut self,
+        input: DspIn<'_>,
+        out: &mut [i32],
+        channels: usize,
+        max_chunk: usize,
+        gain: &mut StereoGainRamp,
+        worker_window: Option<std::time::Instant>,
+    ) -> FollowerBlock {
+        let before = self.worker_late_blocks();
+        if let Self::Single(chain) = self {
+            chain.set_follower_worker_window(worker_window);
+        }
+        self.process_in_with_gain(input, out, channels, max_chunk, gain, None);
+        FollowerBlock {
+            complete: !matches!(self, Self::Single(c) if !c.follower_render_complete()),
+            late: self.worker_late_blocks() != before,
+        }
+    }
+
+    pub(crate) fn follower_worker_pending(&self) -> bool {
+        matches!(self, Self::Single(c) if c.follower_worker_pending())
+    }
+
+    pub(crate) fn follower_worker_poisoned(&self) -> bool {
+        matches!(self, Self::Single(c) if c.follower_worker_poisoned())
     }
 
     /// The effective master volume for a harmonics stage whose drive

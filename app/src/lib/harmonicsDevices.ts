@@ -203,6 +203,51 @@ export function newAmplifier(level: "line" | "speaker"): Amplifier {
   };
 }
 
+/**
+ * The peak voltage at path device `index`'s input with the Source at full
+ * scale and every knob and gain at 0 dB: the Source's own, or the last
+ * device's output reference (its full scale), less any load box pads, with
+ * no loading. Recording devices return to the Source's scale.
+ */
+export function fullScaleInputV(path: HarmonicsPath, index: number): number {
+  let volts = path.source.peak_v;
+  for (const device of path.devices.slice(0, index)) {
+    if (device.kind === "load_box") volts *= 10 ** (-device.pad_db / 20);
+    else if (!isRecording(device)) volts = device.output.nominal_peak_v;
+  }
+  return volts;
+}
+
+/**
+ * The input gain, dB, that puts a full-scale Source at path device
+ * `index`'s input nominal `nominalV`: a stock curve's edge (x = 1).
+ * Rounded down to 0.01 dB so it stays at or below the edge, within the
+ * protocol's range.
+ */
+export function edgeInputGainDb(path: HarmonicsPath, index: number, nominalV: number): number {
+  const db = 20 * Math.log10(nominalV / fullScaleInputV(path, index));
+  if (!Number.isFinite(db)) return 0;
+  return Math.min(40, Math.max(-60, Math.floor(db * 100) / 100));
+}
+
+/**
+ * `device` (an amp at path index `index`, or to be inserted there) with an
+ * approximation of one stock curve set to play at that curve's edge for a
+ * full-scale Source: the approximation's own input gain. The device's own
+ * gain stays the circuit's.
+ */
+export function withEdgeGain(path: HarmonicsPath, index: number, device: Amplifier): Amplifier {
+  const fit = device.approximation;
+  if (!fit || isRecording(device) || fit.layers.length !== 1 || fit.layers[0].kind !== "chebyshev") return device;
+  return { ...device, approximation: { ...fit, input_gain_db: edgeInputGainDb(path, index, device.input.nominal_peak_v) } };
+}
+
+/** The input gain the device plays at, dB: its approximation's own while that plays. */
+export function playingInputGainDb(device: Amplifier): number {
+  const own = device.active_model === "approximation" ? device.approximation?.input_gain_db : undefined;
+  return own ?? device.input_gain_db ?? 0;
+}
+
 export function newLoadBox(): LoadBox {
   return { kind: "load_box", load: { kind: "resistor", ohm: 8 }, pad_db: 20, output: lineOutput() };
 }

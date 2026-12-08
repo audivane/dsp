@@ -111,6 +111,9 @@ impl Stage for Harmonics {
         if let Some(out) = &mut self.output {
             out.reset();
         }
+        if let Some(hp) = &mut self.input_hp {
+            hp.reset();
+        }
         self.load_gain.settle();
     }
 }
@@ -278,6 +281,9 @@ impl Harmonics {
         }
         if self.input_trim != 1.0 {
             scale_channels(chans, self.input_trim);
+        }
+        if let Some(hp) = &mut self.input_hp {
+            hp.process(chans);
         }
         if self.fitted_supply.is_some() {
             clamp_series_input(chans);
@@ -545,6 +551,34 @@ impl Harmonics {
             next.inherit_rectified_state(previous);
         }
         self.inherit_ordered_supply_state(from);
+    }
+
+    /// Channel `c` of each input high-pass continues from channel `from_c`
+    /// of the filter with the same owner anywhere in `from` (an edit can
+    /// move the device in the path, and either stage may be a whole or a
+    /// per-channel one): held DC the playing stage has settled stays
+    /// settled through a rebuild ([`InputHighPass::inherit_channel`]). A
+    /// stage built for a probe (no handover) starts at rest. Only idle
+    /// stages; no allocation.
+    ///
+    /// [`InputHighPass::inherit_channel`]: crate::harmonics_input_hp::InputHighPass::inherit_channel
+    pub(crate) fn inherit_input_high_pass(&mut self, c: usize, from: &Self, from_c: usize) {
+        if let Some(next) = &mut self.input_hp
+            && let Some(previous) = from.input_high_pass_of(next.owner())
+        {
+            next.inherit_channel(c, previous, from_c);
+        }
+        for next in &mut self.series {
+            next.inherit_input_high_pass(c, from, from_c);
+        }
+    }
+
+    /// The input high-pass of device `owner` in this stage or its chain.
+    fn input_high_pass_of(&self, owner: &str) -> Option<&crate::harmonics_input_hp::InputHighPass> {
+        self.input_hp
+            .as_deref()
+            .filter(|hp| hp.owner() == owner)
+            .or_else(|| self.series.iter().find_map(|s| s.input_high_pass_of(owner)))
     }
 
     fn inherit_ordered_supply_state(&mut self, from: &mut Self) {

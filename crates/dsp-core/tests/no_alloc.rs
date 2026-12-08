@@ -2147,3 +2147,43 @@ fn a_late_circuit_worker_allocates_nothing_at_each_step() {
     assert_eq!(chain.worker_late_blocks(), 1);
     assert!(heard(&out), "heard again after the return");
 }
+
+#[test]
+fn fractional_bridge_process_and_reset_do_not_allocate() {
+    let source_rate = 44_100;
+    let output_rate = 3_072_000;
+    let max_block = 128;
+    let ratio = audivane_protocol::RateRatio::from_rates(source_rate, output_rate);
+    let build = || {
+        let mut config = ChainConfig::neutral();
+        config.upsampler.target = RateTarget::Rate(output_rate);
+        Chain::try_new(ChainSpec {
+            config,
+            sample_rate: source_rate,
+            channels: 2,
+            max_block,
+            irs: None,
+        })
+        .unwrap()
+    };
+    let mut inline = build();
+    let mut split = build();
+    let workers = counted_pool(1);
+    assert!(split.attach_workers(&workers));
+    let input = [0.1; 256];
+    let mut output = vec![0; 2 * ratio.max_frames_out(max_block)];
+    let mut split_out = output.clone();
+    // A worker can legitimately miss its deadline. Sample parity is
+    // covered by the split runtime test.
+    assert_no_alloc_with_workers("fractional bridge process and reset", || {
+        for pos in [0, u64::MAX / 2] {
+            inline.reset_to(pos);
+            split.reset_to(pos);
+            for n in [0, 1, 128, 89, 3, 128] {
+                assert_eq!(inline.output_frames(n), split.output_frames(n));
+                inline.process_f32(&input[..2 * n], &mut output);
+                split.process_f32(&input[..2 * n], &mut split_out);
+            }
+        }
+    });
+}

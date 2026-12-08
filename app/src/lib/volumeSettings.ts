@@ -70,5 +70,5 @@ export function clipMarks(v: Pick<VolumeStatus, "amp_clip_db"> | null | undefine
 
 /** The DAC's own playback switch is off: nothing plays until it is turned on in the system mixer. */
 export function hardwareMuteText(v: Pick<VolumeStatus, "hardware_muted"> | null | undefined): string | null {
-  return v?.hardware_muted ? "The DAC's own mute is on, so nothing plays. Turn it on in your system mixer (Audivane never changes the DAC's mixer)." : null;
+  return v?.hardware_muted ? "The DAC's own mute is on, so nothing plays. Turn it on in your system mixer (Audivane never changes the DAC's mute)." : null;
 }

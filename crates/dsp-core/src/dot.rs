@@ -46,6 +46,19 @@ impl Kernels {
         Self::generic()
     }
 
+    pub(crate) fn short() -> Option<Self> {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            return Some(Self {
+                dot1: simd::short1_entry,
+                dot2: simd::short2_entry,
+                ..Self::detect()
+            });
+        }
+        None
+    }
+
     /// The portable forms, whatever the CPU.
     pub(crate) fn generic() -> Self {
         Self {
@@ -180,6 +193,55 @@ mod simd {
         assert!(rows.len() >= 4 * t && x.len() >= t && y.len() >= t);
         // SAFETY: as in `dot4_entry`.
         unsafe { dot4x2(rows, t, w, x, y) }
+    }
+
+    pub(super) fn short1_entry(h: &[f64], x: &[f64]) -> f64 {
+        // SAFETY: installed only on AVX2 + FMA. Lengths are checked in short.
+        unsafe { short(h, [x])[0] }
+    }
+
+    pub(super) fn short2_entry(h: &[f64], x: &[f64], y: &[f64]) -> (f64, f64) {
+        // SAFETY: as in short1_entry.
+        let [x, y] = unsafe { short(h, [x, y]) };
+        (x, y)
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    fn short<const C: usize>(h: &[f64], x: [&[f64]; C]) -> [f64; C] {
+        match h.len() {
+            21 => short_fixed::<5, 1, C>(h, x),
+            25 => short_fixed::<6, 1, C>(h, x),
+            35 => short_fixed::<8, 3, C>(h, x),
+            _ => x.map(|x| dot1(h, x)),
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    fn short_fixed<const V: usize, const T: usize, const C: usize>(
+        h: &[f64],
+        inputs: [&[f64]; C],
+    ) -> [f64; C] {
+        assert!(h.len() >= V * 4 + T && inputs.iter().all(|x| x.len() >= V * 4 + T));
+        let z = _mm256_setzero_pd();
+        let mut sums = [[z; 2]; C];
+        for v in 0..V {
+            // SAFETY: the lengths above allow all V groups of four.
+            unsafe {
+                let h = _mm256_loadu_pd(h.as_ptr().add(4 * v));
+                for (x, s) in inputs.iter().zip(&mut sums) {
+                    let y = _mm256_loadu_pd(x.as_ptr().add(4 * v));
+                    s[v % 2] = _mm256_fmadd_pd(h, y, s[v % 2]);
+                }
+            }
+        }
+        std::array::from_fn(|c| {
+            let mut sum = hsum(_mm256_add_pd(sums[c][0], sums[c][1]));
+            for i in 4 * V..4 * V + T {
+                sum = h[i].mul_add(inputs[c][i], sum);
+            }
+            sum
+        })
     }
 
     #[inline]

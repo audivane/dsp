@@ -4,7 +4,7 @@
 //! reports a refusal with the message the engine has always given for it
 //! (a preset's refusals name the preset).
 
-use super::{BuildContext, DesignError, FilterDesign, catalogue};
+use super::{BuildContext, DesignError, FilterDesign, budget, catalogue};
 use crate::presets::{FilterPreset, PresetError, UpsamplerRuntime};
 use audivane_protocol::UpsamplerConfig;
 
@@ -153,8 +153,28 @@ pub fn upsampler(
     cx: &BuildContext,
     headroom_db: f64,
 ) -> Result<Option<Box<dyn UpsamplerRuntime>>, Refusal> {
+    upsampler_path(n, cx, headroom_db, false).map(|(runtime, _, _)| runtime)
+}
+
+/// Build the bypass resampler on the original single-stage path.
+pub fn direct(
+    n: &Named,
+    cx: &BuildContext,
+    headroom_db: f64,
+) -> Result<Option<Box<dyn UpsamplerRuntime>>, Refusal> {
+    upsampler_path(n, cx, headroom_db, true).map(|(runtime, _, _)| runtime)
+}
+
+type BuiltUpsampler = (Option<Box<dyn UpsamplerRuntime>>, budget::Callback, u64);
+
+pub(crate) fn upsampler_path(
+    n: &Named,
+    cx: &BuildContext,
+    headroom_db: f64,
+    direct_only: bool,
+) -> Result<BuiltUpsampler, Refusal> {
     if cx.ratio.is_unity() {
-        return Ok(None);
+        return Ok((None, budget::Callback::None, 0));
     }
     if cx.channels == 0
         && cx.ratio.is_integer()
@@ -170,10 +190,38 @@ pub fn upsampler(
         super::rates::check(&n.design, cx.ratio).map_err(refuse)?;
         let up = crate::resample::Upsampler::try_new(&r, 0, cx.max_block)
             .map_err(|e| refuse(DesignError::Failed(e.to_string())))?;
-        return Ok(Some(Box::new(up)));
+        return Ok((Some(Box::new(up)), budget::Callback::None, 0));
     }
-    let prepared = prepare(n, cx)?;
-    super::build(&prepared, cx, headroom_db).map_err(|e| Refusal::new(n, cx, Stage::Build, e))
+    let prepared = if direct_only {
+        if !cx.ratio.is_integer() {
+            if !audivane_protocol::ratio::direct_rational_geometry(cx.ratio) {
+                return Err(Refusal::new(
+                    n,
+                    cx,
+                    Stage::Feasibility,
+                    DesignError::Ratio {
+                        ratio: cx.ratio,
+                        need: "direct ratio terms up to 4096",
+                    },
+                ));
+            }
+            super::feasibility_single(&n.design, cx)
+                .map_err(|e| Refusal::new(n, cx, Stage::Feasibility, e))?;
+        }
+        super::prepare_single(&n.design, cx).map_err(|e| Refusal::new(n, cx, Stage::Prepare, e))?
+    } else {
+        prepare(n, cx)?
+    };
+    let callback = match (prepared.plan.callback, &prepared.kernel) {
+        (budget::Callback::Rational { ratio, .. }, Some(kernel)) => budget::Callback::Rational {
+            grid_taps: kernel.taps.len(),
+            ratio,
+        },
+        (callback, _) => callback,
+    };
+    super::build(&prepared, cx, headroom_db)
+        .map(|runtime| (runtime, callback, prepared.safety.hash))
+        .map_err(|e| Refusal::new(n, cx, Stage::Build, e))
 }
 
 #[cfg(test)]
@@ -219,9 +267,10 @@ mod tests {
             preserve_samples: true,
             ..rational(6_554)
         };
-        let e = prepare(
+        let e = direct(
             &Named::of(&preserve.into_upsampler_config().unwrap()).unwrap(),
             &cx(r, 2, 2),
+            0.0,
         )
         .err()
         .unwrap();
@@ -242,7 +291,7 @@ mod tests {
         budget::check_rational(d.taps, r, 44_100, usize::MAX, pipelines).unwrap();
         let want = budget::check_rational(grown, r, 44_100, usize::MAX, pipelines).unwrap_err();
         let intermediate_up = intermediate.into_upsampler_config().unwrap();
-        let e = upsampler(
+        let e = direct(
             &Named::of(&intermediate_up).unwrap(),
             &cx(r, 2, pipelines),
             0.0,
@@ -254,6 +303,6 @@ mod tests {
             e.to_string(),
             format!("{want}: use a shorter filter or a lower output rate")
         );
-        upsampler(&Named::of(&intermediate_up).unwrap(), &cx(r, 2, 2), 0.0).unwrap();
+        direct(&Named::of(&intermediate_up).unwrap(), &cx(r, 2, 2), 0.0).unwrap();
     }
 }

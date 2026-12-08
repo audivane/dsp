@@ -177,6 +177,7 @@ fn design_rpc_wire_formats() {
             source_rate: 44_100,
             ratio: crate::RateRatio::integer(8),
             plan: crate::design::DesignPlan {
+                bridge: None,
                 grid_up: 8,
                 grid_down: 1,
                 grid_taps: 0,

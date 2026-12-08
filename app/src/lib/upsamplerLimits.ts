@@ -12,7 +12,7 @@ import type { RateTarget } from "../api/generated/RateTarget";
 import type { RateRatio } from "../api/generated/RateRatio";
 import type { TapsUnit } from "../api/generated/TapsUnit";
 import type { WindowKind } from "../api/generated/WindowKind";
-import { pastTermLimit, resolveRateRatio } from "./upsamplerRate";
+import { fractionalRungs, pastTermLimit, resolveRateRatio } from "./upsamplerRate";
 import { FALLBACK_LIMITS } from "./engineLimits";
 
 /** Source rates the engine runs at (daemon `ALLOWED_RATES`). */
@@ -281,7 +281,10 @@ export function maxRationalTapsPerInput(rate: number, r: RateRatio, pipelines: n
   const growth = intermediate ? 4 : 1;
   const bySize = RATIONAL_MAX_GRID / r.up;
   const byCost = RATIONAL_MAX_MACS_PER_S / (((rate * r.up) / r.down) * Math.max(1, pipelines));
-  return Math.floor(Math.min(maxKernelTaps, Math.min(bySize, byCost) / growth));
+  const rung = fractionalRungs(rate, r)[0]?.rung;
+  const staged = rung === undefined ? 0 : maxKernelTaps / rung / growth;
+  const direct = pastTermLimit(r) ? 0 : Math.min(maxKernelTaps, Math.min(bySize, byCost) / growth);
+  return Math.floor(Math.max(direct, staged));
 }
 
 export interface RationalProblem {
@@ -311,11 +314,15 @@ export function manualRationalProblem(
     if (!allowedRates.includes(rate)) continue;
     const r = resolveRateRatio(u.target, rate);
     // A ratio past the term limit is refused outright: the term note says so.
-    if (r.down === 1 || pastTermLimit(r)) continue;
+    if (r.down === 1 || pastTermLimit(r, rate)) continue;
     const design = u.taps * (u.taps_unit === "input" ? r.up : r.down);
     const grid = mixed ? design * 4 : design;
     const macs = ((rate * r.up) / r.down) * Math.ceil(grid / r.up) * Math.max(1, pipelines);
-    if (design > RATIONAL_MAX_GRID || grid > RATIONAL_MAX_GRID || macs > RATIONAL_MAX_MACS_PER_S) {
+    const staged = fractionalRungs(rate, r).some(({ rung }) => {
+      const length = u.taps_unit === "input" ? u.taps * rung : Math.round(u.taps * rung * r.down / r.up);
+      return length * (mixed ? 4 : 1) <= 8_388_608;
+    });
+    if (!staged && (pastTermLimit(r) || design > RATIONAL_MAX_GRID || grid > RATIONAL_MAX_GRID || macs > RATIONAL_MAX_MACS_PER_S)) {
       const maxPerInput = maxRationalTapsPerInput(rate, r, pipelines, mixed);
       const per = u.taps_unit === "input" ? " per input sample" : "";
       return {
@@ -383,7 +390,11 @@ export function bandRationalProblem(
     const grid = mixed ? taps * 4 : taps;
     const out = (rate * r.up) / r.down;
     const macs = out * Math.ceil(grid / r.up) * Math.max(1, pipelines);
-    if (taps > RATIONAL_MAX_GRID || grid > RATIONAL_MAX_GRID || macs > RATIONAL_MAX_MACS_PER_S) {
+    const staged = fractionalRungs(rate, r).some(({ rung }) => {
+      const reference = rung / Math.min(1, r.up / r.down);
+      return bandDesignTaps(u.window, u.band, reference) * (mixed ? 4 : 1) <= 8_388_608;
+    });
+    if (!staged && (pastTermLimit(r) || taps > RATIONAL_MAX_GRID || grid > RATIONAL_MAX_GRID || macs > RATIONAL_MAX_MACS_PER_S)) {
       return {
         rate,
         ratio: r,

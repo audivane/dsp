@@ -195,7 +195,7 @@ impl BuilderState {
         self.design_requests
             .retain(|(k, e)| *e == epoch && k != key);
         if wanted && let Some(n) = &self.bypass_notify {
-            n(audivane_io_pw::BypassNote::Designed {
+            n(audivane_io_core::lifecycle::BypassNote::Designed {
                 input: key.input,
                 output: key.output_rate(),
                 ok,
@@ -234,7 +234,7 @@ impl BuilderState {
         log::warn!("{msg}");
         mirror.set_bypass_failure(Some(msg));
         if let Some(n) = &self.bypass_notify {
-            n(audivane_io_pw::BypassNote::Designed {
+            n(audivane_io_core::lifecycle::BypassNote::Designed {
                 input: key.input,
                 output: key.output_rate(),
                 ok: false,

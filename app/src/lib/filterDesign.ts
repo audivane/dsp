@@ -708,7 +708,9 @@ export function planRows(plans: readonly RatePlan[], cpuShare?: number, notes: r
       fallback: note ? `plays ${playsLabel(note.plays!)}: ${note.message}` : null,
       rate: source_rate,
       rateText: fmtRate(source_rate),
-      ratioText: ratioLabel(ratio),
+      ratioText: plan.bridge
+        ? `${fmtRate(source_rate)} ×${plan.grid_up} to ${fmtRate(plan.bridge.intermediate_rate)} to ${fmtRate(source_rate * ratio.up / ratio.down)}`
+        : ratioLabel(ratio),
       tapsText: plan.grid_taps === 0 ? "fixed" : `${plan.grid_taps_exact ? "" : "≤ "}${fmtTaps(plan.grid_taps)}`,
       tapsTip:
         plan.grid_taps === 0
@@ -824,7 +826,7 @@ export function upsamplerEngineBlock(quantum: number, rate: number): number {
 export function planLatencyMs(d: FilterDesign, plan: DesignPlan, sourceRate: number, quantum?: number): number | null {
   if (!isKernel(d) || d.phase.type !== "linear" || !plan.grid_taps_exact || plan.grid_taps <= 0) return null;
   const gridRate = sourceRate * plan.grid_up;
-  const kernelMs = ((plan.grid_taps - 1) / 2 / gridRate) * 1000;
+  const kernelMs = ((plan.grid_taps - 1) / 2 + (plan.bridge?.delay_intermediate_frames ?? 0)) / gridRate * 1000;
   // A rational ratio runs a direct polyphase filter: no block delay.
   if (plan.grid_down !== 1 || plan.grid_up <= 1 || quantum === undefined) return kernelMs;
   return kernelMs + (upsamplerEngineBlock(quantum, sourceRate) / sourceRate) * 1000;

@@ -117,7 +117,7 @@ fn cepstral_target(phase: Phase) -> Option<Option<Target>> {
 /// What `k` promises at the resolved design `r` (`band_rate`: the lower of
 /// the input and output rates, [`crate::design::band_rate`], where a band's
 /// absolute passband end resolves to a fraction).
-fn claim_of(
+pub(crate) fn claim_of(
     k: &KernelDesign,
     r: &UpsamplerDesign,
     band_rate: u32,
@@ -303,7 +303,7 @@ fn growth(k: &KernelDesign) -> (usize, bool) {
 }
 
 /// The plan of `k` at the resolved design `r` in `cx`.
-fn plan(k: &KernelDesign, r: &UpsamplerDesign, cx: &BuildContext, exact: bool) -> Plan {
+pub(crate) fn plan(k: &KernelDesign, r: &UpsamplerDesign, cx: &BuildContext, exact: bool) -> Plan {
     let n = r.taps;
     let (growth, exact_growth) = growth(k);
     let mut workspace = match cepstral_target(k.phase) {
@@ -336,7 +336,7 @@ fn plan(k: &KernelDesign, r: &UpsamplerDesign, cx: &BuildContext, exact: bool) -
     )
 }
 
-fn budgets(k: &KernelDesign, n: usize, cx: &BuildContext) -> Result<(), DesignError> {
+pub(crate) fn budgets(k: &KernelDesign, n: usize, cx: &BuildContext) -> Result<(), DesignError> {
     let (growth, exact_growth) = growth(k);
     if cx.ratio.is_integer() {
         budget::check_kernel_taps(n, cx.ratio, growth == 4)?;
@@ -355,7 +355,7 @@ fn budgets(k: &KernelDesign, n: usize, cx: &BuildContext) -> Result<(), DesignEr
     Ok(())
 }
 
-fn other(k: &KernelDesign) -> Result<(), DesignError> {
+pub(crate) fn other(k: &KernelDesign) -> Result<(), DesignError> {
     if matches!(k.shape, Shape::Lanczos { .. }) {
         return Err(DesignError::Unsupported(
             "the standard path does not build a Lanczos kernel".into(),

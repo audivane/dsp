@@ -4,7 +4,7 @@ use crate::control::overload::class_ab::CapLanding;
 use crate::control::overload::{Landing, Sample, Step, Supervisor};
 use audivane_dsp_core::chain::{Chain, ChainSpec};
 use audivane_dsp_core::workers::LanePool;
-use audivane_io_pw::EngineAudioProcessor;
+use audivane_io_core::driver::EngineAudioProcessor;
 use audivane_protocol::ipc::{ClassAbWorkCap, EngineConfig, SinkChoice};
 use audivane_protocol::{ChainConfig, CircuitSolverRate, EqProfile, harmonics_system};
 use std::f64::consts::TAU;

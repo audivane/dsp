@@ -191,6 +191,53 @@ impl fmt::Display for RateRatio {
     }
 }
 
+/// Largest term supported by the direct fractional playback kernel.
+pub const MAX_DIRECT_RATIONAL_TERM: u32 = 4096;
+
+/// Integer polyphase rungs available before a fractional bridge.
+pub const FRACTIONAL_RUNGS: [u32; 5] = [4, 8, 16, 32, 64];
+
+/// The reduced bridge ratio for a fractional landing through an integer rung.
+/// Only the numerator allocates phase rows.
+pub fn fractional_bridge(source: u32, outer: RateRatio, rung: u32) -> Option<RateRatio> {
+    if outer.is_integer() || !FRACTIONAL_RUNGS.contains(&rung) {
+        return None;
+    }
+    let intermediate = source.checked_mul(rung)?;
+    if intermediate == 0 || intermediate > crate::MAX_OUTPUT_RATE {
+        return None;
+    }
+    let output = outer.output_rate(source)?;
+    if output == 0 {
+        return None;
+    }
+    let bridge = RateRatio::from_rates(intermediate, output);
+    (bridge.up <= MAX_DIRECT_RATIONAL_TERM
+        && u64::from(bridge.down) <= u64::from(rung) * u64::from(outer.down))
+    .then_some(bridge)
+}
+
+pub fn direct_rational_geometry(ratio: RateRatio) -> bool {
+    (1..=MAX_DIRECT_RATIONAL_TERM).contains(&ratio.up)
+        && (1..=MAX_DIRECT_RATIONAL_TERM).contains(&ratio.down)
+}
+
+/// Playback geometry only. The filter design and admission can further
+/// restrict the pairs a chain offers the driver.
+pub fn rational_geometry(source: u32, ratio: RateRatio) -> bool {
+    ratio
+        .output_rate(source)
+        .is_some_and(|out| (8_000..=crate::MAX_OUTPUT_RATE).contains(&out))
+        && (direct_rational_geometry(ratio)
+            || (crate::ALLOWED_RATES.contains(&source)
+                && ratio
+                    .output_rate(source)
+                    .is_some_and(crate::rates::is_output_rate)
+                && FRACTIONAL_RUNGS
+                    .into_iter()
+                    .any(|rung| fractional_bridge(source, ratio, rung).is_some())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

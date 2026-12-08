@@ -28,7 +28,8 @@ pub(crate) fn validate_engine_config(
     ir_cache: &mut IrCache,
     rate: u32,
 ) -> Result<Vec<audivane_protocol::ipc::ConvWarning>, EngineError> {
-    if cfg.device.trim().is_empty() {
+    // The waiting engine where there is no output driver: no device needed.
+    if cfg.device.trim().is_empty() && super::HAS_OUTPUT_DRIVER {
         return Err(EngineError::new(
             RpcError::INVALID_PARAMS,
             "device must not be empty",

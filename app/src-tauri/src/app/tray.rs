@@ -211,6 +211,9 @@ fn replace_tray_item(app: &AppHandle, state: &Shared, menu_on_left: bool) {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(old) = old {
+            // Windows switches the left click in place.
+            #[cfg(windows)]
+            old.set_menu_on_left(menu_on_left);
             if old.menu_on_left() == menu_on_left {
                 *state.tray_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(old);
                 return;
@@ -226,7 +229,10 @@ fn replace_tray_item(app: &AppHandle, state: &Shared, menu_on_left: bool) {
 }
 
 fn dbus_timeout() -> Duration {
-    crate::dbus_util::CALL_TIMEOUT
+    #[cfg(target_os = "linux")]
+    return crate::dbus_util::CALL_TIMEOUT;
+    #[cfg(not(target_os = "linux"))]
+    return Duration::from_secs(2);
 }
 
 /// Start the tray item and the watch on the tray host, both off the UI

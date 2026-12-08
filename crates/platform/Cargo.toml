@@ -1,0 +1,26 @@
+[package]
+name = "audivane-platform"
+description = "Per-OS paths and the local IPC transport shared by the Audivane DSP daemon, CLI and UI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# AF_UNIX sockets on Windows (Windows 10 1803 and later); already in the
+# lockfile through zbus.
+[target.'cfg(windows)'.dependencies]
+uds_windows = "1.2"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }

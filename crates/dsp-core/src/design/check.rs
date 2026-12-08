@@ -22,7 +22,8 @@ use crate::resample::{
 pub use audivane_protocol::design::FieldError;
 
 /// Largest `per_input` length, lobe count and decimation base.
-pub const MAX_PER_INPUT: usize = 65_535;
+pub const MAX_PER_INPUT: usize = budget::MAX_KERNEL_TAPS / 2;
+const MAX_LOBES: usize = 65_535;
 
 /// The Kaiser beta range.
 pub const BETA_RANGE: (f64, f64) = (0.0, 40.0);
@@ -484,7 +485,7 @@ fn kernel(c: &mut Checker, k: &KernelDesign) {
             }
         }
         Shape::Lanczos { lobes } => {
-            c.count("lobes", *lobes, 1, MAX_PER_INPUT);
+            c.count("lobes", *lobes, 1, MAX_LOBES);
             if !matches!(path, Fir | FirAfter) {
                 c.fail(
                     "numerics.path",

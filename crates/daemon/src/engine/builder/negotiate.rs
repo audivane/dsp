@@ -168,14 +168,11 @@ impl BuilderState {
 
         // Each Harmonics side calibrated for the load in use.
         let cal = self.load_calibration_for(&cfg_clone, graph_rate, build_ratio);
-        match build_active_chain(
-            &cfg_clone,
-            &mut self.ir_cache,
-            graph_rate,
-            build_ratio,
-            cur_side,
-        ) {
-            Ok((mut chain, ab_gains, chain_effect)) => {
+        match self.ir_cache.capture_convolution(|cache| {
+            build_active_chain(&cfg_clone, cache, graph_rate, build_ratio, cur_side)
+        }) {
+            Ok(((mut chain, ab_gains, chain_effect), convolution)) => {
+                self.built_convolution = Some(convolution);
                 chain.set_load_calibration(cal);
                 mirror.clear_chain_error();
                 let has_effect = chain_effect || dsp_has_effect(&cfg_clone, software_db);
@@ -202,6 +199,7 @@ impl BuilderState {
                 }
             }
             Err(e) => {
+                self.built_convolution = None;
                 let primary =
                     format!("failed to rebuild DSP chain for ({graph_rate} Hz {build_ratio}): {e}");
                 log::error!("{primary}");
@@ -247,9 +245,7 @@ impl BuilderState {
                         }
                     }
                     Err(fallback) => {
-                        let msg = format!(
-                            "{primary}; fallback chain also failed ({fallback}); playback stays in Error"
-                        );
+                        let msg = format!("{primary}; fallback chain also failed ({fallback})");
                         log::error!("{msg}");
                         mirror.set_chain_error(msg.clone());
                         NegotiatedChain {

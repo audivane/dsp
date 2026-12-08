@@ -83,15 +83,15 @@ export interface Transport extends ShellTransport {
   afterUpsamplerBuild(): Promise<EngineConfig>;
   /** Measure the engine's own upsampler filter response (optionally with a zoom window evaluated from the cached measurement). */
   upsamplerResponse(config: UpsamplerConfig | null, sourceRate: number | null, window?: ResponseWindowRequest): Promise<UpsamplerResponse>;
-  /** Start the systemd user unit `audivane-dsp.service`. */
+  /** Start the engine's service: the systemd user unit `audivane-dsp.service`, or on Windows its scheduled task. */
   startEngine(): Promise<void>;
-  /** Whether the engine starts at login (`null` if systemd cannot say). */
+  /** Whether the engine starts at login (`null` if systemd or Task Scheduler cannot say). */
   engineAtLogin(): Promise<boolean | null>;
   /** Enable or disable the engine at login (does not start or stop it). */
   setEngineAtLogin(on: boolean): Promise<void>;
   /** The engine's own last error line when it failed to start (`null` if unknown). */
   engineLastError(): Promise<string | null>;
-  /** Restart the systemd user unit (an upgrade left the old engine running). */
+  /** Restart the engine's service (an upgrade left the old engine running). */
   restartEngine(): Promise<void>;
   /** This app's own version, compared with the engine's `status.version`. */
   appVersion(): Promise<string | null>;

@@ -33,8 +33,9 @@ export type KeyAction = "up" | "down" | "mute";
 /** Mirrors `KeysState` in src-tauri/src/shortcuts.rs. */
 export type KeysState =
   | { state: "off" }
+  | { state: "system_endpoint" }
   | { state: "starting" }
-  | { state: "active"; via: "portal" | "x11"; bound: { action: KeyAction; trigger: string }[] }
+  | { state: "active"; via: "portal" | "x11" | "windows"; bound: { action: KeyAction; trigger: string }[] }
   | { state: "declined" }
   | { state: "unavailable"; reason: string };
 

@@ -9,7 +9,7 @@ use audivane_io_alsa::{AlsaOutput, NegotiatedParams};
 use audivane_protocol::RateRatio;
 use audivane_protocol::ipc::SinkChoice;
 use pipewire as pw;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// The PipeWire graph as the varispeed steps see it
@@ -39,6 +39,9 @@ impl VsGraph for RtGraph<'_> {
     }
 
     fn trigger(&mut self, rate: u32, quantum: u64, delay: i64, speed: f64) {
+        if self.stopping() {
+            return;
+        }
         self.clock_state.advance_and_trigger_at(
             &self.shared.io,
             self.raw_stream.0.as_ptr(),
@@ -68,6 +71,7 @@ impl VsGraph for RtGraph<'_> {
 
     fn stopping(&self) -> bool {
         self.shared.stop.load(Ordering::Acquire)
+            || self.shared.pipewire_loss.load(Ordering::Acquire) != self.raw_stream.1
     }
 
     fn checkpoint(&mut self) {
@@ -141,9 +145,11 @@ impl TailCut {
 
 /// The graph for the tail drain: the source has ended, so no cycle is
 /// triggered; only the clock is read.
-pub(crate) struct NoCycles;
+struct NoCycles<'a> {
+    stopping: &'a dyn Fn() -> bool,
+}
 
-impl VsGraph for NoCycles {
+impl VsGraph for NoCycles<'_> {
     fn now_ns(&self) -> u64 {
         mono_now_ns()
     }
@@ -155,6 +161,10 @@ impl VsGraph for NoCycles {
     fn trigger(&mut self, _rate: u32, _quantum: u64, _delay: i64, _speed: f64) {}
 
     fn wait_until(&mut self, _until_ns: u64) {}
+
+    fn stopping(&self) -> bool {
+        (self.stopping)()
+    }
 }
 
 /// Read one buffer from a sink stream into its ring. Returns nothing; the
@@ -239,10 +249,16 @@ pub(crate) fn drain_alsa_tail<P: EngineAudioProcessor>(
     planner: &mut PeriodPlanner,
     carry: &mut OutCarry,
     vs: &mut VarispeedDriver,
-    stop: &AtomicBool,
+    pipewire_generation: u64,
     shared: &SharedEngineState,
     rt_guard: &mut crate::rt_overload::RtLoopGuard,
 ) {
+    let stopping = || {
+        shared.stop.load(Ordering::Acquire) || shared.pipewire_generation_lost(pipewire_generation)
+    };
+    if stopping() {
+        return;
+    }
     let period_out = params.period_frames.max(1);
 
     // Varispeed: the stage's whole tail is pulled as padding once the ring
@@ -292,15 +308,15 @@ pub(crate) fn drain_alsa_tail<P: EngineAudioProcessor>(
     let fade_graph = (graph_rate as usize * DRAIN_CUT_MS / 1000).max(1);
     let has_flush = tail + flush_tail > 0;
     let mut cut = TailCut::new(params.rate as usize * DRAIN_CUT_MS / 1000);
-    loop {
+    while !stopping() {
         // The drain can write for a while (the device has room) without
         // returning to the RT loop: the overload guard runs here too.
         rt_guard.on_iteration(&shared.rt, processor.running_generation(), vs.hold_seq());
         // The carried frames go ahead of the tail (with or without one),
         // never after it.
-        match write_carry_ahead(carry, alsa, channels, shared) {
+        match write_carry_ahead(carry, alsa, channels, shared, pipewire_generation) {
             CarryNext::Block => {}
-            CarryNext::Wait if Instant::now() < deadline && !stop.load(Ordering::Acquire) => {
+            CarryNext::Wait if Instant::now() < deadline && !stopping() => {
                 let _ = alsa.wait_for_period(40);
                 continue;
             }
@@ -331,7 +347,7 @@ pub(crate) fn drain_alsa_tail<P: EngineAudioProcessor>(
             None if rem == 0 && flush_left == 0 && !cut.fading() => break,
             None => Some(rem / channels.max(1) + flush_left),
         };
-        if Instant::now() >= deadline || stop.load(Ordering::Acquire) || cut.done() {
+        if Instant::now() >= deadline || stopping() || cut.done() {
             break;
         }
         let Ok(avail) = alsa.avail() else { break };
@@ -361,6 +377,9 @@ pub(crate) fn drain_alsa_tail<P: EngineAudioProcessor>(
         }
         let in_samples_len = chunk_in * channels;
         let out_samples_len = chunk_out * channels;
+        if stopping() {
+            break;
+        }
         if avail < chunk_out as u32 {
             let _ = alsa.wait_for_period(40);
             continue;
@@ -368,7 +387,9 @@ pub(crate) fn drain_alsa_tail<P: EngineAudioProcessor>(
         let vs_ran = if vs_tail.is_some() {
             let run = vsl::run_period(
                 vs,
-                &mut NoCycles,
+                &mut NoCycles {
+                    stopping: &stopping,
+                },
                 processor,
                 PeriodBufs {
                     ring: dsp_cons,
@@ -424,7 +445,7 @@ pub(crate) fn drain_alsa_tail<P: EngineAudioProcessor>(
         fade_ramp.apply_interleaved(&mut out_buf[..out_samples_len], channels);
         cut.apply(&mut out_buf[..out_samples_len], channels);
         if alsa
-            .write_i32_all_until(&out_buf[..out_samples_len], || stop.load(Ordering::Acquire))
+            .write_i32_all_until(&out_buf[..out_samples_len], stopping)
             .is_err()
             || alsa.needs_restart()
         {
@@ -439,15 +460,16 @@ pub(crate) fn drain_alsa_tail<P: EngineAudioProcessor>(
     // buffer later: the new stream waits no longer than it must.
     let mut silence_queued: i64 = 0;
     // accounted below so a mid-stream silence pad is visible in telemetry
-    while padded_periods < max_wait_periods
-        && Instant::now() < deadline
-        && !stop.load(Ordering::Acquire)
-    {
+    while padded_periods < max_wait_periods && Instant::now() < deadline && !stopping() {
         rt_guard.on_iteration(&shared.rt, processor.running_generation(), vs.hold_seq());
         let Ok((avail, delay)) = alsa.avail_and_delay() else {
             break;
         };
-        if alsa.needs_restart() || delay <= 0 || (cut.done() && delay <= silence_queued) {
+        if stopping()
+            || alsa.needs_restart()
+            || delay <= 0
+            || (cut.done() && delay <= silence_queued)
+        {
             break;
         }
         if avail >= period_out {

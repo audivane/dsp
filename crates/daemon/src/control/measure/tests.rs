@@ -140,6 +140,7 @@ fn snap() -> crate::api::EngineSnapshot {
         quantum: 1024,
         latency_ms: 5.0,
         filter_latency_ms: 0.0,
+        fractional_bridges: [None; 2],
         conv_latency_ms: 0.0,
         xruns: 0,
         dsp_load: 0.0,

@@ -670,6 +670,75 @@ pub(crate) fn recipe(
     })
 }
 
+/// Resolve the Custom recipe against the outer pair on the primary grid.
+pub(crate) fn primary_recipe(
+    k: &KernelDesign,
+    cx: &BuildContext,
+    grid: &crate::design::Grid,
+    search: bool,
+) -> Result<(UpsamplerDesign, u64), DesignError> {
+    let mut cfg = legacy_config_for(k, cx.source_rate, grid.external_ratio())?;
+    let r = grid.reference_ratio();
+    if cfg.auto_taps.is_some() {
+        if search {
+            let (recipe, workspace) = crate::design::auto::primary_design(&cfg, cx.ratio, r);
+            return Ok((
+                recipe.map_err(|e| DesignError::Band(BandError::Automatic(e)))?,
+                workspace,
+            ));
+        }
+        cfg.band.attenuation_db = crate::design::auto::automatic_target(&cfg)
+            .map_err(|e| DesignError::Band(BandError::Automatic(e)))?
+            + crate::design::auto::AUTO_BETA_MARGIN_DB;
+        cfg.auto_taps = None;
+    }
+    let ratio = grid.up;
+    if cfg.cutoff_mode == CutoffMode::Band {
+        let band = crate::resample::band_length_design_exact(cfg.window, &cfg.band, r)
+            .map_err(DesignError::Band)?;
+        let recipe = UpsamplerDesign {
+            ratio,
+            taps: band.taps,
+            phase: cfg.phase,
+            kaiser_beta: band.kaiser_beta,
+            cutoff: band.cutoff * ratio as f64 / r,
+            phase_mix: cfg.phase_mix,
+            preserve_samples: cfg.preserve_samples,
+            window: cfg.window,
+            taper: cfg.taper,
+        };
+        return Ok((recipe, 0));
+    }
+    let taps = match cfg.taps_unit {
+        TapsUnit::Output => grid.fixed_taps(cfg.taps),
+        TapsUnit::Input => cfg.taps.saturating_mul(ratio),
+    };
+    let cutoff = if cfg.cutoff_mode == CutoffMode::NyquistStop {
+        let beta = cfg.kaiser_beta;
+        let (lo, hi) = crate::resample::NYQUIST_STOP_BETA_RANGE;
+        if !(lo..=hi).contains(&beta) {
+            return Err(DesignError::Failed(
+                crate::resample::NyquistStopError::Beta(beta).to_string(),
+            ));
+        }
+        let cutoff = 1.0 - crate::resample::half_transition_exact(cfg.window, taps, r, beta);
+        if taps < 2 || cutoff < crate::resample::NYQUIST_STOP_MIN_CUTOFF {
+            return Err(DesignError::Claim(format!(
+                "stop at Nyquist needs a longer kernel on the primary grid (got {taps} taps)"
+            )));
+        }
+        cutoff
+    } else {
+        cfg.cutoff
+    };
+    cfg.taps_unit = TapsUnit::Output;
+    cfg.taps = taps;
+    cfg.cutoff_mode = CutoffMode::Fraction;
+    cfg.cutoff = cutoff * ratio as f64 / r;
+    let recipe = UpsamplerDesign::try_from_config(&cfg, ratio).map_err(DesignError::Band)?;
+    Ok((recipe, 0))
+}
+
 /// The kernel of the resolved design `d` on the grid of `ratio`.
 pub(crate) fn kernel(d: &UpsamplerDesign, ratio: RateRatio) -> Result<Kernel, DesignError> {
     let taps = try_design_kernel_for(d, ratio).map_err(DesignError::Phase)?;
@@ -683,7 +752,11 @@ pub(crate) fn kernel(d: &UpsamplerDesign, ratio: RateRatio) -> Result<Kernel, De
 /// The length budget for `taps` design taps in `cx`: at a rational ratio
 /// the rational runtime's length and cost, at an integer ratio the kernel
 /// length (a reflected intermediate phase a quarter of it).
-fn check_budget(k: &KernelDesign, taps: usize, cx: &BuildContext) -> Result<(), DesignError> {
+pub(crate) fn check_budget(
+    k: &KernelDesign,
+    taps: usize,
+    cx: &BuildContext,
+) -> Result<(), DesignError> {
     if cx.ratio.is_integer() {
         let mixed = matches!(k.phase, Phase::Intermediate { mix, .. } if mix > 0.0 && mix < 1.0);
         return budget::check_kernel_taps(taps, cx.ratio, mixed);
@@ -701,7 +774,7 @@ fn check_budget(k: &KernelDesign, taps: usize, cx: &BuildContext) -> Result<(), 
 /// Tukey window is zero at both ends (unless the input samples are kept,
 /// which sets a tap). Caught here, before the safety gate refuses the
 /// built kernel, so the rate mask never offers it.
-fn check_design(r: &UpsamplerDesign) -> Result<(), DesignError> {
+pub(crate) fn check_design(r: &UpsamplerDesign) -> Result<(), DesignError> {
     if r.window == WindowKind::Tukey && r.taps == 2 && !r.preserve_samples {
         return Err(DesignError::Unsupported(
             "the Tukey window needs at least 3 taps: at 2 both taps are its zero ends".into(),

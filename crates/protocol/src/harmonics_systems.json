@@ -102,6 +102,11 @@
               "source_hash": "v3-28fc12000261600c",
               "source_ohm": 0.2700319928188383
             },
+            "input_high_pass": {
+              "corners_hz": [
+                0.1614
+              ]
+            },
             "layers": [
               {
                 "amount": 1.0,
@@ -312,45 +317,52 @@
               "across_volume_overdrive": false,
               "circuit_name": "class AB feedback amp",
               "core_note": "No nonlinear output transformer to fit.",
-              "gain": 1.0190395400902312,
+              "gain": 1.001986329601582,
               "limitations": [
                 "1 grid points reached the settling cap with drifting phasors. The residual statistics exclude these points.",
-                "THD misses by up to 30.0 dB, with up to 9.3 dB error in the change between levels. One curve and shared shelves simplify bias-dependent crossover, frequency-dependent loop feedback and rail limiting.",
+                "THD misses by up to 32.6 dB, with up to 9.8 dB error in the change between levels. One curve and shared shelves simplify bias-dependent crossover, frequency-dependent loop feedback and rail limiting.",
                 "The measured average rail step is matched by one envelope. The circuit also has ripple and independent supply states.",
-                "Overdrive range at 1 kHz: fundamental within 0.14 dB, H2 off by 5.50 dB at +1.74 dBFS. Some levels were silent or did not settle."
+                "Overdrive range at 1 kHz: H2 off by 2.07 dB at +1.74 dBFS. Some levels were silent or did not settle."
               ],
               "load_name": "Ported two-way bookshelf, 8 Ω",
               "source_hash": "v3-6ed1aa2a2d1ba99e",
               "source_ohm": 0.008012356497694275
+            },
+            "input_high_pass": {
+              "corners_hz": [
+                0.4451
+              ]
             },
             "layers": [
               {
                 "amount": 1.0,
                 "clip": {
                   "device": "solid_state",
-                  "negative": {
-                    "conduct": 0.9968216740526259,
-                    "headroom": 0.32619698941707614,
-                    "knee": 2.559134856984019,
-                    "onset": 0.04605692720226944
-                  },
                   "positive": {
+                    "headroom": 0.038538835615289035,
+                    "knee": 8.957295891253338,
                     "conduct": 1.0,
-                    "headroom": 0.28935758322477345,
-                    "knee": 2.147821161011234,
-                    "onset": 0.05378144301101566
+                    "onset": 0.06163575592196384,
+                    "conduct_from": 0.00643901213628312
+                  },
+                  "negative": {
+                    "headroom": 0.08092662120712803,
+                    "knee": 2.163780786650145,
+                    "conduct": 0.9975042996312715,
+                    "onset": 0.05296766523079301,
+                    "conduct_from": 0.2927414990155054
                   }
                 },
-                "drive_db": -0.2841599084193052,
+                "drive_db": -0.9735756028199734,
                 "enabled": true,
                 "kind": "chebyshev",
                 "levels_db": [
-                  -66.20894413260848,
-                  -65.77753921194896,
-                  -84.78519358421838,
-                  -79.69872934831702,
-                  -87.74922224725223,
-                  -62.19298285433706,
+                  -114.63964017614359,
+                  -106.39556710538332,
+                  -111.51569105931875,
+                  -109.07518346647377,
+                  -107.24212458203654,
+                  -109.50250957099723,
                   null,
                   null
                 ],
@@ -359,75 +371,75 @@
                   "supply_gain": 0.5
                 },
                 "sag": {
-                  "attack_ms": 12.57074807207057,
-                  "depth_db": 0.6643700347428417,
-                  "release_ms": 16.95892183435761
+                  "attack_ms": 20.492906777141187,
+                  "depth_db": 0.24351837038129776,
+                  "release_ms": 17.791651010044447
                 },
                 "signs": [
-                  "+",
-                  "+",
-                  "+",
+                  "-",
                   "-",
                   "-",
                   "+",
+                  "+",
+                  "-",
                   "+",
                   "+"
                 ],
                 "tilt": {
                   "high": {
-                    "db": -2.2497296649962664,
-                    "hz": 1852.4814714677632
+                    "db": 0.7087756972759962,
+                    "hz": 1919.5297034457326
                   },
                   "low": {
-                    "db": 1.7954782415181398,
-                    "hz": 201.30242137238383
+                    "db": -0.12387871742248535,
+                    "hz": 220.6011287868023
                   },
                   "orders": [
                     {
                       "high": {
-                        "db": -13.83314173296094,
-                        "hz": 1488.1033448968083,
+                        "db": -15.447602079249918,
+                        "hz": 1311.7819393519312,
                         "slope": 24
                       },
                       "low": {
-                        "db": -22.640594962984324,
-                        "hz": 650.0881391763687,
+                        "db": -23.186502117663622,
+                        "hz": 742.5323232263327,
                         "slope": 24
                       }
                     },
                     {
                       "high": {
-                        "db": -23.343862548470497,
-                        "hz": 1536.4760365337133,
+                        "db": -18.18448608368635,
+                        "hz": 1598.816778510809,
                         "slope": 24
                       },
                       "low": {
-                        "db": -22.271192962303758,
-                        "hz": 589.5386167056859,
+                        "db": -18.577874115202576,
+                        "hz": 652.0470172353089,
                         "slope": 24
                       }
                     },
                     {
                       "high": {
-                        "db": -22.492533767595887,
-                        "hz": 1381.535858567804,
+                        "db": -18.58985628793016,
+                        "hz": 1292.8343312814832,
                         "slope": 24
                       },
                       "low": {
-                        "db": -23.034656984731555,
-                        "hz": 630.0491876795422,
+                        "db": -24,
+                        "hz": 956.5820469532628,
                         "slope": 24
                       }
                     },
                     {
                       "high": {
-                        "db": 23.776022795587778,
-                        "hz": 3003.288911213167,
+                        "db": 23.173808870837092,
+                        "hz": 3104.757175431587,
                         "slope": 18
                       },
                       "low": {
-                        "db": -23.66772797156591,
-                        "hz": 648.157358141616,
+                        "db": -23.150085000437684,
+                        "hz": 731.5854256693274,
                         "slope": 24
                       }
                     },
@@ -602,61 +614,67 @@
           "approximation": {
             "circuit_fit": {
               "accuracy": {
-                "magnitude_db": 3.1655828586326393,
-                "phase_deg": 3.427938837973246,
+                "magnitude_db": 2.1865132520131567,
+                "phase_deg": 10.155372221166767,
                 "reason": "One static curve and per-harmonic shelves share settings across drive levels. The circuit changes harmonic generation with tube cutoff, transformer current and supply behavior.",
                 "settled": true
               },
               "across_volume_overdrive": false,
               "circuit_name": "single-ended triode amp",
               "core_note": "A transformer core was tried. A model with a core did not improve the 20 to 80 Hz fit enough to retain it.",
-              "gain": 1.0609604501083802,
+              "gain": 1.0599012326673658,
               "limitations": [
-                "Signed H2 to H5 miss by up to 20.9 dB and 168° across frequency at -12 to 0 dBFS. Over target at 1 kHz: -6 dBFS H2 1.54 dB, H3 3.17 dB, H4 3.29 dB and 34.3°; 0 dBFS H3 3.17 dB, H4 1.16 dB, H5 2.80 dB and 37.3°. One static curve and per-harmonic shelves share settings across drive levels. The circuit changes harmonic generation with tube cutoff, transformer current and supply behavior.",
-                "THD misses by up to 15.9 dB, with up to 2.9 dB error in the change between levels. The core and clipping curve approximate the interaction of transformer current and tube cutoff in bass overdrive.",
-                "Loaded gain misses by up to 0.44 dB. The fitted network has one bass corner and one upper resonance for the circuit's combined poles and load interaction.",
+                "Signed H2 to H5 miss by up to 29.7 dB and 176° across frequency at -12 to 0 dBFS. Over target at 1 kHz: -6 dBFS H2 1.54 dB, H3 1.46 dB and 23.6°, H4 2.04 dB and 16.6°; 0 dBFS H2 1.02 dB, H3 2.19 dB, H4 4.13 dB and 36.4°, H5 7.57 dB and 54.2°. One static curve and per-harmonic shelves share settings across drive levels. The circuit changes harmonic generation with tube cutoff, transformer current and supply behavior.",
+                "THD misses by up to 14.3 dB, with up to 3.6 dB error in the change between levels. The core and clipping curve approximate the interaction of transformer current and tube cutoff in bass overdrive.",
+                "Loaded gain misses by up to 0.42 dB. The fitted network has one bass corner and one upper resonance for the circuit's combined poles and load interaction.",
                 "The loaded burst shows different blocking or bias recovery. The fitted parts use lumped envelopes for charge and omit the circuit's separate bias and coupling states.",
-                "Clean range at 1 kHz: fundamental within 0.03 dB, H3 off by 3.25 dB at -3.00 dBFS.",
-                "Overdrive range at 1 kHz: fundamental within 0.16 dB, H5 off by 10.13 dB at +8.00 dBFS."
+                "Clean range at 1 kHz: fundamental within 0.03 dB, H3 off by 2.19 dB at +0.00 dBFS.",
+                "Overdrive range at 1 kHz: fundamental within 0.17 dB, H4 off by 15.48 dB at +8.00 dBFS."
               ],
               "load_name": "Ported two-way bookshelf, 8 Ω",
               "source_hash": "v3-e0881d9fc9de4a11",
               "source_ohm": 3.250579854920639
+            },
+            "input_high_pass": {
+              "corners_hz": [
+                0.6229,
+                0.6233
+              ]
             },
             "layers": [
               {
                 "amount": 1.0,
                 "clip": {
                   "blocking": {
-                    "charge_ms": 0.45375916667282584,
-                    "recover_ms": 47.18580024453695
+                    "charge_ms": 0.2714124054461718,
+                    "recover_ms": 47.227196515974356
                   },
                   "device": "triode",
                   "negative": {
                     "conduct": 1.0,
-                    "headroom": 0.4763539627123103,
-                    "knee": 4.27332032173872,
-                    "onset": 0.057996886529028416
+                    "headroom": 0.4826491417291984,
+                    "knee": 4.66122532337904,
+                    "onset": 0.05344327882677317
                   },
                   "positive": {
-                    "conduct": 0.13949703514575956,
-                    "headroom": 1.0806969705702125,
-                    "knee": 1.8225861117243767,
-                    "onset": 0.043340175107121466
+                    "conduct": 0.11158008217811582,
+                    "headroom": 1.0751534294070064,
+                    "knee": 1.8754299934953451,
+                    "onset": 0.039481863036751746
                   }
                 },
-                "drive_db": -5.71589892662767,
+                "drive_db": -5.692059629854594,
                 "enabled": true,
                 "kind": "chebyshev",
                 "levels_db": [
-                  -28.915086764610262,
-                  -37.278251532675974,
-                  -48.92285406070849,
-                  -56.562932727809574,
-                  -57.676740280185754,
-                  -68.33649830193725,
-                  -64.36874320984421,
-                  -102.40999024349966
+                  -30.59491735716405,
+                  -37.40507211132899,
+                  -50.95675075613933,
+                  -58.24874369476973,
+                  -56.272669128541544,
+                  -62.132127322323484,
+                  -65.4335622837207,
+                  -83.8589132534024
                 ],
                 "signs": [
                   "-",
@@ -666,63 +684,63 @@
                   "-",
                   "-",
                   "-",
-                  "+"
+                  "-"
                 ],
                 "tilt": {
                   "high": {
-                    "db": -2.49556165933609,
-                    "hz": 2074.012821353972
+                    "db": -4.15801864862442,
+                    "hz": 2027.6998670771718
                   },
                   "low": {
-                    "db": -4.511314809322357,
-                    "hz": 160.15829886309803
+                    "db": -7.761130511760712,
+                    "hz": 311.66590000502765
                   },
                   "orders": [
                     {
                       "high": {
-                        "db": 8.807968378067017,
-                        "hz": 2852.3681357502937,
+                        "db": 6.879824727773666,
+                        "hz": 2980.4891541600227,
                         "slope": 24
                       },
                       "low": {
-                        "db": 11.94157899543643,
-                        "hz": 1596.2554550846107,
+                        "db": 12.971676226705313,
+                        "hz": 1665.7812184770592,
                         "slope": 24
                       }
                     },
                     {
                       "high": {
-                        "db": 6.258991569280624,
-                        "hz": 4841.515137255192,
+                        "db": 5.36084546148777,
+                        "hz": 4816.979991644621,
                         "slope": 24
                       },
                       "low": {
-                        "db": 10.996725596487522,
-                        "hz": 1617.2307992354035,
+                        "db": 11.43625769764185,
+                        "hz": 1580.247532762587,
                         "slope": 24
                       }
                     },
                     {
                       "high": {
-                        "db": 20.308621108531952,
-                        "hz": 3106.743784993887,
+                        "db": 20.690692991018295,
+                        "hz": 3060.088722407818,
                         "slope": 24
                       },
                       "low": {
-                        "db": 19.102265333756804,
-                        "hz": 1674.0683034993708,
+                        "db": 18.880499435588717,
+                        "hz": 1670.2832385897636,
                         "slope": 24
                       }
                     },
                     {
                       "high": {
-                        "db": 24.0,
-                        "hz": 3016.6843116283417,
+                        "db": 23.202547669410706,
+                        "hz": 3069.3508602678776,
                         "slope": 18
                       },
                       "low": {
-                        "db": 16.60935203358531,
-                        "hz": 1662.2122060507536,
+                        "db": 17.138837564736605,
+                        "hz": 1655.2549912594259,
                         "slope": 24
                       }
                     },
@@ -902,60 +920,67 @@
           "approximation": {
             "circuit_fit": {
               "accuracy": {
-                "magnitude_db": 1.5194529159017662,
-                "phase_deg": 5.8494566411775475,
+                "magnitude_db": 4.736029318893223,
+                "phase_deg": 27.01334658162506,
                 "reason": "One static curve and per-harmonic shelves share settings across drive levels. The circuit changes harmonic generation with tube cutoff, transformer current and supply behavior.",
                 "settled": true
               },
               "across_volume_overdrive": false,
               "circuit_name": "single-ended triode amp",
               "core_note": "A transformer core was tried. A model with a core did not improve the 20 to 80 Hz fit enough to retain it.",
-              "gain": 1.0510443453710765,
+              "gain": 1.0573637486873204,
               "limitations": [
-                "Signed H2 to H5 miss by up to 25.5 dB and 177° across frequency at -12 to 0 dBFS. Over target at 1 kHz: -6 dBFS H4 3.09 dB and 74.0°; 0 dBFS H3 1.52 dB, H4 2.74 dB and 37.9°, H5 2.06 dB and 66.3°. One static curve and per-harmonic shelves share settings across drive levels. The circuit changes harmonic generation with tube cutoff, transformer current and supply behavior.",
-                "THD misses by up to 16.5 dB, with up to 3.2 dB error in the change between levels. The core and clipping curve approximate the interaction of transformer current and tube cutoff in bass overdrive.",
+                "Signed H2 to H5 miss by up to 15.9 dB and 173° across frequency at -12 to 0 dBFS. Over target at 1 kHz: -6 dBFS H2 4.74 dB, H3 5.43 dB and 21.1°, H4 23.6°; 0 dBFS H2 2.42 dB, H3 2.08 dB and 27.0°, H4 1.85 dB, H5 1.35 dB and 68.6°. One static curve and per-harmonic shelves share settings across drive levels. The circuit changes harmonic generation with tube cutoff, transformer current and supply behavior.",
+                "THD misses by up to 12.7 dB, with up to 4.6 dB error in the change between levels. The core and clipping curve approximate the interaction of transformer current and tube cutoff in bass overdrive.",
                 "The loaded burst shows different blocking or bias recovery. The fitted parts use lumped envelopes for charge and omit the circuit's separate bias and coupling states.",
-                "Clean range at 1 kHz: fundamental within 0.09 dB, H3 off by 1.52 dB at +0.00 dBFS.",
-                "Overdrive range at 1 kHz: fundamental within 0.10 dB, H4 off by 8.04 dB at +7.10 dBFS."
+                "Clean range at 1 kHz: fundamental within 0.01 dB, H2 off by 5.87 dB at -21.00 dBFS.",
+                "Overdrive range at 1 kHz: fundamental within 0.07 dB, H4 off by 9.27 dB at +6.00 dBFS."
               ],
               "load_name": "Ported two-way bookshelf, 8 Ω",
               "source_hash": "v3-988ac5fb193918ab",
               "source_ohm": 3.254929492172603
+            },
+            "input_high_pass": {
+              "corners_hz": [
+                0.5315,
+                3.532,
+                3.535
+              ]
             },
             "layers": [
               {
                 "amount": 1.0,
                 "clip": {
                   "blocking": {
-                    "charge_ms": 0.8721596685051918,
-                    "recover_ms": 46.804574094712734
+                    "charge_ms": 0.01,
+                    "recover_ms": 47.52994414418936
                   },
                   "device": "triode",
                   "negative": {
                     "conduct": 1.0,
-                    "headroom": 1.0113918532633037,
-                    "knee": 1.3045485513284802,
-                    "onset": 0.05414901021867991
+                    "headroom": 0.8913083498381824,
+                    "knee": 1.0046964259818196,
+                    "onset": 0.055926313102245336
                   },
                   "positive": {
-                    "conduct": 0.18510556258261202,
-                    "headroom": 0.2539407169358979,
-                    "knee": 2.053794886916876,
-                    "onset": 0.05471729555632919
+                    "conduct": 0.1366034273058176,
+                    "headroom": 0.19444932098558054,
+                    "knee": 1.8708627559244633,
+                    "onset": 0.05014322528149932
                   }
                 },
-                "drive_db": -5.524975591094686,
+                "drive_db": -5.277594827802373,
                 "enabled": true,
                 "kind": "chebyshev",
                 "levels_db": [
-                  -29.615505411731817,
-                  -38.5269025457547,
-                  -49.84984151182051,
-                  -67.40149269534155,
-                  -72.01953583186027,
-                  -69.7386484584651,
-                  -66.92063535712796,
-                  -72.0073467627111
+                  -29.49167329929436,
+                  -40.8875912389259,
+                  -50.84024988418042,
+                  -60.5710491572778,
+                  -74.93566957572911,
+                  -61.22202587036152,
+                  -79.71625129426965,
+                  -65.52095905861867
                 ],
                 "signs": [
                   "-",
@@ -963,65 +988,65 @@
                   "-",
                   "+",
                   "+",
-                  "+",
-                  "+",
-                  "+"
+                  "-",
+                  "-",
+                  "-"
                 ],
                 "tilt": {
                   "high": {
-                    "db": 0.16170816496014595,
-                    "hz": 2074.5282378047705
+                    "db": 2.2406831569969654,
+                    "hz": 1951.3244908303022
                   },
                   "low": {
-                    "db": 0.4519964847713709,
-                    "hz": 69.38869170844555
+                    "db": -0.051865940913558006,
+                    "hz": 20.0
                   },
                   "orders": [
                     {
                       "high": {
-                        "db": 10.376643471419811,
-                        "hz": 2959.1083424165845,
+                        "db": 6.833985082805157,
+                        "hz": 2894.554194994271,
                         "slope": 24
                       },
                       "low": {
-                        "db": 12.172852920368314,
-                        "hz": 1643.1239232420921,
+                        "db": 11.757558973506093,
+                        "hz": 1673.9709939807653,
                         "slope": 24
                       }
                     },
                     {
                       "high": {
-                        "db": 10.950097784399986,
-                        "hz": 4901.0468444321305,
+                        "db": 7.400369092822075,
+                        "hz": 5050.007896730676,
                         "slope": 24
                       },
                       "low": {
-                        "db": 11.767886409536004,
-                        "hz": 1628.8684791885316,
+                        "db": 11.491256391629577,
+                        "hz": 1649.2804269306362,
                         "slope": 24
                       }
                     },
                     {
                       "high": {
-                        "db": 18.21295841783285,
-                        "hz": 4926.175674889237,
+                        "db": 15.136865817010403,
+                        "hz": 5064.01594588533,
                         "slope": 24
                       },
                       "low": {
-                        "db": 17.930072836577892,
-                        "hz": 1936.7742901667953,
+                        "db": 22.48885452002287,
+                        "hz": 1727.2858684882522,
                         "slope": 24
                       }
                     },
                     {
                       "high": {
-                        "db": 23.064253671094775,
-                        "hz": 8015.772354789078,
+                        "db": 19.492088301107287,
+                        "hz": 8188.1442638114095,
                         "slope": 24
                       },
                       "low": {
-                        "db": -23.435001350939274,
-                        "hz": 684.3893787544221,
+                        "db": -22.45313984900713,
+                        "hz": 561.4509246032685,
                         "slope": 24
                       }
                     },
@@ -1208,8 +1233,8 @@
           "approximation": {
             "circuit_fit": {
               "accuracy": {
-                "magnitude_db": 0.6347526147434195,
-                "phase_deg": 7.990452613127483,
+                "magnitude_db": 0.6350512915078852,
+                "phase_deg": 7.9904781123108375,
                 "settled": true
               },
               "across_volume_clean": true,
@@ -1218,36 +1243,46 @@
               "core_note": "A transformer core was tried. A model with a core did not improve the 20 to 80 Hz fit enough to retain it.",
               "gain": 0.6886434610605818,
               "limitations": [
-                "Signed H2 to H5 miss by up to 16.2 dB and 177° across frequency at -12 to 0 dBFS. Over target at 1 kHz: 0 dBFS H4 2.84 dB and 17.7°. One static curve and per-harmonic shelves share settings across drive levels. The circuit changes harmonic generation with tube cutoff, transformer current and supply behavior.",
-                "THD misses by up to 17.4 dB, with up to 8.0 dB error in the change between levels. The core and clipping curve approximate the interaction of transformer current and tube cutoff in bass overdrive.",
+                "Signed H2 to H5 miss by up to 16.1 dB and 177° across frequency at -12 to 0 dBFS. Over target at 1 kHz: 0 dBFS H4 2.84 dB and 17.7°. One static curve and per-harmonic shelves share settings across drive levels. The circuit changes harmonic generation with tube cutoff, transformer current and supply behavior.",
+                "THD misses by up to 17.4 dB, with up to 9.0 dB error in the change between levels. The core and clipping curve approximate the interaction of transformer current and tube cutoff in bass overdrive.",
+                "Loaded gain misses by up to 0.58 dB. The fitted network has one bass corner and one upper resonance for the circuit's combined poles and load interaction.",
                 "The loaded burst shows different blocking or bias recovery. The fitted parts use lumped envelopes for charge and omit the circuit's separate bias and coupling states.",
                 "The fitted rail step misses the measured sag depth or timing. One envelope combines the circuit's supply time constants and cannot reproduce rail rise, ripple or a separate screen recovery.",
-                "Overdrive range at 1 kHz: fundamental within 0.16 dB, H5 off by 14.98 dB at +8.52 dBFS."
+                "Overdrive range at 1 kHz: fundamental within 0.16 dB, H5 off by 14.53 dB at +8.52 dBFS."
               ],
               "load_name": "Ported two-way bookshelf, 8 Ω",
               "source_hash": "v3-dff5c7b8b583bdf6",
               "source_ohm": 3.2236019568236958
+            },
+            "input_high_pass": {
+              "corners_hz": [
+                3.496,
+                3.499,
+                3.499
+              ]
             },
             "layers": [
               {
                 "amount": 1.0,
                 "clip": {
                   "blocking": {
-                    "charge_ms": 0.47000000000000003,
-                    "recover_ms": 47.0
+                    "charge_ms": 0.010000000000000004,
+                    "recover_ms": 2.1917862107855006
                   },
                   "device": "triode",
                   "negative": {
-                    "conduct": 1.0,
-                    "headroom": 2.0999999999999996,
-                    "knee": 2.0,
-                    "onset": 0.05
+                    "conduct": 0.9974573811121941,
+                    "conduct_from": 0.17632374343215837,
+                    "headroom": 1.3134501004882297,
+                    "knee": 3.72047641668778,
+                    "onset": 0.10990750327774013
                   },
                   "positive": {
-                    "conduct": 0.15,
-                    "headroom": 2.0999999999999996,
-                    "knee": 2.0,
-                    "onset": 0.05
+                    "conduct": 0.0,
+                    "conduct_from": 0.018409920165240734,
+                    "headroom": 1.826943976555371,
+                    "knee": 8.679137893170271,
+                    "onset": 0.4344814968208913
                   }
                 },
                 "drive_db": -6.160062790963377,
@@ -1516,26 +1551,29 @@
           "approximation": {
             "circuit_fit": {
               "accuracy": {
-                "magnitude_db": 8.415642606459343,
-                "phase_deg": 148.95721869252424,
                 "reason": "Steady phasors could not be verified at both reference levels.",
                 "settled": false
               },
               "across_volume_overdrive": false,
               "circuit_name": "single-ended triode amp",
               "core_note": "A transformer core was tried and improved the 20 to 80 Hz fit.",
-              "gain": 3.6555254049179453,
+              "gain": 3.4044003852416687,
               "limitations": [
-                "Signed H2 to H5 miss by up to 27.7 dB and 178° across frequency at -12 to 0 dBFS. Over target at 1 kHz: -6 dBFS H2 3.85 dB and 149.0°, H3 2.47 dB and 24.5°, H4 8.42 dB and 30.2°, H5 3.69 dB and 127.9°. At 1 kHz and 0 dBFS, steady phasors could not be verified within the measurement window. One static curve and per-harmonic shelves share settings across drive levels. The circuit changes harmonic generation with tube cutoff, transformer current and supply behavior.",
-                "25 grid points reached the settling cap with drifting phasors. The residual statistics exclude these points.",
-                "THD misses by up to 14.6 dB, with up to 10.0 dB error in the change between levels. The core and clipping curve approximate the interaction of transformer current and tube cutoff in bass overdrive.",
-                "Loaded gain misses by up to 0.20 dB. The fitted network has one bass corner and one upper resonance for the circuit's combined poles and load interaction.",
-                "Clean range at 1 kHz: fundamental within 0.20 dB, H5 off by 18.79 dB at -6.80 dBFS.",
-                "Overdrive range at 1 kHz: fundamental within 0.22 dB, H5 off by 18.79 dB at -6.80 dBFS."
+                "Signed H2 to H5 miss by up to 28.0 dB and 135° across frequency at -12 to 0 dBFS. One static curve and per-harmonic shelves share settings across drive levels. The circuit changes harmonic generation with tube cutoff, transformer current and supply behavior.",
+                "8 grid points reached the settling cap with drifting phasors. The residual statistics exclude these points.",
+                "THD misses by up to 20.6 dB, with up to 3.9 dB error in the change between levels. The core and clipping curve approximate the interaction of transformer current and tube cutoff in bass overdrive.",
+                "The loaded burst shows different blocking or bias recovery. The fitted parts use lumped envelopes for charge and omit the circuit's separate bias and coupling states.",
+                "Clean range at 1 kHz: fundamental within 0.00 dB, H3 off by 1.32 dB at -18.00 dBFS. Some levels were silent or did not settle.",
+                "Overdrive range at 1 kHz: Some levels were silent or did not settle."
               ],
               "load_name": "Ported two-way bookshelf, 8 Ω",
               "source_hash": "v3-f84030511eb23d08",
               "source_ohm": 3.250874483136554
+            },
+            "input_high_pass": {
+              "corners_hz": [
+                0.05
+              ]
             },
             "layers": [
               {
@@ -1543,30 +1581,30 @@
                 "clip": {
                   "device": "triode",
                   "negative": {
-                    "conduct": 0.9983779648318887,
-                    "headroom": 1.6080601888895034,
-                    "knee": 1.724334940314293,
-                    "onset": 0.05290917418897152
+                    "conduct": 0.9512655648854913,
+                    "headroom": 1.4304630566777377,
+                    "knee": 1.0000000102849265,
+                    "onset": 0.05066282619579578
                   },
                   "positive": {
-                    "conduct": 0.9926516130566597,
-                    "headroom": 0.21551172316074368,
-                    "knee": 1.8813897781074047,
-                    "onset": 0.04821437869220972
+                    "conduct": 0.9638797109803028,
+                    "headroom": 0.22120526578384592,
+                    "knee": 1.7436741672827671,
+                    "onset": 0.03438237401961543
                   }
                 },
-                "drive_db": 7.296061658641976,
+                "drive_db": 4.443499252952778,
                 "enabled": true,
                 "kind": "chebyshev",
                 "levels_db": [
-                  -34.44637621001009,
-                  -36.67598376632561,
-                  -49.79123727350186,
-                  -59.89460020932212,
-                  -60.469952556757384,
-                  -60.69151121010843,
-                  -66.50335293456402,
-                  -68.05583450720769
+                  -44.76296500906233,
+                  -30.67489447777814,
+                  -43.5672228141192,
+                  -47.84318987291064,
+                  -53.208366623876685,
+                  -76.60576619531759,
+                  -61.94814471350716,
+                  -67.76508574243637
                 ],
                 "signs": [
                   "+",
@@ -1574,65 +1612,65 @@
                   "-",
                   "+",
                   "+",
+                  "-",
                   "+",
-                  "+",
-                  "+"
+                  "-"
                 ],
                 "tilt": {
                   "high": {
-                    "db": 1.3980136811733246,
-                    "hz": 1962.53127977252
+                    "db": 6.394362422162372,
+                    "hz": 1550.933117922506
                   },
                   "low": {
-                    "db": 1.228458434343338,
-                    "hz": 121.34447544813156
+                    "db": -3.8124026212205386,
+                    "hz": 166.25060172621608
                   },
                   "orders": [
                     {
                       "high": {
-                        "db": 7.03438563644886,
-                        "hz": 599.5910912752151,
+                        "db": 12.308901568847824,
+                        "hz": 802.0135000004469,
                         "slope": 24
                       },
                       "low": {
-                        "db": 22.12712237238884,
+                        "db": 17.33130970496633,
                         "hz": 2000.0,
                         "slope": 24
                       }
                     },
                     {
                       "high": {
-                        "db": 10.946898505091667,
-                        "hz": 4874.995708465576,
+                        "db": 6.749643341627458,
+                        "hz": 4811.321077559172,
                         "slope": 18
                       },
                       "low": {
-                        "db": 10.98251585662365,
-                        "hz": 1952.8647921979427,
+                        "db": 6.474610360205467,
+                        "hz": 1998.5961347881607,
                         "slope": 24
                       }
                     },
                     {
                       "high": {
-                        "db": 7.757046580314636,
-                        "hz": 454.03866842389107,
+                        "db": 11.865083562542711,
+                        "hz": 348.8870534925961,
                         "slope": 24
                       },
                       "low": {
-                        "db": 16.235262632369995,
-                        "hz": 1999.4156457833014,
+                        "db": 10.147462687503072,
+                        "hz": 1999.999999994233,
                         "slope": 24
                       }
                     },
                     {
                       "high": {
-                        "db": -5.9820950196590275,
-                        "hz": 1451.1977136135101,
+                        "db": -4.3684559139707515,
+                        "hz": 1562.6254995256438,
                         "slope": 24
                       },
                       "low": {
-                        "db": -23.128922671079636,
-                        "hz": 951.840627938509,
+                        "db": -22.045756240361452,
+                        "hz": 850.6405283547161,
                         "slope": 24
                       }
                     },
@@ -1650,7 +1688,7 @@
                 "enabled": true,
                 "kind": "flux",
                 "max_boost_db": 0.0,
-                "target_h3_db": -27.791322598473432,
+                "target_h3_db": -20.509113514568597,
                 "transformer": {
                   "dc_bias": -0.45,
                   "gap": 4.000000000000001,
@@ -1811,18 +1849,23 @@
               },
               "circuit_name": "push-pull pentode amp",
               "core_note": "A transformer core improved the bass trial. The final refinement selected a different playback model.",
-              "gain": 0.9451145215940006,
+              "gain": 0.9419656753274296,
               "limitations": [
-                "Signed H2 to H5 miss by up to 23.2 dB and 179° across frequency at -12 to 0 dBFS. Over target at 1 kHz: -6 dBFS H2 1.82 dB and 16.1°, H3 1.04 dB and 126.9°. The shared curve and shelves omit the separate feedback, screen-current and transfer paths of the two pentodes.",
-                "THD misses by up to 19.8 dB, with up to 14.1 dB error in the change between levels. The curve and envelope simplify frequency-dependent feedback, screen and plate currents under drive.",
-                "Loaded gain misses by up to 0.21 dB. The fitted network has one bass corner and one upper resonance for the circuit's combined poles and load interaction.",
+                "Signed H2 to H5 miss by up to 28.5 dB and 179° across frequency at -12 to 0 dBFS. Over target at 1 kHz: -6 dBFS H2 4.23 dB and 41.4°, H3 5.79 dB and 27.8°. The shared curve and shelves omit the separate feedback, screen-current and transfer paths of the two pentodes.",
+                "THD misses by up to 23.5 dB, with up to 11.7 dB error in the change between levels. The curve and envelope simplify frequency-dependent feedback, screen and plate currents under drive.",
                 "The loaded burst shows different blocking or bias recovery. The fitted parts use lumped envelopes for charge and omit the circuit's separate bias and coupling states.",
                 "The fitted rail step misses the measured sag depth or timing. One envelope combines the circuit's supply time constants and cannot reproduce rail rise, ripple or a separate screen recovery.",
-                "Clean range at 1 kHz: fundamental within 0.10 dB, H5 off by 8.27 dB at -0.66 dBFS."
+                "Clean range at 1 kHz: fundamental within 0.24 dB, H5 off by 11.61 dB at -0.66 dBFS."
               ],
               "load_name": "Ported two-way bookshelf, 8 Ω",
               "source_hash": "v3-d8498941800fb907",
               "source_ohm": 1.9061205332935274
+            },
+            "input_high_pass": {
+              "corners_hz": [
+                0.5749,
+                3.029
+              ]
             },
             "layers": [
               {
@@ -1848,18 +1891,18 @@
                     "onset": 0.012034397212043404
                   }
                 },
-                "drive_db": -4.482064247131348,
+                "drive_db": -5.044561803340912,
                 "enabled": true,
                 "kind": "chebyshev",
                 "levels_db": [
-                  -87.1128281573597,
-                  -43.18964526571767,
-                  -73.60644392952321,
-                  -41.93589872818201,
+                  -56.01535112045434,
+                  -32.341718613374525,
+                  -65.3004985068903,
+                  -42.62163493640023,
                   null,
-                  -56.92127609611832,
+                  -43.16303746915292,
                   null,
-                  -58.39922193747447
+                  -51.194411969284545
                 ],
                 "load_law": {
                   "exponent": 0.35,
@@ -1868,63 +1911,63 @@
                   "supply_gain": 0.76
                 },
                 "sag": {
-                  "attack_ms": 10.242698933175308,
-                  "depth_db": 0.9812735971997388,
-                  "release_ms": 6.155660353302091
+                  "attack_ms": 12.366968388846619,
+                  "depth_db": 0.9139162284324773,
+                  "release_ms": 9.961767099498838
                 },
                 "signs": [
-                  "+",
                   "-",
                   "-",
+                  "-",
                   "+",
                   "+",
                   "+",
                   "+",
-                  "-"
+                  "+"
                 ],
                 "tilt": {
                   "high": {
-                    "db": 12.502204360440373,
-                    "hz": 4146.522446119343,
+                    "db": 10.02567726559937,
+                    "hz": 3897.408454262768,
                     "slope": 18
                   },
                   "low": {
-                    "db": 1.8403386548161507,
-                    "hz": 158.3612415753305
+                    "db": -1.2715045139193535,
+                    "hz": 69.37090342864394
                   },
                   "orders": [
                     {
                       "high": {
-                        "db": 14.496001617982984,
-                        "hz": 5856.498050305527,
+                        "db": 16.847738789394498,
+                        "hz": 5947.740609559696,
                         "slope": 12
                       },
                       "low": {
-                        "db": -1.3882273132912815,
-                        "hz": 88.82475047605112
+                        "db": -2.3296799953095615,
+                        "hz": 138.79064246313646
                       }
                     },
                     null,
                     {
                       "high": {
-                        "db": 14.94088061247021,
-                        "hz": 2837.297372240573,
+                        "db": 12.923778519965708,
+                        "hz": 2912.578329164535,
                         "slope": 18
                       },
                       "low": {
-                        "db": -3.4695797306485474,
-                        "hz": 167.45281380601227
+                        "db": -4.036919538397342,
+                        "hz": 222.65141245909035
                       }
                     },
                     {
                       "high": {
-                        "db": 12.741157196462154,
-                        "hz": 2545.9367458010092,
+                        "db": 12.436642840504646,
+                        "hz": 2405.7302300119773,
                         "slope": 18
                       },
                       "low": {
-                        "db": 2.1831767186522484,
-                        "hz": 194.12172416225076
+                        "db": 0.6306809112429619,
+                        "hz": 123.44026396051049
                       }
                     },
                     {
@@ -1940,13 +1983,13 @@
                     },
                     {
                       "high": {
-                        "db": 14.517878414131701,
-                        "hz": 1646.7879376217722,
+                        "db": 13.195512712933123,
+                        "hz": 1825.9481302306056,
                         "slope": 18
                       },
                       "low": {
-                        "db": -1.3686093762516975,
-                        "hz": 24.153119469992816
+                        "db": 0.6227070018649101,
+                        "hz": 336.029714490287
                       }
                     },
                     {
@@ -1962,13 +2005,13 @@
                     },
                     {
                       "high": {
-                        "db": 14.124512628652155,
-                        "hz": 1310.2096920266747,
+                        "db": 9.626567021943629,
+                        "hz": 1138.4517406478524,
                         "slope": 18
                       },
                       "low": {
-                        "db": -2.126481059938669,
-                        "hz": 88.40007482096553
+                        "db": -5.286651376634836,
+                        "hz": 382.8830808214843
                       }
                     }
                   ]
@@ -2122,27 +2165,33 @@
           "approximation": {
             "circuit_fit": {
               "accuracy": {
-                "magnitude_db": 2.4373858456846946,
-                "phase_deg": 54.11062098652985,
+                "magnitude_db": 4.759106600016935,
+                "phase_deg": 18.801687770628646,
                 "reason": "Steady phasors could not be verified at both reference levels.",
                 "settled": false
               },
               "across_volume_overdrive": false,
               "circuit_name": "push-pull pentode amp",
               "core_note": "A transformer core was tried. A model with a core did not improve the 20 to 80 Hz fit enough to retain it.",
-              "gain": 0.9370550735165448,
+              "gain": 0.9209899037890004,
               "limitations": [
-                "Signed H2 to H5 miss by up to 24.2 dB and 180° across frequency at -12 to 0 dBFS. Over target at 1 kHz: -6 dBFS H2 2.21 dB, H3 2.44 dB and 54.1°, H5 1.52 dB and 102.3°. The shared curve and shelves omit the separate feedback, screen-current and transfer paths of the two pentodes.",
-                "THD misses by up to 22.9 dB, with up to 17.1 dB error in the change between levels. The curve and envelope simplify frequency-dependent feedback, screen and plate currents under drive.",
-                "Loaded gain misses by up to 0.23 dB. The fitted network has one bass corner and one upper resonance for the circuit's combined poles and load interaction.",
+                "Signed H2 to H5 miss by up to 25.0 dB and 169° across frequency at -12 to 0 dBFS. Over target at 1 kHz: -6 dBFS H2 17.4°, H3 4.76 dB and 18.8°, H5 111.4°. The shared curve and shelves omit the separate feedback, screen-current and transfer paths of the two pentodes.",
+                "THD misses by up to 25.9 dB, with up to 14.5 dB error in the change between levels. The curve and envelope simplify frequency-dependent feedback, screen and plate currents under drive.",
+                "Loaded gain misses by up to 0.29 dB. The fitted network has one bass corner and one upper resonance for the circuit's combined poles and load interaction.",
                 "The loaded burst shows different blocking or bias recovery. The fitted parts use lumped envelopes for charge and omit the circuit's separate bias and coupling states.",
                 "The fitted rail step misses the measured sag depth or timing. One envelope combines the circuit's supply time constants and cannot reproduce rail rise, ripple or a separate screen recovery.",
-                "Clean range at 1 kHz: fundamental within 0.12 dB, H3 off by 2.44 dB at -6.00 dBFS.",
-                "Overdrive range at 1 kHz: fundamental within 0.09 dB, H5 off by 17.96 dB at -1.71 dBFS."
+                "Clean range at 1 kHz: fundamental within 0.15 dB, H3 off by 4.76 dB at -6.00 dBFS.",
+                "Overdrive range at 1 kHz: fundamental within 0.23 dB, H5 off by 12.64 dB at -1.71 dBFS."
               ],
               "load_name": "Ported two-way bookshelf, 8 Ω",
               "source_hash": "v3-37d3d8e340f5fbdf",
               "source_ohm": 1.8989506622078087
+            },
+            "input_high_pass": {
+              "corners_hz": [
+                0.6327,
+                2.253
+              ]
             },
             "layers": [
               {
@@ -2168,18 +2217,18 @@
                     "onset": 0.016178236383199693
                   }
                 },
-                "drive_db": -4.555969547480345,
+                "drive_db": -7.057845424860716,
                 "enabled": true,
                 "kind": "chebyshev",
                 "levels_db": [
-                  -78.58070749492747,
-                  -40.52184631104002,
-                  -79.05734862984669,
-                  -43.0034228957243,
+                  -74.78254703672357,
+                  -36.83246044321447,
+                  -73.6656622727361,
+                  -39.580744591116165,
                   null,
-                  -55.03436085872806,
+                  -46.51154108345223,
                   null,
-                  -72.99082713675632
+                  -51.06777225930046
                 ],
                 "load_law": {
                   "exponent": 0.35,
@@ -2188,9 +2237,9 @@
                   "supply_gain": 0.76
                 },
                 "sag": {
-                  "attack_ms": 36.182039999381,
-                  "depth_db": 1.9091015109608405,
-                  "release_ms": 17.172105837074568
+                  "attack_ms": 38.888849937334946,
+                  "depth_db": 1.9201304917971127,
+                  "release_ms": 18.547806668487837
                 },
                 "signs": [
                   "+",
@@ -2200,51 +2249,51 @@
                   "+",
                   "+",
                   "+",
-                  "-"
+                  "+"
                 ],
                 "tilt": {
                   "high": {
-                    "db": 12.540124449878931,
-                    "hz": 4073.554147966206,
+                    "db": 11.722444240003824,
+                    "hz": 3955.375795252621,
                     "slope": 18
                   },
                   "low": {
-                    "db": 2.271432265639305,
-                    "hz": 252.10517596453428
+                    "db": -0.6148195415735245,
+                    "hz": 122.61596273630857
                   },
                   "orders": [
                     {
                       "high": {
-                        "db": 12.305675772950053,
-                        "hz": 5797.8611106052995,
+                        "db": 13.564692316576838,
+                        "hz": 5847.807869501412,
                         "slope": 12
                       },
                       "low": {
-                        "db": -0.1566443033516407,
-                        "hz": 41.76610631868243
+                        "db": -1.1745489574968815,
+                        "hz": 101.16681752726436
                       }
                     },
                     null,
                     {
                       "high": {
-                        "db": 14.262258388102055,
-                        "hz": 2923.070887848735,
+                        "db": 13.273969046771526,
+                        "hz": 3016.922692582011,
                         "slope": 18
                       },
                       "low": {
-                        "db": -4.053611144423485,
-                        "hz": 106.87204923480749
+                        "db": -4.872048854827881,
+                        "hz": 187.95785780996084
                       }
                     },
                     {
                       "high": {
-                        "db": 12.484928155317903,
-                        "hz": 2517.0348681509495,
+                        "db": 11.788253048434854,
+                        "hz": 2426.0907270014286,
                         "slope": 18
                       },
                       "low": {
-                        "db": 1.355123445391655,
-                        "hz": 233.66271004080772
+                        "db": -2.4143297225236893,
+                        "hz": 579.1830871999264
                       }
                     },
                     {
@@ -2260,13 +2309,13 @@
                     },
                     {
                       "high": {
-                        "db": 14.705840500537306,
-                        "hz": 1652.3398803390562,
+                        "db": 15.65461457008496,
+                        "hz": 1709.2616865254938,
                         "slope": 18
                       },
                       "low": {
-                        "db": 1.2549861669540405,
-                        "hz": 36.02309886366129
+                        "db": 3.3250109255313873,
+                        "hz": 538.5638660565019
                       }
                     },
                     {
@@ -2282,13 +2331,13 @@
                     },
                     {
                       "high": {
-                        "db": 14.88139608502388,
-                        "hz": 1213.6232287056744,
+                        "db": 8.969014674425125,
+                        "hz": 1042.7815795309841,
                         "slope": 18
                       },
                       "low": {
-                        "db": -0.7625164808705449,
-                        "hz": 89.34175230562687
+                        "db": -6.053706628270447,
+                        "hz": 420.2299938350916
                       }
                     }
                   ]
@@ -2319,7 +2368,7 @@
                 "kind": "archetype",
                 "id": "ported_2way_8"
               },
-              "nominal_peak_v": 13.0162
+              "nominal_peak_v": 12.7959
             }
           ],
           "outputs": [],
@@ -2444,26 +2493,32 @@
           "approximation": {
             "circuit_fit": {
               "accuracy": {
-                "magnitude_db": 5.641123506394237,
-                "phase_deg": 19.649413426313274,
+                "magnitude_db": 3.072501434619859,
+                "phase_deg": 19.681971310419748,
                 "reason": "Steady phasors could not be verified at both reference levels.",
                 "settled": false
               },
               "across_volume_overdrive": false,
               "circuit_name": "push-pull triode amp",
               "core_note": "A transformer core was tried and improved the 20 to 80 Hz fit.",
-              "gain": 1.4193449293017133,
+              "gain": 1.4583440241271595,
               "limitations": [
-                "Signed H2 to H5 miss by up to 27.6 dB and 178° across frequency at -12 to 0 dBFS. Over target at 1 kHz: -6 dBFS H2 15.3°, H3 5.64 dB and 19.6°. At 1 kHz and 0 dBFS, steady phasors could not be verified within the measurement window. One curve and shared shelves simplify splitter phase, the two triodes' bias and the transformer interaction.",
-                "31 grid points reached the settling cap with drifting phasors. The residual statistics exclude these points.",
-                "THD misses by up to 11.7 dB, with up to 9.3 dB error in the change between levels. The curve simplifies the splitter, mismatched half waves and transformer saturation.",
-                "The measured average rail step is matched by one envelope. The circuit also has ripple and independent supply states.",
-                "Clean range at 1 kHz: fundamental within 0.09 dB, H3 off by 5.95 dB at -3.00 dBFS. Some levels were silent or did not settle.",
+                "Signed H2 to H5 miss by up to 22.4 dB and 157° across frequency at -12 to 0 dBFS. Over target at 1 kHz: -6 dBFS H2 3.07 dB and 15.3°, H3 2.29 dB and 19.7°. At 1 kHz and 0 dBFS, steady phasors could not be verified within the measurement window. One curve and shared shelves simplify splitter phase, the two triodes' bias and the transformer interaction.",
+                "10 grid points reached the settling cap with drifting phasors. The residual statistics exclude these points.",
+                "THD misses by up to 13.4 dB, with up to 9.3 dB error in the change between levels. The curve simplifies the splitter, mismatched half waves and transformer saturation.",
+                "Loaded gain misses by up to 0.41 dB. The fitted network has one bass corner and one upper resonance for the circuit's combined poles and load interaction.",
+                "The fitted rail step misses the measured sag depth or timing. One envelope combines the circuit's supply time constants and cannot reproduce rail rise, ripple or a separate screen recovery.",
+                "Clean range at 1 kHz: fundamental within 0.38 dB, H2 off by 3.07 dB at -6.00 dBFS. Some levels were silent or did not settle.",
                 "Overdrive range at 1 kHz: Some levels were silent or did not settle."
               ],
               "load_name": "Ported two-way bookshelf, 8 Ω",
               "source_hash": "v3-704fcad2b93ee123",
               "source_ohm": 3.745647608274393
+            },
+            "input_high_pass": {
+              "corners_hz": [
+                0.05
+              ]
             },
             "layers": [
               {
@@ -2471,39 +2526,39 @@
                 "clip": {
                   "device": "triode",
                   "negative": {
-                    "conduct": 0.24552645683288574,
-                    "headroom": 3.1103581959009166,
-                    "knee": 2.8940932750701904,
-                    "onset": 0.06196963757276536
+                    "conduct": 0.31847283244132996,
+                    "headroom": 3.2248432138562197,
+                    "knee": 3.586280941963195,
+                    "onset": 0.06864471614360805
                   },
                   "positive": {
-                    "conduct": 0.23434401154518128,
-                    "headroom": 3.005819010138511,
-                    "knee": 2.497090309858322,
-                    "onset": 0.06173386693000794
+                    "conduct": 0.3093938648700714,
+                    "headroom": 3.118955256938934,
+                    "knee": 3.132621899247169,
+                    "onset": 0.07412741869688036
                   }
                 },
-                "drive_db": 0.4867460540496549,
+                "drive_db": 0.01885358607403842,
                 "enabled": true,
                 "kind": "chebyshev",
                 "levels_db": [
-                  -36.02358187230731,
-                  -39.48062448736015,
-                  -43.70251925044981,
-                  -76.39170215071758,
-                  -50.92250036822121,
-                  -81.96942999475615,
-                  -65.32601545339847,
-                  -72.46808104482272
+                  -31.709242951016883,
+                  -36.18287738286116,
+                  -39.133365506735416,
+                  -51.64532956764137,
+                  -50.033676356151446,
+                  -62.469765252709365,
+                  -71.25147931303333,
+                  -65.88526151988597
                 ],
                 "load_law": {
                   "exponent": 0.0,
                   "supply_gain": 0.5
                 },
                 "sag": {
-                  "attack_ms": 14.463046395876603,
-                  "depth_db": 0.1723381574024459,
-                  "release_ms": 57.74473269880636
+                  "attack_ms": 16.308847719528707,
+                  "depth_db": 0.02260607432024697,
+                  "release_ms": 58.50205925703828
                 },
                 "signs": [
                   "+",
@@ -2511,9 +2566,9 @@
                   "+",
                   "-",
                   "+",
-                  "-",
                   "+",
-                  "-"
+                  "+",
+                  "+"
                 ]
               },
               {
@@ -2523,7 +2578,7 @@
                 "enabled": true,
                 "kind": "flux",
                 "max_boost_db": 0.0,
-                "target_h3_db": -13.972150526474865,
+                "target_h3_db": -13.197947613428981,
                 "transformer": {
                   "hysteresis": 0.0,
                   "magnetization": "smooth",
@@ -2680,27 +2735,32 @@
           "approximation": {
             "circuit_fit": {
               "accuracy": {
-                "magnitude_db": 5.034801060505984,
-                "phase_deg": 18.661050347272695,
+                "magnitude_db": 0.22486993170725356,
+                "phase_deg": 18.75918354676427,
                 "reason": "Steady phasors could not be verified at both reference levels.",
                 "settled": false
               },
               "across_volume_overdrive": false,
               "circuit_name": "push-pull triode amp",
               "core_note": "A transformer core was tried and improved the 20 to 80 Hz fit.",
-              "gain": 1.440680974325519,
+              "gain": 1.404141906006121,
               "limitations": [
-                "Signed H2 to H5 miss by up to 21.6 dB and 180° across frequency at -12 to 0 dBFS. Over target at 1 kHz: -6 dBFS H2 1.52 dB, H3 5.03 dB and 18.7°. At 1 kHz and 0 dBFS, steady phasors could not be verified within the measurement window. One curve and shared shelves simplify splitter phase, the two triodes' bias and the transformer interaction.",
-                "33 grid points reached the settling cap with drifting phasors. The residual statistics exclude these points.",
-                "THD misses by up to 21.6 dB, with up to 14.8 dB error in the change between levels. The curve simplifies the splitter, mismatched half waves and transformer saturation.",
+                "Signed H2 to H5 miss by up to 30.8 dB and 154° across frequency at -12 to 0 dBFS. Over target at 1 kHz: -6 dBFS H3 18.8°. At 1 kHz and 0 dBFS, steady phasors could not be verified within the measurement window. One curve and shared shelves simplify splitter phase, the two triodes' bias and the transformer interaction.",
+                "12 grid points reached the settling cap with drifting phasors. The residual statistics exclude these points.",
+                "THD misses by up to 22.1 dB, with up to 14.7 dB error in the change between levels. The curve simplifies the splitter, mismatched half waves and transformer saturation.",
                 "The loaded burst shows different blocking or bias recovery. The fitted parts use lumped envelopes for charge and omit the circuit's separate bias and coupling states.",
-                "The measured average rail step is matched by one envelope. The circuit also has ripple and independent supply states.",
-                "Clean range at 1 kHz: fundamental within 0.13 dB, H2 off by 5.12 dB at -3.00 dBFS. Some levels were silent or did not settle.",
+                "The fitted rail step misses the measured sag depth or timing. One envelope combines the circuit's supply time constants and cannot reproduce rail rise, ripple or a separate screen recovery.",
+                "Clean range at 1 kHz: fundamental within 0.02 dB, H3 off by 1.79 dB at -3.00 dBFS. Some levels were silent or did not settle.",
                 "Overdrive range at 1 kHz: Some levels were silent or did not settle."
               ],
               "load_name": "Ported two-way bookshelf, 8 Ω",
               "source_hash": "v3-8545001840bff060",
               "source_ohm": 3.6065896381781686
+            },
+            "input_high_pass": {
+              "corners_hz": [
+                0.1198
+              ]
             },
             "layers": [
               {
@@ -2708,39 +2768,39 @@
                 "clip": {
                   "device": "triode",
                   "negative": {
-                    "conduct": 0.23395974636077882,
-                    "headroom": 2.231620347499847,
-                    "knee": 2.8104673624038696,
-                    "onset": 0.051684819757938386
+                    "conduct": 0.2971099615097046,
+                    "headroom": 2.334602019190788,
+                    "knee": 3.4346995651721954,
+                    "onset": 0.05778761640191078
                   },
                   "positive": {
-                    "conduct": 0.21992321610450744,
-                    "headroom": 2.3133895605802532,
-                    "knee": 3.1700595021247864,
-                    "onset": 0.043119974285364154
+                    "conduct": 0.293072783946991,
+                    "headroom": 2.4418536782264706,
+                    "knee": 3.9301499724388123,
+                    "onset": 0.053403341025114064
                   }
                 },
-                "drive_db": 0.8793101118717788,
+                "drive_db": 0.28507934080702046,
                 "enabled": true,
                 "kind": "chebyshev",
                 "levels_db": [
-                  -36.99212733463096,
-                  -40.75101214433756,
-                  -42.23823813092954,
-                  -51.40089211669082,
-                  -48.44049039205316,
-                  -58.391654120598304,
-                  -61.25166885167289,
-                  -60.90412444555638
+                  -32.7652062124326,
+                  -37.314723525663986,
+                  -39.15332294655256,
+                  -51.65571785053237,
+                  -47.55574510727561,
+                  -100.73781673591645,
+                  -61.758270469598564,
+                  -75.39141046927836
                 ],
                 "load_law": {
                   "exponent": 0.0,
                   "supply_gain": 0.5
                 },
                 "sag": {
-                  "attack_ms": 18.03068050132778,
-                  "depth_db": 0.12267014795740161,
-                  "release_ms": 67.51413679684413
+                  "attack_ms": 19.43241589652088,
+                  "depth_db": 0.0,
+                  "release_ms": 66.94909400309336
                 },
                 "signs": [
                   "+",
@@ -2750,7 +2810,7 @@
                   "+",
                   "-",
                   "+",
-                  "-"
+                  "+"
                 ]
               },
               {
@@ -2760,7 +2820,7 @@
                 "enabled": true,
                 "kind": "flux",
                 "max_boost_db": 0.0,
-                "target_h3_db": -13.602187112982831,
+                "target_h3_db": -12.734771088774762,
                 "transformer": {
                   "hysteresis": 0.0,
                   "magnetization": "smooth",
@@ -2913,20 +2973,24 @@
           "approximation": {
             "circuit_fit": {
               "accuracy": {
-                "magnitude_db": 0.0033757781935790376,
-                "phase_deg": 0.39279993259136764,
-                "settled": true
+                "reason": "Steady phasors could not be verified at both reference levels.",
+                "settled": false
               },
               "across_volume_clean": true,
               "circuit_name": "tube line stage",
               "core_note": "No nonlinear output transformer to fit.",
-              "gain": -1.1304281616411989,
+              "gain": -1.1304277092587005,
               "limitations": [
-                "Signed H2 to H5 miss by up to 0.1 dB and 19° across frequency at -12 to 0 dBFS. One static curve and per-harmonic shelves simplify the shift of tube bias and coupling-capacitor charge with level."
+                "Signed H2 to H5 miss by up to 0.2 dB and 19° across frequency at -12 to 0 dBFS. One static curve and per-harmonic shelves simplify the shift of tube bias and coupling-capacitor charge with level."
               ],
               "load_name": "Flat 10000 Ω",
               "source_hash": "v3-15c2979e49d4cb09",
               "source_ohm": 13814.40173378244
+            },
+            "input_high_pass": {
+              "corners_hz": [
+                3.038
+              ]
             },
             "layers": [
               {
@@ -2946,16 +3010,16 @@
                     "onset": 0.05
                   }
                 },
-                "drive_db": -12.0,
+                "drive_db": -12.000826384988613,
                 "enabled": true,
                 "kind": "chebyshev",
                 "levels_db": [
-                  -39.86821962983665,
-                  -67.63922350347006,
-                  -95.63404840990577,
+                  -39.86956067393788,
+                  -67.04251846028315,
+                  -94.74525978585444,
                   null,
                   null,
-                  -119.80545812598481,
+                  -109.92701943225217,
                   null,
                   null
                 ],
@@ -3046,16 +3110,21 @@
               "across_volume_overdrive": false,
               "circuit_name": "class AB feedback amp",
               "core_note": "No nonlinear output transformer to fit.",
-              "gain": 1.011145789176627,
+              "gain": 1.0070396953891165,
               "limitations": [
-                "28 grid points reached the settling cap with drifting phasors. The residual statistics exclude these points.",
-                "THD misses by up to 53.7 dB, with up to 4.8 dB error in the change between levels. One curve and shared shelves simplify bias-dependent crossover, frequency-dependent loop feedback and rail limiting.",
-                "The measured average rail step is matched by one envelope. The circuit also has ripple and independent supply states.",
-                "Overdrive range at 1 kHz: fundamental within 1.13 dB, H4 off by 4.01 dB at +30.00 dBFS. Some levels were silent or did not settle."
+                "25 grid points reached the settling cap with drifting phasors. The residual statistics exclude these points.",
+                "THD misses by up to 30.0 dB, with up to 11.7 dB error in the change between levels. One curve and shared shelves simplify bias-dependent crossover, frequency-dependent loop feedback and rail limiting.",
+                "The fitted rail step misses the measured sag depth or timing. One envelope combines the circuit's supply time constants and cannot reproduce rail rise, ripple or a separate screen recovery.",
+                "Overdrive range at 1 kHz: fundamental within 0.16 dB, H4 off by 6.73 dB at +30.00 dBFS. Some levels were silent or did not settle."
               ],
               "load_name": "Ported two-way bookshelf, 8 Ω",
               "source_hash": "v3-24c63853a00b3a22",
               "source_ohm": 0.008012356497694275
+            },
+            "input_high_pass": {
+              "corners_hz": [
+                0.4415
+              ]
             },
             "layers": [
               {
@@ -3064,27 +3133,27 @@
                   "device": "solid_state",
                   "negative": {
                     "conduct": 1.0,
-                    "headroom": 0.401973319798708,
-                    "knee": 2.757782608270645,
+                    "headroom": 0.17880803123116495,
+                    "knee": 5.091853946447372,
                     "onset": 0.05102656610310078
                   },
                   "positive": {
-                    "conduct": 0.9989829479716719,
-                    "headroom": 0.328939200937748,
-                    "knee": 1.6630435809493065,
-                    "onset": 0.0557523088157177
+                    "conduct": 1.0,
+                    "headroom": 0.15182076543569567,
+                    "knee": 3.688213311135769,
+                    "onset": 0.06162255078554154
                   }
                 },
-                "drive_db": -0.30884195079451215,
+                "drive_db": -0.15857925226336134,
                 "enabled": true,
                 "kind": "chebyshev",
                 "levels_db": [
-                  -66.99989890221302,
-                  -57.950677510159274,
-                  -76.2779960032789,
+                  -87.71833814356611,
+                  -68.04713074621893,
+                  -87.72112944667619,
+                  -76.82336999018203,
                   -120.0,
-                  -89.33990492446,
-                  -91.60983344310054,
+                  -69.87042544127215,
                   null,
                   null
                 ],
@@ -3093,75 +3162,75 @@
                   "supply_gain": 0.5
                 },
                 "sag": {
-                  "attack_ms": 14.970904627767892,
-                  "depth_db": 0.6647086867044887,
-                  "release_ms": 14.722703106232515
+                  "attack_ms": 23.08606807324061,
+                  "depth_db": 0.27402470790848343,
+                  "release_ms": 4.838112003632418
                 },
                 "signs": [
-                  "+",
-                  "+",
-                  "+",
+                  "-",
                   "+",
                   "+",
                   "-",
+                  "-",
+                  "+",
                   "+",
                   "+"
                 ],
                 "tilt": {
                   "high": {
-                    "db": -1.2652960419654846,
-                    "hz": 2008.1916535273194
+                    "db": -1.1243666894733906,
+                    "hz": 2035.5990314856172
                   },
                   "low": {
-                    "db": -0.09960842318832874,
-                    "hz": 98.439030488953
+                    "db": 0.7542065065354109,
+                    "hz": 55.08584170602262
                   },
                   "orders": [
                     {
                       "high": {
-                        "db": -11.911612505093217,
-                        "hz": 1542.5188057124615,
+                        "db": -11.760666200891137,
+                        "hz": 1548.623082228005,
                         "slope": 24
                       },
                       "low": {
-                        "db": -23.700200203806162,
-                        "hz": 650.4026028513908,
+                        "db": -23.8436114564538,
+                        "hz": 656.8844761885703,
                         "slope": 24
                       }
                     },
                     {
                       "high": {
-                        "db": -24.0,
-                        "hz": 1470.574228093028,
+                        "db": -22.053769320249557,
+                        "hz": 1511.708127334714,
                         "slope": 24
                       },
                       "low": {
-                        "db": -20.700682938098907,
-                        "hz": 638.3873858675361,
+                        "db": -21.958509027957916,
+                        "hz": 619.0092005953193,
                         "slope": 24
                       }
                     },
                     {
                       "high": {
-                        "db": -23.21041876077652,
-                        "hz": 1453.1049579381943,
+                        "db": -23.704974368214607,
+                        "hz": 1425.882050767541,
                         "slope": 24
                       },
                       "low": {
-                        "db": -23.999278454924934,
-                        "hz": 645.0157222524285,
+                        "db": -23.670892215217464,
+                        "hz": 657.4604484438896,
                         "slope": 24
                       }
                     },
                     {
                       "high": {
-                        "db": 22.861936256289482,
-                        "hz": 3074.2243826389313,
+                        "db": 23.28223069757223,
+                        "hz": 2993.073157966137,
                         "slope": 18
                       },
                       "low": {
-                        "db": -22.811367079615593,
-                        "hz": 566.2374618649483,
+                        "db": -23.487793296575546,
+                        "hz": 688.794803917408,
                         "slope": 24
                       }
                     },
@@ -3337,6 +3406,11 @@
               "source_hash": "v3-def1efedb5c0c70f",
               "source_ohm": 8720.428849170596
             },
+            "input_high_pass": {
+              "corners_hz": [
+                0.9308
+              ]
+            },
             "layers": [
               {
                 "amount": 1.0,
@@ -3452,6 +3526,11 @@
               "load_name": "Flat 69000 Ω",
               "source_hash": "v3-c05b3ff24b1b9a52",
               "source_ohm": 8720.42885672608
+            },
+            "input_high_pass": {
+              "corners_hz": [
+                0.9308
+              ]
             },
             "layers": [
               {
@@ -3574,6 +3653,11 @@
               "load_name": "Ported two-way bookshelf, 8 Ω",
               "source_hash": "v3-55094b148d54be74",
               "source_ohm": 0.2700319928188383
+            },
+            "input_high_pass": {
+              "corners_hz": [
+                0.1614
+              ]
             },
             "layers": [
               {
@@ -3793,6 +3877,11 @@
               "source_hash": "v3-f7b98bc13fd9e763",
               "source_ohm": 13814.401751533971
             },
+            "input_high_pass": {
+              "corners_hz": [
+                0.6356
+              ]
+            },
             "layers": [
               {
                 "amount": 1.0,
@@ -3997,6 +4086,11 @@
               "load_name": "Dynamic headphones, 300 Ω",
               "source_hash": "v3-c9c436588e110a4c",
               "source_ohm": 133.89247854520232
+            },
+            "input_high_pass": {
+              "corners_hz": [
+                1.698
+              ]
             },
             "layers": [
               {
@@ -4258,6 +4352,11 @@
               "load_name": "Dynamic headphones, 300 Ω",
               "source_hash": "v3-e03a652091642891",
               "source_ohm": 133.89247854520232
+            },
+            "input_high_pass": {
+              "corners_hz": [
+                1.698
+              ]
             },
             "layers": [
               {
@@ -4826,61 +4925,68 @@
           "approximation": {
             "circuit_fit": {
               "accuracy": {
-                "magnitude_db": 2.0996683267726794,
-                "phase_deg": 13.101430692248114,
+                "magnitude_db": 4.341531023074438,
+                "phase_deg": 11.519093983838074,
                 "reason": "One static curve and per-harmonic shelves share settings across drive levels. The circuit changes harmonic generation with tube cutoff, transformer current and supply behavior.",
                 "settled": true
               },
               "across_volume_overdrive": false,
               "circuit_name": "single-ended triode amp",
               "core_note": "A transformer core was tried. A model with a core did not improve the 20 to 80 Hz fit enough to retain it.",
-              "gain": 1.061845706759144,
+              "gain": 1.0642879411367958,
               "limitations": [
-                "Signed H2 to H5 miss by up to 17.4 dB and 129° across frequency at -12 to 0 dBFS. Over target at 1 kHz: -6 dBFS H2 1.33 dB, H3 2.77 dB, H4 1.78 dB and 20.7°; 0 dBFS H3 2.10 dB, H5 2.76 dB and 30.0°. One static curve and per-harmonic shelves share settings across drive levels. The circuit changes harmonic generation with tube cutoff, transformer current and supply behavior.",
-                "THD misses by up to 17.2 dB, with up to 6.8 dB error in the change between levels. The core and clipping curve approximate the interaction of transformer current and tube cutoff in bass overdrive.",
-                "Loaded gain misses by up to 0.43 dB. The fitted network has one bass corner and one upper resonance for the circuit's combined poles and load interaction.",
+                "Signed H2 to H5 miss by up to 14.8 dB and 136° across frequency at -12 to 0 dBFS. Over target at 1 kHz: -6 dBFS H2 3.67 dB, H3 5.37 dB and 18.7°, H4 36.0°; 0 dBFS H2 2.16 dB, H3 4.34 dB, H4 5.21 dB and 24.6°, H5 1.18 dB and 33.5°. One static curve and per-harmonic shelves share settings across drive levels. The circuit changes harmonic generation with tube cutoff, transformer current and supply behavior.",
+                "THD misses by up to 14.3 dB, with up to 11.7 dB error in the change between levels. The core and clipping curve approximate the interaction of transformer current and tube cutoff in bass overdrive.",
+                "Loaded gain misses by up to 0.41 dB. The fitted network has one bass corner and one upper resonance for the circuit's combined poles and load interaction.",
                 "The loaded burst shows different blocking or bias recovery. The fitted parts use lumped envelopes for charge and omit the circuit's separate bias and coupling states.",
-                "Clean range at 1 kHz: fundamental within 0.04 dB, H3 off by 2.60 dB at -3.00 dBFS.",
-                "Overdrive range at 1 kHz: fundamental within 0.76 dB, H3 off by 13.63 dB at +15.00 dBFS."
+                "Clean range at 1 kHz: fundamental within 0.02 dB, H3 off by 4.99 dB at -3.00 dBFS.",
+                "Overdrive range at 1 kHz: fundamental within 1.20 dB, H2 off by 17.13 dB at +16.27 dBFS."
               ],
               "load_name": "Ported two-way bookshelf, 8 Ω",
               "source_hash": "v3-ec389e5f1ef8cece",
               "source_ohm": 3.250579854920639
+            },
+            "input_high_pass": {
+              "corners_hz": [
+                0.6147,
+                0.6153
+              ]
             },
             "layers": [
               {
                 "amount": 1.0,
                 "clip": {
                   "blocking": {
-                    "charge_ms": 0.5894637790322304,
-                    "recover_ms": 46.88266662508249
+                    "charge_ms": 0.053674849131637864,
+                    "recover_ms": 524.5260764251364
                   },
                   "device": "triode",
                   "negative": {
-                    "conduct": 1.0,
-                    "headroom": 0.40194487610285345,
-                    "knee": 4.0789724588394165,
-                    "onset": 0.05
+                    "conduct": 0.9836063574445371,
+                    "headroom": 0.43806982725877897,
+                    "knee": 2.818119243937123,
+                    "onset": 0.001
                   },
                   "positive": {
-                    "conduct": 0.014810514450073226,
-                    "headroom": 0.7020130468090319,
-                    "knee": 1.0,
-                    "onset": 0.04300331875681877
+                    "conduct": 0.0,
+                    "conduct_from": 0.02428083451537788,
+                    "headroom": 2.182909739271103,
+                    "knee": 4.80351885451907,
+                    "onset": 0.16555289784849203
                   }
                 },
-                "drive_db": -5.7131447126407515,
+                "drive_db": -5.874034010364522,
                 "enabled": true,
                 "kind": "chebyshev",
                 "levels_db": [
-                  -27.759483085701795,
-                  -36.56809537527797,
-                  -48.37388973226102,
-                  -60.44439052136306,
-                  -69.4566828769866,
-                  -72.38992257406441,
-                  -73.9542781135661,
-                  -79.13289591234147
+                  -30.428693443145953,
+                  -37.28032910954732,
+                  -52.2111874318058,
+                  -58.51039304631974,
+                  -55.797727488762405,
+                  -64.12842873990066,
+                  -63.01395941107665,
+                  -76.29921323691421
                 ],
                 "signs": [
                   "-",
@@ -4888,65 +4994,65 @@
                   "-",
                   "-",
                   "-",
-                  "+",
                   "-",
-                  "+"
+                  "-",
+                  "-"
                 ],
                 "tilt": {
                   "high": {
-                    "db": -1.5539680421352386,
-                    "hz": 1932.6175302267075
+                    "db": -3.1346824765205383,
+                    "hz": 2007.7212378382683
                   },
                   "low": {
-                    "db": -2.1616947650909424,
-                    "hz": 230.13029098510742
+                    "db": -5.757021009922028,
+                    "hz": 375.5422294139862
                   },
                   "orders": [
                     {
                       "high": {
-                        "db": 10.508106023073196,
-                        "hz": 2847.650095820427,
+                        "db": 7.803374797105789,
+                        "hz": 2921.7138588428497,
                         "slope": 24
                       },
                       "low": {
-                        "db": 10.772658705711365,
-                        "hz": 1598.5874105477706,
+                        "db": 12.949266254901886,
+                        "hz": 1680.5975456023589,
                         "slope": 24
                       }
                     },
                     {
                       "high": {
-                        "db": 8.891931235790253,
-                        "hz": 4787.69738972187,
+                        "db": 5.525559842586517,
+                        "hz": 4873.089909553528,
                         "slope": 24
                       },
                       "low": {
-                        "db": 10.020460158586502,
-                        "hz": 1590.3060756623745,
+                        "db": 10.739213943481445,
+                        "hz": 1537.6592747867107,
                         "slope": 24
                       }
                     },
                     {
                       "high": {
-                        "db": 19.344586968421936,
-                        "hz": 3102.099724113941,
+                        "db": 18.136642068624496,
+                        "hz": 3049.6978163719177,
                         "slope": 24
                       },
                       "low": {
-                        "db": 18.782596468925476,
-                        "hz": 1649.8112253844738,
+                        "db": 20.6178839802742,
+                        "hz": 1567.387069016695,
                         "slope": 24
                       }
                     },
                     {
                       "high": {
-                        "db": 23.903419455513358,
-                        "hz": 3125.0669211149216,
+                        "db": 21.957296213135123,
+                        "hz": 3219.9400439858437,
                         "slope": 18
                       },
                       "low": {
-                        "db": 17.026854783296585,
-                        "hz": 1670.4047158360481,
+                        "db": 19.21742159128189,
+                        "hz": 1603.7676617503166,
                         "slope": 24
                       }
                     },

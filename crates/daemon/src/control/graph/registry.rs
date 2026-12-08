@@ -189,6 +189,10 @@ fn on_metadata_global(
         log::debug!("cannot bind default metadata");
         return;
     };
+    track_default_metadata(graph, meta);
+}
+
+pub(super) fn track_default_metadata(graph: &Rc<RefCell<Graph>>, meta: Metadata) {
     let weak = Rc::downgrade(graph);
     let listener = meta
         .add_listener_local()
@@ -215,17 +219,19 @@ fn on_metadata_global(
                 Some(CONFIGURED_KEY) => graph.configured_sink_raw = raw,
                 _ => {}
             }
-            // The metadata's contents arrived: from here on, "nothing set"
-            // can be trusted, and a crash left-over can be repaired.
-            graph.defaults_known = true;
             graph.publish();
             0
         })
         .register();
     let mut graph = graph.borrow_mut();
-    graph.meta = Some(meta);
     graph.meta_listener = Some(listener);
+    graph.meta = Some(meta);
+    graph.defaults_known = false;
+    // Binding and the initial property events precede this acknowledgement.
+    // Recover the journal even when system-default routing is disabled.
+    graph.default_metadata_sync = graph.core.as_ref().and_then(|core| core.sync(0).ok());
     graph.shared.meta_ready.store(true, Ordering::Relaxed);
+    graph.publish();
 }
 
 impl Graph {
@@ -235,11 +241,12 @@ impl Graph {
             .as_ref()
             .is_some_and(|meta| meta.upcast_ref().id() == id)
         {
-            // WirePlumber restarted; a new metadata global will be bound (and
-            // reassert our default then). Keep `defaults_known`: the snapshot
-            // we must eventually restore is already safe.
-            self.meta = None;
+            // WirePlumber restarted. Wait for the new metadata snapshot
+            // before restoring or taking the default again.
             self.meta_listener = None;
+            self.meta = None;
+            self.defaults_known = false;
+            self.default_metadata_sync = None;
             self.default_sink = None;
             self.default_sink_raw = None;
             self.configured_sink = None;

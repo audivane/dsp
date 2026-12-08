@@ -52,41 +52,42 @@ impl Service {
             next.muted = muted;
         }
         let source = VolumeSource::Sink { sink: request.sink };
-        match request.sink {
-            SinkChoice::Direct => {
-                if let Some(v) = request.volume_db
-                    && v.abs() > EPS_DB
-                {
-                    // The driver already put it back to unity.
-                    self.volume_log
-                        .record(source, v, 0.0, BlockReason::DirectBitPerfect);
-                }
+        let (volume_db, balance_db) = (request.volume_db, request.balance_db);
+        #[cfg(not(windows))]
+        let (volume_db, balance_db) = if request.sink == SinkChoice::Direct {
+            if let Some(v) = volume_db
+                && v.abs() > EPS_DB
+            {
+                // PipeWire already put the slider back to unity.
+                self.volume_log
+                    .record(source.clone(), v, 0.0, BlockReason::DirectBitPerfect);
             }
-            _ => {
-                let locked = cfg.volume.guard.mode == GuardMode::Lock;
-                if let Some(b) = request.balance_db
-                    && (b - cfg.volume.balance_db).abs() > EPS_DB
-                {
-                    if locked {
-                        differs = true;
-                    } else {
-                        next.balance_db = b;
-                    }
-                }
-                if let Some(v) = request.volume_db {
-                    let decision = self.lock_sink_guard().decide(
-                        &cfg.volume.guard,
-                        volume_guard::ceiling_db(&cfg.volume),
-                        cfg.volume.volume_db,
-                        v,
-                        now,
-                    );
-                    next.volume_db = decision.apply_db;
-                    if let Some(reason) = decision.blocked {
-                        self.volume_log.record(source, v, decision.apply_db, reason);
-                        differs = true;
-                    }
-                }
+            (None, None)
+        } else {
+            (volume_db, balance_db)
+        };
+        let locked = cfg.volume.guard.mode == GuardMode::Lock;
+        if let Some(b) = balance_db
+            && (b - cfg.volume.balance_db).abs() > EPS_DB
+        {
+            if locked {
+                differs = true;
+            } else {
+                next.balance_db = b;
+            }
+        }
+        if let Some(v) = volume_db {
+            let decision = self.lock_sink_guard().decide(
+                &cfg.volume.guard,
+                volume_guard::ceiling_db(&cfg.volume),
+                cfg.volume.volume_db,
+                v,
+                now,
+            );
+            next.volume_db = decision.apply_db;
+            if let Some(reason) = decision.blocked {
+                self.volume_log.record(source, v, decision.apply_db, reason);
+                differs = true;
             }
         }
         if next != cfg.volume {

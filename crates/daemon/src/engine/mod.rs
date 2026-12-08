@@ -32,6 +32,7 @@ mod handle;
 mod landing;
 mod load_cal;
 mod mixer;
+mod platform;
 mod shared;
 mod validation;
 
@@ -43,19 +44,18 @@ mod volume_tests;
 pub(crate) use chain_build::build_active_chain;
 pub(crate) use conv_guard::{ConvBoostCap, conv_guard, load_conv_items};
 pub use handle::{RealEngine, VarispeedStatus};
+pub(crate) use landing::follower_landings;
 pub use landing::{predicted_landings, preview_landings, source_landings};
-pub(crate) use validation::{reduced_solver_rate, validate_engine_config};
+pub(crate) use validation::{cap_dither_bits, reduced_solver_rate, validate_engine_config};
 
 use crate::api::{ApplyKind, Engine, EngineError, EngineSnapshot};
 use audivane_dsp_core::ab_level::{AbGains, AbLevel};
 use audivane_dsp_core::bypass::{hash_i32, i32_to_f32};
 use audivane_dsp_core::chain::{AbChain, Chain, ChainSpec, Side};
-use audivane_io_alsa::DEFAULT_RESERVE_PRIORITY;
-use audivane_io_pw::lifecycle::{NegotiatedKey, Rungs};
-use audivane_io_pw::{
-    DriverWaker, EngineDriverConfig, EngineDriverHandle, NegotiatedChain, RatioNegotiator,
-    SinkVolumePort, SinkVolumeRequest, SinkVolumeView,
-};
+use audivane_io_core::driver::{EngineDriverConfig, NegotiatedChain, RatioNegotiator};
+use audivane_io_core::lifecycle::{NegotiatedKey, Rungs};
+use audivane_io_core::output_plan::DEFAULT_RESERVE_PRIORITY;
+use audivane_io_core::sink_volume::{SinkVolumeRequest, SinkVolumeView};
 use audivane_protocol::ipc::{
     AbSide, AbStatus, BALANCE_MAX_DB, BypassResampler, BypassResamplerStatus, EngineConfig,
     EngineState, MAX_QUANTUM, MIN_QUANTUM, Meters, OutputsStatus, RpcError, SelfTestResult,
@@ -66,7 +66,7 @@ use audivane_protocol::{
     resolve_rate_ratio,
 };
 use builder::{BuilderState, follower_host};
-use chain_build::{build_active_chain_guarded, build_fallback_chain, bypass_chain_builder};
+use chain_build::{build_fallback_chain, bypass_chain_builder};
 use conv_guard::{binaural_guard, check_chain_conv, load_and_combine_irs};
 use ir::IrCache;
 use landing::{
@@ -74,7 +74,13 @@ use landing::{
     diff_requires_reopen, dsp_active, dsp_has_effect, follower_ratio_for, plays_resample_only,
     sink_view, to_driver_config, warm_dsp_ratio,
 };
+// The driver's methods: inherent on Linux's driver, through the traits on
+// the stand-in.
 use mixer::{Clock, HardwareSwitchFn, initial_volume_target, read_alsa_switch};
+pub use platform::HAS_OUTPUT_DRIVER;
+#[cfg_attr(target_os = "linux", allow(unused_imports))]
+use platform::{DriverBypassNotify, DriverHandle, DriverSinkVolume, DriverWake};
+use platform::{DriverWaker, PlatformDriver, SinkVolumePort};
 use processor::{
     ActiveChain, DaemonProcessor, MeterBank, PendingSwap, RtDspCmd, SelfTestJob, SharedVolume,
     VolumeTarget,
@@ -85,7 +91,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use validation::{cap_dither_bits, estimate_ab_gains, varispeed_hold_ack, with_actual_ratio};
+use validation::{estimate_ab_gains, varispeed_hold_ack, with_actual_ratio};
 
 pub const DEFAULT_CHANNELS: usize = 2;
 const DEFAULT_BUFFER_PERIODS: u32 = 3;
@@ -98,7 +104,7 @@ pub const MAX_DSP_RATIO: usize = audivane_protocol::MAX_INTEGER_RATIO as usize;
 /// The ratio the engine asks the output for: the target resolved at
 /// `rate`, an integer ratio clamped to [`MAX_DSP_RATIO`] (a rational one
 /// as resolved). The device may then open a lower ratio from
-/// `audivane_io_alsa::ratio_ladder` of this one.
+/// `audivane_io_core::output_plan::ratio_ladder` of this one.
 pub fn engine_ratio(target: RateTarget, rate: u32) -> RateRatio {
     let r = audivane_protocol::resolve_rate_ratio(target, rate.max(8_000));
     match r.as_integer() {

@@ -9,7 +9,7 @@ import { SKINS, setSkin, useSkin } from "../theme";
 import { FineSlider } from "./FineSlider";
 import { useDacHeadroom, useHeadroomCovered } from "./useLimiterMeter";
 import { WHEEL_HINT } from "./sliderWheel";
-import { Arrow, Check, Device, Logo, Speaker, ThemeIcon } from "./Icons";
+import { Arrow, Brand, Check, Device, Speaker, ThemeIcon } from "./Icons";
 import { PresetControl } from "./PresetMenu";
 import { deviceLabel } from "../lib/devices";
 import { clipMarks } from "../lib/volumeSettings";
@@ -81,7 +81,7 @@ export function useVolumeModel() {
 
 /** DIG next to the volume while the engine scales the signal: the volume
  *  is always digital (on Direct too), so the output is bit-perfect only at
- *  0 dB, centred and unmuted. The DAC's mixer is never written. */
+ *  0 dB, centred and unmuted. The knob never writes the DAC's mixer. */
 export function VolumeModeTag({ vs, v, bitPerfect }: { vs: VolumeStatus | null; v: VolumeDraft | null; bitPerfect: boolean }) {
   if (!vs || !v || bitPerfect) return null;
   return (
@@ -232,12 +232,7 @@ export function TopBar() {
   const bypass = useApp((s) => (s.config ? !s.config.dsp_enabled : false));
   return (
     <header className="top">
-      <div className="brand">
-        <Logo />
-        <span>
-          Audivane <b>DSP</b>
-        </span>
-      </div>
+      <Brand />
       <DevicePicker />
       <PresetControl />
       <div className="spacer" />

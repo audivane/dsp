@@ -144,6 +144,122 @@ fn planar_input_is_bit_identical_to_f32_input() {
 }
 
 #[test]
+fn a_completed_late_follower_block_keeps_its_samples_and_history() {
+    for expire_after_collection in [false, true] {
+        check_late_follower_block(expire_after_collection);
+    }
+}
+
+fn check_late_follower_block(expire_after_collection: bool) {
+    use crate::workers::LanePool;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    const BLOCK: usize = 127;
+    let mut config = ChainConfig {
+        upsampler: crate::resample::ManualConfig {
+            target: RateTarget::Rate(44_100),
+            taps: 32,
+            taps_unit: audivane_protocol::TapsUnit::Input,
+            cutoff: 0.95,
+            ..Default::default()
+        }
+        .into_upsampler_config()
+        .unwrap(),
+        output: quiet_output(),
+        ..ChainConfig::neutral()
+    };
+    config
+        .convolution
+        .push(audivane_protocol::ConvolutionConfig {
+            name: None,
+            enabled: true,
+            ir_path: "unused.wav".into(),
+            gain_db: 0.0,
+            matrix: None,
+            calibration: false,
+        });
+    let mut ir = vec![0.0; BLOCK * 3];
+    ir[0] = 0.5;
+    ir[BLOCK + 11] = 0.25;
+    ir[2 * BLOCK + 9] = 0.125;
+    let spec = ChainSpec {
+        irs: Some(vec![ir].into()),
+        ..spec(config, 2, BLOCK)
+    };
+    let mut actual = Chain::new(spec.clone());
+    let mut inline = Chain::new(spec);
+    let pool = LanePool::spawn(1, |_| ()).unwrap();
+    assert!(pool.wait_started(Duration::from_secs(2)));
+    assert!(actual.attach_follower_workers(&pool, &Arc::new(AtomicBool::new(true))));
+
+    let mut impulse = [0.0_f32; BLOCK * 2];
+    impulse[..2].copy_from_slice(&[0.5, -0.25]);
+    let mut first = vec![0; inline.output_frames(BLOCK) * 2];
+    inline.process_f32(&impulse, &mut first);
+    actual.process_f32(&impulse, &mut first);
+
+    let window = Instant::now() + Duration::from_secs(5);
+    actual.set_follower_worker_window(Some(window));
+    for chain in [&mut inline, &mut actual] {
+        for channel in &mut chain.pipeline.planar {
+            channel[..BLOCK].fill(0.0);
+        }
+    }
+    let want_frames = inline.pipeline.start(BLOCK, 0);
+    let got_frames = actual.pipeline.start(BLOCK, actual.pipeline.idle_lanes());
+    assert_eq!(got_frames, want_frames);
+    let split = actual.pipeline.split.as_mut().unwrap();
+    assert_eq!(split.submitted, 2, "the right lane was dispatched");
+    assert!(pool.wait(0, &split.lanes[1], window));
+    let expire_window = |split: &mut super::tail::SplitTail| {
+        let expired = Instant::now() - Duration::from_millis(1);
+        split.deadline = expired;
+        split.follower.as_mut().unwrap().deadline = Some(expired);
+    };
+    if !expire_after_collection {
+        expire_window(split);
+    }
+
+    let (want, _) = inline.pipeline.finish(BLOCK, want_frames).unwrap();
+    let (got, _) = actual
+        .pipeline
+        .finish(BLOCK, got_frames)
+        .expect("returned lanes still provide PCM after the soft deadline");
+    assert!(want[0][..want_frames].iter().any(|&sample| sample != 0.0));
+    for (want, got) in want.iter().zip(got) {
+        assert_eq!(&want[..want_frames], &got[..got_frames]);
+    }
+    if expire_after_collection {
+        assert_eq!(actual.worker_late_blocks(), 0);
+        expire_window(actual.pipeline.split.as_mut().unwrap());
+    }
+    actual
+        .pipeline
+        .split
+        .as_mut()
+        .unwrap()
+        .note_follower_overrun();
+    assert_eq!(actual.input_pos(), inline.input_pos());
+    assert!(actual.follower_render_complete());
+    assert_eq!(actual.worker_late_blocks(), 1);
+    assert_eq!(pool.stats().late_blocks.load(Ordering::Relaxed), 1);
+
+    // With no further input, the following samples come from prior history.
+    // A fresh window must still keep both lanes on the calling thread.
+    actual.set_follower_worker_window(Some(Instant::now() + Duration::from_secs(5)));
+    let mut want = vec![0; inline.output_frames(BLOCK) * 2];
+    let mut got = want.clone();
+    inline.process_f32(&[0.0; BLOCK * 2], &mut want);
+    actual.process_f32(&[0.0; BLOCK * 2], &mut got);
+    assert!(want.iter().any(|&sample| sample != 0));
+    assert_eq!(got, want);
+    assert_eq!(actual.input_pos(), inline.input_pos());
+    assert_eq!(actual.pipeline.split.as_ref().unwrap().submitted, 0);
+    assert_eq!(actual.worker_late_blocks(), 1);
+}
+
+#[test]
 fn default_chain_is_bit_transparent() {
     let chain = Chain::new(spec(ChainConfig::neutral(), 2, 64));
     assert!(chain.is_bit_transparent());
@@ -2036,4 +2152,258 @@ fn overload_work_matrix() {
             }
         }
     }
+}
+
+/// `system` as the app loads it (its id kept) with every fitted device on
+/// its Approximation, at unity, with `edit` applied.
+fn approximations(
+    system: &str,
+    edit: impl Fn(&mut audivane_protocol::HarmonicsConfig),
+) -> audivane_protocol::HarmonicsConfig {
+    use audivane_protocol::{AmpProtection, HarmonicsDeviceKind, HarmonicsModelKind};
+
+    let mut h = audivane_protocol::harmonics_system(system)
+        .unwrap()
+        .to_config();
+    h.enabled = true;
+    h.system = Some(system.into());
+    h.volume_db = Some(0.0);
+    h.amp_protection = AmpProtection::Off;
+    for device in &mut h.devices {
+        if let HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind {
+            assert!(
+                amp.approximation
+                    .as_ref()
+                    .unwrap()
+                    .input_high_pass
+                    .is_some()
+            );
+            amp.active_model = HarmonicsModelKind::Approximation;
+        }
+    }
+    edit(&mut h);
+    h
+}
+
+/// Hand a chain of `playing`, settled on a held offset (0.1 and -0.2 FS),
+/// over to one of `next` by `mode` ("warm", "take", "overlap" or "cold"),
+/// on channel workers if `split`. The largest output of the next 500 ms.
+fn handed_over_peak(
+    playing: &audivane_protocol::HarmonicsConfig,
+    next: &audivane_protocol::HarmonicsConfig,
+    mode: &str,
+    split: bool,
+) -> f64 {
+    use crate::workers::LanePool;
+    use std::time::Duration;
+
+    const BLOCK: usize = 480;
+    let build = |h: &audivane_protocol::HarmonicsConfig| {
+        Chain::new(spec(
+            ChainConfig {
+                harmonics: Some(h.clone()),
+                output: quiet_output(),
+                ..ChainConfig::neutral()
+            },
+            2,
+            BLOCK,
+        ))
+    };
+    let input: Vec<f32> = [0.1_f32, -0.2].repeat(BLOCK);
+    let run = |chain: &mut Chain, blocks: usize| {
+        let mut out = vec![0; chain.output_frames(BLOCK) * 2];
+        let mut peak = 0.0_f64;
+        for _ in 0..blocks {
+            chain.process_f32(&input, &mut out);
+            for v in &out {
+                peak = peak.max((f64::from(*v) / 2_147_483_648.0).abs());
+            }
+        }
+        peak
+    };
+    let (mut old, mut new) = (build(playing), build(next));
+    let pool = split.then(|| {
+        let pool = LanePool::spawn(1, |_| ()).unwrap();
+        assert!(pool.wait_started(Duration::from_secs(1)));
+        // Either may decline (its Harmonics then runs whole).
+        old.attach_workers(&pool);
+        new.attach_workers(&pool);
+        pool
+    });
+    run(&mut old, 1_200);
+    assert!(run(&mut old, 1) < 1e-3, "the playing chain has settled");
+    // A loaded test host can miss a worker deadline, leaving a lane out at
+    // the handover, which then starts that filter at rest. Wait it back.
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    while !old.pipeline.split.as_ref().is_none_or(|s| s.all_idle()) {
+        assert!(std::time::Instant::now() < until, "lanes came back");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    match mode {
+        "warm" => assert!(new.inherit_filter_state(&mut old, usize::MAX)),
+        "take" => assert!(new.take_input_filter_state(&mut old)),
+        "overlap" => assert!(new.take_stage_overlap_input_state(&mut old).is_some()),
+        "cold" => {}
+        _ => unreachable!(),
+    }
+    let peak = run(&mut new, 50);
+    drop(pool);
+    peak
+}
+
+/// A live rebuild carries an Approximation's input high-pass, so a held
+/// offset the playing chain has settled stays settled, where a fresh
+/// chain passes it again from rest (review: 0.1 FS through
+/// `tube_output_stage` after a layer amount edit).
+#[test]
+fn a_rebuild_keeps_the_settled_input_high_pass() {
+    use audivane_protocol::{HarmonicsDeviceKind, HarmonicsLayer};
+
+    let playing = approximations("tube_output_stage", |_| {});
+    let edited = approximations("tube_output_stage", |h| {
+        for device in &mut h.devices {
+            if let HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind {
+                let fit = amp.approximation.as_mut().unwrap();
+                let HarmonicsLayer::Chebyshev(curve) = &mut fit.layers[0] else {
+                    unreachable!()
+                };
+                curve.amount *= 0.9;
+            }
+        }
+    });
+    assert!(handed_over_peak(&playing, &edited, "warm", false) < 2e-3);
+    assert!(handed_over_peak(&playing, &edited, "cold", false) > 0.05);
+}
+
+/// The filters pair by device, not by place in the path (review: moving
+/// the volume off the first preamp's pot removes a stage before the
+/// devices, and the second preamp took the first one's state, 0.2 FS).
+#[test]
+fn a_rebuild_that_moves_a_device_keeps_its_input_high_pass() {
+    use audivane_protocol::HarmonicsVolumePosition;
+
+    let digital = approximations("tube_preamps_class_a", |_| {});
+    let pot = approximations("tube_preamps_class_a", |h| {
+        h.volume_position = HarmonicsVolumePosition::Device {
+            device: "first_preamp".into(),
+        };
+    });
+    for (playing, next) in [(&pot, &digital), (&digital, &pot)] {
+        let warm = handed_over_peak(playing, next, "warm", false);
+        assert!(warm < 2e-3, "{warm}");
+    }
+    assert!(handed_over_peak(&pot, &digital, "cold", false) > 0.05);
+}
+
+/// A small corner change (a refit of the same circuit) carries the
+/// playing state on every handover path, on channel workers too (review:
+/// 0.6356 to 0.6366 Hz woke a 0.1 FS offset); a large one starts at rest.
+#[test]
+fn a_refit_corner_keeps_the_held_offset() {
+    use audivane_protocol::HarmonicsDeviceKind;
+
+    let playing = approximations("tube_output_stage", |_| {});
+    let corner = |hz: f64| {
+        approximations("tube_output_stage", |h| {
+            for device in &mut h.devices {
+                if let HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind {
+                    let fit = amp.approximation.as_mut().unwrap();
+                    fit.input_high_pass.as_mut().unwrap().corners_hz[0] = hz;
+                }
+            }
+        })
+    };
+    for split in [false, true] {
+        for mode in ["warm", "take", "overlap"] {
+            let peak = handed_over_peak(&playing, &corner(0.6356 + 0.001), mode, split);
+            assert!(peak < 2e-3, "{mode} split={split}: {peak}");
+        }
+    }
+    let far = handed_over_peak(&playing, &corner(0.01), "warm", false);
+    assert!(far > 0.05, "a large change starts at rest: {far}");
+    assert!(handed_over_peak(&playing, &corner(0.6356 + 0.001), "cold", false) > 0.05);
+}
+
+/// A preset switch starts at rest, as the circuits do, though both
+/// systems name their amp `power` with the same corners (review: a switch
+/// between two systems' `power` amps carried one amp's state into the
+/// other).
+#[test]
+fn a_preset_switch_starts_the_input_high_pass_at_rest() {
+    let playing = approximations("class_a_ss_amp", |_| {});
+    let next = approximations("tube_preamps_class_a", |_| {});
+    let warm = handed_over_peak(&playing, &next, "warm", false);
+    let cold = handed_over_peak(&playing, &next, "cold", false);
+    assert_eq!(warm, cold);
+    // The same amp in a graph edited from it keeps its state.
+    let edited = approximations("class_a_ss_amp", |h| {
+        for device in &mut h.devices {
+            if let audivane_protocol::HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind {
+                let fit = amp.approximation.as_mut().unwrap();
+                if let audivane_protocol::HarmonicsLayer::Chebyshev(curve) = &mut fit.layers[0] {
+                    curve.amount *= 0.9;
+                }
+            }
+        }
+    });
+    assert!(handed_over_peak(&playing, &edited, "warm", false) < 2e-3);
+}
+
+/// Unnamed graphs (no `system`) pair by the fit's circuit too (review: an
+/// unnamed `pp_triode_amp` then an unnamed `set_amp_cancel`, both `power`
+/// at 0.05 Hz, carried one amp's state into the other).
+#[test]
+fn unnamed_graphs_do_not_pair_unrelated_amps() {
+    let playing = approximations("pp_triode_amp", |h| h.system = None);
+    let next = approximations("set_amp_cancel", |h| h.system = None);
+    assert_eq!(
+        handed_over_peak(&playing, &next, "warm", false),
+        handed_over_peak(&playing, &next, "cold", false)
+    );
+    // A refit of the same unnamed circuit still keeps its state.
+    let refit = approximations("pp_triode_amp", |h| {
+        h.system = None;
+        for device in &mut h.devices {
+            if let audivane_protocol::HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind
+                && let Some(hp) = amp
+                    .approximation
+                    .as_mut()
+                    .and_then(|fit| fit.input_high_pass.as_mut())
+            {
+                hp.corners_hz[0] *= 1.002;
+            }
+        }
+    });
+    let warm = handed_over_peak(&playing, &refit, "warm", false);
+    let same = handed_over_peak(&playing, &playing, "warm", false);
+    assert!((warm - same).abs() < 1e-4, "{warm} vs {same}");
+    assert!(handed_over_peak(&playing, &refit, "cold", false) > 0.05);
+}
+
+/// An edit that moves Harmonics between the whole stage and per-channel
+/// workers keeps an unchanged device's state (review: the power amp's sag
+/// in `tube_pre_ss_power` switches the placement, and the preamp lost its
+/// settled offset).
+#[test]
+fn a_placement_change_keeps_the_input_high_pass() {
+    use audivane_protocol::{HarmonicsDeviceKind, HarmonicsLayer};
+
+    let with_sag = approximations("tube_pre_ss_power", |_| {});
+    let without = approximations("tube_pre_ss_power", |h| {
+        let power = h.devices.iter_mut().find(|d| d.id == "power").unwrap();
+        let HarmonicsDeviceKind::Amplifier(amp) = &mut power.kind else {
+            unreachable!()
+        };
+        for layer in &mut amp.approximation.as_mut().unwrap().layers {
+            if let HarmonicsLayer::Chebyshev(layer) = layer {
+                layer.sag = None;
+            }
+        }
+    });
+    // The silent take-overs refuse a placement change: it warms up.
+    for (playing, next) in [(&with_sag, &without), (&without, &with_sag)] {
+        let peak = handed_over_peak(playing, next, "warm", true);
+        assert!(peak < 2e-3, "{peak}");
+    }
+    assert!(handed_over_peak(&with_sag, &without, "cold", true) > 0.05);
 }

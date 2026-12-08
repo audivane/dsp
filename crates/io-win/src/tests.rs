@@ -1,0 +1,995 @@
+//! The driver on a fake system: a DAC that keeps time with the clock and
+//! records what it is given, and the software endpoints. Real time, short
+//! periods (10 ms).
+
+use crate::Driver;
+use crate::endpoint::{EP_DIRECT, EP_DSP};
+use crate::soft::{SoftCore, SoftEndpoints};
+use crate::system::{CmdEvent, Dac, DacError, DacParams, DacSystem, OpenRequest, Reading, Wake};
+use audivane_io_core::driver::{
+    DriverHandle, EngineAudioProcessor, EngineDriverConfig, NegotiatedChain, RatioNegotiator,
+};
+use audivane_io_core::output_plan::RatioOpen;
+use audivane_protocol::ipc::{DeviceCapabilities, EngineState, RatePolicy, SinkChoice};
+use audivane_protocol::{RateRatio, RateTarget, SampleFormat};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+const PERIOD_MS: u64 = 10;
+
+/// What the fake platform does and saw (one test at a time).
+#[derive(Default)]
+pub(crate) struct World {
+    core: Mutex<Option<Arc<SoftCore>>>,
+    present: AtomicBool,
+    /// Output rates the device plays.
+    rates: Mutex<Vec<u32>>,
+    /// Every sample written (silent periods are not recorded).
+    pub(crate) written: Mutex<Vec<i32>>,
+    silent_periods: AtomicU64,
+    /// Output rate of each open.
+    opens: Mutex<Vec<u32>>,
+    /// Device of each open.
+    devices: Mutex<Vec<String>>,
+    starts: AtomicUsize,
+    stops: AtomicUsize,
+    /// The next wait fails as a lost device.
+    lose: AtomicBool,
+}
+
+pub(crate) fn world() -> &'static World {
+    static W: OnceLock<World> = OnceLock::new();
+    W.get_or_init(World::default)
+}
+
+pub(crate) fn serial() -> MutexGuard<'static, ()> {
+    static L: Mutex<()> = Mutex::new(());
+    L.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn reset_world(rates: &[u32]) -> Arc<SoftCore> {
+    let w = world();
+    let core = SoftCore::new(2);
+    *w.core.lock().unwrap() = Some(Arc::clone(&core));
+    w.present.store(true, Ordering::SeqCst);
+    *w.rates.lock().unwrap() = rates.to_vec();
+    w.written.lock().unwrap().clear();
+    w.silent_periods.store(0, Ordering::SeqCst);
+    w.opens.lock().unwrap().clear();
+    w.devices.lock().unwrap().clear();
+    w.starts.store(0, Ordering::SeqCst);
+    w.stops.store(0, Ordering::SeqCst);
+    w.lose.store(false, Ordering::SeqCst);
+    core
+}
+
+pub(crate) struct FakeEvent {
+    set: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl FakeEvent {
+    fn wait_until(&self, until: Instant) -> bool {
+        let mut g = self.set.lock().unwrap();
+        loop {
+            if std::mem::take(&mut *g) {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= until {
+                return false;
+            }
+            g = self.cv.wait_timeout(g, until - now).unwrap().0;
+        }
+    }
+}
+
+impl CmdEvent for FakeEvent {
+    fn set(&self) {
+        *self.set.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+
+    fn wait(&self, timeout_ms: u32) -> bool {
+        self.wait_until(Instant::now() + Duration::from_millis(u64::from(timeout_ms)))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct FakeError(&'static str, bool);
+
+impl std::fmt::Display for FakeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl DacError for FakeError {
+    fn is_lost(&self) -> bool {
+        self.1
+    }
+}
+
+pub(crate) struct FakeDac {
+    params: DacParams,
+    next: Option<Instant>,
+}
+
+impl Dac for FakeDac {
+    type Error = FakeError;
+    type Event = FakeEvent;
+
+    fn params(&self) -> DacParams {
+        self.params
+    }
+
+    fn start(&mut self) -> Result<(), FakeError> {
+        world().starts.fetch_add(1, Ordering::SeqCst);
+        self.next = Some(Instant::now() + Duration::from_millis(PERIOD_MS));
+        Ok(())
+    }
+
+    fn stop_reset(&mut self) -> Result<(), FakeError> {
+        world().stops.fetch_add(1, Ordering::SeqCst);
+        self.next = None;
+        Ok(())
+    }
+
+    fn wait(&mut self, cmd: &FakeEvent, timeout_ms: u32) -> Result<Wake, FakeError> {
+        if world().lose.swap(false, Ordering::SeqCst) {
+            return Err(FakeError("device lost", true));
+        }
+        let Some(next) = self.next else {
+            return Ok(if cmd.wait(timeout_ms) {
+                Wake::Command
+            } else {
+                Wake::Timeout
+            });
+        };
+        if cmd.wait_until(next) {
+            return Ok(Wake::Command);
+        }
+        self.next = Some(next + Duration::from_millis(PERIOD_MS));
+        Ok(Wake::Buffer)
+    }
+
+    fn reading(&mut self) -> Result<Reading, FakeError> {
+        Ok(Reading {
+            delay_frames: i64::from(self.params.period_frames),
+            qpc_ns: FakeSystem::now_ns(),
+        })
+    }
+
+    fn write(&mut self, samples: &[i32], tap: &mut dyn FnMut(&[u8])) -> Result<(), FakeError> {
+        assert_eq!(
+            samples.len(),
+            (self.params.period_frames * self.params.channels) as usize
+        );
+        tap(&[]);
+        world().written.lock().unwrap().extend_from_slice(samples);
+        Ok(())
+    }
+
+    fn write_silence(&mut self) -> Result<(), FakeError> {
+        world().silent_periods.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn underruns(&self) -> u64 {
+        0
+    }
+
+    fn steady(&self) -> bool {
+        true
+    }
+
+    fn steady_lead(&self) -> i64 {
+        2 * i64::from(self.params.period_frames)
+    }
+}
+
+pub(crate) struct FakeSystem;
+
+impl DacSystem for FakeSystem {
+    type Error = FakeError;
+    type Event = FakeEvent;
+    type Dac = FakeDac;
+    type Endpoints = SoftEndpoints;
+    type ThreadGuard = ();
+    type TimerGuard = ();
+
+    fn event() -> Result<FakeEvent, String> {
+        Ok(FakeEvent {
+            set: Mutex::new(false),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn endpoints(_channels: u32) -> Result<SoftEndpoints, String> {
+        let core = world().core.lock().unwrap().clone().ok_or("no core")?;
+        core.endpoints().ok_or_else(|| "held".into())
+    }
+
+    fn set_idle_rate(rate: u32) {
+        if let Some(core) = world().core.lock().unwrap().clone() {
+            core.set_idle_rate(rate);
+        }
+    }
+
+    fn audio_thread() {}
+
+    fn fine_timer() -> Option<()> {
+        Some(())
+    }
+
+    fn open(req: &OpenRequest) -> Result<(FakeDac, RatioOpen), FakeError> {
+        let w = world();
+        if !w.present.load(Ordering::SeqCst) {
+            return Err(FakeError("no such device", true));
+        }
+        let rates = w.rates.lock().unwrap().clone();
+        let mut refused = Vec::new();
+        for &q in &req.ladder {
+            let Some(out) = q.output_rate(req.graph_rate) else {
+                continue;
+            };
+            if !rates.contains(&out) {
+                refused.push(q);
+                continue;
+            }
+            w.opens.lock().unwrap().push(out);
+            w.devices.lock().unwrap().push(req.device.clone());
+            let params = DacParams {
+                format: SampleFormat::S32,
+                rate: out,
+                channels: req.channels,
+                device_channels: req.channels,
+                period_frames: (u64::from(out) * PERIOD_MS / 1000) as u32,
+                latency_frames: 0,
+            };
+            return Ok((
+                FakeDac { params, next: None },
+                RatioOpen {
+                    ratio: q,
+                    refused,
+                    transient: Vec::new(),
+                },
+            ));
+        }
+        Err(FakeError("rate refused", false))
+    }
+
+    fn probe(_: &str, _: u32, _: &[u32]) -> Result<DeviceCapabilities, String> {
+        Err("no probe in tests".into())
+    }
+
+    fn open_timeout() -> FakeError {
+        FakeError("open timed out", false)
+    }
+
+    fn present(_device: &str) -> bool {
+        world().present.load(Ordering::SeqCst)
+    }
+
+    fn now_ns() -> u64 {
+        static T0: OnceLock<Instant> = OnceLock::new();
+        T0.get_or_init(Instant::now).elapsed().as_nanos() as u64 + 1
+    }
+}
+
+/// A processor that converts the active sink's `f32` exactly to
+/// left-justified `i32` and repeats frames for integer ratios.
+struct TestProcessor {
+    tail: usize,
+    resets: Arc<AtomicUsize>,
+}
+
+fn to_i32(x: f32) -> i32 {
+    (f64::from(x) * 2_147_483_648.0).clamp(i32::MIN as f64, i32::MAX as f64) as i32
+}
+
+impl EngineAudioProcessor for TestProcessor {
+    fn process_block(
+        &mut self,
+        active_sink: SinkChoice,
+        dsp_in: &[f32],
+        direct_in: &[f32],
+        out: &mut [i32],
+        channels: usize,
+        ratio: RateRatio,
+        _graph_rate: u32,
+        _in_pos: u64,
+    ) {
+        let src = if active_sink == SinkChoice::Direct {
+            direct_in
+        } else {
+            dsp_in
+        };
+        let r = ratio.up.max(1) as usize;
+        let frames_out = out.len() / channels;
+        for f in 0..frames_out {
+            let i = (f / r).min(src.len() / channels - 1);
+            for c in 0..channels {
+                out[f * channels + c] = to_i32(src[i * channels + c]);
+            }
+        }
+    }
+
+    fn run_selftest_direct(&mut self, input: &[f32], out: &mut [i32]) {
+        for (o, i) in out.iter_mut().zip(input) {
+            *o = to_i32(*i);
+        }
+    }
+
+    fn poll_updates(&mut self, _: SinkChoice, _: u32, _: RateRatio, _: bool) {}
+
+    fn latency_out_frames(&self, _: SinkChoice) -> usize {
+        0
+    }
+
+    fn reset_dsp_state(&mut self) {
+        self.resets.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn chain_tail_frames(&self, sink: SinkChoice) -> usize {
+        if sink == SinkChoice::Dsp {
+            self.tail
+        } else {
+            0
+        }
+    }
+}
+
+fn config(target: RateTarget) -> EngineDriverConfig {
+    EngineDriverConfig {
+        device: "fake".into(),
+        dsp_rate_target: target,
+        rate_policy: RatePolicy::default(),
+        ..EngineDriverConfig::default()
+    }
+}
+
+type Negotiations = Arc<Mutex<Vec<(u32, RateRatio, SinkChoice)>>>;
+
+fn spawn(
+    cfg: EngineDriverConfig,
+    tail: usize,
+) -> (Driver<FakeSystem>, Negotiations, Arc<AtomicUsize>) {
+    spawn_answering(cfg, tail, |_| NegotiatedChain::default())
+}
+
+/// [`spawn`] with the engine's answer to each negotiation (by device).
+fn spawn_answering(
+    cfg: EngineDriverConfig,
+    tail: usize,
+    answer: impl Fn(&str) -> NegotiatedChain + Send + Sync + 'static,
+) -> (Driver<FakeSystem>, Negotiations, Arc<AtomicUsize>) {
+    let negs: Negotiations = Arc::default();
+    let n = Arc::clone(&negs);
+    let neg: RatioNegotiator = Arc::new(move |dev, rate, ratio, sink, _fmt, _key| {
+        n.lock().unwrap().push((rate, ratio, sink));
+        answer(dev)
+    });
+    let resets = Arc::new(AtomicUsize::new(0));
+    let p = TestProcessor {
+        tail,
+        resets: Arc::clone(&resets),
+    };
+    let eps = FakeSystem::endpoints(2).unwrap();
+    let d = Driver::<FakeSystem>::spawn_with(cfg, p, Some(neg), None, eps).unwrap();
+    (d, negs, resets)
+}
+
+/// A stereo test sequence of 24-bit values (never two zero samples in a
+/// row), as `f32`.
+fn sequence(frames: usize, seed: u32) -> (Vec<f32>, Vec<i32>) {
+    let mut x = seed.max(1);
+    let mut f = Vec::with_capacity(frames * 2);
+    let mut i = Vec::with_capacity(frames * 2);
+    for _ in 0..frames * 2 {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        let v = ((x >> 8) as i32 - (1 << 23)) | 1;
+        i.push(v << 8);
+        f.push((v << 8) as f32 / 2_147_483_648.0);
+    }
+    (f, i)
+}
+
+fn wait_for(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(secs);
+    while !ok() {
+        assert!(Instant::now() < until, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn play(core: &Arc<SoftCore>, ep: usize, rate: u32, samples: &[f32]) {
+    let mut w = core.writer(ep).expect("writer");
+    assert!(w.begin(rate, Duration::from_secs(5)));
+    let target = w.target_frames(rate);
+    w.write_paced(samples, target, &|| false);
+    w.end();
+    assert!(w.drain(Duration::from_secs(10)));
+}
+
+/// The written samples from the first non-zero one on.
+fn written_from_first_sound() -> Vec<i32> {
+    let w = world().written.lock().unwrap();
+    let first = w.iter().position(|&s| s != 0).unwrap_or(w.len());
+    w[first..].to_vec()
+}
+
+#[test]
+fn direct_is_bit_exact_from_the_first_frame() {
+    let _l = serial();
+    let core = reset_world(&[44_100, 48_000, 96_000]);
+    let (d, negs, _) = spawn(config(RateTarget::Off), 0);
+    let (f, expect) = sequence(48_000 / 2, 7);
+    play(&core, EP_DIRECT, 48_000, &f);
+    wait_for("the stream to stop", 5, || {
+        world().stops.load(Ordering::SeqCst) >= 1
+    });
+    let got = written_from_first_sound();
+    assert!(got.len() >= expect.len());
+    assert_eq!(&got[..expect.len()], &expect[..]);
+    assert!(got[expect.len()..].iter().all(|&s| s == 0));
+    let snap = d.snapshot();
+    assert_eq!(snap.gaps.ring_underruns, 0);
+    assert_eq!(snap.state, EngineState::Ready);
+    assert!(negs.lock().unwrap().iter().all(|n| n.0 == 48_000));
+    d.stop();
+}
+
+#[test]
+fn a_new_rate_reopens_and_plays_there() {
+    let _l = serial();
+    let core = reset_world(&[44_100, 48_000, 88_200, 96_000]);
+    let (d, negs, _) = spawn(config(RateTarget::Off), 0);
+    let (f, expect) = sequence(4410, 3);
+    play(&core, EP_DIRECT, 44_100, &f);
+    wait_for("the stream to stop", 5, || {
+        world().stops.load(Ordering::SeqCst) >= 1
+    });
+    assert_eq!(world().opens.lock().unwrap().last(), Some(&44_100));
+    assert!(
+        negs.lock()
+            .unwrap()
+            .contains(&(44_100, RateRatio::ONE, SinkChoice::Direct))
+    );
+    // Reopened before the first frame: no fade, bit-exact.
+    let got = written_from_first_sound();
+    assert_eq!(&got[..expect.len()], &expect[..]);
+    assert_eq!(d.snapshot().graph_rate, 44_100);
+    d.stop();
+}
+
+#[test]
+fn dsp_upsamples_at_the_resolved_ratio() {
+    let _l = serial();
+    let core = reset_world(&[48_000, 96_000, 192_000]);
+    let (d, negs, _) = spawn(config(RateTarget::Ratio(2)), 0);
+    let (f, _) = sequence(4800, 5);
+    play(&core, EP_DSP, 48_000, &f);
+    wait_for("the stream to stop", 5, || {
+        world().stops.load(Ordering::SeqCst) >= 1
+    });
+    assert_eq!(world().opens.lock().unwrap().last(), Some(&96_000));
+    assert!(
+        negs.lock()
+            .unwrap()
+            .contains(&(48_000, RateRatio::integer(2), SinkChoice::Dsp))
+    );
+    let snap = d.snapshot();
+    assert_eq!(snap.output_rate, 96_000);
+    assert_eq!(snap.ratio, RateRatio::integer(2));
+    d.stop();
+}
+
+#[test]
+fn the_idle_endpoint_is_consumed_at_its_own_rate() {
+    let _l = serial();
+    let core = reset_world(&[44_100, 48_000]);
+    let (d, _, _) = spawn(config(RateTarget::Off), 0);
+    // A DSP client at 44.1 kHz keeps running while Direct plays 48 kHz.
+    let c = Arc::clone(&core);
+    let stop = Arc::new(AtomicBool::new(false));
+    let s = Arc::clone(&stop);
+    let dsp_client = std::thread::spawn(move || {
+        let mut w = c.writer(EP_DSP).unwrap();
+        assert!(w.begin(44_100, Duration::from_secs(5)));
+        let block = vec![0.001f32; 2 * 441];
+        let target = w.target_frames(44_100);
+        while !s.load(Ordering::SeqCst) {
+            w.write_paced(&block, target, &|| s.load(Ordering::SeqCst));
+        }
+        w.end();
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let (f, _) = sequence(48_000, 9);
+    let before = (core.stats(EP_DSP).consumed, core.stats(EP_DIRECT).consumed);
+    play(&core, EP_DIRECT, 48_000, &f);
+    let after = (core.stats(EP_DSP).consumed, core.stats(EP_DIRECT).consumed);
+    stop.store(true, Ordering::SeqCst);
+    dsp_client.join().unwrap();
+    let dsp = (after.0 - before.0) as f64;
+    let direct = (after.1 - before.1) as f64;
+    assert!(direct >= 48_000.0);
+    let ratio = dsp / direct;
+    assert!(
+        (ratio - 44_100.0 / 48_000.0).abs() < 0.05,
+        "idle share {ratio}"
+    );
+    d.stop();
+}
+
+#[test]
+fn the_stream_end_flushes_the_tail_then_stops() {
+    let _l = serial();
+    let core = reset_world(&[48_000]);
+    let (d, _, resets) = spawn(config(RateTarget::Off), 960);
+    let (f, _) = sequence(4800, 11);
+    play(&core, EP_DSP, 48_000, &f);
+    wait_for("the stream to stop", 5, || {
+        world().stops.load(Ordering::SeqCst) >= 1
+    });
+    assert!(world().silent_periods.load(Ordering::SeqCst) >= 3);
+    assert!(resets.load(Ordering::SeqCst) >= 1);
+    let snap = d.snapshot();
+    assert_eq!(snap.state, EngineState::Ready);
+    assert_eq!(snap.gaps.idle_stops, 1);
+    d.stop();
+}
+
+#[test]
+fn a_missing_device_runs_on_the_own_clock_and_opens_when_back() {
+    let _l = serial();
+    let core = reset_world(&[48_000]);
+    world().present.store(false, Ordering::SeqCst);
+    let (d, _, _) = spawn(config(RateTarget::Off), 0);
+    let snap = d.snapshot();
+    assert!(snap.waiting_for_device);
+    assert_eq!(snap.state, EngineState::Error);
+    // A client still plays in real time (into nothing).
+    let (f, _) = sequence(4800, 13);
+    let t0 = Instant::now();
+    play(&core, EP_DSP, 48_000, &f);
+    let took = t0.elapsed();
+    assert!(took >= Duration::from_millis(60), "took {took:?}");
+    assert!(core.stats(EP_DSP).consumed >= 4800);
+    assert!(world().opens.lock().unwrap().is_empty());
+    world().present.store(true, Ordering::SeqCst);
+    wait_for("the device to open", 5, || {
+        !world().opens.lock().unwrap().is_empty() && d.snapshot().state == EngineState::Ready
+    });
+    assert!(!d.snapshot().waiting_for_device);
+    d.stop();
+}
+
+#[test]
+fn a_lost_device_is_waited_for() {
+    let _l = serial();
+    let core = reset_world(&[48_000]);
+    let (d, _, _) = spawn(config(RateTarget::Off), 0);
+    let c = Arc::clone(&core);
+    let client = std::thread::spawn(move || {
+        let (f, _) = sequence(48_000, 17);
+        play(&c, EP_DSP, 48_000, &f);
+    });
+    wait_for("playback", 5, || d.snapshot().state == EngineState::Playing);
+    world().present.store(false, Ordering::SeqCst);
+    world().lose.store(true, Ordering::SeqCst);
+    wait_for("the wait for the device", 5, || {
+        d.snapshot().waiting_for_device
+    });
+    world().present.store(true, Ordering::SeqCst);
+    client.join().unwrap();
+    wait_for("the reopen", 5, || world().opens.lock().unwrap().len() >= 2);
+    d.stop();
+}
+
+#[test]
+fn release_and_acquire() {
+    let _l = serial();
+    let _core = reset_world(&[48_000]);
+    let (d, _, _) = spawn(config(RateTarget::Off), 0);
+    wait_for("ready", 5, || d.snapshot().state == EngineState::Ready);
+    d.release_device().unwrap();
+    assert_eq!(d.snapshot().state, EngineState::Idle);
+    assert_eq!(d.snapshot().output_rate, 0);
+    d.acquire_device().unwrap();
+    assert_eq!(d.snapshot().state, EngineState::Ready);
+    assert_eq!(world().opens.lock().unwrap().len(), 2);
+    d.stop();
+}
+
+#[test]
+fn a_config_change_reopens_at_the_new_ratio() {
+    let _l = serial();
+    let _core = reset_world(&[48_000, 96_000, 192_000]);
+    let (d, _, _) = spawn(config(RateTarget::Off), 0);
+    wait_for("ready", 5, || d.snapshot().state == EngineState::Ready);
+    d.update_config(config(RateTarget::Ratio(4)), false);
+    // The audio thread reopens once a stream starts (decide_rt_reopen).
+    let core = world().core.lock().unwrap().clone().unwrap();
+    let (f, _) = sequence(4800, 19);
+    play(&core, EP_DSP, 48_000, &f);
+    assert_eq!(world().opens.lock().unwrap().last(), Some(&192_000));
+    d.stop();
+}
+
+/// Where `seq` starts in `written` (`None` when it is not there whole).
+fn find(written: &[i32], seq: &[i32]) -> Option<usize> {
+    written.windows(seq.len()).position(|w| w == seq)
+}
+
+#[test]
+fn back_to_back_direct_files_at_two_rates_are_both_bit_exact() {
+    let _l = serial();
+    let core = reset_world(&[44_100, 48_000, 96_000]);
+    let (d, _, _) = spawn(config(RateTarget::Off), 0);
+    let (a, expect_a) = sequence(4800, 21);
+    let (b, expect_b) = sequence(4410, 23);
+    // The second starts as soon as the first is consumed, while its
+    // stream still drains on the device.
+    play(&core, EP_DIRECT, 48_000, &a);
+    play(&core, EP_DIRECT, 44_100, &b);
+    wait_for("both streams to stop", 5, || {
+        world().opens.lock().unwrap().last() == Some(&44_100)
+            && d.snapshot().state == EngineState::Ready
+    });
+    let w = world().written.lock().unwrap().clone();
+    assert!(find(&w, &expect_a).is_some(), "the first file is not whole");
+    assert!(
+        find(&w, &expect_b).is_some(),
+        "the second file is not bit-exact from its first frame"
+    );
+    assert_eq!(d.snapshot().gaps.fade_ins, 0);
+    d.stop();
+}
+
+#[test]
+fn a_live_reopen_fades_out_and_back_in() {
+    let _l = serial();
+    let core = reset_world(&[48_000, 96_000]);
+    let (d, _, _) = spawn(config(RateTarget::Off), 0);
+    // A steady level, so a cut shows as a step.
+    let c = Arc::clone(&core);
+    let stop = Arc::new(AtomicBool::new(false));
+    let s = Arc::clone(&stop);
+    let client = std::thread::spawn(move || {
+        let mut w = c.writer(EP_DSP).unwrap();
+        assert!(w.begin(48_000, Duration::from_secs(5)));
+        let block = vec![0.25f32; 2 * 480];
+        let target = w.target_frames(48_000);
+        while !s.load(Ordering::SeqCst) {
+            w.write_paced(&block, target, &|| s.load(Ordering::SeqCst));
+        }
+        w.end();
+    });
+    wait_for("playback", 5, || d.snapshot().state == EngineState::Playing);
+    std::thread::sleep(Duration::from_millis(100));
+    let opens = world().opens.lock().unwrap().len();
+    d.update_config(config(RateTarget::Ratio(2)), true);
+    wait_for("the reopen", 5, || {
+        world().opens.lock().unwrap().len() > opens && d.snapshot().state == EngineState::Playing
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    stop.store(true, Ordering::SeqCst);
+    client.join().unwrap();
+    let full = to_i32(0.25);
+    let w = world().written.lock().unwrap().clone();
+    let left: Vec<i32> = w.iter().step_by(2).copied().collect();
+    // The first stretch of silence after playback started is the reopen.
+    let start = left.iter().position(|&x| x == full).unwrap();
+    let gap = start + left[start..].iter().position(|&x| x == 0).unwrap();
+    // Before it, a ramp down (no step from full scale to zero).
+    assert!(left[gap - 1] < full / 50, "cut at {}", left[gap - 1]);
+    let ramp = &left[gap - 200..gap];
+    assert!(ramp.windows(2).all(|p| p[1] <= p[0]), "not a fade out");
+    // After it, the same stream fades back in.
+    let back = gap + left[gap..].iter().position(|&x| x != 0).unwrap();
+    assert!(left[back] < full / 50, "restart at {}", left[back]);
+    assert_eq!(d.snapshot().gaps.fade_ins, 1);
+    d.stop();
+}
+
+#[test]
+fn a_superseded_open_is_closed_without_playing() {
+    let _l = serial();
+    let core = reset_world(&[48_000]);
+    // The engine is already on "b" when the driver opens "a".
+    let (d, _, _) = spawn_answering(config(RateTarget::Off), 0, |dev| NegotiatedChain {
+        superseded: dev != "b",
+        ..NegotiatedChain::default()
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(world().devices.lock().unwrap().as_slice(), ["fake"]);
+    assert_ne!(d.snapshot().state, EngineState::Ready);
+    // A client plays into nothing meanwhile: no device writes.
+    let (f, _) = sequence(960, 25);
+    play(&core, EP_DIRECT, 48_000, &f);
+    assert_eq!(world().starts.load(Ordering::SeqCst), 0);
+    // The queued change opens "b".
+    let mut cfg = config(RateTarget::Off);
+    cfg.device = "b".into();
+    d.update_config(cfg, false);
+    wait_for("b to open", 5, || d.snapshot().state == EngineState::Ready);
+    assert_eq!(world().devices.lock().unwrap().last().unwrap(), "b");
+    d.stop();
+}
+
+#[test]
+fn a_forced_reopen_recovers_from_a_failed_chain() {
+    let _l = serial();
+    let _core = reset_world(&[48_000]);
+    let fail = Arc::new(AtomicBool::new(true));
+    let f = Arc::clone(&fail);
+    let (d, _, _) = spawn_answering(config(RateTarget::Off), 0, move |_| {
+        if f.load(Ordering::SeqCst) {
+            NegotiatedChain {
+                error: Some("no chain".into()),
+                fatal: true,
+                ..NegotiatedChain::default()
+            }
+        } else {
+            NegotiatedChain::default()
+        }
+    });
+    wait_for("the error", 5, || d.snapshot().state == EngineState::Error);
+    // An acquire of a held device that cannot play says why.
+    let err = d.acquire_device().unwrap_err();
+    assert!(err.contains("no chain"), "{err}");
+    // A release and acquire with the chain still failing: the rebuild's
+    // error, not a success.
+    d.release_device().unwrap();
+    let err = d.acquire_device().unwrap_err();
+    assert!(err.contains("no chain"), "{err}");
+    // A config edit that fixes the chain forces a reopen: playable again.
+    fail.store(false, Ordering::SeqCst);
+    d.update_config(config(RateTarget::Off), true);
+    wait_for("ready", 5, || d.snapshot().state == EngineState::Ready);
+    d.acquire_device().unwrap();
+    d.stop();
+}
+
+#[test]
+fn a_stream_back_during_the_flush_shows_its_sink() {
+    let _l = serial();
+    let core = reset_world(&[48_000]);
+    // A long tail: the flush lasts 200 ms.
+    let (d, _, _) = spawn(config(RateTarget::Off), 9600);
+    let (a, _) = sequence(2400, 27);
+    play(&core, EP_DSP, 48_000, &a);
+    wait_for("the flush", 5, || d.snapshot().active_sink.is_none());
+    assert_eq!(d.snapshot().state, EngineState::Playing);
+    let c = Arc::clone(&core);
+    let client = std::thread::spawn(move || {
+        let (b, _) = sequence(48_000, 29);
+        play(&c, EP_DSP, 48_000, &b);
+    });
+    wait_for("the sink again", 5, || {
+        d.snapshot().active_sink == Some(SinkChoice::Dsp)
+    });
+    assert_eq!(world().starts.load(Ordering::SeqCst), 1);
+    client.join().unwrap();
+    d.stop();
+}
+
+/// The control thread takes only the answer to its own request.
+#[test]
+fn answers_to_expired_requests_are_dropped() {
+    use crate::control::{Control, CtrlMsg};
+    use crate::rt::{RtCmd, RtEvent};
+    use crate::shared::Shared;
+
+    let _l = serial();
+    let _core = reset_world(&[48_000, 96_000]);
+    let shared = Arc::new(Shared::new(480, 48_000));
+    let ctrl_event = Arc::new(FakeSystem::event().unwrap());
+    let cmd_event = Arc::new(FakeSystem::event().unwrap());
+    let (_tx, rx) = std::sync::mpsc::sync_channel::<CtrlMsg<FakeError>>(4);
+    let (cmd_tx, mut cmd_rx) = rtrb::RingBuffer::<RtCmd>::new(8);
+    let (mut ev_tx, ev_rx) = rtrb::RingBuffer::<RtEvent<FakeError>>::new(8);
+    let (started, _) = std::sync::mpsc::sync_channel(1);
+    let cfg = config(RateTarget::Off);
+    let desired = cfg.desired_dsp(0);
+    let mut ctl = Control::<FakeSystem>::new(
+        cfg,
+        shared,
+        rx,
+        ev_rx,
+        Arc::clone(&ctrl_event),
+        cmd_tx,
+        cmd_event,
+        None,
+        desired,
+        started,
+    );
+    let params = |rate| DacParams {
+        format: SampleFormat::S32,
+        rate,
+        channels: 2,
+        device_channels: 2,
+        period_frames: rate / 100,
+        latency_frames: 0,
+    };
+    // A late answer to an open that expired is already queued.
+    ev_tx
+        .push(RtEvent::Opened {
+            id: 0,
+            result: Ok((params(48_000), RatioOpen::default())),
+        })
+        .ok()
+        .unwrap();
+    // The "audio thread" answers the real request after a moment.
+    let ev = Arc::clone(&ctrl_event);
+    let rt = std::thread::spawn(move || {
+        let mut answered = 0;
+        let until = Instant::now() + Duration::from_secs(5);
+        while answered < 2 && Instant::now() < until {
+            match cmd_rx.pop() {
+                Ok(RtCmd::Open { id, .. }) => {
+                    std::thread::sleep(Duration::from_millis(30));
+                    ev_tx
+                        .push(RtEvent::Opened {
+                            id,
+                            result: Ok((params(96_000), RatioOpen::default())),
+                        })
+                        .ok()
+                        .unwrap();
+                    ev.set();
+                    answered += 1;
+                }
+                Ok(RtCmd::Close { id, .. }) => {
+                    // A stale close answer first, then the real one.
+                    let _ = ev_tx.push(RtEvent::Closed { id: id - 1 });
+                    std::thread::sleep(Duration::from_millis(50));
+                    let _ = ev_tx.push(RtEvent::Closed { id });
+                    ev.set();
+                    answered += 1;
+                }
+                _ => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    });
+    let req = OpenRequest {
+        device: "fake".into(),
+        graph_rate: 96_000,
+        ladder: vec![RateRatio::ONE],
+        quantum: 960,
+        formats: vec![SampleFormat::S32],
+        caps: None,
+        channels: 2,
+        channel_map: Vec::new(),
+    };
+    let (p, _) = ctl.open_remote(req).unwrap();
+    assert_eq!(p.rate, 96_000, "took the expired open's answer");
+    let t0 = Instant::now();
+    ctl.close_remote(false);
+    assert!(
+        t0.elapsed() >= Duration::from_millis(40),
+        "took the expired close's answer"
+    );
+    rt.join().unwrap();
+}
+
+/// A live reopen from `from` to `to` (input 48 kHz): the fade-out plays
+/// exactly its frames, and the stream resumes at the next input frame.
+fn reopen_keeps_every_frame(from: RateTarget, up_from: usize, to: RateTarget, up_to: usize) {
+    let _l = serial();
+    let core = reset_world(&[48_000, 96_000]);
+    let (d, _, _) = spawn(config(from), 0);
+    // Left: the input frame's number; right: a full-scale marker that only
+    // an unfaded frame carries.
+    let c = Arc::clone(&core);
+    let stop = Arc::new(AtomicBool::new(false));
+    let s = Arc::clone(&stop);
+    let client = std::thread::spawn(move || {
+        let mut w = c.writer(EP_DSP).unwrap();
+        assert!(w.begin(48_000, Duration::from_secs(5)));
+        let target = w.target_frames(48_000);
+        let mut k = 0u32;
+        let mut block = vec![0f32; 2 * 480];
+        while !s.load(Ordering::SeqCst) {
+            for f in block.as_chunks_mut::<2>().0 {
+                k += 1;
+                f[0] = k as f32 / (1 << 20) as f32;
+                f[1] = 0.5;
+            }
+            w.write_paced(&block, target, &|| s.load(Ordering::SeqCst));
+        }
+        w.end();
+    });
+    wait_for("playback", 5, || d.snapshot().state == EngineState::Playing);
+    std::thread::sleep(Duration::from_millis(100));
+    let opens = world().opens.lock().unwrap().len();
+    d.update_config(config(to), true);
+    wait_for("the reopen", 5, || {
+        world().opens.lock().unwrap().len() > opens && d.snapshot().state == EngineState::Playing
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    stop.store(true, Ordering::SeqCst);
+    client.join().unwrap();
+    d.stop();
+
+    let w = world().written.lock().unwrap().clone();
+    let full = 1 << 30;
+    let marker: Vec<i32> = w.iter().skip(1).step_by(2).copied().collect();
+    let index = |i: usize| (w[2 * i] >> 11) as usize - 1;
+    let start = marker.iter().position(|&m| m == full).unwrap();
+    let gap = start + marker[start..].iter().position(|&m| m == 0).unwrap();
+    let last = gap - 1 - marker[..gap].iter().rev().position(|&m| m == full).unwrap();
+    let first = gap + marker[gap..].iter().position(|&m| m == full).unwrap();
+    // The fade-out is exactly its 25 ms at the old rate (its last frame at
+    // gain 0), the fade-in its 25 ms at the new rate (its first at 0).
+    let fade_out = 48_000 * up_from * 25 / 1000;
+    let fade_in = 48_000 * up_to * 25 / 1000;
+    assert_eq!(gap - last, fade_out, "the fade-out length");
+    assert!(marker[last + 1..gap].iter().all(|&m| m > 0 && m < full));
+    assert_eq!(marker[first - fade_in], 0, "the fade-in length");
+    assert!(
+        marker[first - fade_in + 1..first]
+            .iter()
+            .all(|&m| m > 0 && m < full)
+    );
+    // No input frame skipped or played twice across the reopen.
+    assert_eq!(
+        index(first) - index(last) - 1,
+        fade_out / up_from + fade_in / up_to,
+        "input frames between the last full frame before the reopen and the first after it"
+    );
+}
+
+#[test]
+fn a_live_reopen_resumes_at_the_next_input_frame() {
+    reopen_keeps_every_frame(RateTarget::Off, 1, RateTarget::Ratio(2), 2);
+}
+
+#[test]
+fn a_live_reopen_from_an_upsampled_stream_resumes_at_the_next_input_frame() {
+    reopen_keeps_every_frame(RateTarget::Ratio(2), 2, RateTarget::Off, 1);
+}
+
+#[test]
+fn a_direct_file_after_a_stream_that_ended_fading_in_is_bit_exact() {
+    let _l = serial();
+    let core = reset_world(&[48_000]);
+    let (d, _, _) = spawn(config(RateTarget::Off), 0);
+    // A stream with little queued, cut by a forced reopen: it fades back in
+    // and ends before the fade-in does.
+    let c = Arc::clone(&core);
+    let stop = Arc::new(AtomicBool::new(false));
+    let s = Arc::clone(&stop);
+    let client = std::thread::spawn(move || {
+        let mut w = c.writer(EP_DIRECT).unwrap();
+        assert!(w.begin(48_000, Duration::from_secs(5)));
+        let block = vec![0.25f32; 2 * 240];
+        while !s.load(Ordering::SeqCst) {
+            w.write_paced(&block, 720, &|| s.load(Ordering::SeqCst));
+        }
+        w.end();
+    });
+    wait_for("playback", 5, || d.snapshot().state == EngineState::Playing);
+    std::thread::sleep(Duration::from_millis(100));
+    let opens = world().opens.lock().unwrap().len();
+    d.update_config(config(RateTarget::Off), true);
+    wait_for("the reopen", 5, || {
+        world().opens.lock().unwrap().len() > opens
+    });
+    stop.store(true, Ordering::SeqCst);
+    client.join().unwrap();
+    // The next file at the same rate, on the running device.
+    let (b, expect_b) = sequence(4800, 31);
+    play(&core, EP_DIRECT, 48_000, &b);
+    wait_for("the stop", 5, || d.snapshot().state == EngineState::Ready);
+    assert_eq!(d.snapshot().gaps.fade_ins, 1);
+    let w = world().written.lock().unwrap().clone();
+    assert!(
+        find(&w, &expect_b).is_some(),
+        "the new file is not bit-exact from its first frame"
+    );
+    d.stop();
+}

@@ -832,3 +832,379 @@ fn feedback_amp_input_bias_sets_the_preamp_load() {
     );
     assert!((2.0..2.2).contains(&(edited / standard)));
 }
+
+/// One unfitted approximation with the se_triode_high_mu curve (its
+/// harmonics kept) at `drive_db` (its edge at `1 / d`), clipping like a
+/// solid-state device, input and output jacks at 1 V, after a Source at
+/// `source_v`: its input reaches `source_v` times the gain switch.
+fn unfitted_layer(drive_db: f64, source_v: f64, gain: AmpGain) -> HarmonicsConfig {
+    unfitted_layer_with(drive_db, source_v, gain, |_| {})
+}
+
+fn unfitted_layer_with(
+    drive_db: f64,
+    source_v: f64,
+    gain: AmpGain,
+    edit: impl FnOnce(&mut HarmonicsAmplifier),
+) -> HarmonicsConfig {
+    let mut device = line("amplifier", 1.0, 1.0);
+    let HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind else {
+        unreachable!()
+    };
+    let fit = amp.approximation.as_mut().unwrap();
+    fit.layers = vec![HarmonicsLayer::Chebyshev(triode_curve(drive_db))];
+    assert!(fit.circuit_fit.is_none());
+    edit(amp);
+    let mut config = HarmonicsConfig::linear(vec![device], line_input(), source_v);
+    config.devices[0].outputs[0].impedance_ohm = 0.0;
+    config.amp_gain = gain;
+    config
+}
+
+fn triode_curve(drive_db: f64) -> ChebyshevLayer {
+    let HarmonicsLayer::Chebyshev(mut curve) =
+        harmonics_preset("se_triode_high_mu").unwrap().to_layer()
+    else {
+        unreachable!()
+    };
+    curve.enabled = true;
+    curve.drive_db = drive_db;
+    curve.clip = Some(HarmonicsClip::for_device(ClipDevice::SolidState));
+    assert!(curve.levels_db.iter().flatten().count() >= 2, "{curve:?}");
+    curve
+}
+
+fn latency(config: &HarmonicsConfig) -> usize {
+    Harmonics::try_new(config, RATE, 1)
+        .unwrap()
+        .latency_frames()
+}
+
+/// The fundamental and H3 amplitudes of a settled 1 kHz sine of peak `x`
+/// at the device's input (in units of its 1 V jack), in the same units.
+fn tone(stage: &Harmonics, source_v: f64, x: f64) -> (f64, f64) {
+    let mut stage = stage.clone();
+    let period = 48;
+    let n = 100 * period;
+    let mut audio: Vec<f64> = (0..2 * n)
+        .map(|i| x / source_v * (std::f64::consts::TAU * i as f64 / period as f64).sin())
+        .collect();
+    for block in audio.chunks_mut(256) {
+        stage.process(&mut [block]);
+    }
+    let tail = &audio[n..];
+    let bin = |k: f64| {
+        let (re, im) = tail
+            .iter()
+            .enumerate()
+            .fold((0.0, 0.0), |(re, im), (i, y)| {
+                let w = std::f64::consts::TAU * k * i as f64 / period as f64;
+                (re + y * w.cos(), im + y * w.sin())
+            });
+        2.0 * re.hypot(im) / n as f64
+    };
+    (bin(1.0), bin(3.0))
+}
+
+#[test]
+fn unfitted_layer_plays_its_clip_core_only_when_the_input_passes_its_edge() {
+    // Drive -6 dB: the curve's own edge is at x = 1.995 (6 dB). The gate
+    // allows 0.01 dB for rounding in the reach.
+    let edge = |db: f64| 10f64.powf((6.0 + db) / 20.0);
+    for (source_v, gain, core) in [
+        (1.5, AmpGain::Unity, false),
+        (edge(0.0), AmpGain::Unity, false),
+        (edge(0.009), AmpGain::Unity, false),
+        (edge(0.011), AmpGain::Unity, true),
+        (4.0, AmpGain::Unity, true),
+        // The gain switch moves the reach: 1.5 V at +6 dB passes the edge.
+        (1.5, AmpGain::Plus6, true),
+    ] {
+        let frames = latency(&unfitted_layer(-6.0, source_v, gain));
+        assert_eq!(frames > 0, core, "{source_v} V, {gain:?}: latency {frames}");
+    }
+    // A quiet Source keeps its level through the gain switch: 0.1 V at
+    // +6 dB reaches 0.2 of a drive-0 curve's edge.
+    assert_eq!(latency(&unfitted_layer(0.0, 0.1, AmpGain::Plus6)), 0);
+    assert!(latency(&unfitted_layer(0.0, 0.8, AmpGain::Plus6)) > 0);
+}
+
+#[test]
+fn unfitted_layer_clip_core_uses_the_default_clip_curve() {
+    // The editor shows the default curve when none is stored: the gate
+    // plays the core either way.
+    let stored = unfitted_layer(0.0, 1.0, AmpGain::Plus6);
+    let implicit = unfitted_layer_with(0.0, 1.0, AmpGain::Plus6, |amp| {
+        let HarmonicsLayer::Chebyshev(curve) = &mut amp.approximation.as_mut().unwrap().layers[0]
+        else {
+            unreachable!()
+        };
+        curve.clip = None;
+    });
+    assert!(latency(&stored) > 0);
+    assert_eq!(latency(&implicit), latency(&stored));
+}
+
+#[test]
+fn unfitted_layer_reads_the_same_curve_in_the_bank_as_in_its_core() {
+    // Reach 1.5 (inside the edge at 1.995): the bank, past full scale
+    // reading the curve and then the clip curve. Reach 4: the clip core.
+    let bank = Harmonics::try_new(&unfitted_layer(-6.0, 1.5, AmpGain::Unity), RATE, 1).unwrap();
+    let core = Harmonics::try_new(&unfitted_layer(-6.0, 4.0, AmpGain::Unity), RATE, 1).unwrap();
+    assert_eq!(bank.latency_frames(), 0);
+    assert!(core.latency_frames() > 0);
+    // Both sides of full scale (x = 1) and of the curve's edge (x = 1/d).
+    for x in [0.9, 1.1, 1.8, 2.2] {
+        let (f_bank, h_bank) = tone(&bank, 1.5, x);
+        let (f_core, h_core) = tone(&core, 4.0, x);
+        assert!(h_core > 1e-4 * x, "{x}: the curve has harmonics ({h_core})");
+        assert!(
+            (f_bank / f_core - 1.0).abs() < 0.02,
+            "{x}: {f_bank} against {f_core}"
+        );
+        assert!(
+            (h_bank / h_core - 1.0).abs() < 0.25,
+            "{x}: H3 {h_bank} against {h_core}"
+        );
+    }
+    // Past the edge it saturates: from x = 3 to 6 the output grows by
+    // under a tenth of the input's growth.
+    let grow = tone(&bank, 1.5, 6.0).0 - tone(&bank, 1.5, 3.0).0;
+    assert!(grow < 0.1 * 3.0, "{grow}");
+    // An over far past the reach (as from an upstream device) is held
+    // near the clip, not passed at unity.
+    let (held, _) = tone(&bank, 1.5, 4.0);
+    assert!(held < 3.0, "{held}");
+}
+
+#[test]
+fn a_picked_approximation_plays_its_own_input_gain() {
+    // The device's gain (+12 dB, its circuit's) would take a drive-0 curve
+    // 4x past its edge; the approximation's own gain puts it at the edge.
+    let own = |gain: Option<f64>| {
+        unfitted_layer_with(0.0, 1.0, AmpGain::Unity, |amp| {
+            amp.input_gain_db = 12.0;
+            amp.approximation.as_mut().unwrap().input_gain_db = gain;
+        })
+    };
+    assert!(latency(&own(None)) > 0);
+    assert_eq!(latency(&own(Some(0.0))), 0);
+    let stage = Harmonics::try_new(&own(Some(0.0)), RATE, 1).unwrap();
+    let (f, _) = tone(&stage, 1.0, 0.5);
+    assert!((f - 0.5).abs() < 0.01, "{f}");
+    // The circuit keeps the device's own gain.
+    let HarmonicsDeviceKind::Amplifier(amp) = &own(Some(0.0)).devices[1].kind else {
+        unreachable!()
+    };
+    assert_eq!(amp.input_gain_db_for(HarmonicsModelKind::Circuit), 12.0);
+    assert_eq!(
+        amp.input_gain_db_for(HarmonicsModelKind::Approximation),
+        0.0
+    );
+    // Within the gain range, and never on a recording device.
+    assert!(own(Some(41.0)).validate().is_err());
+    let mut tape = harmonics_system("tape_mastering").unwrap().to_config();
+    for device in &mut tape.devices {
+        if let HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind
+            && let Some(fit) = &mut amp.approximation
+        {
+            fit.input_gain_db = Some(0.0);
+        }
+    }
+    assert!(tape.validate().is_err());
+}
+
+#[test]
+fn a_recording_over_full_scale_does_not_open_the_gate_after_the_source() {
+    // Tape, then the power amp as an unfitted drive-0 curve whose input
+    // sits exactly at the Source's full scale. The virtual DAC clips the
+    // tape's output, so only the gain switch can take the curve past its
+    // edge: +3 dB adds the clip core's latency, Gain 0 does not.
+    let mut config = harmonics_system("tape_then_tubes").unwrap().to_config();
+    config.enabled = true;
+    let source_v = config.devices[0].outputs[0].nominal_peak_v;
+    let power = config
+        .devices
+        .iter_mut()
+        .find(|device| device.id == "power")
+        .unwrap();
+    power.inputs[0].nominal_peak_v = source_v;
+    let HarmonicsDeviceKind::Amplifier(amp) = &mut power.kind else {
+        unreachable!()
+    };
+    amp.input_gain_db = 0.0;
+    amp.active_model = HarmonicsModelKind::Approximation;
+    let fit = amp.approximation.as_mut().unwrap();
+    fit.circuit_fit = None;
+    fit.layers = vec![HarmonicsLayer::Chebyshev(triode_curve(0.0))];
+    // No input high-pass: its gain on a sub-sonic step would take the
+    // curve past its edge at any gain.
+    fit.input_high_pass = None;
+    let unity = latency(&config);
+    config.amp_gain = AmpGain::Plus3;
+    let plus3 = latency(&config);
+    assert_eq!(plus3 - unity, 39, "{unity} -> {plus3}");
+}
+
+#[test]
+fn a_bypassed_preamp_keeps_a_quiet_source_quiet() {
+    // 0.1 V at +6 dB through a preamp whose curve is at 0%, into a
+    // drive-0 curve on a 0.5 V input: 0.4 of its edge. Taken as full scale
+    // at the preamp, it would be twice past it.
+    let mut preamp = line("preamp", 1.0, 1.0);
+    let HarmonicsDeviceKind::Amplifier(amp) = &mut preamp.kind else {
+        unreachable!()
+    };
+    let mut bypassed = triode_curve(0.0);
+    bypassed.amount = 0.0;
+    amp.approximation.as_mut().unwrap().layers = vec![HarmonicsLayer::Chebyshev(bypassed)];
+    let mut config = unfitted_layer(0.0, 0.1, AmpGain::Plus6);
+    config.devices[1].inputs[0].nominal_peak_v = 0.5;
+    config.devices.insert(1, preamp);
+    config.edges = Vec::new();
+    let devices = config.devices.clone();
+    for pair in devices.windows(2) {
+        config.edges.push(edge(
+            &pair[0].id,
+            &pair[0].outputs[0].id,
+            &pair[1].id,
+            &pair[1].inputs[0].id,
+        ));
+    }
+    assert_eq!(latency(&config), 0);
+    // A louder Source still passes the edge through it.
+    config.devices[0].outputs[0].nominal_peak_v = 0.4;
+    assert!(latency(&config) > 0);
+}
+
+#[test]
+fn the_circuit_fit_hash_does_not_follow_the_selected_model() {
+    use audivane_dsp_core::harmonics::fit::circuit_fit_hash;
+    use audivane_protocol::circuit::{LINE_STAGE_REFERENCE, MOSFET_FOLLOWER_REFERENCE};
+
+    // A regulated line stage couples directly into a regulated MOSFET amp
+    // at the circuit's own input gain (0 dB). The approximation's own
+    // gain (-6 dB) must not uncouple them for the circuit's fit.
+    let line_stage = HarmonicsDevice::with_circuit(
+        "line",
+        HarmonicsCircuitModel {
+            model: CircuitModel::LineStage(LINE_STAGE_REFERENCE),
+            solver_rate: CircuitSolverRate::Standard,
+            input_network: None,
+        },
+        2.0,
+    );
+    let mut power = HarmonicsDevice::with_circuit(
+        "power",
+        HarmonicsCircuitModel {
+            model: CircuitModel::MosfetFollower(MOSFET_FOLLOWER_REFERENCE),
+            solver_rate: CircuitSolverRate::Standard,
+            input_network: None,
+        },
+        18.0,
+    );
+    power.inputs[0].nominal_peak_v = 2.0;
+    let HarmonicsDeviceKind::Amplifier(amp) = &mut power.kind else {
+        unreachable!()
+    };
+    amp.approximation = Some(HarmonicsApproximation {
+        layers: vec![HarmonicsLayer::Chebyshev(triode_curve(0.0))],
+        output_network: Some(HarmonicsOutputNetwork {
+            preset: None,
+            nominal_ohm: 8.0,
+            low_hz: None,
+            feedback: None,
+            high: None,
+        }),
+        pp_supply: None,
+        circuit_fit: None,
+        input_gain_db: Some(-6.0),
+        input_high_pass: None,
+    });
+    let mut config = HarmonicsConfig::linear(vec![line_stage, power], speaker(18.0), 1.0);
+    config.validate().unwrap();
+    let hash = |config: &HarmonicsConfig, model| {
+        let mut config = config.clone();
+        let device = config.devices.iter_mut().find(|d| d.id == "power").unwrap();
+        let HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind else {
+            unreachable!()
+        };
+        amp.active_model = model;
+        circuit_fit_hash(&config, "power").unwrap()
+    };
+    let circuit = hash(&config, HarmonicsModelKind::Circuit);
+    assert_eq!(hash(&config, HarmonicsModelKind::Approximation), circuit);
+    // The circuit's own gain still counts.
+    let device = config.devices.iter_mut().find(|d| d.id == "power").unwrap();
+    let HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind else {
+        unreachable!()
+    };
+    amp.input_gain_db = -6.0;
+    assert_ne!(hash(&config, HarmonicsModelKind::Circuit), circuit);
+}
+
+#[test]
+fn the_readout_lists_a_clip_core_the_wiring_opens() {
+    use audivane_dsp_core::harmonics::wiring_readout;
+
+    let mut config = harmonics_system("class_d_amp").unwrap().to_config();
+    config.enabled = true;
+    assert!(
+        wiring_readout(&config, RATE, None)
+            .unwrap()
+            .clipping
+            .is_empty()
+    );
+    config.amp_gain = AmpGain::Plus6;
+    let clipping = wiring_readout(&config, RATE, None).unwrap().clipping;
+    assert_eq!(clipping.len(), 1, "{clipping:?}");
+    assert_eq!(clipping[0].latency_frames, 39);
+    assert!(clipping[0].onset_dbfs > 0.0, "{clipping:?}");
+}
+
+/// The clip-core choice counts an approximation's input high-pass, which
+/// plays ahead of its curve and can take a sub-sonic step up to twice as
+/// far (review: a line approximation at -3 dB curve drive reached about
+/// 1.98x nominal after the filter, past its 1.41x edge, yet played its
+/// static curve). It plays the wired clip core, as the readout lists it.
+#[test]
+fn the_clip_core_choice_counts_the_input_high_pass() {
+    use audivane_dsp_core::harmonics::wiring_readout;
+
+    let mut config = harmonics_system("tube_output_stage").unwrap().to_config();
+    config.enabled = true;
+    config.volume_db = Some(0.0);
+    config.amp_protection = AmpProtection::Off;
+    for device in &mut config.devices {
+        if let HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind {
+            amp.active_model = HarmonicsModelKind::Approximation;
+            let fit = amp.approximation.as_mut().unwrap();
+            assert!(fit.input_high_pass.is_some());
+            fit.circuit_fit = None;
+            let HarmonicsLayer::Chebyshev(curve) = &mut fit.layers[0] else {
+                unreachable!()
+            };
+            curve.drive_db = -3.0;
+            curve.clip = None;
+        }
+    }
+    let stage = Harmonics::try_new(&config, RATE, 1).unwrap();
+    assert!(stage.latency_frames() > 0, "plays its clip core");
+    let clipping = wiring_readout(&config, RATE, None).unwrap().clipping;
+    assert_eq!(clipping.len(), 1, "{clipping:?}");
+    assert_eq!(clipping[0].latency_frames as usize, stage.latency_frames());
+
+    // Without the high-pass its reach stays inside the edge: the static
+    // curve, no latency.
+    for device in &mut config.devices {
+        if let HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind {
+            amp.approximation.as_mut().unwrap().input_high_pass = None;
+        }
+    }
+    assert_eq!(
+        Harmonics::try_new(&config, RATE, 1)
+            .unwrap()
+            .latency_frames(),
+        0
+    );
+}

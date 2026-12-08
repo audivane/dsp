@@ -69,8 +69,12 @@ pub(crate) enum RtControlCmd {
         out_buf: Option<Vec<i32>>,
         fade_in_frames: usize,
     },
+    ReplacePipeWireStream {
+        stream: SendRawStream,
+        dsp_cons: rtrb::Consumer<f32>,
+        direct_cons: rtrb::Consumer<f32>,
+    },
     SuspendForRelease,
-    SuspendForReopen,
     ReopenAborted,
 }
 
@@ -90,6 +94,7 @@ pub(crate) enum RtEvent {
         old_fds: Vec<libc::pollfd>,
     },
     Resumed,
+    PipeWireParked,
     RecycleBuffers {
         old_fds: Vec<libc::pollfd>,
         old_dsp_cons: Option<rtrb::Consumer<f32>>,

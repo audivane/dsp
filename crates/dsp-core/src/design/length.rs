@@ -61,7 +61,8 @@ pub fn decimated(taps: usize, rule: &Decimation, grid: &Grid) -> usize {
         return taps;
     };
     let base = base_taps.unwrap_or(taps);
-    let mut t = (base as u64 * grid.down as u64).div_ceil(grid.up as u64) as usize;
+    let mut t = (base as u64 * u64::from(grid.external_ratio().down))
+        .div_ceil(u64::from(grid.external_ratio().up)) as usize;
     if t.is_multiple_of(2) {
         t = match odd {
             OddRule::Down => t - 1,
@@ -69,4 +70,36 @@ pub fn decimated(taps: usize, rule: &Decimation, grid: &Grid) -> usize {
         };
     }
     t
+}
+
+/// A branch length on the primary grid. An output span uses its original
+/// output-grid convention before translating to a source duration.
+pub(crate) fn on_grid(
+    k: &KernelDesign,
+    grid: &Grid,
+    source_rate: u32,
+) -> Result<usize, DesignError> {
+    if grid.is_primary()
+        && let Shape::WindowedSinc {
+            length: Length::OutputSpan(span),
+            ..
+        } = &k.shape
+    {
+        let outer = grid.external_ratio();
+        let output = outer.output_rate(source_rate).expect("whole playback rate");
+        let span = match span {
+            Span::Ladder => constant_time_length(u64::from(output)),
+            Span::Taps(n) => *n,
+        };
+        // The legacy span covers N/L - 1 source samples when N is on
+        // the output grid of an integer ratio. Keep the whole-sample
+        // branch length on the new grid as well.
+        let n = (span as u128 * u128::from(outer.down) / u128::from(outer.up)) as usize;
+        return n.checked_sub(1).ok_or_else(|| {
+            DesignError::Unsupported(
+                "the output span is shorter than one tap per input sample".into(),
+            )
+        });
+    }
+    per_input(k, grid.up, source_rate)
 }

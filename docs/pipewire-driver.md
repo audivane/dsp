@@ -1,318 +1,270 @@
 # PipeWire driver mode
 
-How the engine drives a PipeWire graph from the DAC clock: the APIs it uses,
-the PipeWire and ALSA behaviour it depends on, and the measurements from the
-driver-mode spike (`crates/io-alsa`, `crates/io-pw`).
+Audivane DSP drives the PipeWire audio graph directly from the output DAC's
+ALSA hardware clock (`crates/io-alsa`, `crates/io-pw`).
 
-## Verdict
+## Driver architecture
 
-A pure-Rust out-of-process `pw_stream` client with `PW_STREAM_FLAG_DRIVER`
-works; no C SPA plugin or in-process PipeWire module is needed.
+The engine runs as a pure-Rust, out-of-process `pw_stream` client using
+`PW_STREAM_FLAG_DRIVER`, requiring no C SPA plugin or in-process PipeWire
+module.
 
-With `media.class = "Audio/Sink"`, `node.driver = "true"`, `priority.driver =
-"300000"`, `StreamFlags::DRIVER | StreamFlags::MAP_BUFFERS |
-StreamFlags::RT_PROCESS`, and explicit `SPA_IO_Position` / `SPA_IO_Clock`
-updates before `pw_stream_trigger_process()`, PipeWire schedules the upstream
-graph at the source sample rate, paced by our ALSA `hw:` DAC period wakeups,
-with `rate_diff = 1.0`: no adaptive resampling and no clock drift.
+Each sink registers with `media.class = "Audio/Sink"`, `node.driver = "true"`,
+`priority.driver = "300000"`, and
+`StreamFlags::DRIVER | StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS`.
+Updating `SPA_IO_Position` and `SPA_IO_Clock` before each
+`pw_stream_trigger_process()` call lets PipeWire schedule upstream clients at
+the source sample rate, paced by ALSA `hw:` period wakeups with
+`rate_diff = 1.0` (no adaptive resampling and no clock drift).
 
-## API investigation: `pw_stream` vs `pw_filter` vs C module
-
-| Approach | Driver scheduling and clock control | Language and deployment | Verdict |
+| Approach | Clock control and format negotiation | Deployment | Decision |
 | --- | --- | --- | --- |
-| `pw_stream` (`DRIVER \| MAP_BUFFERS \| RT_PROCESS`) | Exposes server-mapped `SPA_IO_Position` (`clock`) via `io_changed`, calls `pw_stream_trigger_process()` from the ALSA wakeup loop, negotiates an `F32LE` port format. | Pure Rust (`pipewire` crate), out-of-process daemon. | Chosen. |
-| `pw_filter` (`DRIVER \| RT_PROCESS`) | Lower-level multi-port DSP wrapper without format negotiation / `audioadapter`; suited to internal filter nodes. | Pure Rust, out-of-process. | More complexity than a sink endpoint needs; keeps `audioadapter` conversion on the upstream client edge. |
-| C SPA node / PipeWire module | Direct SPA node callbacks inside the server's RT loop. | Needs a C plugin in `/usr/lib/pipewire-0.3/` and a restart or load into the PipeWire server. | Not needed; kept as a contingency for zero-copy or a custom protocol. |
+| `pw_stream` (`DRIVER \| MAP_BUFFERS \| RT_PROCESS`) | Server-mapped `SPA_IO_Position` (`clock`) via `io_changed`, triggered from ALSA wakeups, negotiates `F32LE`. | Pure Rust (`pipewire` crate), out-of-process daemon. | Chosen |
+| `pw_filter` (`DRIVER \| RT_PROCESS`) | Lower-level multi-port DSP node without `audioadapter` format negotiation. | Pure Rust, out-of-process. | Rejected (unnecessary complexity for a sink endpoint) |
+| C SPA plugin / PipeWire module | Direct SPA callbacks in the PipeWire server RT loop. | Requires installing a C shared library in `/usr/lib/pipewire-0.3/` and loading it into the server. | Rejected (not needed) |
 
-### PipeWire driver mechanics
+## PipeWire driver mechanics
 
-1. **Clock ownership (`SPA_IO_Position` and
-   `pw_stream_trigger_process`).** In `io_changed`, PipeWire supplies
-   `SPA_IO_Position` (whose first member is `struct spa_io_clock clock`) and
-   `SPA_IO_Clock`. The driver updates `clock.nsec`, `clock.rate = { 1, rate }`,
-   `clock.position` (a monotonic cumulative frame counter), `clock.duration`
-   (quantum frames), `clock.delay` (DAC latency in graph-rate frames =
-   `alsa_delay / ratio`), `clock.rate_diff = 1.0` and `clock.next_nsec`, then
-   calls `pw_stream_trigger_process(stream)`.
-   Reading `clock.target_rate` and `clock.target_duration` uses a seqlock
-   retry loop over `clock.target_seq` (odd bit = writer in progress).
-   `rate_diff = 1.0` keeps PipeWire's `audioadapter` resampler at 1:1 whenever
-   a client connects at the graph rate.
+### Clock ownership (`SPA_IO_Position` and `pw_stream_trigger_process`)
 
-2. **Never overlap PipeWire cycles (`pw-top ERR=0`).** Calling
-   `pw_stream_trigger_process()` back to back without waiting for the previous
-   graph cycle (for example in a tight prefill loop) makes PipeWire's profiler
-   count cycle misses (`pw-top ERR` climbs).
-   [`rt.rs`](../crates/io-pw/src/engine_driver/rt.rs) handles this:
-   - During prefill (`!alsa_running`), each trigger waits synchronously on an
-     `eventfd` (`data_efd`) and a `cycles_completed` atomic before the next
-     one, so prefill stays sequential.
-   - Once running (`alsa_running`), the ALSA thread keeps one in-flight
-     PipeWire cycle per ALSA `POLLOUT` period wakeup: wakeup, write one
-     `period_in * ratio` block, advance the clock, trigger the next cycle.
-     This gives `pw-top ERR=0` and a constant `drift_frames = -quantum`,
-     bounded to one period.
-   - `scaled_quantum` chooses the bounded power of two closest to the
-     configured duration, `q48 / 48000` seconds, with ties rounded up.
-     On a graph rate change the ALSA period request uses that quantum
-     scaled by the output ratio. Both sinks request the corresponding
-     `node.latency = frames/graph_rate` and refresh it if the graph lands
-     at a different rate. With the default 1024 target, the request is
-     `1024/44100` at 44.1 kHz, `2048/88200` at 88.2 kHz and
-     `4096/176400` at 176.4 kHz. At the matching rate PipeWire's
-     power-of-two rounding leaves the request intact.
-   - PipeWire may choose another quantum when a client asks for lower
-     latency, the graph is locked or forced, or server bounds apply.
-     `clock.min-quantum` and `clock.max-quantum` scale with the graph rate
-     relative to `clock.rate`. The allocation limit
-     (`default.clock.quantum-limit`) is in frames at every rate. PipeWire
-     applies its clamps before rounding down when power-of-two rounding
-     is enabled and the quantum is unforced.
-   - The driver reads the live graph quantum and the ALSA period
-     independently. A same-rate mismatch keeps the device open. Cycles
-     are counted per quantum consumed. Extra cycles fire from the poll
-     timeout at least half a quantum apart (`CyclePacer`). Each period earns
-     all its cycles. Up to eight unfinished cycles can carry into the next
-     period. The start cushion targets one period plus two quanta within
-     the ring.
+In `io_changed`, PipeWire supplies `SPA_IO_Position` (whose first field is
+`struct spa_io_clock clock`) and `SPA_IO_Clock`. Before calling
+`pw_stream_trigger_process(stream)`, the driver updates `clock.nsec`,
+`clock.rate = { 1, rate }`, `clock.position` (monotonic cumulative frames),
+`clock.duration` (quantum frames), `clock.delay` (`alsa_delay / ratio` in
+graph-rate frames), `clock.rate_diff = 1.0` and `clock.next_nsec`. Reading
+`clock.target_rate` and `clock.target_duration` uses a seqlock retry loop over
+`clock.target_seq` (odd bit indicates an active writer). Setting
+`rate_diff = 1.0` keeps PipeWire's `audioadapter` resampler at 1:1 whenever a
+client matches the graph rate.
 
-3. **Stream pause tail drain.** When a client stops or reaches EOF (for
-   example `pw-play`), PipeWire moves `audivane_dsp` from `Streaming` to
-   `Paused`. Dropping the ALSA PCM at `!want_active` would truncate the final
-   ~4096 frames still buffered in the `rtrb` ring and the ALSA DMA buffer.
-   `drain_alsa_tail()` in `engine_driver/rt_graph.rs` flushes the remaining
-   ring audio to ALSA, then feeds silence through the DSP for what processing
-   still holds back: the varispeed stage's tail, the multi-device alignment
-   line and the chain's own tail (`chain_tail_frames`, from
-   `Chain::tail_out_frames`: the upsampler's, convolution's and limiter
-   lookahead's latency plus a convolution IR's whole length, since a room
-   IR's peak can sit far into it).
-   Without it, a stream's final stretch, up to the filter's latency (371 ms
-   for `block_fft`), would never play and would stop at full level. It then
-   pads silence until the DAC has played everything and calls
-   `snd_pcm_drop()`. The deadline covers the ring, the tails and the device's
-   delay (at least 250 ms).
-   The drain ends under a 5 ms fade (`TailCut`):
-   - over its last frames (the ring's last frames when the chain delays less
-     than that), so a stream stopped mid-music never steps from full level to
-     silence. A stream that ends in silence is unchanged, as is a path with no
-     chain delay (Direct, DSP off at 1:1).
-   - at once, during the flush, when a stream arrives (any sink wants the DAC
-     again) or a device release is requested, so neither waits for the tail.
-   The flush is not capped: the chain's delay holds the stream's last stretch
-   of music (a `block_fft_large` tail is 1.5 s at ×16 and 11.9 s at ×2).
-   Volume, balance and mute changes still apply during it (each flushed block
-   syncs the volume), and the deadline bounds it. After a fade the device
-   stops as soon as the fade has played. A new stream then starts as usual:
-   it waits about one device buffer, never for the rest of the tail.
+### Non-overlapping graph cycles and quantum matching
 
-4. **Bit-exact `F32LE` to `i32` / `S24` conversion.** PipeWire converts 24-bit
-   integer sources into normalized `f32` via `x / 8_388_608.0` (`2^23`), which
-   is exact in IEEE-754 single precision across the signed 24-bit range
-   `[-8_388_608, 8_388_607]`. The conversion multiplies by
-   `2_147_483_648.0` (`2^31`) in `f64`, rounds and clamps to `[i32::MIN,
-   i32::MAX]`, recovering `x << 8` with zero LSB error.
+Triggering `pw_stream_trigger_process()` before the previous cycle completes
+causes PipeWire's profiler to count cycle errors (`pw-top ERR`).
+[`rt.rs`](../crates/io-pw/src/engine_driver/rt.rs) avoids overlap:
+
+- During prefill (`!alsa_running`), each trigger waits synchronously on an
+  `eventfd` (`data_efd`) and a `cycles_completed` atomic before firing the next
+  cycle.
+- Once running (`alsa_running`), each ALSA `POLLOUT` period wakeup writes one
+  `period_in * ratio` block, advances the clock and triggers the next cycle,
+  keeping `pw-top ERR=0` with `drift_frames = -quantum` (bounded to one
+  period).
+- `scaled_quantum` picks the bounded power of two closest to `q48 / 48000`
+  seconds (rounding ties up). On a graph rate change, the ALSA period request
+  scales that quantum by the output ratio, and both sinks publish
+  `node.latency = frames/graph_rate` (`1024/44100` at 44.1 kHz, `2048/88200` at
+  88.2 kHz and `4096/176400` at 176.4 kHz for the 1024 default target).
+- When PipeWire chooses a different quantum (due to a low-latency client,
+  forced quantum or server bounds where `clock.min-quantum` and
+  `clock.max-quantum` scale with the graph rate relative to `clock.rate` and
+  `default.clock.quantum-limit` is a fixed frame cap), the driver reads the
+  live graph quantum and ALSA period independently without reopening the DAC.
+  `CyclePacer` fires extra cycles from the poll timeout at least half a quantum
+  apart, allowing up to eight unfinished cycles to carry across a period with a
+  start cushion targeting one period plus two quanta.
+
+### Stream pause tail drain
+
+When a client stops or reaches EOF (for example `pw-play`), PipeWire moves
+`audivane_dsp` from `Streaming` to `Paused`. Dropping the ALSA PCM at
+`!want_active` would truncate the final ~4096 frames still queued in the `rtrb`
+ring, DSP stages and ALSA DMA buffer.
+
+`drain_alsa_tail()` in `engine_driver/rt_graph.rs` flushes remaining ring audio
+to ALSA, then feeds silence through DSP for the remaining internal tail:
+varispeed tail, multi-device alignment line and `chain_tail_frames`
+(`Chain::tail_out_frames`: upsampler, convolution and limiter look-ahead delay
+plus the full convolution IR length). Without it, a stream's final stretch (up
+to the filter latency, such as 371 ms for `block_fft`) would never play and
+would stop at full level. It then pads silence until the DAC finishes playing
+and calls `snd_pcm_drop()`, bounded by a deadline covering the ring, tails and
+device delay (at least 250 ms).
+
+A 5 ms fade (`TailCut`) closes the drain:
+
+- over its final frames (or the ring's final frames when chain delay is
+  shorter), preventing mid-music stops from stepping abruptly to silence while
+  leaving silent endings and zero-delay bypass paths untouched;
+- immediately during the flush if another stream arrives or a device release is
+  requested, so new playback waits roughly one device buffer rather than a long
+  filter tail (such as `block_fft_large` at 1.5 s at ×16 or 11.9 s at ×2).
+
+Volume, balance and mute updates continue to apply to each flushed block.
+
+### Bit-exact `F32LE` to `i32` / `S24` conversion
+
+PipeWire converts 24-bit integer audio to normalized `f32` via
+`x / 8_388_608.0` (`2^23`), which is exact in IEEE-754 single precision across
+`[-8_388_608, 8_388_607]`. Multiplying by `2_147_483_648.0` (`2^31`) in `f64`,
+rounding and clamping to `[i32::MIN, i32::MAX]` recovers `x << 8` with zero LSB
+error.
 
 ## ALSA `hw:`, `ReserveDevice1` and `rtkit`
 
-1. **`ReserveDevice1` race with WirePlumber (~1 ms re-probe window).** When
-   WirePlumber owns `org.freedesktop.ReserveDevice1.Audio10` and receives
-   `RequestRelease(1000)`, it emits `true`, releases its D-Bus name, and
-   re-probes and re-acquires the name within ~1 ms if no new owner claims it
-   immediately. Calling `RequestName(..., DO_NOT_QUEUE | ALLOW_REPLACEMENT |
-   REPLACE_EXISTING)` immediately after `RequestRelease` returns `true` (no
-   pre-sleep), followed by a 50 ms settle pause and an `EBUSY` retry loop on
-   `snd_pcm_open`, hands ownership from WirePlumber to Audivane, and
-   `Drop` restores it. `zbus` 6 has no `zbus::blocking` module; `crates/io-alsa`
-   uses `zbus::block_on(async { ... })` on setup and teardown threads, never on
-   RT threads.
-
-2. **ALSA manual start (`start_threshold`).** Setting
-   `sw_params.set_start_threshold(buffer_frames)` makes ALSA auto-start on the
-   final prefill write, after which an explicit `snd_pcm_start()` returns
-   `EBADFD (-77)`. [`pcm.rs`](../crates/io-alsa/src/pcm.rs) sets
-   `swp.set_start_threshold(swp.get_boundary()?)` and guards
-   `AlsaOutput::start()` on `self.pcm.state() != State::Running`.
-
-3. **Real-time priority via `rtkit`.** Calling
-   `org.freedesktop.RealtimeKit1.MakeThreadRealtime` requires setting
-   `RLIMIT_RTTIME` to `RTTimeUSecMax` first. `audivane-alsa-rt` promotes to
-   real-time priority 20 (`SCHED_RR`, what rtkit grants) and falls back to
-   normal scheduling when rtkit denies it.
-
----
+- **WirePlumber `ReserveDevice1` handoff:** When WirePlumber owns
+  `org.freedesktop.ReserveDevice1.Audio<N>` (for example
+  `org.freedesktop.ReserveDevice1.Audio10`) and receives `RequestRelease(1000)`,
+  it returns `true`, drops the D-Bus name, and re-probes within ~1 ms if no
+  owner claims it. The engine calls `RequestName` with
+  `DO_NOT_QUEUE | ALLOW_REPLACEMENT | REPLACE_EXISTING` immediately after
+  `RequestRelease` returns `true`, waits 50 ms to settle, retries `EBUSY` on
+  `snd_pcm_open`, and releases the name on `Drop`. Setup and teardown threads
+  use `zbus::block_on(async { ... })` (`zbus` 6 has no `zbus::blocking`
+  module), never the RT thread.
+- **Manual ALSA start:** Setting `sw_params.set_start_threshold(buffer_frames)`
+  causes ALSA to auto-start on the final prefill write, making an explicit
+  `snd_pcm_start()` fail with `EBADFD (-77)`.
+  [`pcm.rs`](../crates/io-alsa/src/pcm.rs) sets
+  `swp.set_start_threshold(swp.get_boundary()?)` and guards
+  `AlsaOutput::start()` on `self.pcm.state() != State::Running`.
+- **Real-time scheduling:** `audivane-alsa-rt` sets `RLIMIT_RTTIME` to
+  `RTTimeUSecMax` and calls `org.freedesktop.RealtimeKit1.MakeThreadRealtime`
+  to promote to `SCHED_RR` priority 20, falling back to normal scheduling if
+  `rtkit` denies promotion.
 
 ## Spike measurements
 
-Verified unattended against ALSA loopback (`hw:Loopback,0,0` playback, then
+Verified unattended against ALSA loopback (`hw:Loopback,0,0` playback,
 `hw:Loopback,1,0` capture) with PipeWire 1.6.8 and WirePlumber:
 
 | Test | Setup | Result |
 | --- | --- | --- |
 | 60 s 4× upsampling (driver-mode spike) | 48 kHz 24-bit 1 kHz sine (`-6 dBFS`) to 192 kHz `S32_LE`, `period=1024`, `quantum=256` | `alsa_xruns=0`, `ring_underruns=0`, `pw-top ERR=0`, `max_abs_drift=256.00 frames` (1 quantum), residual `−92.9 dB`, `0.00000 rad` phase jumps |
 | 24-bit bit-perfect (driver-mode spike) | 3 s 48 kHz 24-bit deterministic white noise, 1:1 `S32_LE` | 144,000 consecutive stereo frames 100 % bit-identical in the top 24 bits (`low_byte_nonzero=0`) |
-| Rate switching (`test_rate.sh`) | Fixed 48 kHz, `--follow-rate` with `node.rate = "1/48000"`, and `--follow-rate` with `clock.force-rate = 44100` | Fixed and pinned cases stayed at 48 kHz (`ERR=0`, `xruns=0`); forced 44.1 kHz reopened ALSA at 176.4 kHz (`period=512`, `buffer=1536`, `quantum=128`) and locked with `xruns=0`, `drift_frames=-128.00` |
+| Rate switching (driver-mode spike) | Fixed 48 kHz, `--follow-rate` with `node.rate = "1/48000"`, and `--follow-rate` with `clock.force-rate = 44100` | Fixed and pinned cases stayed at 48 kHz (`ERR=0`, `xruns=0`); forced 44.1 kHz reopened ALSA at 176.4 kHz (`period=512`, `buffer=1536`, `quantum=128`) and locked with `xruns=0`, `drift_frames=-128.00` |
 
-## Hardening and chain warm-up cost
+## Runtime coordination
 
-1. **`DesiredDspConfig` generations and dynamic `RateTarget`**
-   ([`lifecycle.rs`](../crates/io-pw/src/lifecycle.rs),
-   [`control.rs`](../crates/io-pw/src/engine_driver/control.rs)). Runtime
-   `apply` propagates `(dsp_enabled, rate_target, max_ratio)` with a monotonic
-   `generation` counter (`RtControlCmd::UpdateDesiredDsp`) to the RT ALSA
-   thread, so Direct to DSP transitions always recompute against the latest
-   config, not startup defaults. `RateTarget` (`Off`, `Ratio`, `MaxRate`,
-   `Rate`, `MaxRateAny`) is resolved against the live PipeWire graph rate on
-   every open, reopen and acquire: for example `MaxRate(192000)` picks 4× at
-   44.1 and 48 kHz and 2× at 96 kHz.
-   The engine bypass resampler (`rate.bypass_resampler: engine`) rides on the
-   same snapshot: `DesiredDspConfig::bypass` (`BypassLeg`: on/off, the bypass
-   mask of pairs its chain builds, the configured allowed rates as bits) and
-   `DesiredDspConfig::bypass_landing(G, rates)`, a pure allocation-free
-   function of the device's native rates. The Direct and DSP-off ladder is
-   `[O/G, ×1]` when it lands, so `open_landing` and `decide_rt_reopen` handle
-   it unchanged.
-   Policies per device (`rate_caps::RatePolicies`): the DSP sink's
-   (`effective_rate_policy`: its native base, widened to every playable rate
-   when none of the configured ones plays, plus with DSP off the configured
-   rates the engine converts), Direct's (its native rates plus the converted
-   ones), each sink's native base (`dsp_native`, `direct_native`) and the
-   published union (`clock.allowed-rates`, both sinks' `audio.allowed-rates`
-   and format pods, `Status.effective_rates`). The arbiter maps each sink's
-   clients through that sink's rates (`RateInputs::dsp_policy` /
-   `direct_policy`, shared as one `sink_policies` snapshot) with
-   `rate_arbiter::sink_rate`: a client at a converted rate runs the graph
-   there, and any other rate maps through the native base. `plan_graph_rate`
-   and the follow rate do the same, so a native rate is never converted and
-   nothing is converted twice. The control loop resends the policies
-   (`SentRatePolicies`) when either sink's policy changes, even when the
-   published union does not.
-   A negotiation whose resample-only chain does not build
-   (`NegotiatedChain::bypass_unbuildable`), or whose chain the engine is
-   still building (`bypass_pending`), goes through
-   `lifecycle::open_with_bypass_fallback`, shared by start-up, reacquire and
-   reopen. The pair is held back (`BypassHeld`: a failed pair until the
-   device changes, a pending one until `BypassNotifier::designed`, either
-   until the engine's design epoch moves on), the policies are republished
-   without it, and the device opens again at a native rate (the PipeWire
-   path) before anything resumes. Every entry point keeps the config the open
-   ran with (`lifecycle::open_and_keep`) before it resumes: it carries a
-   newer generation than the one the control loop held, so later updates
-   build on it and the RT thread takes them (`lifecycle::rt_takes`).
-   `CtrlReq::Bypass` carries the engine's `BypassNote`s
-   (`lifecycle::bypass_note`) and republishes when a hold changes. `Designed`
-   brings a pending pair back (or keeps a failed one out); the engine sends
-   it only for a design the driver waits for, asked for in the current design
-   epoch. `Epoch` says an edit of what the designs depend on (the device, the
-   output section as the negotiated format caps it, the quantum, the bypass
-   mode) dropped the old ones: holds from older epochs are retired
-   (`BypassHeld::retire`; each miss carries the epoch its negotiation ran in,
-   `NegotiatedChain::bypass_epoch`), so the policies offer the pair again and
-   the next open asks for its new design.
+### `DesiredDspConfig` generations and dynamic `RateTarget`
 
-2. **Serialized release/acquire, device handoff and card reservations**
-   ([`lifecycle.rs`](../crates/io-pw/src/lifecycle.rs)). `release_device()`
-   publishes `EngineState::Idle` only after the RT ALSA close, the PipeWire
-   teardown (`core.sync`) and the `ReserveDevice1` release complete.
-   `acquire_device()` serializes behind any pending release teardown and waits
-   for `RtEvent::Resumed`; timeouts return errors.
-   Cross-card device switches close A and release A's D-Bus reservation before
-   reserving B; same-card substream changes (for example `hw:Loopback,0,0` to
-   `hw:Loopback,0,1`) keep the per-card reservation. An open or reserve
-   failure clears the old device state into `EngineState::Error`; the previous
-   device is not retained.
-   The negotiation callback (`RatioNegotiator`) and the release hook
-   (`ReleaseHook`) both carry the device they concern. An open the engine
-   reports as `NegotiatedChain::superseded` (its config moved to another
-   device while the open ran, and that change is queued behind it) is closed
-   without `Resume`: a reopen ends with `ReopenAborted` and the queued
-   `UpdateConfig` (a device change always forces a reopen) reopens on the new
-   device; an acquire goes back to `Idle` and is redone when that
-   `UpdateConfig` arrives, its waiters still pending.
+[`lifecycle.rs`](../crates/io-core/src/lifecycle.rs) and
+[`control.rs`](../crates/io-pw/src/engine_driver/control.rs) propagate
+`(dsp_enabled, rate_target, max_ratio)` on runtime `apply` with a monotonic
+`generation` counter (`RtControlCmd::UpdateDesiredDsp`) to the RT thread so
+Direct-to-DSP transitions always resolve against current config. `RateTarget`
+(`Off`, `Ratio`, `MaxRate`, `Rate`, `MaxRateAny`) resolves against the live
+PipeWire graph rate on every open, reopen and acquire (for example
+`MaxRate(192000)` picks 4× at 44.1 and 48 kHz and 2× at 96 kHz).
 
-3. **PipeWire `settings` metadata ownership and crash recovery**
-   ([`metadata.rs`](../crates/io-pw/src/metadata.rs)). Startup waits for
-   initial `metadata::property` events and a `core.sync(0)` barrier before
-   writing `clock.allowed-rates` and `clock.force-rate`. Quantum preferences
-   use each sink's `node.latency`. Originals are persisted atomically
-   (`tmp`, `fsync`, `rename`) to `$XDG_RUNTIME_DIR/audivane-dsp/settings-restore.json` before
-   they are overwritten, recovered on startup after a crash (`SIGKILL`), and
-   restored on teardown only for keys still owned; externally edited keys are
-   left untouched.
+The engine bypass resampler (`rate.bypass_resampler: engine`) shares this
+snapshot via `DesiredDspConfig::bypass` (`BypassLeg`) and allocation-free
+`DesiredDspConfig::bypass_landing(G, rates)`, giving Direct and DSP-off a
+`[O/G, ×1]` ladder handled by the same `open_landing` and `decide_rt_reopen`
+logic.
 
-4. **Bounded `SynchronizedIo` quiesce and zero-drop RT stash**
-   ([`clock.rs`](../crates/io-pw/src/clock.rs),
-   [`processor`](../crates/daemon/src/engine/processor/mod.rs)).
-   `SynchronizedIo::quiesce_reader` bounds the writer wait to 500 ms (spin,
-   then yield) and logs an error if it stalls. `DaemonProcessor` splits chain
-   swaps onto `swap_rx`, holds up to 4 retired chains in a fixed RT-owned
-   `recycle_stash` when `recycle_tx` is full, and pauses popping `swap_rx`
-   rather than deallocating on the RT thread.
+Per-device `rate_caps::RatePolicies` tracks each sink's native base
+(`dsp_native`, `direct_native`), effective policy (`effective_rate_policy`,
+adding converted rates where enabled) and published union
+(`clock.allowed-rates`, `audio.allowed-rates`, format pods and
+`Status.effective_rates`). The rate arbiter maps clients through their sink's
+policy (`RateInputs::dsp_policy` and `direct_policy`, shared as one
+`sink_policies` snapshot) via `rate_arbiter::sink_rate`, and `plan_graph_rate`
+uses the same policies so native rates are never converted and non-native rates
+are never converted twice. The control loop resends policies
+(`SentRatePolicies`) whenever either sink's policy changes, even if the union
+does not.
 
-5. **Parallel chain warm-up and latency alignment CPU cost**
-   ([`processor`](../crates/daemon/src/engine/processor/mod.rs)). Replacing a
-   running chain runs `new_chain` in parallel with `active_chain` for
-   `latency_out_frames + 1024` output frames (~197 ms for a 65,536-tap ×4
-   linear-phase upsampler at 48 to 192 kHz) before switching.
-   An edit before an unchanged convolution skips that: the new chain takes
-   `active_chain` over in place (`ActiveChain::take_over_upstream`: its
-   convolver and later stages move in, the edit fades in at the convolution's
-   input, the fade as long as the IR's fade bound asks) and replaces it at
-   once, with no second chain running. When no fade up to 500 ms keeps the
-   bound, it warms up as below. A convolution whose filter and input the edit
-   keeps is handed over from `active_chain` as the warm-up starts
-   (`ActiveChain::inherit_filter_state`: a copy of the convolver state and the
-   stages before it, at most a quarter of the period at 2 GB/s); otherwise
-   (an EQ edit, a new IR, a state over that budget) the new chain warms up for
-   its IR's ring too (at most 1 s). Equal-latency chains crossfade over 10 ms;
-   mismatched-latency chains fade the old one out over 5 ms, switch at zero,
-   and fade the new one in over 5 ms without comb filtering.
-   `SwapPhase` permits at most one swap in flight, so RT DSP load doubles
-   during the warm-up window (about 2× the active chain's CPU, for example 2×
-   12 % = 24 % of one core for a dual 65,536-tap ×4 upsampler with EQ) and
-   drops back to 1× afterwards, with no heap allocation or deallocation.
+When a resample-only chain fails to build
+(`NegotiatedChain::bypass_unbuildable`) or is still building
+(`bypass_pending`), `lifecycle::open_with_bypass_fallback` holds that pair back
+(`BypassHeld`: until the device changes for a failure, until
+`BypassNotifier::designed` for a pending build, or until the design epoch
+advances), republishes policies without it and reopens at a native rate before
+resuming. Every entry point records the config the open ran with
+(`lifecycle::open_and_keep`) so later updates build on its generation and the
+RT thread accepts them (`lifecycle::rt_takes`). `CtrlReq::Bypass` carries
+`BypassNote` updates (`lifecycle::bypass_note`) when designs finish
+(`Designed`) or when config changes advance the design epoch (`Epoch`),
+retiring stale holds (`BypassHeld::retire`, matched against
+`NegotiatedChain::bypass_epoch`) so pairs can be retried.
 
-## Without a device: the engine's own clock
+### Serialized release, acquire and device handoff
 
-When the DAC is gone (unplugged, or missing at start-up) the driver keeps
-both sink nodes and stays the graph's driver, but nothing paces it. While
-its node streams with a client, the RT thread then fires one cycle per
-quantum on a monotonic deadline (`DriverClockState::next_time_ns`, the
-same `advance_and_trigger` as with a DAC: `clock.rate = 1/G`, `duration =
-Q`, `rate_diff = 1.0`, `delay = 0`) and drains what the sinks receive.
-Clients therefore keep running at real time instead of stalling, and
-nothing gives WirePlumber a reason to move them: our nodes never go away.
-When the device returns, the reopen primes it as after any reopen
-(`clock_state.reset()`, paced priming, fade-in), so the free-running
-position does not carry over. A start-up without the device publishes the
-configured rates (nothing was probed) and starts the graph at the default
-rate; the first open probes and publishes the device's rates.
+`release_device()` publishes `EngineState::Idle` only after the RT ALSA close,
+PipeWire `core.sync` teardown and `ReserveDevice1` release finish.
+`acquire_device()` serializes behind pending teardown and waits for
+`RtEvent::Resumed` (returning an error on timeout). Cross-card switches close
+and release card A before reserving card B; same-card substream changes (for
+example `hw:Loopback,0,0` to `hw:Loopback,0,1`) keep the card reservation. Open
+or reserve failures transition to `EngineState::Error` without retaining the
+old device.
 
-## Startup priming
+`RatioNegotiator` and `ReleaseHook` carry their target device. If config moves
+to another device while an open is in flight (`NegotiatedChain::superseded`),
+the superseded open closes without `Resume`: a reopen ends with `ReopenAborted`
+so the queued `UpdateConfig` reopens on the new device, and an acquire returns
+to `Idle` and retries when `UpdateConfig` arrives.
 
-The ALSA RT thread primes the DAC buffer by triggering `n_prefill_periods`
-PipeWire graph cycles (as many whole periods as the negotiated buffer holds,
-at least one: `prefill_periods`), then starts ALSA DMA. Because the RT
-thread's own loop triggers the graph, those cycles complete as fast as the
-graph can run (three 512-frame cycles in ~130 µs). The source client (for
-example `pw-play`) is a follower with its own converter and a larger latency
-(its node quantum is typically ~100 ms). Consuming several quanta in a burst
-outruns the converter; PipeWire then hands the sink an all-zero block for one
-cycle, which lands in the DAC output as a block of silence right after
-playback starts, as a Direct bit-perfect mismatch. The RT thread's own
-counters stay clean: the zeros come from upstream of the sink ring.
+### PipeWire `settings` metadata and crash recovery
 
-The fix is to pace the priming cycles at the nominal graph rate
-(`period_in / rate`) on a monotonic deadline, and to pace the cushion cycle
-too. The DAC starts `n_prefill_periods` quanta later, but every primed cycle
-has real source data.
+[`metadata.rs`](../crates/io-pw/src/metadata.rs) waits for initial
+`metadata::property` events and a `core.sync(0)` barrier before writing
+`clock.allowed-rates` and `clock.force-rate` (quantum preferences use each
+sink's `node.latency`). Original values persist atomically (`tmp`, `fsync`,
+`rename`) to `$XDG_RUNTIME_DIR/audivane-dsp/settings-restore.json` before
+modification, recovering after `SIGKILL` on next startup and restoring only
+keys still owned on teardown so external edits are preserved.
 
-Telemetry for this class of bug (`DriverGapCounters`): `direct_zero_buffers`
-and `dsp_zero_buffers` count all-zero PipeWire blocks while a sink has links;
-`direct_pushed_frames` against `direct_popped_frames` and
-`direct_drained_prime` / `_idle` / `_unused` show whether the engine or an
-upstream client lost the data; `stream_starts_*` / `stream_pauses_*` and
-`reopens` / `resumes` / `rate_switches` cover lifecycle transitions.
+### Bounded `SynchronizedIo` quiesce and zero-drop RT recycling
+
+[`clock.rs`](../crates/io-pw/src/clock.rs) bounds
+`SynchronizedIo::quiesce_reader` to 500 ms (spin then yield), logging an error
+on stall. `DaemonProcessor`
+([`processor`](../crates/daemon/src/engine/processor/mod.rs)) receives new
+chains on `swap_rx`, holds up to 4 retired chains in an RT-owned
+`recycle_stash` if `recycle_tx` is full, and pauses popping `swap_rx` rather
+than dropping memory on the RT thread.
+
+### Chain warm-up and swap cost
+
+Replacing a playing chain normally warms `new_chain` in parallel with
+`active_chain` for `latency_out_frames + 1024` output frames (about 197 ms for
+a 65,536-tap ×4 linear-phase upsampler at 48 to 192 kHz), doubling RT DSP CPU
+for that window (`SwapPhase` allows one swap at a time, for example 2× 12 % =
+24 % of one core for a dual 65,536-tap ×4 upsampler with EQ).
+
+- Edits upstream of an unchanged convolution use
+  `ActiveChain::take_over_upstream` to move the playing convolver and later
+  stages in place and fade at the convolution input (within the IR's fade
+  bound up to 500 ms), avoiding parallel execution.
+- When filter and input remain unchanged across a warm-up,
+  `ActiveChain::inherit_filter_state` copies convolver and upstream state when
+  within a quarter-period budget at 2 GB/s; otherwise warm-up also covers the
+  IR ring (up to 1 s).
+- Equal-latency swaps crossfade over 10 ms; mismatched-latency swaps fade out
+  over 5 ms, switch at zero and fade in over 5 ms to avoid comb filtering.
+
+## Free-running clock without a device
+
+When the DAC is absent at startup or unplugged during playback, both PipeWire
+sink nodes remain active as the graph driver. While a client streams, the RT
+thread triggers one cycle per quantum on a monotonic deadline
+(`DriverClockState::next_time_ns`, using `advance_and_trigger` with
+`clock.rate = 1/G`, `duration = Q`, `rate_diff = 1.0`, `delay = 0`) and drains
+incoming audio so clients progress at real time and WirePlumber does not
+relocate them. When the DAC returns, reopening resets `clock_state.reset()`,
+primes at the DAC clock and fades in. Starting without a DAC publishes
+configured rates at the default rate until the first open probes hardware
+capabilities.
+
+## Paced startup priming
+
+Before starting ALSA DMA, the RT thread triggers `n_prefill_periods` PipeWire
+cycles (one per whole period in the negotiated buffer, at least one:
+`prefill_periods`). Firing those cycles back to back (three 512-frame cycles in
+~130 µs) outruns upstream client converters (such as `pw-play`, whose internal
+quanta are often ~100 ms), causing PipeWire to hand the sink an all-zero block
+at the start of playback.
+
+To prevent startup zeros, both priming cycles and the cushion cycle are paced
+at the nominal graph rate (`period_in / rate`) on a monotonic deadline. The DAC
+starts `n_prefill_periods` quanta later, with valid source data in every primed
+block. `DriverGapCounters` tracks zero-block telemetry (`direct_zero_buffers`,
+`dsp_zero_buffers`), `direct_pushed_frames` against `direct_popped_frames`,
+`direct_drained_prime`, `_idle` and `_unused`, `stream_starts_*` and
+`stream_pauses_*`, and `reopens`, `resumes` and `rate_switches`.
 
 Repro: `tests/stress/direct_start.sh 30` (fresh rig, 44.1 kHz rate switch and
-Direct playback per iteration, under CPU load).
+Direct playback per iteration under CPU load).

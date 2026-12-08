@@ -20,8 +20,9 @@
 //! upsampler runs on its own thread, so the load priced is the busiest
 //! thread's ([`lanes`]); an A/B output compare's second quantizer stays on
 //! the audio thread. Priced single-threaded when the workers could not
-//! start, and while a follower is enabled (each follower runs chain A whole
-//! on its own thread). [`thread_load`] is that figure for one filter, as
+//! start, and on the master's conservative budget while a follower is
+//! enabled. Followers have their own lane budget. [`thread_load`] is the
+//! master figure for one filter, as
 //! `check_design` and `upsampler_response` report it.
 //!
 //! A convolution filter matrix with a cross term runs whole on the audio
@@ -73,3 +74,5 @@ pub use machine::{
     warm,
 };
 pub use plan::{khz, plan_rates};
+
+pub(crate) use cost::{follower_landing_cost, realized_landing_cost};

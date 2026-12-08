@@ -496,6 +496,7 @@ impl Harmonics {
             output_trim: 1.0,
             load_gain: Default::default(),
             input_trim: 1.0,
+            input_hp: None,
             wire_gain: None,
             device_index: None,
             fitted_supply: None,
@@ -643,9 +644,10 @@ impl Harmonics {
         }
     }
 
-    /// A bank layer `l` in series reads its own curve past full scale
-    /// ([`PastEdge`]; module docs, "Series edge").
-    fn set_past(&mut self, l: &ChebyshevLayer) {
+    /// A bank layer `l` reads its own curve past full scale ([`PastEdge`];
+    /// module docs, "Series edge"): in series, and a wired single-layer
+    /// approximation.
+    pub(super) fn set_past(&mut self, l: &ChebyshevLayer) {
         if !self.enabled
             || self.groups.iter().any(|g| match g {
                 LayerGroup::Clip(g) => g.cores.iter().any(|c| !c.is_crossover_only()),
@@ -710,6 +712,12 @@ impl Harmonics {
             .map(OutputRun::split_channels)
             .unwrap_or_default()
             .into_iter();
+        let mut input_hps = self
+            .input_hp
+            .as_ref()
+            .map(|hp| hp.split_channels())
+            .unwrap_or_default()
+            .into_iter();
         let mut circuits = self
             .circuit
             .as_mut()
@@ -733,6 +741,7 @@ impl Harmonics {
                 output_trim: self.output_trim,
                 load_gain: self.load_gain,
                 input_trim: self.input_trim,
+                input_hp: input_hps.next().map(Box::new),
                 wire_gain: self.wire_gain,
                 device_index: self.device_index,
                 fitted_supply: self.fitted_supply.clone(),

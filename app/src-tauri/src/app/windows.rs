@@ -34,6 +34,9 @@ pub(crate) fn show_main(app: &AppHandle) {
 /// with an activation token from the user's action (the tray click); GTK
 /// uses it through the startup id. Runs on the main thread.
 pub(crate) fn present(w: &WebviewWindow, token: Option<&str>, focus: bool) {
+    #[cfg(not(target_os = "linux"))]
+    let _ = token;
+    #[cfg(target_os = "linux")]
     if let Some(t) = token {
         use gtk::prelude::GtkWindowExt;
         if let Ok(gw) = w.gtk_window() {
@@ -159,8 +162,13 @@ pub(crate) fn destroy_webview_window(app: &AppHandle, w: WebviewWindow) {
     let label = w.label().to_string();
     let (w2, a) = (w.clone(), app.clone());
     let queued = w.with_webview(move |pw| {
-        use webkit2gtk::WebViewExt;
-        pw.inner().terminate_web_process();
+        #[cfg(target_os = "linux")]
+        {
+            use webkit2gtk::WebViewExt;
+            pw.inner().terminate_web_process();
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = pw;
         if let Err(e) = w2.destroy() {
             log::warn!("cannot destroy the {} window: {e}", w2.label());
             closing_done(&a, w2.label());
@@ -350,6 +358,29 @@ pub(crate) fn open_popup(app: &AppHandle, click: Option<(i32, i32)>, token: Opti
     });
 }
 
+/// Windows: make the popup and our OSD window (hidden) a few seconds after
+/// start, so the first tray click or volume key shows a painted page.
+#[cfg(windows)]
+pub(crate) fn prewarm_helpers(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        let a = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if a.get_webview_window(POPUP).is_none()
+                && let Err(e) = popup_window(&a)
+            {
+                log::warn!("cannot make the volume popup: {e}");
+            }
+            if a.get_webview_window(OSD).is_none()
+                && let Err(e) = super::osd::osd_window(&a)
+            {
+                log::warn!("cannot make the on-screen display: {e}");
+            }
+        });
+    });
+}
+
 fn popup_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     WebviewWindowBuilder::new(app, POPUP, WebviewUrl::App("index.html".into()))
         .title("Audivane DSP volume")
@@ -376,13 +407,18 @@ pub(crate) fn hide_popup_window(app: &AppHandle, w: &WebviewWindow) {
 }
 
 /// Destroy the helper window `label` once `ticket` comes due, if it was not
-/// shown again meanwhile (see `window_life`).
+/// shown again meanwhile (see `window_life`). Not on Windows: a new
+/// WebView2 takes well over a second to paint there, so the popup and the
+/// OSD are made once, soon after start ([`prewarm_helpers`]), and kept.
 pub(crate) fn free_when_idle(
     app: &AppHandle,
     label: &'static str,
     ticket: u64,
     life: fn(&Shared) -> &Mutex<IdleReaper>,
 ) {
+    if cfg!(windows) {
+        return;
+    }
     let app = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(IDLE_FREE);

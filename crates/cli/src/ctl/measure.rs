@@ -1,6 +1,10 @@
 //! Measurement playback.
 
 use super::*;
+use audivane_protocol::ipc::{
+    MeasureChain, MeasureExpect, MeasurePlayRequest, MeasureResult, MeasureRunOutcome,
+    MeasureRunReply, MeasureRunRequest, MeasureState, MeasureStatus, MeasureStopTarget, RpcError,
+};
 
 #[derive(Subcommand, Debug)]
 pub enum MeasureCommand {
@@ -8,10 +12,30 @@ pub enum MeasureCommand {
     /// it played (`--json`: the final `measure_status`). Exit code 1 when it
     /// ended early.
     Play(MeasurePlayArgs),
-    /// Stop the running measurement (the file fades out, the mute lifts).
-    Stop,
-    /// The running (or last) measurement.
-    Status,
+    /// Reserve the playback slot and print its ID. The reservation expires.
+    Reserve {
+        #[arg(long)]
+        client: Option<String>,
+        /// Replay key for this reservation. Use the same value when retrying.
+        #[arg(long)]
+        nonce: Option<String>,
+    },
+    /// Stop by ID, revoke by nonce and client, or stop the current run with no selector.
+    Stop {
+        #[arg(long)]
+        id: Option<String>,
+        /// Revoke the live reservation with this key.
+        #[arg(long, requires = "client", conflicts_with = "id")]
+        nonce: Option<String>,
+        /// The client label supplied when reserving the nonce.
+        #[arg(long, requires = "nonce")]
+        client: Option<String>,
+    },
+    /// Inspect a measurement (omit --id for the running or last one).
+    Status {
+        #[arg(long)]
+        id: Option<String>,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -44,6 +68,18 @@ pub struct MeasurePlayArgs {
     /// Let other streams play (on the channels the file does not use).
     #[arg(long)]
     pub no_mute: bool,
+    /// The ID from `measure reserve`.
+    #[arg(long)]
+    pub id: Option<String>,
+    /// Maximum PCM output peak in dBFS, including the keepalive.
+    #[arg(long, requires = "id", allow_hyphen_values = true, value_name = "DBFS")]
+    pub ceiling_dbfs: Option<String>,
+    /// The device that must still be the main output when the job arms.
+    #[arg(long, requires = "id")]
+    pub expect_main_device: Option<String>,
+    /// The calibration revision that must be playing when the job arms.
+    #[arg(long, requires_all = ["id", "active"])]
+    pub expect_calibration_revision: Option<String>,
 }
 
 /// `DEV:CH`: the channel after the last colon (device names hold colons).
@@ -120,7 +156,11 @@ pub(crate) fn print_measure_status(s: &audivane_protocol::ipc::MeasureStatus) {
                 "    {}{}",
                 if d.drained { "drained" } else { "not drained" },
                 if d.clamped_samples > 0 {
-                    format!(", {} samples clamped at -1 dBFS", d.clamped_samples)
+                    format!(
+                        ", {} samples clamped at {} dBFS",
+                        d.clamped_samples,
+                        s.ceiling_dbfs.unwrap_or(-1.0)
+                    )
                 } else {
                     String::new()
                 }
@@ -148,25 +188,81 @@ pub(crate) fn measure_dispatch(
     command: MeasureCommand,
     json: bool,
 ) -> CtlResult<i32> {
-    use audivane_protocol::ipc::{MeasureChain, MeasurePlayRequest, MeasureState, MeasureStatus};
+    let scoped_play = matches!(&command, MeasureCommand::Play(a) if a.id.is_some());
     let status = match command {
-        MeasureCommand::Stop => {
-            serde_json::from_value::<MeasureStatus>(client.call(Call::MeasureStop)?)?
+        MeasureCommand::Reserve {
+            client: label,
+            nonce,
+        } => {
+            let reply = scoped(
+                client,
+                MeasureRunRequest::Reserve {
+                    client: label,
+                    nonce,
+                },
+            );
+            return print_outcome(reply, json);
         }
-        MeasureCommand::Status => {
+        MeasureCommand::Stop {
+            id,
+            nonce,
+            client: label,
+        } => match (id, nonce, label) {
+            (Some(run_id), None, None) => {
+                let target = MeasureStopTarget::Run { run_id };
+                return print_outcome(scoped(client, MeasureRunRequest::Stop(target)), json);
+            }
+            (None, Some(nonce), Some(client_label)) => {
+                let target = MeasureStopTarget::Reservation {
+                    nonce,
+                    client: client_label,
+                };
+                return print_outcome(scoped(client, MeasureRunRequest::Stop(target)), json);
+            }
+            (None, None, None) => {
+                serde_json::from_value::<MeasureStatus>(client.call(Call::MeasureStop)?)?
+            }
+            _ => {
+                return wire_error(
+                    json,
+                    "invalid_params",
+                    "choose --id or --nonce with --client",
+                );
+            }
+        },
+        MeasureCommand::Status { id: Some(run_id) } => {
+            let reply = scoped(client, MeasureRunRequest::Status { run_id });
+            return print_outcome(reply, json);
+        }
+        MeasureCommand::Status { id: None } => {
             serde_json::from_value::<MeasureStatus>(client.call(Call::MeasureStatus)?)?
         }
         MeasureCommand::Play(a) => {
-            let routes = a
+            let ceiling_dbfs = match a.ceiling_dbfs.as_deref().map(str::parse::<f64>) {
+                None => None,
+                Some(Ok(db)) if db.is_finite() && db <= -1.0 => Some(db),
+                _ => {
+                    return wire_error(
+                        json,
+                        "invalid_params",
+                        "ceiling_dbfs must be finite and at most -1 dBFS",
+                    );
+                }
+            };
+            let routes = match a
                 .routes
                 .iter()
                 .map(|r| parse_measure_route(r))
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| CtlError::Other(anyhow::anyhow!(e)))?;
+            {
+                Ok(routes) => routes,
+                Err(message) if scoped_play => return wire_error(json, "route_invalid", &message),
+                Err(message) => return Err(CtlError::Other(anyhow::anyhow!(message))),
+            };
             let file = std::fs::canonicalize(&a.file)
                 .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or(a.file.clone());
-            let req = MeasurePlayRequest {
+                .unwrap_or(a.file);
+            let play = MeasurePlayRequest {
                 file,
                 routes,
                 chain: if a.active {
@@ -182,41 +278,177 @@ pub(crate) fn measure_dispatch(
                 },
                 lead_in_ms: a.lead_in_ms.unwrap_or(2000.0),
             };
-            let started: MeasureStatus =
-                serde_json::from_value(client.call(Call::MeasurePlay(req))?)?;
-            let mut last = started.state;
+            let start = if let Some(run_id) = a.id {
+                let expect = MeasureExpect {
+                    main_device: a.expect_main_device,
+                    calibration_revision: a.expect_calibration_revision,
+                };
+                let reply = scoped(
+                    client,
+                    MeasureRunRequest::Play {
+                        run_id,
+                        play,
+                        ceiling_dbfs,
+                        expect: (expect != MeasureExpect::default()).then_some(expect),
+                    },
+                );
+                match reply {
+                    Ok(MeasureRunReply {
+                        outcome: MeasureRunOutcome::Status { status },
+                        ..
+                    }) => status,
+                    other => return print_outcome(other, json),
+                }
+            } else {
+                serde_json::from_value(client.call(Call::MeasurePlay(play))?)?
+            };
+            let mut last = start.state;
             if !json {
-                eprintln!("measure #{}: {:?}", started.run, last);
+                eprintln!("measure #{}: {:?}", start.run, last);
             }
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                let s: MeasureStatus = serde_json::from_value(client.call(Call::MeasureStatus)?)?;
-                if s.run != started.run {
-                    break s;
+                std::thread::sleep(Duration::from_millis(100));
+                let status: MeasureStatus = if let Some(run_id) = &start.run_id {
+                    let reply = scoped(
+                        client,
+                        MeasureRunRequest::Status {
+                            run_id: run_id.clone(),
+                        },
+                    );
+                    match reply {
+                        Ok(MeasureRunReply {
+                            outcome: MeasureRunOutcome::Status { status },
+                            ..
+                        }) => status,
+                        other => return print_outcome(other, json),
+                    }
+                } else {
+                    serde_json::from_value(client.call(Call::MeasureStatus)?)?
+                };
+                if status.output_ended == Some(false) && status.result.is_none() {
+                    return print_outcome(
+                        Ok(MeasureRunReply {
+                            instance: status.instance.clone().unwrap_or_default(),
+                            outcome: MeasureRunOutcome::Error {
+                                code: audivane_protocol::ipc::MeasureErrorCode::StopUnconfirmed,
+                                message: "could not confirm that the measurement output stopped"
+                                    .into(),
+                                reason: None,
+                                status: Some(status),
+                            },
+                        }),
+                        json,
+                    );
                 }
-                if s.state != last && !json {
-                    eprintln!("measure #{}: {:?}", s.run, s.state);
+                if status.run != start.run {
+                    return wire_error(
+                        json,
+                        "unknown_id",
+                        "another measurement replaced this run's status",
+                    );
                 }
-                last = s.state;
+                if status.state != last && !json {
+                    eprintln!("measure #{}: {:?}", status.run, status.state);
+                }
+                last = status.state;
                 if !matches!(
-                    s.state,
+                    last,
                     MeasureState::Preparing
                         | MeasureState::LeadIn
                         | MeasureState::Playing
                         | MeasureState::Tail
                 ) {
-                    break s;
+                    break status;
                 }
             }
         }
     };
-    if json {
+    let early = matches!(
+        status.state,
+        MeasureState::Error | MeasureState::Stopped | MeasureState::Cancelled
+    );
+    if scoped_play {
+        print_outcome(
+            Ok(MeasureRunReply {
+                instance: status.instance.clone().unwrap_or_default(),
+                outcome: MeasureRunOutcome::Status { status },
+            }),
+            json,
+        )?;
+    } else if json {
         println!("{}", serde_json::to_string(&status)?);
     } else {
         print_measure_status(&status);
     }
-    if matches!(status.state, MeasureState::Error | MeasureState::Stopped) {
-        return Ok(1);
+    Ok(i32::from(early))
+}
+
+fn scoped(client: &mut Client, request: MeasureRunRequest) -> CtlResult<MeasureRunReply> {
+    Ok(serde_json::from_value(
+        client.call(Call::MeasureRun(request))?,
+    )?)
+}
+
+fn print_outcome(reply: CtlResult<MeasureRunReply>, json: bool) -> CtlResult<i32> {
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(CtlError::Rpc(error)) if error.code == RpcError::INVALID_REQUEST => {
+            return wire_error(
+                json,
+                "unsupported",
+                "update Audivane DSP for reservation-based measurement",
+            );
+        }
+        Err(CtlError::Rpc(error)) => return wire_error(json, "rpc_error", &error.message),
+        Err(CtlError::Other(error)) => {
+            return wire_error(json, "transport_error", &error.to_string());
+        }
+    };
+    if json {
+        println!("{}", serde_json::to_string(&reply)?);
     }
-    Ok(0)
+    let failed = match reply.outcome {
+        MeasureRunOutcome::Reserved {
+            run_id,
+            expires_in_ms,
+        } => {
+            if !json {
+                println!("{run_id} (expires in {expires_in_ms} ms)");
+            }
+            false
+        }
+        MeasureRunOutcome::Status { status } => {
+            if !json {
+                print_measure_status(&status);
+            }
+            status.result == Some(MeasureResult::Error)
+        }
+        MeasureRunOutcome::Stopped { status }
+        | MeasureRunOutcome::AlreadyEnded { status }
+        | MeasureRunOutcome::CancelledBeforeStart { status } => {
+            if !json {
+                print_measure_status(&status);
+            }
+            false
+        }
+        MeasureRunOutcome::Error { message, .. } => {
+            if !json {
+                eprintln!("{message}");
+            }
+            true
+        }
+    };
+    Ok(i32::from(failed))
+}
+
+fn wire_error(json: bool, code: &str, message: &str) -> CtlResult<i32> {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({ "result": "error", "code": code, "message": message })
+        );
+    } else {
+        eprintln!("{message}");
+    }
+    Ok(1)
 }

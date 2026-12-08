@@ -4,7 +4,7 @@
 use super::MAX_BLOCK;
 use super::inject::{Injector, PostKeepalive};
 use super::job::{MeasureDevice, MeasureFault, MeasureJob};
-use super::params::{MUTE_RAMP_MS, clamp_i32, rc};
+use super::params::{MUTE_RAMP_MS, rc};
 use super::slot::MeasureSlot;
 use audivane_protocol::RateRatio;
 use audivane_protocol::ipc::{MeasureChain, SinkChoice};
@@ -54,6 +54,8 @@ pub struct BlockCtx {
     /// (its crossfade or its fade through silence).
     pub chain_installs: u64,
     pub chain_swapping: bool,
+    pub chain_ready: bool,
+    pub chain_generation: u64,
     /// Blocks of the playing chain a late channel worker made silent (a
     /// chain warming up beside it, unheard, does not count; once a swap is
     /// heard, `chain_swapping` faults an `active` run anyway).
@@ -72,6 +74,9 @@ pub struct MasterMeasure {
     pub mute_buf: Vec<f32>,
     pub planar: Vec<Vec<f64>>,
     armed: bool,
+    /// An active measurement may have entered the DSP history. Keep this
+    /// after an unpost until the samples drain or a fresh stream resets it.
+    reset_on_restart: bool,
     /// What it armed with.
     ratio: RateRatio,
     graph_rate: u32,
@@ -103,6 +108,7 @@ impl MasterMeasure {
             mute_buf: vec![0.0; MAX_BLOCK * ch],
             planar: vec![vec![0.0; MAX_BLOCK]; ch],
             armed: false,
+            reset_on_restart: false,
             ratio: RateRatio::ONE,
             graph_rate: 0,
             delay: 0,
@@ -156,6 +162,24 @@ impl MasterMeasure {
         let rate = b.graph_rate.max(1);
         let out_rate = b.ratio.output_rate(b.graph_rate).unwrap_or(b.graph_rate);
         if !self.armed {
+            if let Some(guard) = job.arm_guard.get()
+                && !job.ending()
+            {
+                let current = guard.current();
+                if current != guard.epoch && current % 2 == 0 {
+                    job.set_fault(MeasureFault::Precondition);
+                } else if current != guard.epoch
+                    || (guard.calibration
+                        && (!b.chain_ready
+                            || b.chain_generation < guard.revision.required_main_generation()
+                            || guard.pending()
+                            || job.devices.iter().any(|d| {
+                                d.follower.is_some() && !d.chain_ready.load(Ordering::Acquire)
+                            })))
+                {
+                    return false;
+                }
+            }
             if job.ending() || job.release.load(Ordering::Acquire) {
                 if let Some(d) = dev {
                     d.finish_unstarted();
@@ -181,6 +205,9 @@ impl MasterMeasure {
                 job.set_fault(MeasureFault::Rate);
                 return false;
             }
+            if !job.try_arm() {
+                return false;
+            }
             self.armed = true;
             self.ratio = b.ratio;
             self.graph_rate = b.graph_rate;
@@ -193,6 +220,7 @@ impl MasterMeasure {
             let s0 = b.index as i64 - b.delay as i64 + job.lead_graph as i64;
             job.s0.store(s0, Ordering::Release);
             if let Some(d) = dev {
+                self.reset_on_restart |= job.chain == MeasureChain::Active;
                 // Bypass: the lead-in starts with this block's first
                 // output frame (`lead_graph` is a multiple of the ratio's
                 // `down`, so its output length is exact).
@@ -206,7 +234,9 @@ impl MasterMeasure {
                     .store(self.tail(job).to_bits(), Ordering::Release);
             }
         } else {
-            let fault = if !b.full || b.sink != SinkChoice::Dsp {
+            let fault = if job.arm_guard.get().is_some_and(|g| g.current() != g.epoch) {
+                MeasureFault::Precondition
+            } else if !b.full || b.sink != SinkChoice::Dsp {
                 MeasureFault::Path
             } else if b.staged {
                 MeasureFault::Varispeed
@@ -418,7 +448,7 @@ impl MasterMeasure {
     /// measurement runs on
     /// this device (from its first touched frame until it drained), either
     /// mode, whatever the chain's limiter does (a no-op under a limiter).
-    pub fn clamp_output(&mut self, out: &mut [i32]) {
+    pub fn clamp_output(&self, out: &mut [i32], bits: u32) {
         if !self.armed {
             return;
         }
@@ -428,9 +458,7 @@ impl MasterMeasure {
         let Some(d) = job.devices.get(di) else {
             return;
         };
-        if d.started.load(Ordering::Relaxed) && !d.done.load(Ordering::Relaxed) {
-            d.count_clamps(clamp_i32(out));
-        }
+        d.guard_output(job.ceiling, out, self.out_total, self.channels, bits);
     }
 
     /// After a block of `frames` output frames (whatever played).
@@ -456,6 +484,9 @@ impl MasterMeasure {
         };
         let at_dac = self.out_total as f64 - delay as f64;
         d.note_reading(self.out_total as i64 - delay, time_ns);
+        if self.armed && d.done.load(Ordering::Acquire) {
+            self.reset_on_restart = false;
+        }
         let Some(sf) = d.start_frame() else {
             return;
         };
@@ -471,6 +502,28 @@ impl MasterMeasure {
             .store(t.max(1.0).round() as u64, Ordering::Release);
         d.queue_frames
             .store((delay as f64).to_bits(), Ordering::Release);
+    }
+
+    pub fn take_reset_on_restart(&mut self) -> bool {
+        std::mem::take(&mut self.reset_on_restart)
+    }
+
+    /// Call after the driver discarded the old queue and the processor
+    /// cleared its history. The old job cannot feed the fresh stream.
+    pub fn output_restarted(&mut self) {
+        self.interrupted();
+        let was_armed = std::mem::take(&mut self.armed);
+        self.post.reset();
+        if was_armed
+            && let Some(d) = self.inj.device()
+            && !d.done.load(Ordering::Relaxed)
+        {
+            d.fed_end
+                .store(d.pos.load(Ordering::Relaxed), Ordering::Release);
+            d.stim_over.store(true, Ordering::Release);
+            d.fed.store(true, Ordering::Release);
+            d.output_gone.store(true, Ordering::Release);
+        }
     }
 
     /// The stream restarted (a stop, a reopen, an underrun recovery): an

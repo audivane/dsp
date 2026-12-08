@@ -38,7 +38,7 @@ pub const ALLOWED_RATES: &[u32] = &[
 
 /// DAC rates above the graph rates: x32 and x64 of 44.1 and 48 kHz. The
 /// engine reaches them only by upsampling (integer ratios up to
-/// [`MAX_INTEGER_RATIO`], or a rational ratio within the term limit).
+/// [`MAX_INTEGER_RATIO`], or a supported fractional playback ratio).
 pub const HIGH_OUTPUT_RATES: &[u32] = &[1_411_200, 1_536_000, 2_822_400, 3_072_000];
 
 /// Highest DAC rate the engine ever asks ALSA for.

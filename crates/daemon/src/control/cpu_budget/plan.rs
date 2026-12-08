@@ -111,7 +111,15 @@ pub fn plan_rates(
             None
         };
         let fallback = cause.and_then(|cause| {
-            let sub = pick_at(rates, requested, caps, rate, r, &candidates)?;
+            let sub = pick_at(
+                rates,
+                requested,
+                caps,
+                rate,
+                r,
+                &candidates,
+                super::lanes(requested),
+            )?;
             let load = sub.load.unwrap_or(0.0);
             plan.rates.push((w.source_rate, sub.up));
             Some(RateFallback {

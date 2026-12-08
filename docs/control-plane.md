@@ -92,8 +92,11 @@ atomically: temp file in the same directory, `fsync`, `rename`, directory
   2048 at 88.2 and 96 kHz. The stored value keeps its 48 kHz units.
 - `channel_workers` runs the per-channel stages after the stereo image stage
   (EQ, convolution, upsampler, harmonics) on a thread per channel, with
-  the same output bit for bit; a change rebuilds the chain, and a missed deadline
-  (two blocks) plays silence until the worker is back
+  the same output bit for bit. A change rebuilds the chain. Enabled
+  followers get their own workers in config order when cores are free, and
+  reopen when their allocation changes. Followers prime inline and use a
+  worker only while it has real-time priority. A lane still held by a late
+  worker can mute the chain until it returns
   ([architecture.md](architecture.md#channel-workers)).
 - `stage_overlap_frames` defaults to 0 (off). Set 64 through 8192 source
   frames to opt into overlapping upsampling and Harmonics on a compatible
@@ -111,14 +114,12 @@ atomically: temp file in the same directory, `fsync`, `rename`, directory
   the per-stage ranges, IR files and convolution length, A/B sides, volume,
   balance, varispeed, the upsampler rules below). A rejected edit changes
   nothing and names the rule.
-- Upsampler `target` is a `RateTarget` (`crates/protocol/src/lib.rs`). The ratio
-  is reduced `L/M` and both terms stay ≤ 4096; 44.1 kHz → 1.536 or 3.072 MHz and
-  88.2 kHz → 3.072 MHz exceed it, so those targets are refused while such source
-  rates are in `rate.allowed_rates`, and `max_rate_any` never offers them.
-  **Known limitation:** for a fixed 1.536 or 3.072 MHz from 44.1 or 88.2 kHz,
-  turn those rates off; the same-family ×32/×64 ratios work. Above 768 kHz only
-  the four high output rates are opened, and a rate the DAC does not report is
-  never opened.
+- Upsampler `target` is a `RateTarget` (`crates/protocol/src/lib.rs`). Direct
+  fractional conversion limits both reduced ratio terms to 4096. An FFT
+  primary and a fractional bridge can also reach 1.536 and 3.072 MHz from
+  44.1 kHz and 3.072 MHz from 88.2 kHz.
+  Above 768 kHz the ladder uses the four high output
+  rates and requires the DAC to report support for the selected rate.
 - Wire shape: `UpsamplerConfig` and `FilterDesign`, each field documented in
   `crates/protocol/src/{lib,design}.rs`. The upsampler has no headroom of its
   own; `preset` and `design` are mutually exclusive, and with
@@ -229,8 +230,8 @@ graph rate `G` the DAC does not play natively keep the graph at `G`, and the
 engine converts it to the native rate `O` PipeWire's move would have picked: the
 configured allowed rate the DAC plays at or above `G` (the next higher), else the
 closest. The conversion is a fixed ratio `O/G` (160/147 for 44.1 → 48 kHz) on the
-same frame-exact rational path the DSP chain uses. How the landing is decided,
-and how the converted rates add to each sink's rather than replacing them, is in
+direct polyphase path. How the landing is decided, and how the converted rates
+are added to each sink, is in
 [architecture.md](architecture.md#sample-rate-and-clock).
 
 - **The design** is the app's Recommended one (Kaiser band, flat to 20 kHz,
@@ -457,6 +458,74 @@ device is not retried in a loop. The stand-in has no sinks.
 reopen cannot handle, the daemon replaces itself with a fresh copy within a
 second (after 5 s when the device is still present). Clients see the socket close
 and reconnect.
+
+**PipeWire connection lost (Linux).** The engine keeps its control socket
+open and sets `status.pipewire_reconnecting`. The app shows **Waiting for
+PipeWire**. The graph watcher and the sink driver reconnect independently,
+retrying from 250 ms up to 5 s between attempts. If the sink driver loses its
+connection, the engine stops the master PCM and keeps it reserved. Followers
+mute until they have a new master stream to lock to. Once both sinks are
+registered again, the graph watcher takes the configured system default or
+reapplies the app rules. Audio resumes as players reconnect and send audio.
+
+`release_device` and ReserveDevice1 release requests still give the DAC back
+and cancel automatic playback recovery. Once PipeWire is back, use
+`acquire_device` to take the device again. Shutdown cancels retries. Dead
+connections skip the PipeWire teardown acknowledgement. The settings and
+default-sink journals are kept when a restore could not be acknowledged.
+The settings journal records the PipeWire server cookie so a new server
+keeps its own initial clock settings. Within one server the journal recovers
+only values still owned by the old connection. The default-sink journal is
+recovered once WirePlumber's default metadata has been read, even when
+system-default routing is disabled.
+
+#### Laptop check for PipeWire recovery
+
+With this build installed on a laptop, start playback at a comfortable
+volume in a player that reconnects to PipeWire. Enable a follower if one is
+configured. Open the app and run:
+
+```sh
+avdsp ctl mode system
+avdsp ctl status
+wpctl status
+systemctl --user show audivane-dsp.service -p MainPID
+systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service
+avdsp ctl status
+wpctl status
+systemctl --user show audivane-dsp.service -p MainPID
+```
+
+Check that the daemon PID stays the same, both Audivane sinks return, the
+DSP sink is the default again, and the master and follower play. Use
+`avdsp ctl streams` to find the player's app name or binary and repeat the
+restart in app mode with `avdsp ctl mode apps --rule 'PLAYER=dsp'` (replace
+`PLAYER` with that name). Check that the rule routes the player's new stream
+and the normal default remains in place.
+
+For a sustained outage, stop the sockets as well as the services to prevent
+socket activation:
+
+```sh
+systemctl --user stop pipewire-pulse.socket pipewire.socket pipewire-pulse.service wireplumber.service pipewire.service
+avdsp ctl --json status
+avdsp ctl release
+systemctl --user start pipewire.socket pipewire-pulse.socket pipewire.service pipewire-pulse.service wireplumber.service
+avdsp ctl status
+avdsp ctl acquire
+```
+
+Before release, check for `pipewire_reconnecting: true` in the JSON and
+**Waiting for PipeWire** in the app. The DAC should be silent throughout
+the outage. Release should succeed, with the engine still idle when
+PipeWire comes back. After acquire, check playback returns. To check quit,
+repeat the stop command, run `avdsp ctl shutdown`, and check
+`systemctl --user is-active audivane-dsp.service` reports `inactive`. Run
+the same start command to restore the audio services. With the engine
+stopped, record `pw-metadata -n settings 0 clock.force-rate` and
+`pw-metadata -n settings 0 clock.allowed-rates`. Start the engine with
+`systemctl --user start audivane-dsp.service`, then run `avdsp ctl release`
+and check both values match what you recorded.
 
 ### Chain wire shapes (EQ & convolution)
 
@@ -739,7 +808,10 @@ output limiter, volume and output quantizer, with the configured dither.
   at low levels, lowered by the feedback where the loop gain is high; class A
   adds none. The clipping readout (`HarmonicsReadout.clipping`, one entry per
   clipping or crossover layer: `layer`, `onset_dbfs` where it starts,
-  `oversampling`, `latency_frames`) reports them.
+  `oversampling`, `latency_frames`) reports them. In a wired path it also
+  lists each approximation layer at drive 0 dB or below that plays the
+  clip core (a current fit, or an unfitted curve the wiring drives past its
+  edge), with its onset at the curve's edge (`-drive_db`).
 
   A Layers chain can include a connected `rectified_set` block
   (`{ "kind": "rectified_set", "model": { ... } }`). Its `model` uses
@@ -865,7 +937,15 @@ output limiter, volume and output quantizer, with the configured dither.
   over full scale are the limiter's to catch, and
   strong tilts on loud levels raise the bound a lot. A standalone bank
   passes input past full scale at unity slope. Clipping cores process
-  overs through their own curves.
+  overs through their own curves. A wired approximation with no current
+  fit whose only active part is a Chebyshev curve at drive at most 0 dB
+  reads that curve and then its clip curve past full scale, as a chain
+  layer does. When the device's certified input reach for a full-scale
+  Source (the knob, trim and pot fully open, the gain switch and input
+  gains applied) passes the curve's own edge `1 / d` by more than
+  0.01 dB, it plays the fitted clip core instead, with its latency
+  (39 frames at 48 kHz). A Gain or input gain change that crosses that
+  edge rebuilds the path.
 
   **Amplifier models.** An amplifier keeps an editable `circuit` and an
   editable `approximation` where available. `active_model` selects its
@@ -878,7 +958,39 @@ output limiter, volume and output quantizer, with the configured dither.
   transformer corners and optional feedback or resonance. The output jack's
   impedance sets the network's source resistance. A fitted PP supply
   derives sag from its editable supply parts on the control thread. Circuit
-  output networks are built directly into the circuit models.
+  output networks are built directly into the circuit models. A network
+  that blocks DC (a transformer primary, or feedback with its own bass
+  roll-off) is realised with a zero at DC.
+  An optional `approximation.input_gain_db` (within the input gain range,
+  omitted when absent) replaces the device's `input_gain_db` while the
+  approximation plays; the circuit and its fits keep the device's own.
+  The app sets it when a stock approximation is picked, so a full-scale
+  Source reaches the curve's edge. Recording devices have none.
+
+  **Input high-pass.** An optional `approximation.input_high_pass`
+  (`{corners_hz: [f64]}`, at most 4 corners of 0.01 to 50 Hz) is the
+  circuit's sub-sonic coupling at the device input: coupling capacitors, a
+  DC servo, or a transformer's low corner where the output network has
+  none. Each corner is a first-order high-pass `s / (s + 2π f_c)` after the
+  input trim and before the curves, so DC never reaches them, as in the
+  circuit. A circuit fit measures the corners against the finished
+  model's own low end from 0.5 to 20 Hz and keeps at least one (0.05 Hz
+  where the output network already carries the circuit's roll-off). An
+  empty list filters nothing; absent means not measured and filters
+  nothing. The filter's certified gain (its L1 norm, just under 2 for one
+  corner) is part of `peak_gain_db` and of the input reach that decides
+  whether an unfitted curve plays its clip core. A live rebuild carries
+  each device's filter state channel by channel, so a settled offset stays
+  settled: paired by device id within the same loaded `system` (wherever
+  the device sits in the rebuilt path, and whether Harmonics runs whole or
+  per channel), when the corners are the same in number and each within 1%
+  (a refit of the same circuit). A preset switch, a larger corner change,
+  a device with no playing filter, a probe or a fresh build starts at
+  rest, as the circuits do. The corners are not
+  part of a downstream fit's `source_hash`. Loading a saved fit from a circuit
+  without the field gives it the corners of the stock fit of the same
+  circuit (same `source_hash`, else same circuit), else one corner at
+  0.05 Hz, and logs it. Fits not made from a circuit keep none.
 
   **Circuit-derived fits.** An optional `approximation.circuit_fit` stores
   the versioned `source_hash`, a signed voltage `gain`, the approximated
@@ -962,7 +1074,8 @@ output limiter, volume and output quantizer, with the configured dither.
   not a recording device) clips (0.5 dB of compression, both channels
   driven) at 0 dB on the knob at Gain 0 with a full-scale Source, its
   `input_gain_db` (its sensitivity) placing the clip (a path that never
-  compresses there, a class D or a line stage, keeps its gain). The stock
+  compresses there, a line stage, keeps its gain; the class D's curve
+  edge sits past full scale, so it clips at about +3.37 dB on the knob). The stock
   push-pull pentode approximations keep their circuit-matched clip at
   about +2.01 dB (solid-state rectifier) and +0.92 dB (tube rectifier).
   The load's reference is set for unity level against Harmonics off on small
@@ -1408,6 +1521,20 @@ output limiter, volume and output quantizer, with the configured dither.
   ownership of compatible unchanged input and room filters, including
   the IR history. It warms up under silence, then fades in.
 
+  Replacing a staged fractional upsampler can also use a serial swap
+  when both chains together exceed 90% of a period. The outgoing chain
+  fades to silence. The usual mute lasts for the incoming chain's reported
+  latency plus 1,024 DAC frames, with up to another 6 seconds for room-filter
+  history and input settling when needed. A successful state transfer with
+  stage overlap waits for the fresh stages and queues. It adds 1,024 DAC
+  frames only when the incoming Harmonics stage uses a solver.
+
+  For a 768 kHz to 44.1 kHz linear
+  DPSS with 524,288 taps per input frame, a default limiter and no room
+  filters, the mute is about 371 ms, followed by a 5 ms fade-in. With the
+  maximum room and settling allowance, that example can mute for about
+  6.37 seconds plus any additional latency from those stages.
+
   A follower keeps the newest chain that arrives during a swap (latest wins),
   so the last of several quick edits always lands; its queue holds two built
   chains and it takes at most two a period. A chain that joins a running one
@@ -1541,10 +1668,34 @@ output limiter, volume and output quantizer, with the configured dither.
   the engine that follows it (each chain's learned headroom, the A/B sides'
   offsets and meter, Harmonics Live, the followers, readouts) sees the
   same level, the one that plays.
-- **The DAC's mixer is never written.** No volume, mute or switch write, on
-  open, release, shutdown or a crash: the DAC stays at whatever level the
-  system (or an older Audivane) left it. The engine only reads the master
-  DAC's playback switch when it opens the device, for `hardware_muted`.
+- **The engine never writes a DAC's mixer.** No volume, mute or switch
+  write on open, release, device switch, shutdown or a crash: each DAC
+  stays at whatever level it was last given. The engine only reads the
+  master DAC's playback switch when it opens the device, for
+  `hardware_muted`. The one writer is the user's hardware slider below.
+- **Hardware volume** (`get_hardware_volume`, `set_hardware_volume`,
+  `avdsp ctl hw-volume`; Linux): a plain mixer slider per DAC, read and
+  written on the connection thread, never the audio thread. The mixer is
+  its own ALSA interface, so it works whether or not Audivane holds the
+  PCM. `get_hardware_volume` returns one `HardwareVolume`
+  (`ipc/volume.rs`) per card: the master's first, then the followers' in
+  config order; outputs on one card share one entry (`outputs`), addressed
+  by its first (`device`). Each has `available`, else a one-line `reason`
+  (no usable volume element, not a card, not connected, a mixer error),
+  and the element (`control`, the same one the old trim used: `Master`,
+  `PCM`, `Headphone`, `Speaker`, else the card's only one), its audible
+  range `min_db`..`max_db` (a mute step at the bottom is left out) and
+  `level_db`, its quietest channel. `set_hardware_volume {device,
+  level_db}` takes the master's or a follower's device (another device is
+  `INVALID_PARAMS`), clamps to the range, rounds down to a card step (a
+  raise never lands above the level asked for), never writes the mute step
+  or the playback switch, sets every channel, and replies with the card
+  read back (`BAD_STATE` with the reason when the write fails). Per card
+  one write runs at a time; calls that arrive meanwhile wait (up to 2 s),
+  only the newest of them is written next, and each answers with the
+  card's level after it. Nothing is stored or restored: no write on start,
+  open, release or a device switch. Independent of the software volume
+  and of a follower's `follow_volume`.
 - **Migration** from the older volume modes (`volume.mode`,
   `volume.hardware_db`): the knob becomes the level the old mode was heard
   at (`software`: its fixed hardware level plus the volume; the others: the
@@ -1561,7 +1712,7 @@ output limiter, volume and output quantizer, with the configured dither.
 
 ### Sink volume (`sink_volume`)
 
-Our sinks are `pw_stream`s: PipeWire's adapter applies node volume in `f32`
+On Linux our sinks are `pw_stream`s. PipeWire's adapter applies node volume in `f32`
 before the engine sees a sample.
 
 - `ignore` (default): left alone; `passthrough` reports a `volume` break.
@@ -1581,6 +1732,23 @@ before the engine sees a sample.
   - Entering `follow` lowers `volume_db` to the sink being listened through
     (the DAC's, else the DSP sink) and mutes when it is muted; leaving sets both
     to 100 % once and restores `channelmix.max-volume`.
+
+On Windows, `ignore` is the default. The Audivane endpoint sliders have
+no effect on playback, and Audivane's own controls and shortcuts remain
+available. With `follow`, both DSP and Direct endpoint sliders request engine
+volume through the same ceiling and guard and show the same volume and mute.
+100 % is the ceiling (0 dB without one). The driver forwards samples unchanged.
+`status.windows_endpoints` reports
+whether the engine owns the Windows virtual endpoints and the most recent
+connection error, if any. The Windows DAC can be ready while the engine
+is still attaching to the virtual endpoints.
+
+`status.endpoint_volume_keys` is
+true when Windows handles the keys through a default Audivane endpoint.
+While it is true, the desktop app releases its global volume-key grabs.
+`status.direct_note` reports that an active 32-bit integer Direct input is
+rounded to float32 precision. An integer path to preserve those low bits
+is a follow-up.
 
 ### Volume guard (`guard`)
 
@@ -1668,6 +1836,53 @@ event pump uses it to decide when `status`/`streams` changed.
 
 The watcher touches only the streams it routes and its own two sinks.
 
+### Windows: audio sessions
+
+On Windows `control::graph` is the session watcher (`control::sessions`, COM
+backend in `control/graph/win`). The facts and calls are the same:
+
+- **Streams** are the audio sessions of the render endpoints, one per process
+  (its sessions grouped; the active one, else the most recently active, tells
+  where it plays). `node` is a watcher-assigned id, stable while the process
+  has sessions; `binary` is the executable without `.exe`, `app_name` the
+  session display name (else the binary). `rate`/`channels`/`format` are the
+  endpoint's shared mix format, not the app's own (Windows resamples shared
+  streams before the endpoint and does not report their rate). The system
+  sounds session is not listed.
+- **Our sinks** are the endpoints whose friendly name contains "Audivane DSP"
+  and "Audivane Direct". For tests, `AUDIVANE_DSP_ENDPOINT` and
+  `AUDIVANE_DIRECT_ENDPOINT` name stand-ins (an endpoint id or a piece of the
+  friendly name).
+- **System**: makes our DSP endpoint the default for the console and
+  multimedia roles (`IPolicyConfig`), after saving the previous defaults to
+  `%LOCALAPPDATA%\Audivane\DSP\default-endpoint-restore.json`. Each role is
+  given back on leaving, at shutdown or when our endpoint goes, only while it
+  still points at ours. It is taken back when something else becomes the
+  default, as on Linux. A crashed run's file is applied at the next start.
+- **Apps**: persists an app's endpoint (`IAudioPolicyConfigFactory`, what
+  Settings' per-app device page uses; Windows keeps it per executable) for
+  the console and multimedia roles. Every executable set is journaled in
+  `app-routes-restore.json` next to the default file, with what it had
+  before, and given back (only while still ours) when no rule or explicit
+  route wants it, at shutdown, and, for an app not running then, the next time
+  it plays. Rules match the display name or the executable, with or without
+  `.exe`. A `route` to a sink is kept for that executable until the rules or
+  the mode change.
+- Both interfaces are undocumented. When the per-app one is missing, `route`
+  fails with the reason, per-app mode routes system-wide instead, and
+  `Status.routing_note` says so; when the default cannot be set, the note
+  gives that reason.
+- Changes come from device, session, session volume and endpoint volume
+  notifications, plus a full look every 5 s (an exited process leaves an
+  inactive session behind without one).
+- Stream volumes and the volume guard use the session's simple volume (one
+  level, no channel balance).
+- Now playing comes from the system media transport controls: `player` is
+  the app id's executable or app name, `status` as in MPRIS, no rate, bits or
+  track id. On device loss (`device_lost: pause`) the players whose name
+  matches a stream on our endpoints are paused, or every playing one when none
+  matches.
+
 Calls: `route { target, sink }` (reply `null`) moves one stream
 (`{"node": 83}`) or every stream of an app to `"dsp"`, `"direct"` or
 `"default"` (unroute). `set_routing_mode` takes `"system"` (the default) or
@@ -1740,6 +1955,15 @@ takes over, and with no history any readable player is shown. `now_playing` and
 the event carry it. When the output device goes while playing and `device_lost`
 is `pause`, `mpris::pause_playing` pauses the `Playing` players whose streams go
 through Audivane (see "Devices").
+
+Windows uses GSMTC and asks only unambiguously matched playing sessions on
+Audivane endpoints to pause. It first tries the full application ID, then the
+package family for packaged apps. For desktop apps without process identity
+it matches by name. If no player pauses, the daemon logs the candidate and
+playing-session counts. While the physical DAC is absent, including at startup,
+the virtual driver keeps its endpoints present and discards audio at the
+nominal rate. A player that ignored the pause request keeps running. The
+daemon leaves paused players paused when the DAC returns.
 
 Native format keys are not standard; accepted case-, `-` and `_`-insensitively
 (integer or numeric string values):
@@ -1929,6 +2153,11 @@ All `#[serde(default)]`; the fields' shapes are in `ipc/status.rs`.
 - `normal_output`: the session default's `node.description` when it is not one
   of ours (where a stream routed to `default` plays in per-app routing); `null`
   in system-wide routing and when there is no other output.
+- `routing_note`: present only when routing cannot work as configured. On
+  Windows both routing mechanisms are undocumented system interfaces: when
+  per-app routing is missing, per-app mode routes system-wide instead and the
+  note says so; when the default output cannot be set, the note gives the
+  reason.
 - `ratio` / `output_rate` are what the device was opened at, so a fallback
   shows (e.g. `ratio: 1`); `rate_ratio` is output rate / graph rate, reduced.
 - `rt_load_max`: peak RT load per period over the last one to two seconds.
@@ -2054,15 +2283,19 @@ its **own chain** (a patch over it).
   boost over the cap refused as `follower <device>: the convolution boosts
   ...`, warnings in `conv_warnings` prefixed `follower <device>: `). The guard
   re-runs every build; over the cap the follower stays `"off"` with `error`
-  and retries every 2 s.
+  and retries every 2 s. Admission uses the follower's probed output pair,
+  formats and ratio ladder. If a landing fails the callback or filter-design
+  check during open, the follower tries the remaining rungs. After exhausting
+  them, it probes again every two seconds and retries rejected rungs when
+  capabilities change. A chain edit also rechecks a preferred landing that
+  an earlier build refusal displaced.
 - **Budget:** at every allowed rate, a follower's clock-correcting stage
   (varispeed at speed 2 worst case) plus its chain's resampling at its ratio
   (twice, for a swap) must fit 800 M MAC/s per channel of one thread, and all
   devices together that times the cores they can run on.
 - Chain commands take no device: a master chain edit reaches every follower
   except where `chain_patch` overrides it. A/B stays on the master; followers
-  mute while the master plays Direct or with DSP off. An `outputs` edit never
-  rebuilds the master.
+  mute while the master plays Direct or with DSP off.
 - While any follower is configured, an enabled varispeed's `speed` is at most
   **1.996**.
 
@@ -2273,7 +2506,10 @@ would land it: at every graph rate it would offer and the ratio a fresh open
 picks there, chain A and B together. With `channel_workers` on (two cores or
 more) one channel's share is counted; both count on one thread when the workers
 could not start and while a follower is enabled, so enabling a follower is
-admitted like an upsampler change. Over 90 % of a core
+admitted like an upsampler change. A follower is priced separately at its
+own rate and format, with both channels on the follower thread. Its worker
+reduces runtime load and leaves admission and substitute selection unchanged.
+Over 90 % of a core
 (`status.limits.cpu_share`) on the busiest thread is refused with
 `INVALID_PARAMS`, at the landing playing now (the heaviest when nothing played
 yet); the refusal names the source rate and ends `Use fewer taps or a lower
@@ -2481,10 +2717,21 @@ field is on `UpsamplerResponse` in `ipc/analysis.rs`.
   `design` and `plan` (its `DesignPlan`) are omitted at x1; `bounded_peak_db`
   needs the designed kernel, so only this reply has it. With upsampling off the
   reply is flat (`ratio 1`, impulse `[1.0]`).
-- At a fractional or decimating ratio `ratio` is 0, the response is the
-  kernel's on the intermediate grid, and `sample_leak_db` is 0. Every ratio x1
-  to x64 (`source_rate` 8000..=3072000); anything else is `INVALID_PARAMS` with
-  a message the app shows under the plot.
+- At a fractional or decimating ratio `ratio` is 0 and `rate_ratio` is the
+  external ratio. The response runs to the Nyquist of the external
+  prototype grid (`source_rate * rate_ratio.up`). With an FFT primary and
+  bridge, the response combines the two FIRs and accounts for the samples
+  retained on that grid. `latency_samples` includes the primary FIFO, FIR
+  and bridge delay, rounded once in DAC frames.
+- A staged `DesignPlan` reports primary grid terms and taps, with a
+  `bridge` object giving the intermediate rate, reduced ratio from there
+  to the DAC, taps and delay in intermediate frames. The memory and CPU
+  fields cover both stages. `status.fractional_bridges` gives the active
+  geometry for sides A and B, with null entries for sides without a bridge.
+- Saved designs keep their configured lengths. A design that previously
+  exceeded the direct limits can now play at its saved length where the
+  staged path fits. The per-rate fallback and reason still apply when the
+  design cannot build.
 
 ## A/B, self-test and device release
 
@@ -2676,7 +2923,8 @@ The file enters at the chain's output (`bypass`) or its input (`active`):
   it, followers included, over a 10 ms ramp, from the lead-in's start until the
   file has left every DAC. A routed channel carries only the file and the
   keepalive, crossfaded over 10 ms and back.
-- `keepalive_db` (default `-100`, `null`: none) and `lead_in_ms` (default 2000):
+- `keepalive_db` (default `-100`, -140 to -60, `null`: none) and `lead_in_ms`
+  (default 2000, 1500 to 10000):
   uniform noise at that RMS under the file and alone for the lead-in, so a DAC
   that mutes on digital silence does not swallow the start. It goes after the
   chain in both modes: in `active` at the chain's input a low-pass chain could
@@ -2729,10 +2977,123 @@ latency when the tap hands back.
 lock-free slot (a stalled thread's job is dropped later, off the audio threads);
 nothing on the audio threads allocates, locks or frees
 (`tests/processor_no_alloc.rs`). A worker that stalled just before the run armed
-is not caught, nor is the main device changing between the check and the start.
+is not caught. The scoped API can bind the main device and calibration at arm.
 
 CLI: `avdsp ctl measure play`, `status` and `stop` (`--help` has the options);
 `play` exits 1 when the run ended early.
+
+### Scoped measurement runs
+
+`status` advertises `measure_run: true` when the daemon supports this API.
+`measure_run` takes an `op` in its parameters. All replies include `instance`,
+which changes on each daemon start. A successful IPC envelope contains the
+operation reply under `ok`, including typed measurement errors.
+
+| Operation | Parameters in addition to `op` | Result |
+|---|---|---|
+| `reserve` | Optional `client` label and `nonce` | `reserved` with `run_id` and the remaining `expires_in_ms` |
+| `play` | `run_id` and the ordinary `measure_play` fields, plus optional `ceiling_dbfs` and `expect` | `status` with the accepted run |
+| `status` | `run_id` | `status` with the selected run |
+| `stop` | `run_id`, or `nonce` with `client` | By ID, `stopped`, `already_ended` or `cancelled_before_start`. By nonce, `cancelled_before_start`. Each includes the selected run's status. |
+
+Reserve immediately before submitting playback. A new reservation gives the
+caller 15000 ms to start the run. Use a fresh random `nonce` for each intended
+reservation and reuse it if the reply is lost. When the live reservation has
+the same nonce and client label (an omitted label also matches), Reserve
+returns its existing ID and remaining time. The original expiry holds. After
+expiry or cancellation, a retry can acquire a new reservation if the slot is
+free. A run already claimed by Play occupies the slot, and Reserve returns
+`busy` with the occupying ID and client in `status`. Play and Reserve never
+queue. Both optional strings must contain 1 to 64 bytes and no control
+characters.
+
+If the Reserve replies were lost, finish any outstanding Reserve attempts
+and send Stop with the same `nonce` and `client` label. This revokes a
+matching live reservation and returns its ID in `status.run_id`. Stop by
+nonce returns `unknown_id` without a `reason` if there is no matching live
+reservation, including after Play claims it or the reservation expires. A
+Reserve processed after Stop can create a fresh reservation with that nonce.
+Use `run_id` to stop a run that Play has claimed.
+
+Stop by ID waits up to 25 s for the selected run to settle. Successful `stopped`,
+`already_ended` and `cancelled_before_start` replies always carry
+`status.output_ended: true`. If Stop's wait expires or the output drain
+cannot be confirmed, the reply is `stop_unconfirmed` with
+`status.output_ended: false`. That value means silence is unconfirmed. An
+explicit ceiling stays in force and holds the slot until the old output
+drains or closes.
+
+The daemon keeps 16 terminal results for scoped lookups. When a scoped ID
+can no longer be found, `unknown_id` has `reason: "evicted"` if this instance
+issued that ID and its terminal result aged out. Use this as confirmation
+that the ID has left the measurement slot. The original result and drain
+confirmation come from the retained terminal reply. `reason: "never_issued"`
+means this instance never issued that ID, including IDs issued by a previous
+daemon. Compare `instance` with the value from Reserve to detect a restart.
+Expired, used and revoked IDs cannot start playback again. Treat the ID as an
+opaque string.
+
+An operation error has `result: "error"`, a `code`, a human-readable `message`,
+and `status` when relevant. Codes include `busy`, `cancelled`, `duplicate_id`,
+`reservation_expired`, `unknown_id`, `over_ceiling`, `precondition_failed`,
+`route_invalid`, `device_lost`, `stop_unconfirmed`, `invalid_params` and
+`playback_failed`. An expired or revoked reservation reports its more specific
+code while it is retained. Without a reply, confirm the outcome by ID.
+Device loss ends a run and never restarts it.
+
+A run status keeps the device timing, continuity and drain information and
+includes `run_id`, `instance`, the optional `client` label and the terminal
+`result` (`done`, `stopped`, `cancelled` or `error`). A failure has
+`error_code` and `error`. `output_ended` reports whether the run's queued
+output was confirmed drained or dropped. Unnamed `measure_status` still
+returns the playing or last submitted run, and unnamed `measure_stop` still
+stops the occupying run or revokes its reservation.
+
+`ceiling_dbfs` is a finite value at or below -1 dBFS and applies to both
+modes. It bounds the complete measurement device output at the packed PCM word,
+including active processing, digital volume, bypass resampling and keepalive.
+It describes sample peak at the digital output. A supplied ceiling must be a
+finite JSON number. Omitting the field retains the
+ordinary -1 dBFS clamping behavior. With an explicit ceiling, the first
+crossing is bounded before output and the run then fades out and ends with
+`over_ceiling`. The capture is invalid. Each device reports its submitted
+`peak_dbfs` (null if silent) and, if it crossed, an `over_ceiling` object with
+`ceiling_dbfs`, `pre_cap_peak_dbfs` for the offending PCM block and `at_s`
+from that device's measurement lead-in. A main-output bypass run with the
+other streams muted also checks its prepared file and keepalive at the current
+digital gain before arming. A refusal includes `ceiling_preflight` with the
+estimate, `by_db` and gain. Active runs enforce the ceiling at output.
+
+`expect.main_device` pins the main output to its resolved name even if that
+name could also resolve as a follower. `expect.calibration_revision` on
+an active run pins the selected and enabled calibration. It is the opaque field
+of the same name returned by `bundle_load` and `status.calibration` and includes
+the daemon instance. A reload, a change to the calibration or its gains,
+enabling or disabling it, or a change of A/B selection invalidates the old
+revision. Both expectations are checked before audio arms. A
+`precondition_failed` reply includes `reason` on the operation error or on
+the failed run status. Its value is `main_device` for a main output mismatch,
+`calibration` for a failed calibration check, or `configuration` if an
+engine-side configuration change could not be attributed to either check.
+
+The CLI prints structured replies with `--json`. Reserve, targeted Stop and
+targeted Status print the operation reply. Blocking `play --id` prints a
+single reply with `result: "status"` and the final `status`, including all
+device timing fields and the run's own `status.result`. A command failure
+prints `result: "error"` with `code` and `message`. Daemon replies also carry
+`instance`. Play exits nonzero after a refusal, an error, or an early stop.
+Untargeted Play continues to print the final status directly. Successful
+targeted Stop exits zero. A new CLI reports `unsupported` if an older daemon
+rejects the scoped method.
+
+```text
+avdsp ctl measure reserve --client roomcal --nonce TOKEN --json
+avdsp ctl measure play FILE --id ID --route master:0 --ceiling-dbfs -18 --json
+avdsp ctl measure play FILE --id ID --route master:0 --active --ceiling-dbfs -18 --expect-main-device hw:CARD=USB,DEV=0 --expect-calibration-revision REV --json
+avdsp ctl measure status --id ID --json
+avdsp ctl measure stop --id ID --json
+avdsp ctl measure stop --nonce TOKEN --client roomcal --json
+```
 
 ## Upsampling CLI
 

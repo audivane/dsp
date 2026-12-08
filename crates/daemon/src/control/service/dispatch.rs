@@ -144,6 +144,10 @@ impl Service {
                 muted,
                 Some((if_instance, if_revision)),
             ),
+            Call::GetHardwareVolume => self.get_hardware_volume(),
+            Call::SetHardwareVolume { device, level_db } => {
+                self.set_hardware_volume(&device, level_db)
+            }
             Call::SetVarispeed {
                 enabled,
                 speed,
@@ -230,6 +234,11 @@ impl Service {
             }
             Call::MeasureStop => to_value(&self.measurer.stop()),
             Call::MeasureStatus => to_value(&self.measurer.status()),
+            Call::MeasureRun(req) => to_value(&self.measurer.call(
+                Arc::clone(&self.engine),
+                self.config(),
+                req,
+            )),
             Call::BundleLoad { path } => self.bundle_load(&path),
             Call::BundleUnload => {
                 let notes = self.bundle_unload()?;
@@ -443,6 +452,24 @@ impl Service {
         Ok(Value::Null)
     }
 
+    /// Select `device` only while the config names none: the check and the
+    /// edit share the mutation lock, so a device the user picked meanwhile
+    /// stays. Returns whether `device` was selected.
+    pub fn adopt_device_if_empty(&self, device: String) -> Result<bool, RpcError> {
+        let _mutation = self.lock_mutation();
+        if !self.config().device.trim().is_empty() {
+            return Ok(false);
+        }
+        self.edit_locked(
+            |cfg| {
+                cfg.output_channels = None;
+                cfg.device = device;
+            },
+            None,
+        )?;
+        Ok(true)
+    }
+
     /// [`Call::ConvResponse`]: the loaded IRs' curves at the graph rate.
     fn on_conv_response(
         &self,
@@ -547,15 +574,35 @@ impl Service {
         // The block the engine builds its chain with at this rate:
         // the measured latency counts it, as the live one does.
         let max_block = audivane_protocol::chain_max_block(active.quantum, source_rate);
-        let key = (config.clone(), source_rate, max_block);
+        let pipelines = config::rational_pipelines(active.ab.is_some());
+        let bridge = if ratio.is_integer() {
+            None
+        } else {
+            use audivane_dsp_core::design::{self, BuildContext};
+            let named = design::Named::of(&config).map_err(|e| invalid_params(e.to_string()))?;
+            let cx = BuildContext {
+                source_rate,
+                ratio,
+                channels: 2,
+                max_block,
+                pipelines,
+                output,
+                workspace: design::budget::design_workspace(),
+            };
+            design::searched_feasibility(&named.design, &cx)
+                .map_err(|e| invalid_params(e.to_string()))?
+                .bridge
+        };
+        let key = (config.clone(), source_rate, max_block, pipelines, bridge);
         let measured = match self.cached_upsampler_response(&key) {
             Some(measured) => measured,
             None => {
                 let measured = Arc::new(
-                    audivane_dsp_core::resample::measure_upsampler_at(
+                    audivane_dsp_core::resample::measure_upsampler_for_playback(
                         &config,
                         source_rate,
                         max_block,
+                        pipelines,
                     )
                     .map_err(invalid_params)?,
                 );

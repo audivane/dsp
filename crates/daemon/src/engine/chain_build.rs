@@ -21,7 +21,7 @@ pub(crate) fn build_resample_chain_for(
         .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e))?;
     let config = crate::control::config::bypass_chain_config(output, graph_rate, ratio);
     let max_block = audivane_protocol::chain_max_block(quantum, graph_rate);
-    let chain = Chain::try_new(ChainSpec {
+    let chain = Chain::try_new_resample_only(ChainSpec {
         config,
         sample_rate: graph_rate,
         channels: DEFAULT_CHANNELS,
@@ -44,7 +44,7 @@ pub(crate) fn build_active_chain(
     actual_ratio: RateRatio,
     current_ab_side: AbSide,
 ) -> Result<(ActiveChain, Option<AbGains>, bool), EngineError> {
-    build_active_chain_guarded(
+    build_chain(
         cfg,
         ir_cache,
         graph_rate,
@@ -52,22 +52,95 @@ pub(crate) fn build_active_chain(
         current_ab_side,
         true,
     )
+    .map_err(ActiveChainError::into_engine)
 }
 
-/// [`build_active_chain`]; with `guard`, each side's combined IRs (chain A
+pub(crate) enum ActiveChainError {
+    Landing(EngineError),
+    Other(EngineError),
+}
+
+impl ActiveChainError {
+    fn into_engine(self) -> EngineError {
+        match self {
+            Self::Landing(err) | Self::Other(err) => err,
+        }
+    }
+}
+
+impl From<EngineError> for ActiveChainError {
+    fn from(err: EngineError) -> Self {
+        Self::Other(err)
+    }
+}
+
+fn upsampler_refused(error: impl Into<String>) -> ActiveChainError {
+    ActiveChainError::Landing(EngineError::new(RpcError::INVALID_PARAMS, error))
+}
+
+fn chain_error(error: audivane_dsp_core::chain::ChainError, context: &str) -> ActiveChainError {
+    use audivane_dsp_core::chain::ChainError;
+    let message = format!("invalid {context}: {error}");
+    if matches!(error, ChainError::Upsampler(_)) {
+        return upsampler_refused(message);
+    }
+    EngineError::new(RpcError::INVALID_PARAMS, message).into()
+}
+
+/// Price the realized route after construction, with the same accounting
+/// as admission. Store its callback share for the audio-thread swap decision.
+fn price_built_chain(
+    chain: &mut ActiveChain,
+    cfg: &EngineConfig,
+    rate: u32,
+    ratio: RateRatio,
+) -> Result<(), ActiveChainError> {
+    use crate::control::cpu_budget as cpu;
+    if ratio.is_integer() {
+        return Ok(());
+    }
+    let floor;
+    let rates = match cpu::measured() {
+        Some(rates) => rates,
+        None => {
+            floor = audivane_dsp_core::cpu_bench::KernelRates::floor();
+            &floor
+        }
+    };
+    let worst = cpu::realized_landing_cost(rates, cfg, rate, ratio, &chain.upsampler_callbacks())
+        .map_err(upsampler_refused)?;
+    if worst.load > cpu::RT_BUDGET {
+        return Err(upsampler_refused(cpu::refusal(rates, &worst)));
+    }
+    chain.set_swap_load(worst.load);
+    Ok(())
+}
+
+/// Build a follower before its channel layout is known. Its caller prices
+/// the finished inline layout before attaching a worker.
+pub(super) fn build_unpriced_follower_chain(
+    cfg: &EngineConfig,
+    ir_cache: &mut IrCache,
+    graph_rate: u32,
+    ratio: RateRatio,
+) -> Result<ActiveChain, ActiveChainError> {
+    build_chain(cfg, ir_cache, graph_rate, ratio, AbSide::A, false).map(|(chain, _, _)| chain)
+}
+
+/// Each side's combined IRs (chain A
 /// and, with A/B, chain B), exactly as loaded for the build at this graph
 /// rate, are held to the convolution guards first ([`conv_guard`]): a rate
 /// change, or a file replaced at the same path since the config was
 /// checked, cannot play a filter over the cap (the master's rebuild then
 /// falls back to a chain without convolution, reported in status).
-pub(crate) fn build_active_chain_guarded(
+fn build_chain(
     cfg: &EngineConfig,
     ir_cache: &mut IrCache,
     graph_rate: u32,
     actual_ratio: RateRatio,
     current_ab_side: AbSide,
-    guard: bool,
-) -> Result<(ActiveChain, Option<AbGains>, bool), EngineError> {
+    price: bool,
+) -> Result<(ActiveChain, Option<AbGains>, bool), ActiveChainError> {
     let has_effect = chain_has_effect(cfg);
     if !cfg.dsp_enabled {
         // DSP off only ever opens x1 (until that reopen lands, nothing
@@ -78,7 +151,7 @@ pub(crate) fn build_active_chain_guarded(
     }
 
     rational_upsamplers_fit(cfg, graph_rate, actual_ratio)
-        .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, format!("invalid chain: {e}")))?;
+        .map_err(|e| upsampler_refused(format!("invalid chain: {e}")))?;
     let max_block = audivane_protocol::chain_max_block(cfg.quantum, graph_rate);
     let a_cfg = at_master_volume(
         with_actual_ratio(
@@ -92,7 +165,7 @@ pub(crate) fn build_active_chain_guarded(
 
     let irs_a = load_and_combine_irs(&a_cfg.convolution, ir_cache, graph_rate)?;
     let brir_a = ir_cache.brir_for(a_cfg.crossfeed.as_ref())?;
-    if guard {
+    {
         let safety = &cfg.convolution_safety;
         if let Some(irs) = &irs_a {
             let gains = ir_cache.row_gains(irs, graph_rate, DEFAULT_CHANNELS, safety.subsonic_hz);
@@ -120,7 +193,7 @@ pub(crate) fn build_active_chain_guarded(
         );
         let irs_b = load_and_combine_irs(&b_cfg.convolution, ir_cache, graph_rate)?;
         let brir_b = ir_cache.brir_for(b_cfg.crossfeed.as_ref())?;
-        if guard {
+        {
             let safety = &cfg.convolution_safety;
             if let Some(irs) = &irs_b {
                 let gains =
@@ -166,14 +239,16 @@ pub(crate) fn build_active_chain_guarded(
         };
         let mut ab_chain =
             AbChain::new_with_binaural(spec_a, spec_b, level, brir_a.as_ref(), brir_b.as_ref())
-                .map_err(|e| {
-                    EngineError::new(RpcError::INVALID_PARAMS, format!("invalid A/B chain: {e}"))
-                })?;
+                .map_err(|e| chain_error(e, "A/B chain"))?;
         if current_ab_side == AbSide::B {
             ab_chain.select(Side::B, 0);
         }
         let gains = ab_chain.gains();
-        return Ok((ActiveChain::Ab(Box::new(ab_chain)), Some(gains), has_effect));
+        let mut chain = ActiveChain::Ab(Box::new(ab_chain));
+        if price {
+            price_built_chain(&mut chain, cfg, graph_rate, actual_ratio)?;
+        }
+        return Ok((chain, Some(gains), has_effect));
     }
 
     let spec = ChainSpec {
@@ -183,9 +258,12 @@ pub(crate) fn build_active_chain_guarded(
         max_block,
         irs: irs_a,
     };
-    let chain = Chain::try_new_with_binaural(spec, brir_a)
-        .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, format!("invalid chain: {e}")))?;
-    Ok((ActiveChain::Single(Box::new(chain)), None, has_effect))
+    let chain = Chain::try_new_with_binaural(spec, brir_a).map_err(|e| chain_error(e, "chain"))?;
+    let mut chain = ActiveChain::Single(Box::new(chain));
+    if price {
+        price_built_chain(&mut chain, cfg, graph_rate, actual_ratio)?;
+    }
+    Ok((chain, None, has_effect))
 }
 
 /// `chain` with its output limiter on: processing never runs without it
@@ -311,36 +389,6 @@ pub(crate) fn build_fallback_chain(
         }
     }
 
-    // Every later step keeps chain A's upsampler (or the safe design).
-    // When that design is what failed, a retry would only repeat it (an
-    // automatic-taps search, say): report it at once. The automatic design
-    // is cached, so this is cheap. (At a rational ratio the check above
-    // already replaced a design that fails.)
-    if !replaced && !actual_ratio.is_unity() && cfg.dsp_enabled {
-        let resolved = crate::control::config::resolve_upsampler_for_output(
-            &base.chain.upsampler,
-            &base.chain.output,
-        );
-        let cx = audivane_dsp_core::design::BuildContext {
-            source_rate: graph_rate,
-            ratio: actual_ratio,
-            channels: 2,
-            max_block: 1024,
-            pipelines: crate::control::config::rational_pipelines(base.ab.is_some()),
-            output: base.chain.output,
-            workspace: audivane_dsp_core::design::budget::design_workspace(),
-        };
-        if let Ok(named) = audivane_dsp_core::design::Named::of(&resolved)
-            && named.preset.is_none()
-            && let Err(e) = audivane_dsp_core::design::searched_feasibility(&named.design, &cx)
-        {
-            return Err(EngineError::new(
-                RpcError::INVALID_PARAMS,
-                format!("upsampler design failed: {e}"),
-            ));
-        }
-    }
-
     let mut stripped = base.clone();
     stripped.chain.convolution.clear();
     if let Some(ab) = &mut stripped.ab {
@@ -433,6 +481,17 @@ pub(crate) fn build_fallback_chain(
         )
         .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, format!("invalid chain: {e}")))
     };
+    let build_and_price =
+        |config: &ChainConfig, ir_cache: &mut IrCache| -> Result<ActiveChain, EngineError> {
+            let chain = build(config, ir_cache)?;
+            let mut chain = ActiveChain::Single(Box::new(chain));
+            let mut effective = cfg.clone();
+            effective.ab = None;
+            effective.chain = config.clone();
+            price_built_chain(&mut chain, &effective, graph_rate, actual_ratio)
+                .map_err(ActiveChainError::into_engine)?;
+            Ok(chain)
+        };
     let mut attempts = vec![(full.clone(), replaced, false)];
     if bare != full {
         attempts.push((bare.clone(), replaced, true));
@@ -459,14 +518,9 @@ pub(crate) fn build_fallback_chain(
     }
     let mut last_err = None;
     for (config, replaced, extras_dropped) in attempts {
-        match build(&config, ir_cache) {
+        match build_and_price(&config, ir_cache) {
             Ok(chain) => {
-                return Ok((
-                    ActiveChain::Single(Box::new(chain)),
-                    None,
-                    true,
-                    given_up(replaced, extras_dropped),
-                ));
+                return Ok((chain, None, true, given_up(replaced, extras_dropped)));
             }
             Err(e) => last_err = Some(e),
         }
@@ -500,8 +554,11 @@ pub(crate) fn rational_fallback_upsampler(
     let per_input = (RATIONAL_FALLBACK_TAPS as u64 * u64::from(ratio.down))
         .div_ceil(u64::from(ratio.up))
         .max(u64::from(RATIONAL_FALLBACK_TAPS)) as usize;
-    let fits =
-        crate::control::config::max_rational_taps_per_input(graph_rate, ratio, pipelines, false);
+    let fits = if audivane_protocol::ratio::direct_rational_geometry(ratio) {
+        crate::control::config::max_rational_taps_per_input(graph_rate, ratio, pipelines, false)
+    } else {
+        per_input
+    };
     audivane_dsp_core::resample::ManualConfig {
         taps: per_input.min(fits).max(16),
         taps_unit: audivane_protocol::TapsUnit::Input,

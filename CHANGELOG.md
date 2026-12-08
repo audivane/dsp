@@ -1,604 +1,536 @@
 # Changelog
 
+## 0.13.0
+
+Includes 122 commits in the private development repository since 0.12.0.
+
+- The Audivane wave is now the app's mark everywhere: the top bar, the engine
+  setup screen, the window and tray icon and the desktop icon, the same mark
+  as ABX and audivane.app. The top bar shows "Audivane DSP" in Newsreader
+  beside it.
+- The Graphite skin is retired. If you used it, the app switches to Dark on
+  first start and saves that choice.
+- Midnight is renamed Dark and uses the audivane.app dark palette (the site's
+  ground, dot grid, see-through tinted cards, paper text and cobalt accent).
+  It is the default skin, and a saved Midnight choice opens as Dark. Light now
+  matches the site's cool light mode with the same see-through cards. System
+  follows the desktop theme using Dark or Light.
+- Device > Volume has a hardware volume slider for each sound card the main
+  output or a follower plays on. It sets the card's own mixer level in the
+  card's steps. If the card has no usable control, the slider is disabled and
+  shows why. `avdsp ctl hw-volume` shows or sets the same levels.
+- Audivane DSP survives a PipeWire restart. Both PipeWire connections
+  reconnect without restarting the engine, and the DAC stays stopped while
+  PipeWire is down. The status bar and `avdsp ctl status` show "Waiting for
+  PipeWire" until playback can resume.
+- Unused input pots on Harmonics preamps and power amps no longer draw a short
+  wire inside the slot border.
+- Updated stock Harmonics Approximations for the Class AB solid-state power
+  amp, all four single-ended triode amps, both push-pull tube power amps, both
+  push-pull triode amps, the tube preamp with solid-state power amp, and
+  "Mastered on tape, played on tubes". The mismatched push-pull triode's
+  Approximation is now within 0.02 dB of bypass on low-level signals.
+- Circuit-fitted Harmonics Approximations now include an input high-pass
+  matching their circuit's sub-bass roll-off, reducing DC drift. Transformer
+  output networks block DC, and the peak-bound calculation accounts for the
+  added filter.
+- Unfitted single-curve Approximations now clip when driven past the curve's
+  edge (such as the stock Class D amp at Gain +3 and +6 dB) instead of becoming
+  cleaner. Picking a stock curve in the device editor sets its input gain so a
+  full-scale signal reaches the curve's edge at Gain 0, without changing the
+  circuit's input gain or saved stock-system calibration.
+- Followers can offload stereo DSP to a dedicated real-time worker thread when
+  a CPU core is free. CPU checks still assume single-thread execution and use
+  only the rates and formats each follower DAC can open.
+- Followers retry other rates after a filter is refused and re-read the DAC's
+  capabilities after a failed open. Reloading room calibration that only
+  affects followers no longer interrupts the main output.
+- When a filter edit cannot be applied in place, the main output (and followers
+  for compatible edits) can prepare the replacement fractional filter in the
+  background before switching. Above 90% estimated audio load, the engine fades
+  out before building the new chain.
+- Fractional playback can pair a long FFT filter with a short rational
+  resampler stage, letting longer saved filters play across sample-rate
+  families and enabling fractional PCM output up to 3.072 MHz (44.1 kHz to
+  1.536 or 3.072 MHz, and 88.2 kHz to 3.072 MHz), including with A/B and a
+  follower. The signal path shows the intermediate rate, and the design check
+  and live status report the extra delay.
+- Measurement clients can reserve, inspect, stop or revoke runs by ID (or by
+  client label and nonce if a reservation reply is lost), check whether a
+  stopped run has drained, require a specific main output or calibration
+  revision, and set a digital output ceiling during bypass or active
+  measurements.
+- Work on a Windows port has started in source, including WASAPI exclusive
+  output, a tray app, a virtual audio driver and an unsigned installer build;
+  release packages remain Linux only.
+
 ## 0.12.0
 
-706 commits in the private repository since 0.11.2.
+Includes 706 commits in the private development repository since 0.11.2.
 
 ### Highlights
 
-- **Harmonics: build a system.** The signal path shows the virtual DAC,
-  recording, amplifier and load slots, with an editor for each device.
-  Start from a stock system or build a path from Blank. The amp sees the
-  next device's input impedance, including your speaker or headphone
-  load. Choose a built-in load or import a measured REW, ZMA or CSV
-  impedance curve.
-- **Circuit and Approximation.** Run tube, MOSFET or class AB feedback
-  circuits with editable parts, or use a lighter fitted model. Devices
-  can carry both and switch between them. Refit an approximation after
-  changing the circuit or load and see how closely it follows the
-  circuit over the volume range. The stock systems include new circuit
-  variants and updated transformer, tape and loaded amplifier models.
-- **Volume inside Harmonics.** Place the knob at the source, at a passive
-  pot, at an amplifier's input pot or after the path. Turning it up
-  drives the devices after it harder. Tape in the Recording slot runs
-  at the recording's level. The amp gain switch adds 0, 3 or 6 dB, and
-  the volume slider marks where a full-scale signal starts clipping
-  the amp. Optional amp protection limits peaks before the amp.
-- **Harmonics Analysis.** On the music, see input level, the nonlinear
-  residual after removing the small-signal response, and its history.
-  Test signals show the loaded response, impedance, harmonic spectrum
-  and sweeps by frequency and level. Aliasing is reported separately
-  from harmonic distortion.
-- **Measured crossfeed for headphones.** Load a SOFA or HeSuVi/Impulcifer
-  WAV in Stereo image. SOFA lets you choose the speaker angles. Adjust
-  each ear's level after choosing the response.
-- **Class AB amp: accurate at clip when the CPU keeps up.** The class AB
-  circuit gets 1.5 times more solver work than before, which brings its
-  distortion at the clip point in line with an offline circuit simulator
-  (H4 was about 16 dB too high). Each stereo channel solves on its own
-  CPU core, so clipping one channel no longer slows the other. If the
-  amp makes an output fall behind,
-  that output steps back to the previous work limit and shows "Class AB
-  solver work reduced". It returns after 3 seconds without trouble, and
-  waits longer if it keeps falling behind. Offline renders, analysis,
-  A/B and fitting always use the higher limit.
+- **Harmonics signal path.** Build a series path from a virtual DAC through
+  recording, amplifier and load slots, starting from one of 18 stock systems
+  (up from 9) or from Blank. Each device drives the input impedance of the
+  next, into one of nine built-in loads, a flat resistor, or an imported REW,
+  ZMA or CSV impedance curve.
+- **Circuit and Approximation modes.** Run double-precision nodal circuit
+  solvers for tube, MOSFET and class AB feedback amps with editable parts, or
+  switch to a lighter fitted Approximation. Devices can hold both models and
+  refit the Approximation in the background after circuit or load edits.
+- **Volume inside Harmonics.** Place the software volume knob at the virtual
+  DAC, at a passive pot, at an amp's input pot or after the path so turning it
+  up drives subsequent devices harder. Tape in the Recording slot runs at the
+  recording's level, the amp gain switch adds 0, +3 or +6 dB, the volume slider
+  marks where a full-scale signal clips the amp, and optional amp protection
+  limits peaks before the amp.
+- **Harmonics Analysis.** Live analysis shows input level, the nonlinear
+  residual with the small-signal linear response removed, and history traces.
+  Test signals report loaded response, impedance, harmonic spectrum and sweeps
+  by frequency and level, counting aliasing separately from harmonic
+  distortion.
+- **Measured headphone crossfeed.** Load speaker-to-ear responses from a SOFA
+  file (with selectable speaker angles) or a HeSuVi or Impulcifer WAV in Stereo
+  image, with separate left and right ear trims.
+- **Class AB clipping accuracy and load shedding.** The class AB circuit
+  receives 1.5× more solver work per block, bringing H4 at the clip point down
+  by about 16 dB. Each stereo channel solves on its own CPU core so clipping
+  one channel does not slow the other. If an output falls behind, it steps back
+  to the lower work limit and displays "Class AB solver work reduced", stepping
+  back up after 3 seconds without overruns (or longer on repeated falls).
+  Offline renders, analysis, A/B and fitting always use the higher limit.
 
 ### Harmonics in detail
 
-The curve layers introduced in 0.11 now form the Approximation model.
-Devices connect at line or speaker jacks. A load box brings a speaker
+Devices connect at line or speaker jacks, and a load box brings a speaker
 output back to line level.
 
-- **Circuit models, new in 0.12.** A nodal circuit solver runs each amp
-  in double precision at its own solver rate, with polyphase resampling
-  around it. Models:
-  - single-ended triode amp, with fixed or cathode bias, a solid-state
-    or tube rectifier and CLC supply, or direct coupling;
-  - push-pull triode amp, with matched or mismatched tubes;
-  - push-pull pentode amp, with a solid-state or tube rectifier;
-  - tube line stage with an optional cathode follower, also used for the
-    OTL headphone amp and the tube output stage;
+- **Circuit models.** A double-precision nodal solver runs each circuit at its
+  configured solver rate with polyphase resampling around it. Supported
+  topologies are:
+  - single-ended triode (fixed or cathode bias, solid-state or tube rectifier
+    with CLC supply, or direct coupling);
+  - push-pull triode (matched or mismatched tubes);
+  - push-pull pentode (solid-state or tube rectifier);
+  - tube line stage with optional cathode follower (also used for the OTL
+    headphone amp and tube output stage);
   - zero-feedback class A MOSFET follower;
-  - class AB solid-state power amp: a bipolar output stage inside a
-    global feedback loop, with high injection, junction charge and
-    storage time in its transistors, which recovers from rail clipping.
-- **Supplies and transformers are part of the circuit.** Rectifiers,
-  reservoir capacitors and chokes make the B+ sag with the music, and
-  devices on one chassis share their rails. Output transformers
-  saturate toward the bass. Swapping a tube (high-mu, medium-mu or a
-  low-mu power triode) brings the operating point for its role, checked
-  against its plate voltage and dissipation limits.
-- **Editing a circuit.** A circuit comes fully wired from its topology.
-  Edit part values beside the circuit diagram, add or remove optional
-  parts such as a cathode bypass or a follower, and set pot values and
-  tapers. Edits apply while the music plays.
-- **Solver rates and CPU.** Low, Standard, High, Highest or Match
-  output. Auto starts at Standard and steps down on eligible circuits
-  under sustained load. Each circuit has a minimum rate. Independent
-  circuit lines solve in parallel on worker threads, and a hard cap on
-  solver work per block keeps heavy clipping from stalling playback.
-  Each circuit counts its clipped and fallback samples.
-- **Circuit to Approximation fitting.** The 0.11 layers live on as the
-  Approximation, a lighter model built from the same parts: signed H2 to
-  H9 curves, frequency shaping, supply sag and bias shift, a transformer
-  or tape core, plus a new output network. The fitter turns a circuit
-  into these layers: it measures the loaded circuit at the input voltage
-  it is wired for, across the drive range, and fits the curves, their
-  frequency shaping and the core, and fits the output network to the
-  loaded complex response. Stock systems that carry both models ship
-  with a fit for their circuit.
-  Refit a device after editing its circuit or changing its load.
-  The in-app fit measures the circuit with test tones in the background
-  and reports how closely it follows the circuit across the volume
-  range. Every stock fit now comes from an in-house method that trains
-  it end to end on recorded music against its circuit, scored with a
-  masking model, with test tones as a check.
-- **Loads.** Nine built-in loads (bookshelf, sealed, floorstanding and
-  full-range speakers, an electrostatic panel, dynamic and planar
-  headphones, multi-driver in-ear monitors) or a flat resistor, or
-  import a measured REW, ZMA or CSV impedance curve. The amp's output
-  impedance and transformer or output filter shape the response into it.
-- **Stock systems.** 18 systems, up from 9, from class A and class AB
-  solid-state amps through single-ended, push-pull, OTL and mixed tube
-  chains to class D and mastering tape. Every part stays editable, and a
-  saved copy of a stock system can be reset to the calibrated stock.
+  - class AB solid-state power amp with a bipolar output stage inside a global
+    feedback loop, modelling high injection, junction charge and storage time
+    for rail-clipping recovery.
+- **Supplies, transformers and tube swaps.** Rectifiers, reservoir capacitors
+  and chokes produce supply sag with the music, shared across devices on the
+  same chassis. Output transformers saturate toward the bass. Swapping between
+  high-mu, medium-mu and low-mu power triodes sets an operating point checked
+  against plate voltage and dissipation limits. Optional parts such as cathode
+  bypass capacitors, followers, pot values and tapers edit live during
+  playback.
+- **Solver rates and CPU.** Rates include Low, Standard, High, Highest and
+  Match output, plus Auto (starting at Standard and stepping down on eligible
+  circuits under sustained load, respecting each circuit's minimum).
+  Independent circuit paths solve in parallel on worker threads, a per-block
+  work cap prevents heavy clipping from stalling playback, and each circuit
+  tracks clipped and fallback samples.
+- **Approximations and fitting.** The 0.11 layers (signed H2 to H9 curves,
+  frequency shaping, supply sag, bias shift, transformer or tape core) join a
+  new loaded output network to form the Approximation model. Stock systems ship
+  with music-fitted Approximations, and saved copies of stock systems can be
+  reset to stock defaults. Editing a circuit or load allows re-fitting from
+  test tones in the background, reporting agreement with the circuit across
+  volume levels.
 
 ### Changed
 
-- **Volume is software only.** The engine leaves the DAC's mixer and
-  playback switch alone. Old volume modes migrate to a software setting
-  and ceiling based on the previous listening level. If the mixer was
-  already turned down, playback can be lower after the upgrade.
-- **Peak protection.** The final output limiter runs during DSP playback.
-  Old Limiter Off settings become Limit, and the amp-specific switch for
-  skipping the final limiter is gone. Fixed output headroom is gone too.
-  With Auto headroom, each output learns one cut from playback that
-  stays through edits and comparisons. Turning down a digital volume
-  ahead of the virtual DAC can cover that cut.
-- **A/B levels.** Auto headroom shares the cut learned from the music
-  across both sides. Level matching still turns down the louder side.
-  If a side has its volume in a Harmonics path, that level match acts
-  at its knob and changes how hard the amp is driven. A track-based
-  measurement cannot lock if the final limiter was reducing level.
-- **Saved Harmonics settings.** Older configurations and presets are
-  converted to device paths where possible. Parallel layers now run in
-  series. The old Drive follows volume switch and the separate Volume
-  device give way to the knob position. Old Cap volume settings become
-  amp limiting. Old solver tiers below a circuit's minimum become Auto.
-- **Loads and presets.** Switching systems keeps the last load for that
-  jack level, except for full systems that bring their own load. The
-  engine measures the new load's level against Harmonics off in the
-  background and ramps in the small-signal correction during playback.
-- **Recommended systems order.** The list starts with the class A and
-  class AB solid-state amps, then single-ended and push-pull tube amps,
-  mixed tube and solid-state chains and headphone amps. The class D amp,
-  Mastering tape and Mastered on tape, played on tubes close the list.
+- **Software-only master volume.** The engine leaves the DAC hardware mixer and
+  playback switch untouched. Previous volume modes migrate to a software level
+  and ceiling matching the prior listening level; if the hardware mixer was
+  already attenuated, playback may be lower after upgrading.
+- **Peak protection.** The final true-peak limiter always runs during DSP
+  playback. Previous Limiter Off settings migrate to Limit, the amp-specific
+  final-limiter bypass is removed, and fixed output headroom is replaced by
+  Auto headroom (one learned cut per output, retained across edits and A/B
+  switches, covered by digital volume placed ahead of the virtual DAC).
+- **A/B levels.** Auto headroom shares the learned cut across both A/B sides.
+  Level matching still attenuates the louder side; when a side's volume sits
+  inside a Harmonics path, the match applies at that knob and changes drive.
+  Track-based level measurement does not lock while the final limiter reduces
+  gain.
+- **Saved Harmonics configs.** Previous configurations and presets migrate to
+  device paths where possible. Parallel layers convert to series, Drive follows
+  volume and the standalone Volume device map to volume knob placement, Cap
+  volume becomes amp protection limiting, and solver tiers below a circuit's
+  minimum become Auto.
+- **Loads and stock order.** Switching systems preserves the last load for that
+  jack level except on full systems that define their own load. The engine
+  measures the new load's small-signal gain in the background and ramps the
+  correction in during playback. Stock systems are ordered from class A and
+  class AB solid-state amps through single-ended, push-pull, mixed tube and
+  headphone amps to class D and tape.
 
 ### Fixed
 
-- The service can save the failsafe mute record and follower clocks in its
-  state directory.
-- The rate picker accounts for active followers and recognises different
-  ALSA names for the same device. A failed follower open keeps its last
-  probe, and a follower muted by room calibration stops restricting the
-  listed rates.
-- Compatible width edits in measured crossfeed keep the convolution
-  history, so moving the width control avoids starting the response over.
+- The systemd service can now save its failsafe mute record and follower clock
+  state in its state directory.
+- The rate picker accounts for active followers and recognises alternate ALSA
+  names for the same device. A failed follower open retains its last capability
+  probe, and followers muted by room calibration no longer restrict listed
+  rates.
+- Compatible stereo-width edits during measured crossfeed preserve convolution
+  history instead of resetting the filter state.
 
 ### Known limitations
 
-- Harmonics plays one series path per output, from one source to one
-  load.
-- Circuit models cost more CPU than approximations. The class AB circuit
-  needs at least the Standard solver and two fast CPU cores: with
-  128-frame buffers, a steady tone at its clip point can still run late
-  on weaker machines. Larger buffers avoid it. Heavy clipping can trigger
-  solver fallback, shown in the circuit's counter.
-- Driven hard into clipping with loud treble, the class AB circuit
-  distorts less than the real circuit: the solver cannot follow how
-  long the amp stays stuck at the rail, so it falls back to a cleaner
-  output for those samples.
-- Measured crossfeed leaves headphone compensation to you, for example
-  with EQ.
-- A/B switches the main output only.
+- Harmonics plays one series path per output, from one source to one load.
+- Circuit models use more CPU than Approximations. The class AB circuit
+  requires at least the Standard solver and two fast CPU cores; at 128-frame
+  buffers, a steady tone at clipping can still overrun on slower CPUs, whereas
+  larger buffers prevent it. Heavy clipping can trigger solver fallback, shown
+  in the circuit's fallback counter.
+- Driven hard into clipping with loud treble, the class AB circuit produces
+  less distortion than the hardware circuit because the solver falls back when
+  it cannot track long rail-sticking intervals.
+- Measured crossfeed does not include headphone compensation; apply headphone
+  EQ separately.
+- A/B comparison switches the main output only.
 
-### Coming next
+### Planned
 
-- **Multi-output Harmonics.** One system spread across several DACs,
-  with crossovers and an amp and load per output, to model setups such
-  as bi-amping or separate amps for the mains and a sub.
-- **More approximations fitted on music.** Extend the end-to-end music
-  fitting (differentiable DSP) from the class A and class AB amps to
-  every system, with extra blocks where a circuit needs them, at
-  approximation CPU cost.
-- **More circuit models.** New amp topologies, and circuit versions of
-  the devices that only have an approximation today, such as class D
-  and tape.
-- **Lighter circuits.** Lower solver cost for the class AB circuit at
-  small buffers, so it keeps full accuracy on more CPUs.
+- **Multi-output Harmonics:** one system spanning multiple DACs with crossovers
+  and an amp and load per output for bi-amping or main-plus-subwoofer setups.
+- **Expanded music-fitted Approximations:** extend music-trained fits across
+  all stock systems with additional model blocks where circuits require them.
+- **Additional circuit models:** new amp topologies and circuit solvers for
+  devices that currently ship only as Approximations, such as class D and tape.
+- **Lower circuit CPU cost:** reduce class AB solver cost at small buffer
+  sizes.
 
 ## 0.11.2
 
-- Room calibration: a switch. The loaded calibration can be turned off and
-  on without unloading it, from its row on the Convolution page, the
-  sidebar or `avdsp ctl bundle enable off|on` (`bundle_enable` on the
-  control socket). Off, the main speakers play without it and the
-  followers it calibrates (a sub) are muted; a follower keeps its filter
-  loaded, so a sub never plays full range. The sidebar's Convolution
-  button no longer pretends to switch a loaded calibration, and its
-  per-filter buttons switch the right filter when a calibration is
+- **Room calibration toggle.** A loaded room calibration can be toggled off and
+  on without unloading it from the Convolution page, the sidebar or
+  `avdsp ctl bundle enable off|on` (`bundle_enable` over IPC). When off, main
+  speakers play unfiltered and calibrated followers (such as a subwoofer) are
+  muted while keeping their filters loaded so they never play full range. Fixed
+  the sidebar Convolution button and per-filter toggles when a calibration is
   loaded.
-- Harmonics: during an A/B comparison where only one side has a
-  harmonics stage, the live view keeps showing what that stage adds while
-  the other side plays, and says which side it shows.
-- Pitch: Reset to 0 in the Tuning (Hz) view stays in that view.
-- Output: the noise-shaping note and its rate warning line up under the
-  controls at every window width.
-- Stereo image: marker labels on the response graph no longer overlap.
+- **Harmonics live view during A/B.** When only one A/B side includes
+  Harmonics, the live view continues displaying that side's contribution while
+  the other side plays and labels which side is shown.
+- **Pitch.** Reset to 0 in the Tuning (Hz) view stays in that view.
+- **Output.** Aligned the noise-shaping note and rate warning under the
+  controls at all window widths.
+- **Stereo image.** Prevented marker labels on the response graph from
+  overlapping.
 
 ## 0.11.1
 
-- Engine: A/B level matching no longer misjudges a pair where only one
-  side has harmonics and the two sides use different upsampling filters.
-  The side without harmonics read 3 dB quieter than it was (the output
-  headroom counted against it), so the louder side was turned down by
-  about 3 dB too much.
-- Engine: the automatic A/B headroom only makes room for what B needs
-  beyond A's own peaks. Chain A already plays at its natural gain (the
-  output headroom and the limiter handle its peaks), so turning A/B on no
-  longer turns A down when B peaks no higher, as when B only switches
-  the DC block or harmonics off.
-- App: finer volume and balance. Alt with the arrow keys or the wheel
-  moves 0.01 dB, typed values keep two decimals, and the readout shows
-  them. The volume-key step offers 0.1 dB.
+- **A/B level matching with Harmonics.** Fixed a 3 dB level-matching error when
+  only one A/B side had Harmonics and the two sides used different upsampling
+  filters, caused by output headroom counting against the side without
+  Harmonics.
+- **A/B automatic headroom.** Automatic A/B headroom now only adds headroom
+  that side B requires beyond side A's peaks, so turning A/B on no longer
+  attenuates side A when side B peaks no higher.
+- **Finer volume and balance steps.** Alt with arrow keys or mouse wheel steps
+  by 0.01 dB, typed values retain two decimal places in the readout, and the
+  volume-key step setting offers 0.1 dB.
 
 ## 0.11.0
 
 ### Highlights
 
-- **Harmonics, rebuilt**: the stage is now a stack of layers, each one
-  editable, added together or run one after the other.
-  - **Harmonic layers**: H2 to H9, each with its own level and sign, a
-    switch that inverts every even order at once (which half-wave is
-    flattened, as when one inverting stage follows another), drive (where
-    a full-scale sine sits on the curve) and amount.
-  - **Against frequency**: harmonic levels can rise or shelve toward the
-    bass or the treble, with selectable shelf slopes and per-order
-    overrides for matching a measured device. By default the bass rise
-    applies to the odd orders only, as core saturation adds mostly odd
-    harmonics.
-  - **Dynamics**: supply sag (attack, release and depth: loud passages
-    turn the drive down) and bias shift (attack, release and depth:
-    sustained loud passages move the operating point and the even/odd
-    balance). Every sag layer shares one supply.
-  - **Transformer and tape layers**: core saturation that rises toward the
-    bass, and tape hysteresis with loop width, saturation character and
-    asymmetry. Tape presets are fitted to measured tape.
-  - **Presets**: 15 layer presets (triode, pentode, single-ended,
-    push-pull, differential pair, high-feedback solid state, output
-    transformer, four tapes) and 9 whole-system presets (single-ended
-    triode amp, push-pull amps, tube preamp into a solid-state power amp,
-    mastered on tape then played on tubes, and more). Everything stays
-    editable.
-  - **Graphs and readouts**: transfer curve, waveforms, distortion spectrum
-    with a line per layer, THD and each order against level and against
-    frequency, sag and bias over a test signal, THD, THD+N, H2 to H15 and
-    the GedLee metric. Orders that fold back above half the output rate are
-    measured, shown as aliasing and left out of THD.
-  - **Live view**: what the stage adds to the music playing now: a
-    spectrum of the added distortion, per-order and even/odd split, the
-    added level and the sag over the last minutes, and markers that show
-    where the music sits on each test-signal graph. A stage's distortion on
-    music is usually not its full-scale 1 kHz THD figure.
-- **Upsampling**:
-  - Long filters run on **non-uniform partitioned convolution**: 8M taps
-    at ×16 from 44.1 kHz went from about 110 % to about 6 % of a core on
-    the test machine, and the 44.1 kHz family now costs about what 48 kHz
-    does.
-  - **Passband end in Hz**: a Custom design can end its passband at a
-    frequency (for example 20 kHz at every source rate) instead of a
-    fraction of Nyquist. The Recommended filter is pinned at 20 kHz.
-  - **New designs**: the DPSS window, equiripple and least-squares optimal
-    designs, and an apodizing preset (`craven_apod`).
-  - **NOS**: a zero-order-hold (sample and hold) preset at integer ratios.
-  - **Faster builds**: long Kaiser and DPSS kernels build and check several
-    times faster (an 8M-tap check at ×16: about 20 s → 6–8 s), long builds
-    show a notice instead of timing out, and edits made during a build are
-    kept.
-  - **Fallbacks per rate**: a design that is too heavy, or does not build,
-    at one source rate plays there as a lighter filter (Recommended first),
-    while every rate where it fits plays it. Refusals say why in plain
-    words and offer a checked one-click fix.
-- **Blind tests**: ABX, blind A/B ("which is B?") and preference tests in
-  the A/B view. Trials (fixed before the start), feedback at the end or
-  after each trial (practice), keyboard answers, a binomial p-value and 95 % interval,
-  and a SHA-256 commitment revealed at the end so a run can be checked;
-  the export holds the whole run. Live readouts that could give the answer
-  away are hidden during a run.
-- **A/B**: a Custom side B combines several changes at once (stages,
-  filter, NOS as "upsampling off"), and custom Bs can be saved. A Custom
-  filter design can be pinned as side B. The page has a compact switcher,
-  one side B editor and two columns.
-- **Stereo image**: the crossfeed page is now Stereo image, with a width
-  control (side gain), including a shape that leaves the bass alone.
-- **FIR matrix convolution**: a convolution can be a matrix of filters
-  (each output the sum of every input through its own filter), for
-  crossovers and multi-way correction. Set in the config or the CLI; the
-  app shows matrix items read-only.
-- **Presets per page**: each page has its own preset menu (with "New
-  (blank)"), global presets can save or load only some parts, and an
-  AutoEQ/APO import can bring in only the EQ.
-- **PEQ**: Bass and Treble sliders (two fixed shelves) on the PEQ page.
-- **AppImage**: one file with the app, the engine and `avdsp`, for any
-  recent x86_64 distribution, without root (WebKitGTK 4.1 comes from the
-  distribution). Its first run offers **Set up and start**, which installs
-  for your user under `~/.local` with the engine's user service and a menu
-  entry. Opening a newer AppImage updates that install, restarts the engine
-  and relaunches a running app; `--uninstall` removes it (`--purge` also
-  the settings). With a system package installed, the package wins.
+- **Rebuilt Harmonics stage.** Replaced the single-stage harmonics control with
+  a stack of editable layers run in parallel or series:
+  - **Harmonic layers:** H2 to H9 with individual level and sign, a switch to
+    invert all even orders together, drive and amount controls.
+  - **Frequency shaping:** bass or treble rise and shelving with selectable
+    slopes and per-order overrides (bass rise defaults to odd orders).
+  - **Dynamics:** shared power-supply sag and bias shift with attack, release
+    and depth controls.
+  - **Transformer and tape layers:** bass-weighted core saturation and tape
+    hysteresis with loop width, saturation character and asymmetry, including
+    presets fitted to measured tape.
+  - **Presets:** 15 layer presets and 9 whole-system presets, all editable.
+  - **Graphs and live view:** transfer curve, waveforms, per-layer distortion
+    spectrum, sweeps against level and frequency, sag and bias traces, THD,
+    THD+N, H2 to H15, the GedLee metric and separate aliasing readouts, plus a
+    live music view showing added distortion, order breakdown, history and
+    music-level markers on the test-signal graphs (a stage's distortion on
+    music is usually not its full-scale 1 kHz THD figure).
+- **Upsampling improvements.**
+  - Long filters switched to **non-uniform partitioned convolution**, cutting
+    8M-tap ×16 CPU load at 44.1 kHz from about 110% to about 6% of a core and
+    bringing the 44.1 kHz family in line with 48 kHz.
+  - Custom designs can specify **passband end in Hz** (such as 20 kHz across
+    every source rate); Recommended pins its passband at 20 kHz.
+  - Added the **DPSS window**, **equiripple** and **least-squares** optimal
+    designs, the **`craven_apod`** apodizing preset and **NOS** (zero-order
+    hold at integer ratios).
+  - Sped up long Kaiser and DPSS kernel builds (an 8M-tap check at ×16 dropped
+    from about 20 s to between 6 and 8 s), added build progress notices instead
+    of timeouts, and preserved edits made during a build.
+  - Added **per-rate fallbacks**: designs that fail or exceed CPU limits at one
+    source rate fall back to a lighter filter at that rate (Recommended first)
+    while running everywhere else, with plain refusal messages and one-click
+    fixes.
+- **Blind tests.** Added ABX, blind A/B identification and preference tests in
+  the A/B view with fixed trial counts, optional per-trial practice feedback,
+  keyboard answers, binomial p-value and 95% confidence interval, SHA-256
+  commitments, full JSON export, and hidden live readouts during active runs.
+- **Custom side B.** Side B can combine multiple stage and filter changes
+  (including NOS as upsampling off), save custom B setups and pin a Custom
+  filter design, inside a two-column A/B layout.
+- **Stereo image.** Renamed Crossfeed to Stereo image and added a stereo width
+  (side gain) control, including a high-pass mode that leaves bass untouched.
+- **FIR matrix convolution.** Added multi-input, multi-output FIR matrix
+  convolution for crossovers and multi-way correction via config and CLI (shown
+  read-only in the app).
+- **Per-page presets and partial global presets.** Every stage page gained its
+  own preset menu with "New (blank)", global presets can save or load selected
+  parts, and AutoEQ/APO imports can load EQ alone.
+- **PEQ tone controls.** Added fixed Bass and Treble shelf sliders on the PEQ
+  page.
+- **AppImage.** Shipped a single-file x86-64 AppImage containing the app,
+  engine and `avdsp` CLI (using host WebKitGTK 4.1) with per-user setup under
+  `~/.local`, automatic updates when opening a newer AppImage, and
+  `--uninstall` / `--purge` removal. System packages take precedence when both
+  are installed.
 
 ### Also new
 
-- App: after a package upgrade the app relaunches itself into the new
-  version (it waits while its window has the focus). No need to quit the
-  tray process by hand.
-- Convolution: the page plots the convolution's frequency response and
-  shows its own latency. A boost cap (12 dB by default, 0 to 24), and
-  warnings for gain below a subsonic limit (20 Hz by default) and for a
-  risk of clipping.
-- Multiple DACs: identical DACs are told apart by USB serial number, or by
-  USB port when they have none, and outputs follow their DAC across
-  replugs and reboots (if two identical DACs without serials both moved,
-  the app asks which is which). Multichannel devices: the left/right pair
-  can be any channel pair. Followers can follow the main volume (relative
-  level, mute and balance), run on a 5 ms period, start aligned within the
-  first second after a pause, restart or fresh start, and their alignment
-  shrinks to what they need while the music is quiet. Alignment steps
-  land at every DAC at once.
-- The main output's per-channel stages run on one thread per channel (on
-  by default), so a heavy chain spreads over cores.
-- Live spectra start at 10 Hz; the PEQ spectrum runs each tap to its own
-  Nyquist (at most 100 kHz).
-- EQ: a new band goes in the widest free gap; the band popup opens the band
-  drawn on top.
-- Sliders no longer jump back while a slow edit (such as a convolution
-  gain) is applied.
-- Hardware volume, tested on real mixers: writes round down to a card
-  step, a mute step is not taken as the hardware floor, and switching to
-  software volume sets the DAC mixer to 0 dB (`--hardware-db none` keeps
-  the old level).
-- `avdsp ctl status` counts the EQ bands switched on.
-- Room calibration bundles (made by a measurement tool) can be loaded on
-  the Convolution page, with a level per part. The built-in measurement
-  comes in 0.12.
+- The desktop app automatically relaunches into the new binary after a package
+  upgrade once its window loses focus.
+- The Convolution page plots frequency response, shows latency, enforces a
+  configurable boost cap (12 dB default, 0 to 24 dB) and warns on subsonic gain
+  (below 20 Hz by default) or clipping risk.
+- Multiple identical DACs are distinguished by USB serial number (or USB port
+  if absent) so outputs survive replugs and reboots; multichannel devices can
+  output on any channel pair. Followers can follow main volume (relative level,
+  mute and balance), run on a 5 ms period, align within the first second after
+  start or resume, and tighten alignment margins during low-level passages.
+- Main-output per-channel stages run on one worker thread per channel by
+  default.
+- Live spectra extend down to 10 Hz, and the PEQ spectrum extends to each tap's
+  Nyquist (up to 100 kHz).
+- New EQ bands insert into the widest frequency gap, and clicking overlapping
+  bands opens the topmost band.
+- Sliders no longer snap back while slow edits (such as convolution gain) are
+  in flight.
+- Hardware mixer writes round down to card steps, skip mute steps when reading
+  the hardware floor, and set the DAC mixer to 0 dB when switching to software
+  volume (`--hardware-db none` preserves the prior level).
+- `avdsp ctl status` reports the count of enabled EQ bands.
+- Convolution can load room calibration bundles with per-part level trims.
 
 ### Changes and fixes
 
-- **Every stage plays at its natural gain.** Turning a stage on no longer
-  turns the volume down to stay below full scale; the limiter and the
-  output headroom handle peaks. The crossfeed level setting (`matched`,
-  `peak_safe`) and the harmonics make-up routing are gone.
-- The Light skin is neutral white instead of warm paper, matching the
-  website. System now follows Graphite in dark mode (was Midnight).
-- The interface font is now Geist.
-- Fix: a convolution IR used at a rate other than its file's played at the
-  wrong level (scaled by the rate ratio: a 48 kHz IR at 96 kHz was 6 dB
-  too loud). It now keeps its gain at every rate.
-- Fix: when a stream ends, the chain's tail (a long filter or room IR)
-  plays out under a short fade instead of being cut, and volume changes
-  apply during it.
-- Fix: editing EQ with a convolution loaded no longer glitches; the new EQ
-  takes over in place with a bounded fade.
-- Fix: the A/B pickers, A/B under the overload fallback (it now reports
-  A/B off), and the volume mode switch.
-- Slow read-only calls (design checks, plots) no longer hold up the
-  engine's other answers.
+- **Natural stage gain.** Stages no longer reduce volume to guarantee headroom;
+  peaks are handled by the limiter and output headroom. Removed the crossfeed
+  level mode (`matched`, `peak_safe`) and harmonics make-up routing.
+- Switched the Light skin to neutral white, made System follow Graphite in dark
+  mode, and adopted Geist for interface text.
+- Fixed convolution gain scaling when an IR's file sample rate differed from
+  the playback rate (for example, a 48 kHz IR at 96 kHz previously played 6 dB
+  too loud).
+- Playing streams now drain the chain tail under a short fade at EOF instead of
+  cutting off abruptly, while continuing to apply volume changes during the
+  tail.
+- Editing EQ with an active convolution now swaps in place with a bounded fade
+  without glitches.
+- Fixed A/B pickers, A/B state reporting under overload fallback, and volume
+  mode switching.
+- Slow read-only IPC calls (design checks and plots) no longer block other
+  daemon replies.
 
 ### Upgrading from 0.10.x
 
-- `avdsp upgrade` installs 0.11.0; the app relaunches itself afterwards.
-- Settings carry over. A 0.10 harmonics setting becomes one harmonic layer
-  with the same levels, the old crossfeed level is dropped, and the file
-  is written back once (the engine log says what changed).
-- Because stages no longer cut the level for safety, a chain with
-  harmonics or crossfeed on can play slightly louder than in 0.10. The
-  limiter and output headroom keep it below full scale.
-- A convolution IR whose file rate differs from the playback rate now
-  plays at its true gain, which can be quieter (or louder) than before.
+- Run `avdsp upgrade` to install 0.11.0; the desktop app relaunches
+  automatically.
+- Existing settings migrate automatically: 0.10 harmonics settings become a
+  single harmonic layer, old crossfeed level fields are dropped, and the config
+  file is rewritten once with changes logged.
+- Chains with Harmonics or Crossfeed may play slightly louder than in 0.10
+  because stages no longer apply automatic safety cuts.
+- Convolution IRs whose file rate differs from the playback rate now play at
+  their true gain, which may be higher or lower than before.
 
 ## 0.10.1
 
-- Engine: a DAC that is listed but not ready yet when the engine starts
-  (at boot, a USB DAC can show up before it accepts connections) no longer
-  stops the engine. It starts without the DAC, says why, and retries until
-  the DAC opens. Before, the service failed, Audivane's outputs never
-  appeared and the desktop could switch to another device until the engine
-  was restarted by hand.
-- Engine, App: the "Engine accepts" rate chips on the Device page follow the
-  DAC in use. A rate it cannot play with the current settings stays allowed
-  but is drawn inactive instead of lit, and every chip can be switched back
-  on (only the last allowed rate is locked). Before, after a move to a DAC
-  with fewer rates, the higher rates stayed lit and could not be re-enabled
-  once switched off.
-- Engine, App: the Upsampling preview shows what the DAC really gets at each
-  source rate. A rate the DAC cannot take at the chosen setting is marked:
-  PipeWire converts it first, so the page says so instead of plotting a
-  filter that would not run, and a source rate that lands at 1:1 says
-  upsampling does nothing there. When "Best for DAC" would do better, the
-  page offers it in one click. The cost table follows the same rates.
-- App: the PEQ filter-type buttons no longer look as if two were selected
-  after clicking around (the keyboard focus ring is drawn inside the
-  button).
+- **Missing DAC at startup.** If a listed DAC is not yet ready to open at boot,
+  the engine now starts in a waiting state, reports why, and retries until the
+  DAC opens instead of letting the service fail.
+- **Device rate chips.** The "Engine accepts" rate chips follow the active DAC:
+  unsupported rates remain selectable in config but appear inactive, and every
+  chip except the last enabled rate can be toggled back on.
+- **Accurate Upsampling preview.** The Upsampling preview and cost table now
+  mark rates the DAC cannot play under the current target (explaining when
+  PipeWire resamples first or when a rate lands at 1:1) and offer a one-click
+  switch to "Best for DAC" when applicable.
+- **PEQ button focus.** Kept keyboard focus rings inside PEQ filter-type
+  buttons so two buttons do not appear selected at once.
 
 ## 0.10.0
 
 ### Highlights
 
-- **Upsampling filters**: 66 presets in families (Gaussian, flat-top,
-  Chebyshev, Kaiser, half-band, Lanczos, Nuttall, Hann, short leaky,
-  cascades, short interpolators, block FFT), a Recommended filter, and a
-  Custom editor over the whole filter design (window, length, cutoff or
-  band, linear, minimum or intermediate phase), with live plots and a cost
-  table.
-- **Any output rate**: fractional ratios (44.1 → 48 kHz) and decimation
-  (192 → 48 kHz) with the same filters, integer ratios up to ×64 and output
-  rates up to 3.072 MHz, and automatic filter lengths measured against an
-  error budget or the output bit depth.
-- **New stages**: DC blocker, tilt EQ (bass, treble or both), headphone
-  crossfeed, harmonics, tempo-preserving pitch shift and varispeed, and a
-  true-peak limiter with automatic headroom.
-- **Output**: nine new dither and noise-shaping modes, and one fixed output
-  headroom (3 dB by default) against inter-sample overs.
-- **A/B compare**: side B as a change to any stage or the filter, quick
-  compare from every stage page, level matching that never boosts (analytic
-  or measured on the track), and output compare with two quantizers.
-- **Also play on**: up to three more DACs play the same music, drift
-  tracked and aligned to the main output.
-- **Volume**: software, hardware or hybrid volume, a hard ceiling, a guard
-  against sudden jumps from apps or the desktop, per-app volume, and the
-  desktop's slider driving the engine.
-- **Desktop app**: tray volume popup, volume keys with an on-screen display,
-  start at login hidden in the tray, and a much lighter idle footprint.
-- **Robustness**: a chain that runs over real time falls back to a lighter
-  one step by step instead of crackling; an unplugged DAC leaves the music
-  where it was.
+- **Upsampling filters.** Added 66 filter presets across 12 families (Gaussian,
+  flat-top, Chebyshev, Kaiser, half-band, Lanczos, Nuttall, Hann, short leaky,
+  cascades, short interpolators and block FFT), a Recommended filter, and a
+  Custom filter editor with live plots and per-rate cost tables.
+- **Fractional rates and decimation.** Supported fractional conversions (44.1
+  to 48 kHz), decimation (192 to 48 kHz), integer ratios up to ×64, output
+  rates up to 3.072 MHz, and automatic filter lengths sized to an error budget
+  or output bit depth.
+- **New DSP stages.** Added DC blocker, tilt EQ, headphone crossfeed,
+  harmonics, tempo-preserving pitch shift, varispeed, and a true-peak limiter
+  with automatic headroom.
+- **Output dither and headroom.** Added nine dither and noise-shaping modes and
+  a configurable output headroom cut (3 dB default) for inter-sample peaks.
+- **A/B comparison.** Added stage and filter A/B switching, quick compare
+  buttons on every stage page, never-boost K-weighted level matching (analytic
+  or track-measured), and dual-quantizer output comparison.
+- **Follower DACs.** Added "Also play on" support for up to three additional
+  DACs with drift tracking and time alignment to the main output.
+- **Volume controls.** Added software, hardware and hybrid volume modes, a hard
+  volume ceiling, a volume guard against sudden rises, per-app stream volume
+  and desktop-slider integration.
+- **Desktop app.** Added a tray volume popup, global volume keys with on-screen
+  display, start-at-login hidden in tray, and lower idle memory usage.
+- **Overload and hot-plug recovery.** Added staged overload fallbacks and
+  uninterrupted waiting when a DAC is unplugged.
 
 ### Upgrading from 0.9.x
 
-- `avdsp upgrade` installs 0.10.0 like any update.
-- Settings carry over (EQ, convolution, devices, presets, routing). The old
-  upsampler fields are not read: if upsampling was on, it keeps its rate and
-  runs the Recommended filter; pick a preset or a Custom design to change
-  it. An A/B setup from 0.9.x is dropped (the engine log says so).
-- Removing the package now stops the engine and deletes every user's
-  Audivane DSP settings.
+- Run `avdsp upgrade` to install 0.10.0.
+- EQ, convolution, device, preset and routing settings carry over. Legacy
+  upsampler fields are ignored: enabled upsampling keeps its rate target with
+  the Recommended filter, and 0.9.x A/B setups are cleared and logged.
+- Uninstalling a distribution package now stops the engine and removes every
+  user's Audivane DSP settings.
 
 ## 0.9.4
 
-- Fix: the engine no longer fails to start when its output device is
-  missing (DAC unplugged, or the card renumbered after a reboot). It starts,
-  answers the app, says which device is missing, and switches to the real
-  engine as soon as the device appears or another output is picked. The app
-  shows this in a banner with a "Choose output" button. Before, systemd
-  restarted the failing service until it gave up and the app only said the
-  engine was not answering.
-- Fix: unplugging the DAC while it plays no longer leaves the engine
-  stuck. Before, its audio thread stopped for good: picking another output
-  opened the device but played nothing, and "Release DAC" timed out. Now
-  the engine restarts, waits for the DAC (or plays the output you pick), and
-  takes the DAC back when it is plugged in again.
-- Fix: devices are saved by card id (`hw:CARD=<id>,DEV=<n>`) instead of the
-  card number, which changes with boot order. A numeric device in an existing
-  config is converted at start-up while the device is present.
-- Fix: in system-wide routing, unplugging the DAC no longer leaves the
-  session on a silent `auto_null` sink: Audivane hands the default back while
-  its sink is gone, and takes it again when the DAC returns.
-- The Device and Output views (and `avdsp ctl status`) show how many bits
-  the DAC really converts in the format in use, e.g. "S32 · 24-bit" for a
-  laptop's built-in codec, and the Output view suggests the matching dither
-  target with a one-click button. HD-Audio codecs are read from their own
-  report, since recent kernels claim all 32 bits for them.
-- When the engine does not start at all, the app shows the engine's own
-  error instead of pointing to `journalctl`, and "Start engine" also clears
-  systemd's restart limit.
-- `avdsp ctl status` says `passthrough: bit-perfect` / `not bit-perfect` /
-  `nothing is playing` instead of `intact` / `broken`, with a hint for
-  volume. Volume percentages (CLI and app) use the cubic scale of desktop
-  volume sliders.
+- **Missing DAC at startup.** The engine starts even when its configured DAC is
+  unplugged or renumbered, reports the missing device in an app banner with
+  "Choose output", and resumes as soon as the device returns or another output
+  is selected.
+- **Unplug recovery.** Unplugging the DAC during playback now restarts the
+  engine into its waiting state instead of stalling the audio thread, and
+  restores playback once the DAC reconnects.
+- **Stable device IDs.** Saved devices now use ALSA card IDs
+  (`hw:CARD=<id>,DEV=<n>`) rather than card numbers, migrating numeric configs
+  at startup when the device is present.
+- **System-wide unplug fallback.** Unplugging the DAC in system-wide mode hands
+  the PipeWire default sink back instead of leaving streams on `auto_null`, and
+  reclaims it when the DAC returns.
+- **Significant bit depth.** Device, Output and `avdsp ctl status` now report
+  effective DAC precision (for example, S32 with 24 significant bits on
+  HD-Audio codecs, read from the codec report because recent kernels claim all
+  32 bits for them) and offer a one-click dither depth match.
+- **Startup errors.** When the engine fails to start, the app displays the
+  engine's own error message instead of pointing to `journalctl`, and "Start
+  engine" clears systemd's restart limit.
+- **Status and cubic volume.** `avdsp ctl status` reports
+  `passthrough: bit-perfect`, `not bit-perfect` or `nothing is playing` instead
+  of `intact` or `broken`, with a volume hint. Volume percentages in the CLI
+  and app match desktop sliders' cubic scale.
 
 ## 0.9.3
 
-- Fix: the status bar now uses the live engine input rate for `IN`, so the
-  displayed input rate × upsampling ratio matches the DAC output rate.
-  Previously it used the first connected app’s rate, which could show
-  `48k → ×4 → 384k` while a 96 kHz track was playing alongside a 48 kHz
-  browser stream. Audio processing was unaffected.
+- Fixed the status bar `IN` rate readout to use the live engine input rate
+  rather than the first connected app's rate (which could show
+  `48k → ×4 → 384k` while a 96 kHz track played alongside a 48 kHz browser
+  stream), so the displayed rate path matches the DAC output rate. Audio
+  processing was unaffected.
 
 ## 0.9.2
 
-- `avdsp upgrade`: updates a packaged install in place. It reads the latest
-  release from GitHub, shows "installed X → latest Y" and the release notes,
-  asks, downloads the package for your distribution plus `SHA256SUMS`, checks
-  the SHA-256, installs the local file with `sudo pacman -U` / `apt install` /
-  `dnf install`, restarts the engine if it was running and confirms it runs
-  the new version. `--check` only reports (exit 10 when an update exists),
-  `--yes` skips the question, `--version <tag>` installs a given release
-  (reinstall or downgrade). It refuses to run as root and does not touch a
-  source build.
-- Fix: upgrading the package left the old engine running until the next
-  login or a manual restart. On upgrade (not on first install) the package
-  now reloads every running systemd user manager and restarts
-  `audivane-dsp.service` where it was running, and says for which users;
-  without systemd (containers) it only prints the note. Arch packages now
-  print a note on upgrade at all.
-- App: when the engine runs a newer version than the app (the app was open
-  during an upgrade), a banner says "Audivane DSP was updated to X. Restart
-  the app to finish." with a **Restart** button that relaunches the app. When
-  the engine is the older one, the banner offers **Restart engine** instead.
-- Fix: starting `audivane-dsp` by hand while the service already runs failed
-  with "device reservation denied for card N: current owner refused release".
-  It now stops before touching the device: "Audivane DSP is already running
-  (systemctl --user status audivane-dsp)."
-- App, Device page: the sample rates are now buttons for all ten engine
-  rates (44.1k to 768k). Click one to allow or block it; 352.8k and up stay
-  off by default and can be turned on (e.g. so DXD reaches the DAC without
-  resampling; upsampling then uses a smaller ratio). A dot marks the default
-  rate; right-click (or Shift+F10) a rate for "Use as default". Blocking the
-  default moves it to the nearest allowed rate of the same family, the last
-  allowed rate cannot be blocked, rates the device cannot play are greyed
-  ("Not supported by this device"), and the rate playing now is outlined.
-- Engine: a config whose `default_rate` is not among `allowed_rates` is
-  corrected (nearest allowed rate, same family first) instead of rejected,
-  and the list is kept sorted. New `avdsp ctl rates [--enable HZ…]
-  [--disable HZ…] [--default HZ]`.
-- App, Upsampling page: the source-rate tabs are labelled "Preview at" (only
-  a view, nothing changes in the engine) and list the rates the engine
-  actually runs at on this device, so enabled high rates appear and blocked
-  ones disappear. Previewing another rate than the one playing shows
-  "Playing: 48k", which switches back to following playback.
-- App: the Kaiser β presets say what they are: "β 10 · Steep", "β 14 ·
-  Standard", "β 17 · Deep", "β 20 · Deeper", "β 24 · Deepest" (were
-  Steeper/Standard/Deeper/Deepest/Extreme), with a one-line hint on the trade
-  between transition steepness and stopband depth.
+- **`avdsp upgrade`.** Added in-place upgrades for packaged installs: fetches
+  the latest GitHub release, prints version and release notes, downloads the
+  distribution package and `SHA256SUMS`, verifies the checksum, installs via
+  `sudo pacman -U`, `apt install` or `dnf install`, restarts running user
+  engines and verifies the new version. Supports `--check` (exit 10 when an
+  update is available), `--yes` and `--version <tag>`; refuses to run as root
+  or overwrite source builds.
+- **Automatic engine restart on package upgrade.** Package upgrades now reload
+  running systemd user managers and restart active `audivane-dsp.service`
+  instances, printing restarted users (and printing upgrade notes on Arch).
+- **Version-mismatch banner.** When the engine and desktop app versions differ
+  after an upgrade, the app displays a banner with **Restart** or **Restart
+  engine**.
+- **Duplicate daemon check.** Running `audivane-dsp` manually while the service
+  is active now exits cleanly with a message instead of failing with a D-Bus
+  device reservation error.
+- **Device sample-rate chips.** Added toggle buttons on the Device page for all
+  ten engine rates (44.1 to 768 kHz), with 352.8 kHz and above off by default,
+  right-click or Shift+F10 to set the default rate, greyed unsupported rates,
+  and an outline on the active rate. Added `avdsp ctl rates [--enable HZ...]
+  [--disable HZ...] [--default HZ]`, and auto-corrected configs whose
+  `default_rate` is not in `allowed_rates`.
+- **Upsampling preview tabs.** Labelled source-rate tabs "Preview at", listed
+  only rates the engine runs on the active device, and added a button (such as
+  "Playing: 48k") to return to the playing rate.
+- **Kaiser β labels.** Renamed Kaiser β presets to show their numeric β values
+  (β 10 Steep, β 14 Standard, β 17 Deep, β 20 Deeper, β 24 Deepest) with a
+  one-line note on transition width versus stopband depth.
 
 ## 0.9.1
 
-- Fix: on a fresh install the engine could not save its settings
-  ("Read-only file system") because the service sandbox did not make the
-  not-yet-existing `~/.config/audivane-dsp` writable.
-- Arch install instructions download the package first; `pacman -U <url>`
-  demands a `.sig`, which the release does not ship.
-- Fix: devices that only play some rates (e.g. a 48 kHz-only USB speaker)
-  failed to open with "no supported sample format found". The engine now
-  probes what the device accepts (rates × formats, significant bits) when it
-  opens it, offers PipeWire only the rates the device can play (so 44.1 kHz
-  apps are resampled into a 48 kHz graph), and falls back to a smaller
-  upsampling ratio, never to a device rate that does not match the graph.
-  ALSA errors now say which parameter the device rejected and what it
-  supports.
-- Fix: dither targeted "Dither to" even when the device only took a narrower
-  format, so an S16 device got 24-bit dither truncated to 16 bits. Dither is
-  now capped at the negotiated format (S16 → 16 bits).
-- Fix: on a device that fell back to a smaller upsampling ratio, every
-  config change (e.g. a new filter length) reopened the device.
-- Status reports the device's capabilities, the effective sample rates and
-  default rate, and the effective dither depth (`avdsp ctl status` shows
-  them).
-- App: DAC formats the device never takes are greyed out, and "In use"
-  explains a fallback (e.g. "S32 not available at 192 kHz"); "Dither to"
-  says when it is capped by the DAC format; the Device page lists the sample
-  rates and which ones are resampled; the Upsampling page says when the device
-  forced a smaller ratio and no longer flashes to 44.1 kHz while the device
-  reopens.
-- Fix: at an 88.2, 176.4 or 352.8 kHz graph (an 88.2 kHz file, or a device
-  that only plays 88.2 kHz) almost half of the output was silence while
-  status said "playing, 0 xruns". The engine sized the DAC period from a
-  linearly scaled quantum (1881 frames at 88.2 kHz) while PipeWire ran a
-  power-of-two one (1024), and fired the extra graph cycle back to back,
-  faster than the player could deliver. The period now matches the quantum
-  PipeWire runs at every rate, and when the two still differ (a forced or
-  lower-latency quantum) the extra cycles are spread out and buffered, never
-  zero-filled. Present since 0.9.0, on any device.
-- Fix: on a device that only plays some rates upsampled (e.g. a 96 kHz-only
-  DAC whose 48 kHz graph the DSP sink plays x2), a 48 kHz app on Audivane
-  Direct failed to open the device and left the engine in Error, even after
-  the app went back to Audivane DSP. Direct never upsamples, so it now runs
-  the graph at a rate the device plays natively and PipeWire resamples the
-  app (status and the app say it is not bit-perfect); with no native rate at
-  all Direct reports a clear error. A failed open now retries as soon as the
-  route or rate changes, so going back to a playable path recovers.
-- Fix: with several playable rates, the sinks' EnumFormat carried no rate at
-  all; it now lists them (default first), also after a device switch.
-- Fix: an unusable device blamed the sample rates and said it supported "no
-  usable rate; no usable format". Errors now name the real problem with what
-  the device does take: "needs 2 channels; device supports 1", or "supports
-  32000 Hz only, which the engine doesn't run at".
-- Fix: after switching to a device that could not be used, status still
-  showed the previous device's capabilities, rates, format and dither depth.
-  It now shows the new device's capabilities and no negotiated format, dither
-  depth or effective rates while the output is closed.
-- App: filter lengths 32k, 128k and 512k, and a Kaiser β 24 ("Extreme",
-  linear phase only) preset.
-- Routing: "System default" is gone from system-wide routing, where it only
-  sent the stream back to Audivane DSP. In per-app routing it is now
-  "Not through Audivane (<your normal output>)".
+- Fixed fresh-install config writes failing with "Read-only file system" when
+  `~/.config/audivane-dsp` did not yet exist under the systemd service sandbox.
+- Updated Arch install instructions to download the package locally before
+  running `pacman -U`, because `pacman -U <url>` requires a `.sig` file.
+- Probed supported `(rate, format)` pairs and significant bit depth on device
+  open, publishing only playable rates to PipeWire, falling back to smaller
+  upsampling ratios instead of mismatched device rates, and reporting exact
+  ALSA parameter rejections.
+- Capped dither bit depth to the negotiated DAC format (for example 16-bit on
+  an S16 device) instead of truncating 24-bit dither.
+- Stopped reopening the device on every config edit when running at a capped
+  upsampling ratio.
+- Exposed device capabilities, effective rates, default rate and effective
+  dither depth in status and `avdsp ctl status`; updated Device, Output and
+  Upsampling views to grey unsupported formats, explain fallbacks (such as
+  "S32 not available at 192 kHz") and stop flashing 44.1 kHz during reopens.
+- Fixed half-silent output at 88.2, 176.4 and 352.8 kHz graphs (present since
+  0.9.0, while status reported "playing, 0 xruns"): the engine had sized the
+  ALSA period from a linearly scaled quantum (1881 frames at 88.2 kHz) while
+  PipeWire ran a power-of-two quantum (1024) and fired the extra graph cycle
+  back to back. The period now matches PipeWire's power-of-two quantum and
+  paces extra graph cycles with ring buffering rather than zero-filling.
+- Fixed Direct playback leaving the engine in Error on DACs that only played a
+  rate upsampled: Direct now runs at a native rate (reporting not bit-perfect)
+  or reports a clear error if none exists, and failed opens retry on route or
+  rate changes.
+- Fixed sink `EnumFormat` omitting rates when multiple rates were playable,
+  including after a device switch.
+- Improved unusable-device errors to report the exact channel or sample-rate
+  mismatch (such as "needs 2 channels; device supports 1" or "supports 32000 Hz
+  only, which the engine doesn't run at"), and cleared stale capabilities,
+  negotiated format, dither depth and effective rates while the output is
+  closed.
+- Added 32k, 128k and 512k filter lengths and a linear-phase Kaiser β 24
+  preset.
+- Removed the redundant "System default" option in system-wide routing and
+  renamed it to "Not through Audivane (<your normal output>)" in per-app
+  routing.
 
 ## 0.9.0
 
-First public release of Audivane DSP (beta).
+This is the first public beta release of Audivane DSP.
 
-- System-wide processing engine for PipeWire: opens the DAC directly over ALSA,
-  drives the PipeWire graph from the DAC's clock and processes in 64-bit float.
-- Two outputs: *Audivane DSP* (processed) and *Audivane Direct* (bit-perfect).
-- Parametric EQ with L+R, L and R sections, AutoEQ / Equalizer APO import and
-  target overlays; convolution with WAV impulse responses; upsampling up to
-  768 kHz with 16k–4M tap filters, linear or minimum phase.
-- Follows the source sample rate. When apps play at different rates, the
-  engine keeps the current rate (configurable: highest rate or the default
-  rate), with a short dwell between switches.
-- TPDF or noise-shaped dither; hardware or digital volume and balance.
+- System-wide PipeWire processing engine that opens the DAC directly over ALSA,
+  drives PipeWire from the DAC clock and processes audio in 64-bit float.
+- Two outputs: Audivane DSP (processed) and Audivane Direct (bit-perfect).
+- Parametric EQ with L+R, L and R sections, AutoEQ and Equalizer APO import and
+  target overlays; WAV impulse-response convolution; linear- and minimum-phase
+  upsampling up to 768 kHz with 16k to 4M tap filters.
+- Automatic source sample-rate following with configurable conflict policy
+  (keep current, highest or default rate) and a dwell timer between switches.
+- TPDF and noise-shaped dither, hardware or digital volume and balance.
 - A/B comparison with A-weighted level matching.
-- System-wide or per-app routing, live stream list, meters and spectrum.
-- Desktop app (Tauri) with tray, presets and Midnight, Graphite and Light
-  themes; `avdsp` CLI for control and offline processing.
-- Packages for Arch, Ubuntu 24.04+ / Debian 13+ and Fedora 40+.
+- System-wide and per-app routing, live stream list, meters and spectrum.
+- Tauri desktop app with tray, presets and Midnight, Graphite and Light themes,
+  plus the `avdsp` CLI for daemon control and offline processing.
+- Distribution packages for Arch, Ubuntu 24.04+ / Debian 13+ and Fedora 40+.

@@ -4,13 +4,7 @@ use audivane_protocol::SampleFormat;
 
 use super::channels::min_device_channels;
 
-/// Preferred format negotiation order: highest bit depth first.
-pub const FORMAT_PREFERENCE: [SampleFormat; 4] = [
-    SampleFormat::S32,
-    SampleFormat::S24,
-    SampleFormat::S24_3,
-    SampleFormat::S16,
-];
+pub use audivane_io_core::output_plan::FORMAT_PREFERENCE;
 
 /// Configuration for opening an ALSA `hw:` playback PCM.
 #[derive(Clone, Debug)]

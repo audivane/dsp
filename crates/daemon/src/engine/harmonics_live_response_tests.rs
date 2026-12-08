@@ -6,7 +6,7 @@ use crate::engine::processor::{ActiveChain, DaemonProcessor, MeterBank};
 use audivane_dsp_core::Stage;
 use audivane_dsp_core::chain::{Chain, ChainSpec};
 use audivane_dsp_core::harmonics::Harmonics;
-use audivane_io_pw::EngineAudioProcessor;
+use audivane_io_core::driver::EngineAudioProcessor;
 use audivane_protocol::circuit::{LINE_STAGE_REFERENCE, SeInputNetwork};
 use audivane_protocol::ipc::SinkChoice;
 use audivane_protocol::{

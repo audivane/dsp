@@ -87,14 +87,13 @@ impl std::fmt::Display for NyquistStopError {
 
 /// Relative cutoff shift per unit `k`: Kaiser's half transition width as a
 /// fraction of the source Nyquist.
-fn kaiser_half_width(taps: usize, ratio: usize, beta: f64) -> f64 {
-    (ratio as f64) * (kaiser_attenuation_db(beta) - 7.95).max(0.0)
-        / (14.36 * (taps.max(2) - 1) as f64)
+fn kaiser_half_width(taps: usize, ratio: f64, beta: f64) -> f64 {
+    ratio * (kaiser_attenuation_db(beta) - 7.95).max(0.0) / (14.36 * (taps.max(2) - 1) as f64)
 }
 
 /// Unclamped [`CutoffMode::NyquistStop`] cutoff (see [`nyquist_stop_cutoff`]).
 fn nyquist_stop_raw(taps: usize, ratio: usize, beta: f64) -> f64 {
-    let y = nyquist_stop_k(beta) * kaiser_half_width(taps, ratio, beta);
+    let y = nyquist_stop_k(beta) * kaiser_half_width(taps, ratio as f64, beta);
     1.0 - y * (1.0 + NYQUIST_STOP_SHORT_GAIN * y)
 }
 
@@ -197,11 +196,15 @@ const GAUSSIAN_HALF_WIDTH_K: f64 = 1.02;
 /// truncation sits [`crate::window::GAUSSIAN_EDGE_MARGIN_DB`] under `-A`.
 /// Times `GAUSSIAN_HALF_WIDTH_K`.
 pub fn gaussian_half_width(taps: usize, ratio: usize, a_db: f64) -> f64 {
+    gaussian_half_width_exact(taps, ratio as f64, a_db)
+}
+
+fn gaussian_half_width_exact(taps: usize, ratio: f64, a_db: f64) -> f64 {
     let sigma = crate::window::gaussian_sigma(taps.max(2), a_db);
     let delta = 10.0_f64.powf(-a_db / 20.0);
     let x_cycles =
         std::f64::consts::SQRT_2 * crate::window::erfc_inv(2.0 * delta) / (2.0 * PI * sigma);
-    GAUSSIAN_HALF_WIDTH_K * x_cycles * 2.0 * ratio as f64
+    GAUSSIAN_HALF_WIDTH_K * x_cycles * 2.0 * ratio
 }
 
 /// Calibrated half transition (fraction of the source Nyquist) of `window`:
@@ -211,12 +214,16 @@ pub fn gaussian_half_width(taps: usize, ratio: usize, a_db: f64) -> f64 {
 /// Tukey has no calibrated transition: it uses Kaiser's formula, and the
 /// daemon only accepts it in fraction mode with linear phase.
 pub fn half_transition(window: WindowKind, taps: usize, ratio: usize, beta: f64) -> f64 {
+    half_transition_exact(window, taps, ratio as f64, beta)
+}
+
+pub(crate) fn half_transition_exact(window: WindowKind, taps: usize, ratio: f64, beta: f64) -> f64 {
     match window {
         WindowKind::Kaiser | WindowKind::Tukey => {
             let y = nyquist_stop_k(beta) * kaiser_half_width(taps, ratio, beta);
             y * (1.0 + NYQUIST_STOP_SHORT_GAIN * y)
         }
-        WindowKind::Gaussian => gaussian_half_width(taps, ratio, kaiser_attenuation_db(beta)),
+        WindowKind::Gaussian => gaussian_half_width_exact(taps, ratio, kaiser_attenuation_db(beta)),
     }
 }
 
@@ -237,8 +244,8 @@ pub fn nyquist_stop_cutoff_for(window: WindowKind, taps: usize, ratio: usize, be
 /// Fewest taps (at least 2) whose half transition fits in `w` (fraction of
 /// the source Nyquist), by doubling and bisection: `half_transition` falls
 /// with the length.
-fn min_taps_for_half_width(window: WindowKind, ratio: usize, beta: f64, w: f64) -> usize {
-    let fits = |taps: usize| half_transition(window, taps, ratio, beta) <= w;
+fn min_taps_for_half_width(window: WindowKind, ratio: f64, beta: f64, w: f64) -> usize {
+    let fits = |taps: usize| half_transition_exact(window, taps, ratio, beta) <= w;
     if fits(2) {
         return 2;
     }
@@ -275,7 +282,7 @@ pub fn nyquist_stop_min_taps_for(window: WindowKind, ratio: usize, beta: f64) ->
     }
     Some(min_taps_for_half_width(
         window,
-        ratio,
+        ratio as f64,
         beta,
         1.0 - NYQUIST_STOP_MIN_CUTOFF,
     ))
@@ -420,8 +427,16 @@ pub fn band_length_design_for(
     spec: &BandSpec,
     ratio: usize,
 ) -> Result<BandDesign, BandError> {
+    band_length_design_exact(window, spec, ratio as f64)
+}
+
+pub(crate) fn band_length_design_exact(
+    window: WindowKind,
+    spec: &BandSpec,
+    ratio: f64,
+) -> Result<BandDesign, BandError> {
     // The band as given is validated (edges and depth) first.
-    let plain = band_design_for(window, spec, ratio)?;
+    let plain = band_design_exact(window, spec, ratio)?;
     if spec.passband_end >= BAND_MIN_PASSBAND_END {
         return Ok(plain);
     }
@@ -443,7 +458,7 @@ pub fn band_length_design_for(
             ..*spec
         }
     };
-    band_design_for(window, &wide, ratio)
+    band_design_exact(window, &wide, ratio)
 }
 
 /// [`band_design`] for any window. The Gaussian window's length comes from
@@ -452,6 +467,14 @@ pub fn band_design_for(
     window: WindowKind,
     spec: &BandSpec,
     ratio: usize,
+) -> Result<BandDesign, BandError> {
+    band_design_exact(window, spec, ratio as f64)
+}
+
+fn band_design_exact(
+    window: WindowKind,
+    spec: &BandSpec,
+    ratio: f64,
 ) -> Result<BandDesign, BandError> {
     let (pe, se, a) = (spec.passband_end, spec.stopband_start, spec.attenuation_db);
     if let Some(hz) = spec.passband_end_hz {
@@ -479,7 +502,7 @@ pub fn band_design_for(
     }
     let beta = kaiser_beta_for_attenuation(a);
     let cutoff = 0.5 * (pe + se);
-    if ratio <= 1 {
+    if ratio <= 1.0 {
         return Ok(BandDesign {
             taps: 1,
             kaiser_beta: beta,
@@ -501,8 +524,8 @@ pub fn band_design_for(
         let y = nyquist_stop_k(beta) * kaiser_half_width(taps, ratio, beta);
         y * (1.0 + g * y) <= w
     };
-    let need = nyquist_stop_k(beta) * (ratio as f64) * (kaiser_attenuation_db(beta) - 7.95)
-        / (14.36 * y_max);
+    let need =
+        nyquist_stop_k(beta) * ratio * (kaiser_attenuation_db(beta) - 7.95) / (14.36 * y_max);
     if !need.is_finite() || need >= (usize::MAX - 1) as f64 {
         return Err(BandError::Length);
     }

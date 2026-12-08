@@ -11,6 +11,7 @@ publish.workspace = true
 audivane-dsp-core.workspace = true
 audivane-dsp-brir.workspace = true
 audivane-protocol.workspace = true
+audivane-platform.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 hound.workspace = true

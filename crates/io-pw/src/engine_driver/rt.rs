@@ -138,6 +138,8 @@ struct RtThread<P: EngineAudioProcessor> {
     data_efd: Arc<EventFd>,
     ctrl_efd: Arc<EventFd>,
     raw_stream: SendRawStream,
+    pipewire_loss: u64,
+    pipewire_parked: bool,
     dsp_cons: rtrb::Consumer<f32>,
     direct_cons: rtrb::Consumer<f32>,
     ctrl_to_rt_rx: rtrb::Consumer<RtControlCmd>,
@@ -253,6 +255,8 @@ impl<P: EngineAudioProcessor> RtThread<P> {
             data_efd,
             ctrl_efd,
             raw_stream,
+            pipewire_loss: 0,
+            pipewire_parked: false,
             dsp_cons,
             direct_cons,
             ctrl_to_rt_rx,
@@ -345,6 +349,18 @@ impl<P: EngineAudioProcessor> RtThread<P> {
 
         // 1. Drain control commands.
         self.drain_control_commands();
+        self.park_if_pipewire_lost();
+        // A device edit can arrive while the replacement stream is queued.
+        // Service it before this iteration can write to the retained PCM.
+        // While released, leave the request for the iteration after the
+        // resume: `suspend_for_reopen` ignores it when idle, so taking it
+        // here would lose it.
+        if !self.released_idle
+            && !self.reopen_gate.rt_reopen_in_flight
+            && self.shared.take_output_reopen(self.pipewire_parked)
+        {
+            self.suspend_for_reopen();
+        }
 
         // A stream starting on either sink starts a playback session:
         // every ladder entry a blind open saw fail gets another try, here
@@ -354,7 +370,7 @@ impl<P: EngineAudioProcessor> RtThread<P> {
         // Poll lock-free DSP updates (chain swaps, A/B side, self-tests) on RT thread.
         self.poll_processor();
 
-        if self.released_idle || self.suspended || self.alsa_opt.is_none() {
+        if self.pipewire_parked || self.released_idle || self.suspended || self.alsa_opt.is_none() {
             self.wait_without_device();
             return RtStep::Continue;
         }
@@ -398,12 +414,84 @@ impl<P: EngineAudioProcessor> RtThread<P> {
                         self.rt_dsp_cfg = cfg;
                     }
                 }
+                RtControlCmd::ReplacePipeWireStream {
+                    stream,
+                    dsp_cons,
+                    direct_cons,
+                } => self.replace_pipewire_stream(stream, dsp_cons, direct_cons),
                 RtControlCmd::SuspendForRelease => self.suspend_for_release(),
-                RtControlCmd::SuspendForReopen => self.suspend_for_reopen(),
                 RtControlCmd::ReopenAborted => self.on_reopen_aborted(),
                 resume @ RtControlCmd::Resume { .. } => self.on_resume(resume),
             }
         }
+    }
+
+    fn park_if_pipewire_lost(&mut self) {
+        let loss = self.shared.pipewire_loss.load(Ordering::Acquire);
+        if self.pipewire_loss == loss {
+            return;
+        }
+        self.pipewire_loss = loss;
+        self.pipewire_parked = true;
+        // A prime may have queued PCM frames before loss interrupted start.
+        if let Some(alsa) = self.alsa_opt.as_mut() {
+            let _ = alsa.drop_frames();
+        }
+        self.alsa_running = false;
+        self.processor.reset_dsp_state();
+        self.planner.reset();
+        self.carry.clear();
+        self.pacer.reset();
+        self.vs.stop();
+        self.vs.publish(&self.shared.varispeed);
+        self.shared.alsa_delay_frames.store(0, Ordering::Relaxed);
+        self.shared
+            .dsp_load_bits
+            .store(0.0_f64.to_bits(), Ordering::Relaxed);
+        if !self.released_idle && self.shared.state() == EngineState::Playing {
+            self.shared.set_state(EngineState::Ready);
+        }
+        let _ = self.event_stash.push_or_stash(
+            RtEvent::PipeWireParked,
+            &mut self.rt_to_ctrl_tx,
+            &self.ctrl_efd,
+        );
+    }
+
+    fn replace_pipewire_stream(
+        &mut self,
+        stream: SendRawStream,
+        dsp_cons: rtrb::Consumer<f32>,
+        direct_cons: rtrb::Consumer<f32>,
+    ) {
+        let old_dsp_cons = std::mem::replace(&mut self.dsp_cons, dsp_cons);
+        let old_direct_cons = std::mem::replace(&mut self.direct_cons, direct_cons);
+        let _ = self.event_stash.push_or_stash(
+            RtEvent::RecycleBuffers {
+                old_fds: Vec::new(),
+                old_dsp_cons: Some(old_dsp_cons),
+                old_direct_cons: Some(old_direct_cons),
+                old_dsp_in: None,
+                old_direct_in: None,
+                old_out: None,
+            },
+            &mut self.rt_to_ctrl_tx,
+            &self.ctrl_efd,
+        );
+        self.take_pipewire_stream(stream);
+        self.first_prime_after_reopen = true;
+        let fade_in_frames = (self.params.rate as usize * FADE_MS) / 1000;
+        self.fade_ramp.start_fade_in(fade_in_frames);
+    }
+
+    fn take_pipewire_stream(&mut self, stream: SendRawStream) {
+        self.raw_stream = stream;
+        // A loss during the handoff is processed on this same iteration.
+        self.pipewire_loss = stream.1;
+        self.pipewire_parked = false;
+        self.shared
+            .pipewire_ready
+            .store(stream.1, Ordering::Release);
     }
 
     /// The device was opened again (or started): take the new stream over.
@@ -431,7 +519,7 @@ impl<P: EngineAudioProcessor> RtThread<P> {
             return;
         };
         if let Some(s) = new_driver_stream {
-            self.raw_stream = s;
+            self.take_pipewire_stream(s);
         }
         let old_dsp_cons = new_dsp_cons.map(|c| std::mem::replace(&mut self.dsp_cons, c));
         let old_direct_cons = new_direct_cons.map(|c| std::mem::replace(&mut self.direct_cons, c));
@@ -680,6 +768,7 @@ impl<P: EngineAudioProcessor> RtThread<P> {
         // changes, so going back to a playable path recovers from
         // `Error` without a config apply.
         if let Some((failed_rate, failed_sink)) = self.aborted_reopen
+            && !self.pipewire_parked
             && !self.released_idle
             && self.alsa_opt.is_none()
             && self.awaiting_chain_for_resume.is_none()
@@ -727,6 +816,7 @@ impl<P: EngineAudioProcessor> RtThread<P> {
         // above and discarded) instead of stalling or moving elsewhere.
         let mut wait_ns = 100_000_000u64;
         if self.alsa_opt.is_none()
+            && !self.pipewire_parked
             && !self.released_idle
             && self.shared.device_missing.load(Ordering::Acquire)
             && self.shared.driving.load(Ordering::Acquire)
@@ -798,7 +888,7 @@ impl<P: EngineAudioProcessor> RtThread<P> {
                         &mut self.planner,
                         &mut self.carry,
                         &mut self.vs,
-                        &self.shared.stop,
+                        self.pipewire_loss,
                         &self.shared,
                         &mut self.rt_guard,
                     );
@@ -921,6 +1011,8 @@ impl<P: EngineAudioProcessor> RtThread<P> {
             );
             return RtStep::Break;
         }
+        // No rounded-period remainder from the old queue may enter prime.
+        self.carry.clear();
         self.processor.stream_prepared();
 
         let mut run = self.begin_prime(target_sink, cur_rate, cur_q);
@@ -928,7 +1020,13 @@ impl<P: EngineAudioProcessor> RtThread<P> {
         if matches!(step, RtStep::Break) {
             return step;
         }
+        if self.shared.pipewire_loss.load(Ordering::Acquire) != self.pipewire_loss {
+            return RtStep::Continue;
+        }
         self.start_cushion(&run);
+        if self.shared.pipewire_loss.load(Ordering::Acquire) != self.pipewire_loss {
+            return RtStep::Continue;
+        }
         self.start_device(&run)
     }
 
@@ -1098,6 +1196,9 @@ impl<P: EngineAudioProcessor> RtThread<P> {
             return RtStep::Continue;
         };
         for p in 0..run.n_prefill_periods {
+            if self.shared.pipewire_loss.load(Ordering::Acquire) != self.pipewire_loss {
+                return RtStep::Continue;
+            }
             if self.shared.stop.load(Ordering::Acquire) {
                 return RtStep::Break;
             }
@@ -1570,6 +1671,9 @@ impl<P: EngineAudioProcessor> RtThread<P> {
             self.processor.running_generation(),
             self.vs.hold_seq(),
         );
+        if self.shared.pipewire_loss.load(Ordering::Acquire) != self.pipewire_loss {
+            return PollOutcome::End(RtStep::Continue);
+        }
         if rc >= 0 && self.vs.is_active() {
             // A completion or the slot time: the schedule may trigger the
             // next cycle. The ALSA fds ready in the same ppoll are handled
@@ -1734,7 +1838,13 @@ impl<P: EngineAudioProcessor> RtThread<P> {
         }
         // Frames the prefill planned beyond the buffer go out first, before
         // any input is taken for the next block.
-        match write_carry_ahead(&mut self.carry, &mut **alsa, self.channels, &self.shared) {
+        match write_carry_ahead(
+            &mut self.carry,
+            &mut **alsa,
+            self.channels,
+            &self.shared,
+            self.pipewire_loss,
+        ) {
             CarryNext::Block => {}
             CarryNext::Wait => return PollOutcome::End(RtStep::Continue),
             CarryNext::Restart => {
@@ -2270,6 +2380,9 @@ fn trigger_and_wait(
     timeout_ms: i32,
     completed: &AtomicU64,
 ) {
+    if shared.pipewire_loss.load(Ordering::Acquire) != stream.1 {
+        return;
+    }
     let before = completed.load(Ordering::Acquire);
     clock_state.advance_and_trigger(&shared.io, stream.0.as_ptr(), cur_rate, cur_q, delay_graph);
     let mut pfd = [libc::pollfd {
@@ -2279,7 +2392,10 @@ fn trigger_and_wait(
     }];
     let start_wait_ns = mono_now_ns();
     let timeout_ns = (timeout_ms.max(0) as u64) * 1_000_000;
-    while completed.load(Ordering::Acquire) == before && !shared.stop.load(Ordering::Acquire) {
+    while completed.load(Ordering::Acquire) == before
+        && !shared.stop.load(Ordering::Acquire)
+        && shared.pipewire_loss.load(Ordering::Acquire) == stream.1
+    {
         let elapsed_ns = mono_now_ns().saturating_sub(start_wait_ns);
         if elapsed_ns >= timeout_ns {
             break;

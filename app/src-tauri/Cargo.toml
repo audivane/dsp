@@ -49,16 +49,22 @@ serde_json.workspace = true
 hound.workspace = true
 log.workspace = true
 env_logger = { workspace = true, optional = true }
-libc = "0.2"
-zbus = "6"
 tempfile = "3"
+audivane-platform.workspace = true
 tauri = { version = "2", features = ["image-png"], optional = true }
 tauri-plugin-dialog = { version = "2", optional = true }
 tauri-plugin-single-instance = { version = "2", optional = true }
 tauri-plugin-window-state = { version = "2", optional = true }
 tauri-plugin-clipboard-manager = { version = "2", optional = true }
-# X11 fallback for the volume keys when the desktop has no GlobalShortcuts portal.
+# The volume keys: X11 grabs when the desktop has no GlobalShortcuts portal,
+# and global hotkeys on Windows.
 tauri-plugin-global-shortcut = { version = "2", optional = true }
+
+# Linux desktop integration: D-Bus (tray host watch, GlobalShortcuts portal,
+# Plasma OSD, single-instance hand-over), GTK and WebKitGTK handles.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+zbus = "6"
 # The tray is our own StatusNotifierItem (KDE/freedesktop tray protocol over
 # D-Bus) instead of Tauri's appindicator tray: it gets left-click events
 # (Activate) and the click's Wayland activation token, which the popup needs
@@ -74,6 +80,16 @@ webkit2gtk = { version = "2", optional = true }
 # The GlobalShortcuts portal client waits on D-Bus signals.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 futures-channel = "0.3"
+
+# Windows desktop integration: Tauri's own tray icon (the notification
+# area) and showing the OSD without activating it. The Run key for the
+# start at login is in audivane-platform.
+[target.'cfg(windows)'.dependencies]
+tauri = { version = "2", features = ["image-png", "tray-icon"], optional = true }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 # Tests only: a real daemon (with its hardware-free waiting engine) behind

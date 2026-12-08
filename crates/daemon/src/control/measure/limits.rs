@@ -1,8 +1,7 @@
 //! The run's limits, the peak checks over them and its buffer sizing.
 
-use crate::api::EngineError;
 use crate::engine::measure::READING_INTERVAL_NS;
-use audivane_protocol::ipc::{MeasureChain, RpcError};
+use audivane_protocol::ipc::MeasureChain;
 use std::time::Duration;
 
 use super::continuity::READINGS_AFTER_S;
@@ -71,12 +70,4 @@ pub(super) fn projected_samples(
             f * routes as u128
         })
         .sum()
-}
-
-pub(super) fn invalid(msg: impl Into<String>) -> EngineError {
-    EngineError::new(RpcError::INVALID_PARAMS, msg)
-}
-
-pub(super) fn bad_state(msg: impl Into<String>) -> EngineError {
-    EngineError::new(RpcError::BAD_STATE, msg)
 }

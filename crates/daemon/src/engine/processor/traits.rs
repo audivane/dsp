@@ -8,8 +8,8 @@ use super::swap::{SwapPhase, Transition};
 use crate::engine::measure::BlockCtx;
 use audivane_dsp_core::bypass::f32_to_i32;
 use audivane_dsp_core::chain::Side;
-use audivane_io_pw::EngineAudioProcessor;
-use audivane_io_pw::varispeed_rt::VarispeedPort;
+use audivane_io_core::driver::EngineAudioProcessor;
+use audivane_io_core::varispeed_rt::VarispeedPort;
 use audivane_protocol::RateRatio;
 use audivane_protocol::ipc::{AbSide, SinkChoice};
 use std::sync::atomic::Ordering;
@@ -273,6 +273,12 @@ impl EngineAudioProcessor for DaemonProcessor {
                 chain_tail: self.active_chain.tail_out_frames(),
                 chain_installs: self.chain_installs,
                 chain_swapping: self.chain_swapping(),
+                chain_ready: self.is_chain_ready(active_sink, ratio, Some(self.requested_swap()))
+                    && match &self.active_chain {
+                        super::ActiveChain::Ab(ab) => ab.settled_on_a(),
+                        _ => true,
+                    },
+                chain_generation: self.active_generation,
                 late_blocks: self.active_chain.worker_late_blocks(),
             });
             mute_buf = std::mem::take(&mut self.measure.mute_buf);
@@ -314,6 +320,10 @@ impl EngineAudioProcessor for DaemonProcessor {
                 in_pos,
             ),
         };
+        if measuring {
+            self.measure
+                .clamp_output(out, self.dac_bits.load(Ordering::Relaxed));
+        }
         self.measure
             .end_block(out.len() / ch, self.active_chain.worker_late_blocks());
         if measuring {
@@ -407,11 +417,12 @@ impl EngineAudioProcessor for DaemonProcessor {
     }
 
     fn stream_prepared(&mut self) {
+        self.restart_measurement_output();
         self.tee.new_stream();
-        self.measure.interrupted();
     }
 
     fn device_reopened(&mut self) {
+        self.restart_measurement_output();
         // A new stream on the device (the same rate too): the output
         // forgets the music's need. It plays from the reopen's fade-in.
         self.dac_headroom.reset();
@@ -480,5 +491,14 @@ impl EngineAudioProcessor for DaemonProcessor {
             return None;
         }
         self.vs.port(graph_rate, channels)
+    }
+}
+
+impl DaemonProcessor {
+    fn restart_measurement_output(&mut self) {
+        if self.measure.take_reset_on_restart() {
+            self.reset_dsp_state();
+        }
+        self.measure.output_restarted();
     }
 }

@@ -127,6 +127,14 @@ pub fn check_design(
             return out;
         }
     };
+    let plan_at = |d: &FilterDesign, rate, ratio: RateRatio| {
+        let cx = context(rate, ratio);
+        if ratio.is_integer() {
+            design::feasibility(d, &cx)
+        } else {
+            design::fractional::plan(d, &cx, true, Some(rates))
+        }
+    };
     let push_plan = |out: &mut DesignCheck, rate: u32, ratio: RateRatio, plan: design::Plan| {
         let load = plan
             .callback
@@ -159,7 +167,7 @@ pub fn check_design(
             .map(ChainAFailure::into_design_error);
         match &error {
             None => {
-                if let Ok(plan) = design::feasibility(&d, &context(rate, q)) {
+                if let Ok(plan) = plan_at(&d, rate, q) {
                     push_plan(&mut out, rate, q, plan);
                 }
                 // A pinned passband end that falls back here: at the
@@ -177,8 +185,7 @@ pub fn check_design(
                 if let Some(sub) =
                     crate::control::cpu_budget::design_substitute(Some(rates), &c, None, rate, q)
                     && let Ok(named) = design::Named::of(&sub.up)
-                    && let Ok(plan) =
-                        design::feasibility(&named.design.with_output(output), &context(rate, q))
+                    && let Ok(plan) = plan_at(&named.design.with_output(output), rate, q)
                 {
                     push_plan(&mut out, rate, q, plan);
                     plays.push((rate, plays_name(sub.action)));
@@ -392,7 +399,13 @@ pub(super) fn rational_side_cost(
             None => upsampler_variants(&side),
         };
         for up in variants {
-            if let Some(cost) = design_cost(&up, graph_rate, ratio) {
+            if let Some(cost) = design_cost(
+                &up,
+                graph_rate,
+                ratio,
+                audivane_protocol::chain_max_block(cfg.quantum, graph_rate),
+                rational_pipelines(cfg.ab.is_some()),
+            ) {
                 worst = worst.max(cost);
             }
         }
@@ -408,10 +421,16 @@ pub(super) fn design_cost(
     up: &audivane_protocol::UpsamplerConfig,
     graph_rate: u32,
     ratio: audivane_protocol::RateRatio,
+    max_block: usize,
+    pipelines: usize,
 ) -> Option<f64> {
     let named = design::Named::of(up).ok()?;
-    let plan = design::budget::plan(&named.design, &design_context(graph_rate, ratio, 1)).ok()?;
-    Some(plan.macs_per_second)
+    let cx = BuildContext {
+        max_block,
+        ..design_context(graph_rate, ratio, pipelines)
+    };
+    let plan = design::budget::plan(&named.design, &cx).ok()?;
+    Some(plan.macs_per_second / pipelines.max(1) as f64)
 }
 
 /// The most taps per input sample (`taps_unit: "input"`) a manual design

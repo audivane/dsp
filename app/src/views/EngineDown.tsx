@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { store, useApp } from "../store/store";
-import { Logo } from "../components/Icons";
+import { Brand } from "../components/Icons";
 
 export function EngineDown() {
   const st = store();
@@ -16,12 +16,7 @@ export function EngineDown() {
   return (
     <main className="down">
       <div className="down-card">
-        <div className="brand">
-          <Logo />
-          <span>
-            Audivane <b>DSP</b>
-          </span>
-        </div>
+        <Brand />
         {offerSetup ? (
           <>
             <h1>Set up Audivane DSP</h1>

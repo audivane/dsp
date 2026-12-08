@@ -48,10 +48,29 @@ pub fn played_at<'a>(
     rate: u32,
     r: RateRatio,
 ) -> std::borrow::Cow<'a, EngineConfig> {
+    played_at_with_lanes(rates, cfg, caps, rate, r, lanes(cfg))
+}
+
+fn played_at_with_lanes<'a>(
+    rates: Option<&KernelRates>,
+    cfg: &'a EngineConfig,
+    caps: Option<&DeviceCapabilities>,
+    rate: u32,
+    r: RateRatio,
+    lanes: usize,
+) -> std::borrow::Cow<'a, EngineConfig> {
     if config::chain_a_builds_at(cfg, rate, r).is_ok() {
         return std::borrow::Cow::Borrowed(cfg);
     }
-    match design_substitute(rates, cfg, caps, rate, r) {
+    match pick_at(
+        rates,
+        cfg,
+        caps,
+        rate,
+        r,
+        &fallback_upsamplers(&cfg.chain.upsampler),
+        lanes,
+    ) {
         Some(s) => {
             let mut c = cfg.clone();
             c.chain.upsampler = s.up;
@@ -119,6 +138,7 @@ pub(super) fn pick_at(
     rate: u32,
     r: RateRatio,
     candidates: &[(OverloadAction, UpsamplerConfig)],
+    lanes: usize,
 ) -> Option<Substitute> {
     let mut cheapest: Option<Substitute> = None;
     for (action, up) in candidates {
@@ -134,7 +154,7 @@ pub(super) fn pick_at(
                 load: None,
             });
         };
-        let Ok(w) = landing_cost(k, &c, caps, rate, r) else {
+        let Ok(w) = landing_cost_at(k, &c, caps, rate, r, None, lanes) else {
             continue;
         };
         let s = Substitute {
@@ -170,6 +190,7 @@ pub fn design_substitute(
         rate,
         r,
         &fallback_upsamplers(&cfg.chain.upsampler),
+        lanes(cfg),
     )
 }
 
@@ -213,6 +234,17 @@ pub fn design_fallbacks(cfg: &EngineConfig, landings: &[(u32, RateRatio)]) -> Ve
         .collect()
 }
 
+/// A follower is priced for both channels on its own audio thread.
+pub(crate) fn follower_landing_cost(
+    rates: &KernelRates,
+    cfg: &EngineConfig,
+    rate: u32,
+    r: RateRatio,
+    callbacks: Option<&[design::budget::Callback]>,
+) -> Result<Worst, String> {
+    landing_cost_at(rates, cfg, None, rate, r, callbacks, 1)
+}
+
 /// What `cfg` costs at the landing `(rate, r)`: its upsamplers (every budget
 /// the engine can resolve to: the heaviest), chain B at chain A's landing,
 /// and an output compare's second quantizer.
@@ -223,19 +255,56 @@ pub(super) fn landing_cost(
     rate: u32,
     r: RateRatio,
 ) -> Result<Worst, String> {
+    landing_cost_at(rates, cfg, caps, rate, r, None, lanes(cfg))
+}
+
+/// Price the exact callbacks that survived preparation and construction.
+pub(crate) fn realized_landing_cost(
+    rates: &KernelRates,
+    cfg: &EngineConfig,
+    rate: u32,
+    r: RateRatio,
+    callbacks: &[design::budget::Callback],
+) -> Result<Worst, String> {
+    landing_cost_at(rates, cfg, None, rate, r, Some(callbacks), lanes(cfg))
+}
+
+fn landing_cost_at(
+    rates: &KernelRates,
+    cfg: &EngineConfig,
+    caps: Option<&DeviceCapabilities>,
+    rate: u32,
+    r: RateRatio,
+    callbacks: Option<&[design::budget::Callback]>,
+    lanes: usize,
+) -> Result<Worst, String> {
     // B's filter as built: with A's bits and dither.
     let chains = ab_side::designed_chains(cfg);
-    let lanes = lanes(cfg);
     let max_block = audivane_protocol::chain_max_block(cfg.quantum, rate);
     let mut load = 0.0;
     let mut load_b = None;
     let mut load_conv = 0.0;
     let output_rate = r.output_rate(rate).unwrap_or(rate);
     for (i, chain) in chains.iter().enumerate() {
-        let mut heaviest = 0.0f64;
-        for up in config::upsampler_variants(chain) {
-            heaviest = heaviest.max(upsampler_load(rates, &up, rate, r, max_block)?);
-        }
+        let mut heaviest = if let Some(callbacks) = callbacks {
+            callbacks[i]
+                .seconds(rates, rate, max_block)
+                .map_err(|e| e.to_string())?
+                * CHANNELS as f64
+        } else {
+            let mut load = 0.0_f64;
+            for up in config::upsampler_variants(chain) {
+                load = load.max(upsampler_load(
+                    rates,
+                    &up,
+                    rate,
+                    r,
+                    max_block,
+                    config::rational_pipelines(cfg.ab.is_some()),
+                )?);
+            }
+            load
+        };
         heaviest /= lanes as f64;
         // A filter matrix (and the EQ before it) runs whole on the audio
         // thread, beside that thread's share of the upsamplers.
@@ -284,6 +353,27 @@ pub fn worst_case(
         .into_iter()
         .map(|(_, w)| w)
         .reduce(|a, b| if b.load > a.load { b } else { a }))
+}
+
+/// The follower runs at the master's graph rate, using its own PCM open plan.
+pub(super) fn follower_worst_case(
+    rates: &KernelRates,
+    cfg: &EngineConfig,
+    caps: Option<&DeviceCapabilities>,
+) -> Result<Option<Worst>, String> {
+    if !cfg.dsp_enabled {
+        return Ok(None);
+    }
+    let mut worst: Option<Worst> = None;
+    for (rate, ratio, format) in crate::engine::follower_landings(cfg, caps) {
+        let capped = crate::engine::cap_dither_bits(cfg, format);
+        let played = played_at_with_lanes(Some(rates), &capped, caps, rate, ratio, 1);
+        let candidate = landing_cost_at(rates, &played, caps, rate, ratio, None, 1)?;
+        if worst.as_ref().is_none_or(|w| w.load < candidate.load) {
+            worst = Some(candidate);
+        }
+    }
+    Ok(worst)
 }
 
 /// The landing admission prices `cfg` at: where `playing` (the source rate

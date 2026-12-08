@@ -232,7 +232,7 @@ pub fn compute(
 /// `resampled`): rate following off, a rate outside `rate.allowed_rates`,
 /// another stream deciding the graph rate, or a rate the engine cannot
 /// convert to one the DAC plays (`landing`: where the engine would take a
-/// stream rate, [`audivane_io_pw::DesiredDspConfig::bypass_landing`]).
+/// stream rate, [`audivane_io_core::lifecycle::DesiredDspConfig::bypass_landing`]).
 pub fn bypass_resampler_status(
     engine: Option<BypassResamplerStatus>,
     cfg: &EngineConfig,
@@ -297,6 +297,7 @@ mod tests {
             quantum: 1024,
             latency_ms: 5.0,
             filter_latency_ms: 0.0,
+            fractional_bridges: [None; 2],
             conv_latency_ms: 0.0,
             xruns: 0,
             dsp_load: 0.0,

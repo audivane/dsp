@@ -1,4 +1,4 @@
-//! The driver's varispeed steps (`audivane_io_pw::varispeed_loop`: the
+//! The driver's varispeed steps (`audivane_io_core::varispeed_loop`: the
 //! priming, the hand-back, the period split, the drain) around the real
 //! processor and stage, on a simulated graph and DAC: no PipeWire, the same
 //! code the RT loop runs.
@@ -8,13 +8,13 @@ use crate::engine::processor::{ActiveChain, DaemonProcessor, MeterBank, PendingS
 use audivane_dsp_core::chain::{Chain, ChainSpec};
 use audivane_dsp_core::tempo::{TempoSpec, TempoStretch};
 use audivane_dsp_core::varispeed::{Varispeed, VarispeedSpec};
-use audivane_io_pw::EngineAudioProcessor;
-use audivane_io_pw::varispeed_loop::sim::{SimGraph, idle_until};
-use audivane_io_pw::varispeed_loop::{
+use audivane_io_core::driver::EngineAudioProcessor;
+use audivane_io_core::varispeed_loop::sim::{SimGraph, idle_until};
+use audivane_io_core::varispeed_loop::{
     self as vsl, Handover, PeriodBufs, PeriodPlan, VsDelay, VsDrain,
 };
-use audivane_io_pw::varispeed_rt::{VarispeedCommandSlot, VarispeedDriver};
-use audivane_io_pw::varispeed_sched::{PullKind, RING_ALLOC_FRAMES, Timing};
+use audivane_io_core::varispeed_rt::{VarispeedCommandSlot, VarispeedDriver};
+use audivane_io_core::varispeed_sched::{PullKind, RING_ALLOC_FRAMES, Timing};
 use audivane_protocol::ipc::SinkChoice;
 use audivane_protocol::{ChainConfig, DitherKind, EqProfile, OutputConfig, RateRatio};
 use std::sync::Arc;
@@ -245,7 +245,7 @@ impl Drv {
         self.proc
             .varispeed(SinkChoice::Dsp, self.ratio, self.rate, CH)
             .map_or(1.0, |p| {
-                audivane_io_pw::varispeed_rt::VarispeedPort::speed(p)
+                audivane_io_core::varispeed_rt::VarispeedPort::speed(p)
             })
     }
 
@@ -337,7 +337,7 @@ impl Drv {
             // The raw path: the planner's frames from the ring, zero-padded
             // when short.
             let have = vsl::ring_fill(&self.ring, CH).min(n_in);
-            let pull = audivane_io_pw::varispeed_rt::Pull {
+            let pull = audivane_io_core::varispeed_rt::Pull {
                 take: have,
                 pad: n_in - have,
                 underfeed: false,
@@ -379,7 +379,7 @@ impl Drv {
         } else {
             // The pacer: one cycle per quantum consumed.
             for _ in 0..(n_in as u64).div_ceil(self.q) {
-                audivane_io_pw::varispeed_loop::VsGraph::trigger(
+                audivane_io_core::varispeed_loop::VsGraph::trigger(
                     &mut self.graph,
                     self.rate,
                     self.q,
@@ -590,7 +590,7 @@ fn an_empty_pull_after_a_full_one_fades_out() {
     vsl::take(
         &mut d.ring,
         &mut sink,
-        audivane_io_pw::varispeed_rt::Pull {
+        audivane_io_core::varispeed_rt::Pull {
             take: n,
             pad: 0,
             underfeed: false,

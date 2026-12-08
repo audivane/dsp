@@ -12,7 +12,7 @@ impl Service {
 
     pub(super) fn scan_cards(&self) -> Vec<CardFacts> {
         let roots = self.lock_identity().roots.clone();
-        audivane_io_alsa::identity::scan_cards(&roots)
+        crate::platform::devices::scan_cards(&roots)
     }
 
     /// The cards now when `needed`, else none (nothing to look up).
@@ -55,7 +55,7 @@ impl Service {
         let Some((outcome, cards)) = identity else {
             return self.engine_apply(cfg, kind);
         };
-        audivane_io_alsa::identity::set_pins(outcome.pins);
+        crate::platform::devices::set_pins(outcome.pins);
         let applied = self.engine_apply(cfg, kind);
         let mut state = self.lock_identity();
         if applied.is_ok() {
@@ -83,7 +83,7 @@ impl Service {
             log::info!("{note}");
         }
         if next == current {
-            audivane_io_alsa::identity::set_pins(outcome.pins);
+            crate::platform::devices::set_pins(outcome.pins);
             let mut state = self.lock_identity();
             state.cards = Some(cards);
             state.unresolved = outcome.unresolved;
@@ -91,7 +91,7 @@ impl Service {
         }
         if let Err(e) = config::validate(&next) {
             log::warn!("cannot follow the output devices to their cards: {e}");
-            audivane_io_alsa::identity::set_pins(outcome.pins);
+            crate::platform::devices::set_pins(outcome.pins);
             let mut state = self.lock_identity();
             state.cards = Some(cards);
             state.unresolved = outcome.unresolved;
@@ -180,14 +180,10 @@ impl Service {
         if let Some(rates) = self.engine.cpu_rates() {
             crate::control::cpu_budget::admit(rates, old, next, caps.as_ref(), self.playing_rate())
                 .map_err(invalid_params)?;
-            // Each follower's own chain, on its own thread, at every rate.
-            for f in next
-                .outputs
-                .followers
-                .iter()
-                .filter(|f| f.chain_patch.is_some())
-            {
-                crate::control::cpu_budget::admit_follower(rates, old, next, f)
+            // Each follower must fit inline at its own landing.
+            for f in next.outputs.followers.iter().filter(|f| f.enabled) {
+                let caps = self.engine.follower_device_caps(&f.device);
+                crate::control::cpu_budget::admit_follower(rates, old, next, f, caps.as_deref())
                     .map_err(invalid_params)?;
             }
         }

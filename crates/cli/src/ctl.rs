@@ -1,4 +1,4 @@
-//! `avdsp ctl`: talk to the running daemon over its Unix socket.
+//! `avdsp ctl`: talk to the running daemon over its local socket.
 //!
 //! One subcommand per IPC call. Output is human-readable by default and raw
 //! JSON with `--json`. A daemon error reply exits 1 with the daemon's message;
@@ -6,6 +6,7 @@
 
 use anyhow::{Context, Result};
 use audivane_dsp_core::design::budget::MAX_KERNEL_TAPS;
+use audivane_platform::transport::Stream as UnixStream;
 use audivane_protocol::ipc::{
     AbB, AbConfig, AbSide, Call, EngineConfig, FollowerState, FollowerStatus, LevelMatch,
     LevelWeighting, OutputChannels, OutputsStatus, PresetPart, RouteTarget, RoutingMode,
@@ -25,7 +26,6 @@ use audivane_protocol::{
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, IsTerminal, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -87,8 +87,9 @@ pub(crate) use watch::*;
 
 #[derive(Args, Debug)]
 pub struct CtlArgs {
-    /// Control socket (default: $AUDIVANE_DSP_SOCKET or
-    /// $XDG_RUNTIME_DIR/audivane-dsp.sock).
+    /// Control socket (default: $AUDIVANE_DSP_SOCKET, else
+    /// $XDG_RUNTIME_DIR/audivane-dsp.sock on Linux or
+    /// %LOCALAPPDATA%\Audivane\DSP\audivane-dsp.sock on Windows).
     #[arg(long, global = true, value_name = "PATH")]
     pub socket: Option<PathBuf>,
     /// Print raw JSON instead of human-readable output.
@@ -177,6 +178,17 @@ pub enum CtlCommand {
     },
     /// Show or set master volume, L/R balance, and mute.
     Volume(VolumeArgs),
+    /// Show the DACs' own hardware levels (their mixers), or set one, dB.
+    /// Rounded down to a card step; Audivane stores nothing.
+    HwVolume {
+        /// The level to set, dB. Omit to show them all.
+        #[arg(allow_hyphen_values = true)]
+        db: Option<f64>,
+        /// The output to set (the master's or a follower's device; default:
+        /// the master).
+        #[arg(long, value_name = "DEVICE", requires = "db")]
+        device: Option<String>,
+    },
     /// Show or change the allowed graph sample rates and the default rate.
     Rates(RatesArgs),
     /// List streams in the PipeWire graph.
@@ -362,6 +374,7 @@ fn dispatch(client: &mut Client, command: CtlCommand, json: bool) -> CtlResult<i
         CtlCommand::Ab { command } => ab::ab_dispatch(client, command),
         CtlCommand::Rates(args) => rates::rates_dispatch(client, args, json),
         CtlCommand::Volume(args) => volume::volume_dispatch(client, args, json),
+        CtlCommand::HwVolume { db, device } => volume::hw_volume(client, db, device, json),
         CtlCommand::Streams => streams::streams_list(client, json),
         CtlCommand::Stream {
             command: StreamCommand::Volume(args),

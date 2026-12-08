@@ -1,0 +1,11 @@
+// Audivane DSP virtual audio driver: version resource. MS-PL, see LICENSE.
+#include <windows.h>
+#include <ntverp.h>
+
+#define VER_FILETYPE                VFT_DRV
+#define VER_FILESUBTYPE             VFT2_DRV_SOUND
+#define VER_FILEDESCRIPTION_STR     "Audivane DSP virtual audio driver"
+#define VER_INTERNALNAME_STR        "AudivaneDsp.sys"
+#define VER_ORIGINALFILENAME_STR    "AudivaneDsp.sys"
+
+#include "common.ver"

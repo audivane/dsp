@@ -166,11 +166,27 @@ impl LaneWork for TailLane {
     }
 }
 
+pub(super) struct FollowerRender {
+    pub(super) assigned: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) deadline: Option<Instant>,
+    pub(super) timed_out: bool,
+    /// An incomplete block since the caller set its worker window.
+    pub(super) incomplete: bool,
+}
+
+impl FollowerRender {
+    pub(super) fn stop_dispatching(&mut self) {
+        self.timed_out = true;
+        self.deadline = None;
+    }
+}
+
 /// A pipeline's stages after crossfeed, one lane per thread: lane 0 on the
 /// audio thread, lane `k` on worker `k - 1`.
 pub(super) struct SplitTail {
     pub(super) pool: Arc<LanePool>,
     pub(super) overlap: Option<super::overlap::StageOverlap>,
+    pub(super) follower: Option<FollowerRender>,
     /// Consecutive channel groups, in channel order.
     pub(super) lanes: Vec<Lane<TailLane>>,
     /// Lanes handed to a worker in this block, as a bit mask.
@@ -188,6 +204,31 @@ pub(super) struct SplitTail {
 }
 
 impl SplitTail {
+    pub(super) fn note_late(&mut self) {
+        self.pool.note_late();
+        self.late += 1;
+    }
+
+    /// Count an overrun with valid samples once and latch inline dispatch.
+    pub(super) fn note_follower_overrun(&mut self) {
+        if self.submitted != 0
+            && let Some(follower) = &mut self.follower
+            && follower
+                .deadline
+                .is_some_and(|limit| Instant::now() >= limit)
+        {
+            follower.stop_dispatching();
+            self.note_late();
+        }
+    }
+
+    pub(super) fn note_silence(&mut self) {
+        if let Some(follower) = &mut self.follower {
+            follower.incomplete = true;
+        }
+        self.note_late();
+    }
+
     /// Every lane is back from its worker.
     pub(super) fn all_idle(&self) -> bool {
         self.lanes.iter().all(Lane::is_idle) && self.overlap.as_ref().is_none_or(|o| o.all_idle())

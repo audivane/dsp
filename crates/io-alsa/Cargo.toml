@@ -12,7 +12,10 @@ publish.workspace = true
 # default build.
 classab-research = []
 
-[dependencies]
+# Linux only: on other platforms the crate is empty (see src/lib.rs), so
+# the workspace's default members build everywhere.
+[target.'cfg(target_os = "linux")'.dependencies]
+audivane-io-core.workspace = true
 audivane-protocol.workspace = true
 alsa = "0.12"
 alsa-sys = "0.6"

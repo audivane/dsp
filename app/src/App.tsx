@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { StatusBar } from "./components/StatusBar";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
-import { Close, Logo } from "./components/Icons";
+import { Brand, Close } from "./components/Icons";
 import { useMainViewMemory } from "./store/mainView";
 import { store, useApp } from "./store/store";
 import { AbView } from "./views/AbView";
@@ -286,7 +286,7 @@ function EngineUpgradeRequired() {
   return (
     <main className="down">
       <div className="down-card">
-        <div className="brand"><Logo /><span>Audivane <b>DSP</b></span></div>
+        <Brand />
         <h1>Update the Audivane DSP engine</h1>
         <p>The running engine uses an older Harmonics format.</p>
         {usesSystemPackage ? (

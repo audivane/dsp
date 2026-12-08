@@ -44,12 +44,15 @@
 //!   The master never waits on any of it: the tee drops what a follower's
 //!   ring cannot take.
 //!
-//! **Threads.** One per follower ([`FollowerHost`]), at real-time priority
-//! one step below the master's ([`FOLLOWER_RT_PRIORITY`]). It opens the
+//! **Threads.** One audio thread per follower ([`FollowerHost`]), at
+//! real-time priority one step below the master's ([`FOLLOWER_RT_PRIORITY`]).
+//! A dedicated channel worker at the same priority can share its DSP. The
+//! audio thread opens the
 //! device and builds the stage and chain off the audio path, then runs
 //! [`run_device`], which is fixed-size and allocation-free per period
 //! ([`FollowerRt`], `tests/processor_no_alloc.rs`). Its device comes through
-//! [`FollowerPcm`]: ALSA ([`AlsaFollowerPcm`]) or a simulation in tests.
+//! [`FollowerPcm`]: ALSA ([`PlatformFollowerPcm`] on Linux) or a simulation
+//! in tests.
 //!
 //! Followers are added through the engine's internal API
 //! (`RealEngine::add_follower`); nothing reaches the protocol yet.
@@ -72,13 +75,16 @@ pub use align::{
     next_alignment_ms, next_lag_ms, shrunk_alignment_ms, shrunk_lag_ms, unplaced,
 };
 pub use controls::{ClockMemory, FollowerControls, MAX_LAG_MS, MAX_TRIM_MS};
+#[cfg(target_os = "linux")]
+pub use device::AlsaFollowerPcm;
 pub use device::{
-    AlsaFollowerPcm, FollowerPcm, FollowerPcmOpen, PcmFault, RunExit, fault_text, prime_device,
+    FollowerPcm, FollowerPcmOpen, PcmFault, PlatformFollowerPcm, RunExit, fault_text, prime_device,
     run_device, step_device,
 };
+pub(crate) use host::{BuiltFollowerChain, ChainBuilder};
 pub use host::{
-    ChainBuilder, FOLLOWER_RT_PRIORITY, FollowerHost, FollowerOptions, RatioFn, follow_offset_db,
-    followed_level_db, muted_by_calibration, period_graph_for,
+    ChainBuildError, FOLLOWER_RT_PRIORITY, FollowerHost, FollowerOptions, RatioFn,
+    follow_offset_db, followed_level_db, muted_by_calibration, period_graph_for,
 };
 pub use pad::{OutPad, PadPlan, pad_plan};
 pub use rt::{BuildError, FADE_MS, FollowerParams, FollowerRt, STAGE_FRAMES};

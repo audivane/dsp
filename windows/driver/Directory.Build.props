@@ -1,0 +1,10 @@
+<Project>
+  <!-- Pinned WDK/SDK from NuGet (packages.config). Without a restore the
+       build falls back to an installed kit. -->
+  <PropertyGroup>
+    <AvPackages>$(MSBuildThisFileDirectory)packages\</AvPackages>
+  </PropertyGroup>
+  <Import Project="$(AvPackages)Microsoft.Windows.WDK.x64.10.0.26100.6584\build\native\Microsoft.Windows.WDK.x64.props" Condition="Exists('$(AvPackages)Microsoft.Windows.WDK.x64.10.0.26100.6584\build\native\Microsoft.Windows.WDK.x64.props')" />
+  <Import Project="$(AvPackages)Microsoft.Windows.SDK.CPP.x64.10.0.26100.6584\build\native\Microsoft.Windows.SDK.cpp.x64.props" Condition="Exists('$(AvPackages)Microsoft.Windows.SDK.CPP.x64.10.0.26100.6584\build\native\Microsoft.Windows.SDK.cpp.x64.props')" />
+  <Import Project="$(AvPackages)Microsoft.Windows.SDK.CPP.10.0.26100.6584\build\native\Microsoft.Windows.SDK.cpp.props" Condition="Exists('$(AvPackages)Microsoft.Windows.SDK.CPP.10.0.26100.6584\build\native\Microsoft.Windows.SDK.cpp.props')" />
+</Project>

@@ -1,5 +1,5 @@
 // Screenshots of the mock-transport app (no daemon needed).
-// Usage: npm run build && npm run screenshots [-- <outDir>] [--views eq,conv,...] [--skins midnight,...]
+// Usage: npm run build && npm run screenshots [-- <outDir>] [--views eq,conv,...] [--skins dark,...]
 import { preview } from "vite";
 import { chromium } from "@playwright/test";
 import { mkdirSync } from "node:fs";
@@ -11,7 +11,7 @@ const opt = (name, def) => {
   return i >= 0 ? args[i + 1] : def;
 };
 const outDir = resolve(args.find((a, i) => !a.startsWith("--") && !(i > 0 && args[i - 1].startsWith("--"))) ?? "test-results/screenshots");
-const skins = opt("--skins", "midnight,graphite,light").split(",");
+const skins = opt("--skins", "dark,light").split(",");
 const views = opt("--views", "eq").split(",");
 const sizes = opt("--sizes", "1440x900,1000x700").split(",").map((s) => s.split("x").map(Number));
 const query = opt("--query", "");

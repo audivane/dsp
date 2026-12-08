@@ -4,6 +4,9 @@
 //
 //   node tools/third-party-notices.mjs           # write the file
 //   node tools/third-party-notices.mjs --check   # fail if it is out of date
+//   node tools/third-party-notices.mjs --windows # the Windows installer's list
+//                                                # (packaging/windows/), with
+//                                                # the Windows target's crates
 //
 // Rust: `cargo metadata --locked` with the release features, following normal
 // (non-dev, non-build) dependency edges from the three shipped crates; build
@@ -24,7 +27,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const OUT = path.join(ROOT, "packaging/THIRD_PARTY_LICENSES.txt");
+const WINDOWS = process.argv.includes("--windows");
+const TARGET = WINDOWS ? "x86_64-pc-windows-msvc" : "x86_64-unknown-linux-gnu";
+const OUT = path.join(ROOT, WINDOWS ? "packaging/windows/THIRD_PARTY_LICENSES.txt" : "packaging/THIRD_PARTY_LICENSES.txt");
 const SHIPPED = ["audivane-dsp-daemon", "audivane-dsp-cli", "audivane-dsp-ui"];
 const LICENSE_FILE = /^(licen[cs]e|copying|notice|copyright|unlicense)([-._].*)?$/i;
 
@@ -93,10 +98,10 @@ function standardText(p) {
 }
 
 /** "name version" of every crate `cargo tree` says the shipped binaries
- *  build with (normal edges, the release features, the Linux target). */
+ *  build with (normal edges, the release features, the target). */
 function builtCrates() {
   const out = execFileSync("cargo", [
-    "tree", "--locked", "-e", "normal", "--target", "x86_64-unknown-linux-gnu",
+    "tree", "--locked", "-e", "normal", "--target", TARGET,
     ...SHIPPED.flatMap((p) => ["-p", p]),
     "--features", "audivane-dsp-ui/custom-protocol",
     "--prefix", "none", "-f", "{p}",
@@ -114,7 +119,7 @@ function rustPackages() {
   const built = builtCrates();
   const meta = JSON.parse(execFileSync("cargo", [
     "metadata", "--format-version", "1", "--locked",
-    "--filter-platform", "x86_64-unknown-linux-gnu",
+    "--filter-platform", TARGET,
     "--features", "audivane-dsp-ui/custom-protocol",
   ], { cwd: ROOT, maxBuffer: 256 * 1024 * 1024, encoding: "utf8" }));
   const byId = new Map(meta.packages.map((p) => [p.id, p]));
@@ -204,8 +209,10 @@ const rule = "=".repeat(78);
 let doc = `Audivane DSP: third-party software notices
 
 Audivane DSP is licensed under the GNU Affero General Public License v3.0 only.
-Its binaries (audivane-dsp, avdsp, audivane-dsp-ui) include the third-party
-software listed below, each under its own license. The fonts and target-curve
+${WINDOWS ? `Its Windows binaries (audivane-dsp, audivane-dsp-supervisor, avdsp,
+audivane-dsp-ui) include the third-party software listed below, each under its
+own license.` : `Its binaries (audivane-dsp, avdsp, audivane-dsp-ui) include the third-party
+software listed below, each under its own license.`} The fonts and target-curve
 data bundled in the app have their own notices: OFL-Geist.txt,
 OFL-IBM-Plex.txt, font-licensing.md and the targets SOURCES.md files installed
 beside this file.

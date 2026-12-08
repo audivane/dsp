@@ -86,6 +86,18 @@ impl Service {
     where
         F: FnOnce(&mut EngineConfig),
     {
+        self.edit_locked_kind(edit, preset_cache, ApplyKind::Edit)
+    }
+
+    pub(super) fn edit_locked_kind<F>(
+        &self,
+        edit: F,
+        preset_cache: Option<Preset>,
+        kind: ApplyKind,
+    ) -> Result<EngineConfig, RpcError>
+    where
+        F: FnOnce(&mut EngineConfig),
+    {
         let old = self.config();
         let mut next = old.clone();
         edit(&mut next);
@@ -110,7 +122,7 @@ impl Service {
         }
         config::validate(&next).map_err(invalid_params)?;
         self.validate_live(&old, &next)?;
-        self.engine_apply_identified(&next, identity, ApplyKind::Edit)?;
+        self.engine_apply_identified(&next, identity, kind)?;
         {
             let mut guard = self.lock_config();
             *guard = next.clone();

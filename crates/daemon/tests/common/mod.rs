@@ -102,6 +102,7 @@ impl MockEngine {
             quantum: config.quantum,
             latency_ms: 7.5,
             filter_latency_ms: 0.0,
+            fractional_bridges: [None; 2],
             conv_latency_ms: 0.0,
             xruns: 0,
             dsp_load: 0.0,

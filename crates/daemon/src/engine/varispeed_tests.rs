@@ -12,7 +12,7 @@ use crate::engine::processor::{
 };
 use audivane_dsp_core::chain::{AbChain, Chain, ChainSpec};
 use audivane_dsp_core::varispeed::{Varispeed, VarispeedSpec};
-use audivane_io_pw::EngineAudioProcessor;
+use audivane_io_core::driver::EngineAudioProcessor;
 use audivane_protocol::ipc::SinkChoice;
 use audivane_protocol::{ChainConfig, DitherKind, EqProfile, OutputConfig, RateRatio};
 use std::sync::Arc;

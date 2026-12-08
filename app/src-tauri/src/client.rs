@@ -1,4 +1,4 @@
-//! Unix-socket client for the daemon's control plane (see
+//! Local-socket client for the daemon's control plane (see
 //! docs/control-plane.md): newline-delimited JSON, requests carry an `id`,
 //! responses echo it.
 //!
@@ -9,11 +9,11 @@
 //!   forwards events. It reconnects with backoff and falls back to the older
 //!   topic set when the daemon does not know `config`/`presets` yet.
 
+use audivane_platform::transport::Stream as UnixStream;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};

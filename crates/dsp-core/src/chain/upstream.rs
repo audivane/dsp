@@ -8,6 +8,7 @@ use crate::Stage;
 use crate::biquad::Eq;
 use crate::crossfeed::Crossfeed;
 use crate::dc_block::DcBlock;
+use crate::harmonics::Harmonics;
 use crate::workers::Lane;
 use std::f64::consts::PI;
 
@@ -142,6 +143,7 @@ impl Pipeline {
         if let (Some(next), Some(playing)) = (&mut self.harmonics, &mut from.harmonics) {
             next.inherit_supply_state(playing);
         }
+        carry_input_high_passes(self, from);
         let (new_trim, old_trim) = (self.binaural_ear_gain(), from.binaural_ear_gain());
         let trimmed = new_trim != [1.0; 2] || old_trim != [1.0; 2];
         let mut same_input = self.pitch.is_none() && from.pitch.is_none();
@@ -586,6 +588,11 @@ impl Pipeline {
 }
 
 impl Chain {
+    fn same_upsampler(&self, from: &Chain) -> bool {
+        self.config.upsampler == from.config.upsampler
+            && (self.ratio.is_integer() || self.upsampler_hash() == from.upsampler_hash())
+    }
+
     /// Carry the playing chain's filter state over to this one, which is
     /// about to warm up next to it for a swap. The stages before the
     /// convolution take what runs exactly as in `from` (unchanged DC
@@ -625,6 +632,7 @@ impl Chain {
             return false;
         }
         let (next, old) = (&mut self.pipeline, &mut from.pipeline);
+        carry_input_high_passes(next, old);
         if let (Some(next), Some(old)) = (&mut next.harmonics, &mut old.harmonics) {
             next.inherit_supply_state(old);
         }
@@ -728,9 +736,8 @@ impl Chain {
         if !self.move_input_filters(from) {
             return None;
         }
+        let keep_up = self.same_upsampler(from) && self.config.output == from.config.output;
         let (d, s) = (&mut self.pipeline, &mut from.pipeline);
-        let keep_up = self.config.upsampler == from.config.upsampler
-            && self.config.output == from.config.output;
         let mut up_latency: f64 = 0.0;
         let mut move_up =
             |dst: &mut Option<Box<dyn crate::presets::UpsamplerRuntime>>,
@@ -742,6 +749,7 @@ impl Chain {
                 }
             };
         move_up(&mut d.up, &mut s.up);
+        carry_input_high_passes(d, s);
         if let (Some(next), Some(old)) = (&mut d.harmonics, &mut s.harmonics) {
             next.inherit_supply_state(old);
         }
@@ -825,7 +833,7 @@ impl Chain {
             && self.max_block == from.max_block
             && self.ratio == from.ratio
             && c.convolution == f.convolution
-            && c.upsampler == f.upsampler
+            && self.same_upsampler(from)
             && c.harmonics == f.harmonics
             && c.limiter == f.limiter
             && c.output == f.output
@@ -891,5 +899,60 @@ impl Chain {
         }
         let copy = self.pipeline.conv_bytes <= max_copy_bytes;
         self.pipeline.inherit_filter_state(&mut from.a, copy)
+    }
+}
+
+/// Channel `c`'s Harmonics in `p`, wherever it runs (the whole stage, an
+/// overlap job or a channel tail), with that channel's index there. `None`
+/// for a channel without one, or while a worker holds it.
+fn harmonics_of_channel(p: &mut Pipeline, c: usize) -> Option<(&mut Harmonics, usize)> {
+    if c >= p.channels {
+        return None;
+    }
+    if p.harmonics.is_some() {
+        return p.harmonics.as_mut().map(|h| (h, c));
+    }
+    fn job(split: &mut super::tail::SplitTail, c: usize) -> Option<&mut Harmonics> {
+        split
+            .overlap
+            .as_mut()?
+            .jobs
+            .as_mut()?
+            .get_mut(c)?
+            .get_mut()?
+            .tail
+            .harmonics
+            .as_mut()
+    }
+    let split = p.split.as_mut()?;
+    if job(split, c).is_some() {
+        return job(split, c).map(|h| (h, 0));
+    }
+    let mut k = 0;
+    for lane in &mut split.lanes {
+        let work = lane.get_mut()?;
+        let n = work.tails.len();
+        if c < k + n {
+            return work.tails[c - k].harm.harmonics.as_mut().map(|h| (h, 0));
+        }
+        k += n;
+    }
+    None
+}
+
+/// Carry every input high-pass's state from `s`, the playing pipeline, into
+/// `d`, channel by channel, whichever way each runs its Harmonics (whole or
+/// per channel: a layer edit can change it). Real-time safe: idle stages
+/// only, copies into `d`'s own state.
+pub(super) fn carry_input_high_passes(d: &mut Pipeline, s: &mut Pipeline) {
+    if d.channels != s.channels {
+        return;
+    }
+    for c in 0..d.channels {
+        if let (Some((next, nc)), Some((old, oc))) =
+            (harmonics_of_channel(d, c), harmonics_of_channel(s, c))
+        {
+            next.inherit_input_high_pass(nc, old, oc);
+        }
     }
 }

@@ -4,38 +4,6 @@
 use super::stream_volume::{guarded_channels, guarded_level_db, level_for_guard, played_db};
 use super::*;
 
-/// How long a stream must stay unchanged before its user-set level is
-/// logged at info (the end of a drag).
-const STREAM_LOG_SETTLE: Duration = Duration::from_millis(500);
-
-/// The last `set_stream_volume` line per stream, logged at info once no
-/// newer set came for [`STREAM_LOG_SETTLE`].
-#[derive(Debug, Default)]
-pub(super) struct SettledLog {
-    pending: HashMap<u32, (Instant, String)>,
-}
-
-impl SettledLog {
-    pub(super) fn note(&mut self, node: u32, line: String, now: Instant) {
-        self.pending.insert(node, (now, line));
-    }
-
-    /// The lines that settled by `now`, oldest first; they are forgotten.
-    fn due(&mut self, now: Instant) -> Vec<String> {
-        let mut due: Vec<(Instant, String)> = Vec::new();
-        self.pending.retain(|_, (at, line)| {
-            if now.saturating_duration_since(*at) >= STREAM_LOG_SETTLE {
-                due.push((*at, std::mem::take(line)));
-                false
-            } else {
-                true
-            }
-        });
-        due.sort_by_key(|(at, _)| *at);
-        due.into_iter().map(|(_, line)| line).collect()
-    }
-}
-
 impl Graph {
     // -------------------------------------------------------- volume guard
 

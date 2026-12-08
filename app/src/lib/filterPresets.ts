@@ -9,7 +9,7 @@
 
 import type { FilterPhase, FilterPreset, RateRatio, RateTarget } from "../api/types";
 import { ALLOWED_SOURCE_RATES } from "./upsamplerLimits";
-import { pastTermLimit, resolveRateRatio } from "./upsamplerRate";
+import { fractionalRungs, pastTermLimit, resolveRateRatio } from "./upsamplerRate";
 import { FALLBACK_LIMITS } from "./engineLimits";
 
 export type FamilyId =
@@ -520,12 +520,14 @@ export function presetBlockReason(name: FilterPreset, target: RateTarget, allowe
     if (r.up === r.down) continue;
     if (r.down !== 1 && !allowedRates.includes(rate)) continue;
     // Refused for its terms whatever the preset: the term note says so.
-    if (r.down !== 1 && pastTermLimit(r)) continue;
+    if (r.down !== 1 && pastTermLimit(r, rate)) continue;
     const need = presetRatioNeed(name, r, maxKernelTaps);
     if (need) return `Not with this rate setting: from ${khz(rate)} it would resample by ${ratioStr(r)}, and this preset needs ${need}.`;
     if (r.down === 1) continue;
     const { gridTaps, macs } = presetRationalCost(name, rate, r, pipelines);
-    if (gridTaps > RATIONAL_MAX_GRID_TAPS || macs > RATIONAL_MAX_MACS) {
+    const branches = Math.ceil(gridTaps / r.up);
+    const staged = fractionalRungs(rate, r).some(({ rung }) => branches * rung <= maxKernelTaps);
+    if (!staged && (pastTermLimit(r) || gridTaps > RATIONAL_MAX_GRID_TAPS || macs > RATIONAL_MAX_MACS)) {
       const out = Math.round((rate * r.up) / r.down);
       const ab = pipelines > RATIONAL_PIPELINES ? " with A/B on" : "";
       return `Too long for this rate setting${ab}: from ${khz(rate)} to ${khz(out)} (${ratioStr(r)}) it is more than a fractional conversion can run. Use a shorter preset, or turn ${khz(rate)} off on the Device page.`;

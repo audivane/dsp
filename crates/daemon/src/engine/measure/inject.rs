@@ -215,7 +215,7 @@ impl Injector {
                 let Some(chan) = chans.get_mut(*c) else {
                     continue;
                 };
-                let v = if v.abs() > CEILING {
+                let v = if job.ceiling.is_none() && v.abs() > CEILING {
                     clamps += 1;
                     v.clamp(-CEILING, CEILING)
                 } else {
@@ -297,7 +297,7 @@ impl Injector {
                 }
                 let exact = unity && g == 1.0 && w >= 1.0;
                 let t = if exact { v } else { v * gains[(*c).min(2)] };
-                let t = if t.abs() > CEILING {
+                let t = if job.ceiling.is_none() && t.abs() > CEILING {
                     clamps += 1;
                     t.clamp(-CEILING, CEILING)
                 } else {
@@ -426,7 +426,7 @@ impl PostKeepalive {
                 if bits < 32 {
                     m = (m / lsb).round() * lsb;
                 }
-                if m.abs() > CEILING_I32 {
+                if job.ceiling.is_none() && m.abs() > CEILING_I32 {
                     clamps += 1;
                     m = m.clamp(-CEILING_I32, CEILING_I32);
                 }

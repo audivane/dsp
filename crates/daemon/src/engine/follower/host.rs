@@ -6,21 +6,27 @@ use super::align::{
 };
 use super::controls::{FollowerControls, MAX_TRIM_MS};
 use super::device::{
-    AlsaFollowerPcm, FollowerPcmOpen, RunExit, fault_text, playable_engine_rates, run_device,
+    FollowerPcmOpen, PlatformFollowerPcm, RunExit, fault_text, playable_engine_rates, run_device,
 };
 use super::governor::{SolverGovernor, State as SolverState};
 use super::rt::{FollowerParams, FollowerRt};
 use super::status::{FollowerSnapshot, FollowerState, FollowerStatus};
 use super::swaps::{ChainSwapHost, ChainSwaps, PlaybackIdentity, chain_swaps};
+use crate::engine::ir::{ConvolutionSources, IrCache};
+use crate::engine::measure::MeasureJob;
 use crate::engine::processor::ActiveChain;
 use crate::engine::tee::{MAX_FOLLOWERS, TeeHost, TeeReader, TeeShared};
+use crate::engine::workers::{self, FollowerWorker};
+use crate::platform::rt as thread_rt;
+use audivane_dsp_core::cpu_bench::KernelRates;
+use audivane_io_core::lifecycle::Rungs;
 use audivane_protocol::ipc::{self, DeviceCapabilities, EngineConfig, FollowerConfig};
 use audivane_protocol::{CircuitSolverRate, RateRatio, SampleFormat};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The follower thread's real-time priority: one below the master's (20).
 pub const FOLLOWER_RT_PRIORITY: u32 = 19;
@@ -28,11 +34,153 @@ pub const FOLLOWER_RT_PRIORITY: u32 = 19;
 /// Builds a follower's chain from its config slot for its device: the
 /// graph rate, the ratio it opened at and its sample format (off the audio
 /// path).
-pub type ChainBuilder = Arc<
-    dyn Fn(&EngineConfig, u32, RateRatio, SampleFormat) -> Result<ActiveChain, String>
+pub(crate) type ChainBuilder = Arc<
+    dyn Fn(
+            &EngineConfig,
+            u32,
+            RateRatio,
+            SampleFormat,
+            Option<&FollowerWorker>,
+            Option<&KernelRates>,
+        ) -> Result<BuiltFollowerChain, ChainBuildError>
         + Send
         + Sync,
 >;
+
+pub(crate) struct BuiltFollowerChain {
+    pub chain: ActiveChain,
+    pub convolution: ConvolutionSources,
+}
+
+#[derive(Debug)]
+pub enum ChainBuildError {
+    Landing(String),
+    Other(String),
+}
+
+impl std::fmt::Display for ChainBuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Landing(s) | Self::Other(s) => f.write_str(s),
+        }
+    }
+}
+
+const PCM_REPROBE_DELAY: Duration = Duration::from_secs(2);
+
+struct LandingRefusals {
+    key: (u32, u32, Option<Arc<DeviceCapabilities>>),
+    measured_price: bool,
+    ratios: Rungs,
+    last_error: Option<String>,
+    next_probe: Option<Instant>,
+}
+
+impl Default for LandingRefusals {
+    fn default() -> Self {
+        Self {
+            key: (0, 0, None),
+            measured_price: false,
+            ratios: Rungs::EMPTY,
+            last_error: None,
+            next_probe: None,
+        }
+    }
+}
+
+impl LandingRefusals {
+    fn refresh(&mut self, rate: u32, generation: u32, caps: Option<Arc<DeviceCapabilities>>) {
+        let key = (rate, generation, caps);
+        if self.key != key {
+            self.key = key;
+            self.clear_refusals();
+        }
+    }
+
+    fn refresh_price(&mut self, measured: bool) {
+        if self.pricing_changed(measured) {
+            self.measured_price = measured;
+            self.clear_refusals();
+        }
+    }
+
+    fn pricing_changed(&self, measured: bool) -> bool {
+        self.measured_price != measured
+    }
+
+    fn clear_refusals(&mut self) {
+        self.ratios = Rungs::EMPTY;
+        self.last_error = None;
+    }
+
+    fn schedule_reprobe(&mut self, now: Instant) {
+        self.next_probe.get_or_insert(now + PCM_REPROBE_DELAY);
+    }
+
+    fn reprobe_if_due(
+        &mut self,
+        now: Instant,
+        requested: bool,
+        probe: impl FnOnce() -> Option<Arc<DeviceCapabilities>>,
+    ) -> Option<Arc<DeviceCapabilities>> {
+        if !requested && self.next_probe.is_none_or(|at| now < at) {
+            return None;
+        }
+        self.next_probe = None;
+        let caps = probe()?;
+        // A failed probe or a repeat of the old capabilities leaves the
+        // old refusals intact. Only a different successful probe clears them.
+        self.refresh(self.key.0, self.key.1, Some(caps.clone()));
+        Some(caps)
+    }
+
+    fn open_chain<T, C>(
+        &mut self,
+        mut open: impl FnMut(
+            &Rungs,
+        ) -> Result<
+            (T, RateRatio, SampleFormat, Option<Arc<DeviceCapabilities>>),
+            OpenFailure,
+        >,
+        mut build: impl FnMut(RateRatio, SampleFormat) -> Result<C, ChainBuildError>,
+    ) -> Result<(T, C), OpenFailure> {
+        loop {
+            let (pcm, ratio, format, caps) = match open(&self.ratios) {
+                Err(e @ (OpenFailure::Device(_) | OpenFailure::Exhausted)) => {
+                    // A replug can leave a stale plan or a blind ladder
+                    // with no PCM the device will open.
+                    self.schedule_reprobe(Instant::now());
+                    return Err(e);
+                }
+                result => result?,
+            };
+            self.refresh(self.key.0, self.key.1, caps);
+            match build(ratio, format) {
+                Ok(chain) => {
+                    self.next_probe = None;
+                    return Ok((pcm, chain));
+                }
+                Err(ChainBuildError::Landing(e))
+                    if !self.ratios.contains(ratio)
+                        && self.ratios.as_slice().len()
+                            < audivane_io_core::lifecycle::MAX_RUNGS =>
+                {
+                    self.ratios.push(ratio);
+                    self.last_error = Some(e);
+                    drop(pcm);
+                }
+                Err(e) => return Err(OpenFailure::Chain(e.to_string())),
+            }
+        }
+    }
+}
+
+enum OpenFailure {
+    Superseded,
+    Exhausted,
+    Device(String),
+    Chain(String),
+}
 
 /// A follower's period in graph frames for `period_ms` at `graph_rate` and
 /// the ratio it asks for: the power of two of device frames nearest
@@ -54,6 +202,9 @@ pub fn period_graph_for(period_ms: f64, graph_rate: u32, desired: RateRatio) -> 
 
 /// The rate ratio the engine would pick for a device at a graph rate.
 pub type RatioFn = Arc<dyn Fn(&EngineConfig, u32) -> RateRatio + Send + Sync>;
+
+pub type LadderFn =
+    Arc<dyn Fn(&EngineConfig, u32, Option<&DeviceCapabilities>) -> Vec<RateRatio> + Send + Sync>;
 
 /// Follower `f`'s offset to the master's level while it follows: its
 /// `volume_db` minus the master's volume it was set at (`follow_ref_db`;
@@ -128,7 +279,7 @@ impl Default for FollowerOptions {
 struct FollowerHandle {
     controls: Arc<FollowerControls>,
     status: Arc<FollowerStatus>,
-    config: Arc<Mutex<EngineConfig>>,
+    config: Arc<Mutex<ChainRequest>>,
     /// What its device opened at (graph rate, ratio, format), while open:
     /// a config edit builds its new chain for it.
     opened: Arc<Mutex<Option<OpenedAt>>>,
@@ -136,12 +287,31 @@ struct FollowerHandle {
     thread: Option<JoinHandle<()>>,
     lag: LagControl,
     solver: SolverGovernor,
+    reported_rejection: Option<PlaybackIdentity>,
     /// It plays its own chain (a patch), as of the last config.
     patched: bool,
 }
 
-/// A follower's open device, as its chain is built for it.
-type OpenedAt = (u32, RateRatio, SampleFormat, u32);
+struct ChainRequest {
+    config: EngineConfig,
+    /// The inputs of the latest accepted chain for this configuration.
+    convolution: Option<ConvolutionSources>,
+    worker: Option<Arc<FollowerWorker>>,
+}
+
+impl ChainRequest {
+    fn new(config: EngineConfig) -> Self {
+        Self {
+            config,
+            convolution: None,
+            worker: None,
+        }
+    }
+}
+
+/// A follower's graph rate, ratio, sample format, open generation and
+/// whether a rejected build displaced its preferred landing.
+type OpenedAt = (u32, RateRatio, SampleFormat, u32, bool);
 
 /// Whether an edit from `a` to `b` changes what a chain is built from.
 fn chain_inputs_differ(a: &EngineConfig, b: &EngineConfig) -> bool {
@@ -151,6 +321,34 @@ fn chain_inputs_differ(a: &EngineConfig, b: &EngineConfig) -> bool {
 impl FollowerHandle {
     fn reap(&mut self) {
         self.swaps.reap();
+        let playing = self.status.playing();
+        if playing.open == 0 {
+            return;
+        }
+        let requested = self.status.requested(playing.open);
+        if self.status.rejected(requested) && self.reported_rejection != Some(requested) {
+            self.reported_rejection = Some(requested);
+            self.status.set_error(Some(
+                "chain swap failed during playback. The previous chain is still playing".into(),
+            ));
+            if playing == requested {
+                *self.solver.state(playing) = SolverState::Refused;
+            }
+        } else if self
+            .reported_rejection
+            .is_some_and(|rejected| rejected != requested)
+            && playing == requested
+        {
+            self.reported_rejection = None;
+            self.status.set_error(None);
+        }
+    }
+
+    fn build_worker(&self) -> Option<Arc<FollowerWorker>> {
+        if self.status.worker_pending.load(Ordering::Acquire) {
+            return None;
+        }
+        self.config.lock().unwrap().worker.clone()
     }
 
     fn stop(&mut self) {
@@ -166,25 +364,70 @@ struct ThreadArgs {
     device: String,
     reader: TeeReader,
     shared: TeeShared,
-    config: Arc<Mutex<EngineConfig>>,
+    config: Arc<Mutex<ChainRequest>>,
     build: ChainBuilder,
     opts: FollowerOptions,
     status: Arc<FollowerStatus>,
     controls: Arc<FollowerControls>,
-    desired_ratio: RatioFn,
+    ladder: LadderFn,
     opened: Arc<Mutex<Option<OpenedAt>>>,
     swaps: ChainSwaps,
 }
 
+/// Register before promoting, and clear the TID even if the playback loop
+/// unwinds. Both ends of a pair can be demoted by SIGXCPU.
+struct PlaybackPriority<'a> {
+    tid: Option<i32>,
+    worker: Option<&'a FollowerWorker>,
+}
+
+impl<'a> PlaybackPriority<'a> {
+    fn enter(device: &str, worker: Option<&'a FollowerWorker>) -> Self {
+        let tid = thread_rt::register_helper_thread();
+        let guard = Self { tid, worker };
+        if let Some(worker) = worker {
+            worker.set_owner(tid);
+        }
+        if tid.is_none() || thread_rt::try_promote_current_thread_rt(FOLLOWER_RT_PRIORITY).is_none()
+        {
+            log::warn!("follower {device}: no real-time priority");
+        }
+        guard
+    }
+}
+
+impl Drop for PlaybackPriority<'_> {
+    fn drop(&mut self) {
+        let _ = thread_rt::demote_current_thread();
+        if let Some(worker) = self.worker {
+            worker.set_owner(None);
+        }
+        if let Some(tid) = self.tid {
+            thread_rt::unregister_helper_thread(tid);
+        }
+    }
+}
+
 /// Sleep `total` in short steps, returning early on a stop.
 fn nap(controls: &FollowerControls, total: Duration) {
+    nap_until(controls, total, || false);
+}
+
+fn nap_until(controls: &FollowerControls, total: Duration, ready: impl Fn() -> bool) -> bool {
     let step = Duration::from_millis(20);
     let mut left = total;
-    while !left.is_zero() && !controls.stopping() {
+    while !controls.stopping() {
+        if ready() {
+            return true;
+        }
+        if left.is_zero() {
+            break;
+        }
         let d = left.min(step);
         std::thread::sleep(d);
         left -= d;
     }
+    false
 }
 
 /// Publish what a follower's probe says it plays with its chain now: the
@@ -195,16 +438,17 @@ pub(super) fn publish_playable(
     status: &FollowerStatus,
     caps: Option<&DeviceCapabilities>,
     cfg: &EngineConfig,
-    desired_ratio: &RatioFn,
+    ladder: &LadderFn,
 ) {
     if let Some(c) = caps {
-        status.set_playable_rates(playable_engine_rates(c, cfg, desired_ratio));
+        status.set_playable_rates(playable_engine_rates(c, cfg, ladder));
     }
 }
 
 /// The follower thread: open, build, play; on a loss or a rate change,
 /// close and do it again.
 fn follower_thread(a: ThreadArgs) {
+    #[cfg(target_os = "linux")]
     audivane_io_alsa::silence_alsa_lib_on_this_thread();
     let ThreadArgs {
         device,
@@ -215,7 +459,7 @@ fn follower_thread(a: ThreadArgs) {
         opts,
         status,
         controls,
-        desired_ratio,
+        ladder,
         opened,
         swaps,
     } = a;
@@ -229,6 +473,8 @@ fn follower_thread(a: ThreadArgs) {
     let mut first = true;
     // The device's probe, kept across reopens (it holds the same device).
     let mut caps: Option<Arc<DeviceCapabilities>> = None;
+    let mut refusals = LandingRefusals::default();
+    let mut probe_on_reopen = false;
     while !controls.stopping() {
         let graph_rate = shared.graph_rate.load(Ordering::Relaxed);
         if graph_rate == 0 {
@@ -242,9 +488,10 @@ fn follower_thread(a: ThreadArgs) {
         status.clear_auto_solver_rate();
         status.set_state(FollowerState::Opening);
         let open = (status.reopens.load(Ordering::Relaxed) as u32).wrapping_add(1);
-        let (cfg, identity) = match config.lock() {
+        let (cfg, worker, identity) = match config.lock() {
             Ok(c) => (
-                c.clone(),
+                c.config.clone(),
+                c.worker.clone(),
                 PlaybackIdentity {
                     open,
                     config: status.config_generation.load(Ordering::Acquire),
@@ -252,73 +499,133 @@ fn follower_thread(a: ThreadArgs) {
             ),
             Err(_) => break,
         };
-        let desired = desired_ratio(&cfg, graph_rate);
-        // Its own period (about 5 ms by default), not the master's
-        // quantum: a short period needs little source ahead of the
-        // master's, so the master's alignment stays small. Its chain keeps
-        // the master's quantum (the same convolver blocks and latency).
-        let period_graph = opts
-            .period_graph
-            .unwrap_or_else(|| period_graph_for(controls.period_ms(), graph_rate, desired));
-        let opened = AlsaFollowerPcm::open(
-            &device,
-            graph_rate,
-            desired,
-            period_graph,
-            opts.buffer_periods,
-            cfg.output_channels,
-            &mut caps,
+        let worker_open = worker.as_deref().map(FollowerWorker::prepare_for_open);
+        let measured = crate::control::cpu_budget::measured();
+        refusals.refresh_price(measured.is_some());
+        refusals.refresh(graph_rate, identity.config, caps.clone());
+        // The run loop already consumes requests it sees while playing.
+        // A reopen requested while off can also refresh a closed device.
+        let requested = controls.take_reopen() | std::mem::take(&mut probe_on_reopen);
+        if let Some(new_caps) = refusals.reprobe_if_due(Instant::now(), requested, || {
+            PlatformFollowerPcm::probe(&device)
+        }) {
+            caps = Some(new_caps);
+        }
+        let mut worker_deferred = false;
+        let result = refusals.open_chain(
+            |refused| {
+                if controls.stopping()
+                    || shared.graph_rate.load(Ordering::Relaxed) != graph_rate
+                    || status.config_generation.load(Ordering::Acquire) != identity.config
+                {
+                    return Err(OpenFailure::Superseded);
+                }
+                let raw_caps = caps.as_deref();
+                let had_caps = raw_caps.is_some();
+                let view = raw_caps
+                    .map(|c| crate::control::follower_chain::output_view(c, cfg.output_channels));
+                let ladder_at = |view: Option<&DeviceCapabilities>| {
+                    let mut choices = ladder(&cfg, graph_rate, view);
+                    if had_caps || view.is_none() {
+                        choices.retain(|&ratio| !refused.contains(ratio));
+                    }
+                    choices
+                };
+                let choices = ladder_at(view.as_ref());
+                let desired = choices.first().copied().ok_or(OpenFailure::Exhausted)?;
+                if raw_caps
+                    .and_then(|c| {
+                        crate::control::follower_chain::probed_landing(
+                            c, &cfg, graph_rate, &choices,
+                        )
+                    })
+                    .is_some_and(|plan| plan.is_err())
+                {
+                    return Err(OpenFailure::Exhausted);
+                }
+                // The device period is independent of the master's chain quantum.
+                let period_graph = opts
+                    .period_graph
+                    .unwrap_or_else(|| period_graph_for(controls.period_ms(), graph_rate, desired));
+                let open = PlatformFollowerPcm::open(
+                    &device,
+                    graph_rate,
+                    &ladder_at,
+                    period_graph,
+                    opts.buffer_periods,
+                    cfg.output_channels,
+                    &mut caps,
+                )
+                .map_err(OpenFailure::Device)?;
+                let (ratio, format) = (open.ratio, open.format);
+                Ok((open, ratio, format, caps.clone()))
+            },
+            |ratio, format| {
+                // Skip layout preparation while the worker is unavailable.
+                // Pickup can reopen after the first audible writes.
+                let ready = worker.as_deref().filter(|worker| worker.ready());
+                worker_deferred = worker.is_some() && ready.is_none();
+                build(&cfg, graph_rate, ratio, format, ready, measured)
+            },
         );
-        // The probe is the device's whatever the open did with it: a rate
-        // it cannot play is one reason the open failed, and it still greys
-        // the master's (the case the probe is there for).
         if let Some(c) = caps.as_ref() {
             status.set_caps(Arc::clone(c));
         }
-        publish_playable(&status, caps.as_deref(), &cfg, &desired_ratio);
-        let FollowerPcmOpen {
-            mut pcm,
-            ratio,
-            format,
-            period,
-            buffer,
-        } = match opened {
-            Ok(x) => {
-                let p = x.pcm.out.params();
-                let r = Ordering::Relaxed;
-                status
-                    .device_channels
-                    .store(u64::from(p.device_channels), r);
-                status
-                    .device_channels_max
-                    .store(u64::from(p.device_channels_max), r);
-                x
-            }
-            Err(e) => {
+        publish_playable(&status, caps.as_deref(), &cfg, &ladder);
+        let (
+            FollowerPcmOpen {
+                mut pcm,
+                ratio,
+                format,
+                period,
+                buffer,
+                device_channels,
+                device_channels_max,
+            },
+            BuiltFollowerChain { chain, convolution },
+        ) = match result {
+            Ok(result) => result,
+            Err(OpenFailure::Superseded) => continue,
+            Err(OpenFailure::Device(e)) => {
                 status.set_error(Some(e));
                 status.set_state(FollowerState::Lost);
-                // Back when the device is (the device monitor's view of a
-                // replug), at most once a second.
-                nap(&controls, Duration::from_secs(1));
-                while !controls.stopping() && !audivane_io_alsa::device_present(&device) {
+                nap(&controls, PCM_REPROBE_DELAY);
+                while !controls.stopping() && !crate::platform::devices::device_present(&device) {
+                    probe_on_reopen = true;
                     nap(&controls, Duration::from_secs(1));
                 }
                 continue;
             }
-        };
-        let chain = match build(&cfg, graph_rate, ratio, format) {
-            Ok(c) => c,
-            Err(e) => {
-                // Not played (a convolution over the boost cap, an IR gone):
-                // shut, with why, and tried again.
+            Err(OpenFailure::Exhausted) => {
+                let reason = refusals.last_error.as_ref().map_or_else(
+                    || "no remaining playback ratio".to_string(),
+                    |e| format!("chain: {e}"),
+                );
+                status.set_error(Some(reason));
+                status.set_state(FollowerState::Off);
+                // A published price can make a floor refusal viable.
+                nap_until(&controls, PCM_REPROBE_DELAY, || {
+                    refusals.pricing_changed(crate::control::cpu_budget::measured().is_some())
+                });
+                continue;
+            }
+            Err(OpenFailure::Chain(e)) => {
                 log::warn!("follower {device}: chain not built: {e}");
                 status.set_error(Some(format!("chain: {e}")));
                 status.set_state(FollowerState::Off);
-                drop(pcm);
+                if !crate::platform::devices::device_present(&device) {
+                    probe_on_reopen = true;
+                }
                 nap(&controls, Duration::from_secs(2));
                 continue;
             }
         };
+        status
+            .device_channels
+            .store(u64::from(device_channels), Ordering::Relaxed);
+        status
+            .device_channels_max
+            .store(u64::from(device_channels_max), Ordering::Relaxed);
         let params = FollowerParams {
             graph_rate,
             channels: 2,
@@ -329,7 +636,9 @@ fn follower_thread(a: ThreadArgs) {
         };
         // A config edit during open could see no live landing to update.
         // Publish the open while holding the request slot or try its newer generation.
-        let Ok(publish) = config.lock() else { break };
+        let Ok(mut publish) = config.lock() else {
+            break;
+        };
         if status.config_generation.load(Ordering::Acquire) != identity.config {
             continue;
         }
@@ -360,18 +669,56 @@ fn follower_thread(a: ThreadArgs) {
         }
         rt.set_swaps(swaps.take());
         rt.set_playback_identity(identity);
-        set_opened(Some((graph_rate, ratio, format, open)));
+        rt.set_pcm_bits(format.bits());
+        publish.convolution = Some(convolution);
+        set_opened(Some((
+            graph_rate,
+            ratio,
+            format,
+            open,
+            !refusals.ratios.as_slice().is_empty(),
+        )));
+        status.worker_can_reopen.store(false, Ordering::Relaxed);
+        let worker_pending = publish.worker.as_ref().is_some_and(|assigned| {
+            worker
+                .as_ref()
+                .is_none_or(|snapshot| !Arc::ptr_eq(assigned, snapshot))
+                || worker_deferred
+        });
+        if worker_pending && let Some(worker) = &publish.worker {
+            worker.set_pending_pickup(true);
+        }
+        status
+            .worker_pending
+            .store(worker_pending, Ordering::Release);
         drop(publish);
+        if !worker_pending {
+            rt.set_worker(worker.clone());
+        }
         status.set_error(None);
-        let promoted = audivane_io_alsa::try_promote_current_thread_rt(FOLLOWER_RT_PRIORITY);
-        if promoted.is_none() {
-            log::warn!("follower {device}: no real-time priority");
+        let priority = PlaybackPriority::enter(&device, worker.as_deref());
+        if let Some(open) = &worker_open {
+            open.playing();
         }
         let exit = run_device(&mut pcm, &mut rt, &controls);
+        drop(priority);
         status.clear_auto_solver_rate();
-        let _ = audivane_io_alsa::demote_current_thread();
-        set_opened(None);
+        // Use the assignment's lock order so a racing assignment cannot
+        // reserve a worker for a closed PCM.
+        {
+            let request = config.lock().unwrap();
+            set_opened(None);
+            status.worker_can_reopen.store(false, Ordering::Relaxed);
+            if status.worker_pending.swap(false, Ordering::AcqRel)
+                && let Some(worker) = &request.worker
+            {
+                worker.set_pending_pickup(false);
+            }
+        }
+        drop(worker_open);
+        status.publish_playing(PlaybackIdentity::default());
         drop(pcm);
+        rt.measurement_device_closed();
         let (rd, sw) = rt.into_parts();
         reader = Some(rd);
         swaps = sw;
@@ -379,6 +726,7 @@ fn follower_thread(a: ThreadArgs) {
             RunExit::Stopped => break,
             RunExit::Rebuild => {}
             RunExit::Lost(errno) => {
+                probe_on_reopen = true;
                 // Off the audio loop and demoted: format it, and a
                 // suspended device recovers by the reopen.
                 let e = fault_text(errno);
@@ -386,7 +734,7 @@ fn follower_thread(a: ThreadArgs) {
                 status.set_error(Some(e));
                 status.set_state(FollowerState::Lost);
                 nap(&controls, Duration::from_millis(500));
-                while !controls.stopping() && !audivane_io_alsa::device_present(&device) {
+                while !controls.stopping() && !crate::platform::devices::device_present(&device) {
                     nap(&controls, Duration::from_secs(1));
                 }
             }
@@ -426,22 +774,53 @@ pub struct FollowerHost {
     failed: BTreeMap<String, String>,
     build: ChainBuilder,
     desired_ratio: RatioFn,
+    ladder: LadderFn,
     /// What the loops learnt per master and follower pair
     /// ([`crate::engine::clocks`]), and the master they play with now.
     clocks: crate::engine::clocks::ClockStore,
     master_device: String,
+    worker_order: Vec<String>,
+    parked_workers: Vec<Arc<FollowerWorker>>,
+    retired_in_flight: Vec<ActiveChain>,
+    master_workers: usize,
+    worker_retry_at: Option<Instant>,
 }
 
 impl FollowerHost {
-    pub fn new(build: ChainBuilder, desired_ratio: RatioFn) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(build: ChainBuilder, desired_ratio: RatioFn) -> Self {
+        let ratio = Arc::clone(&desired_ratio);
+        let ladder = Arc::new(
+            move |cfg: &EngineConfig, rate, _: Option<&DeviceCapabilities>| {
+                audivane_io_core::output_plan::ratio_ladder(ratio(cfg, rate))
+            },
+        );
+        Self::with_ladder(build, desired_ratio, ladder)
+    }
+
+    pub(crate) fn with_ladder(
+        build: ChainBuilder,
+        desired_ratio: RatioFn,
+        ladder: LadderFn,
+    ) -> Self {
         Self {
             by_device: BTreeMap::new(),
             failed: BTreeMap::new(),
             build,
             desired_ratio,
+            ladder,
             clocks: crate::engine::clocks::ClockStore::in_memory(),
             master_device: String::new(),
+            worker_order: Vec::new(),
+            parked_workers: Vec::new(),
+            retired_in_flight: Vec::new(),
+            master_workers: 0,
+            worker_retry_at: None,
         }
+    }
+
+    pub(crate) fn device_caps(&self, device: &str) -> Option<Arc<DeviceCapabilities>> {
+        self.by_device.get(device)?.status.caps()
     }
 
     /// Keep the pairs' clocks in `store` (on disk).
@@ -533,7 +912,11 @@ impl FollowerHost {
             .and_then(|s| s.reader.take())
             .ok_or_else(|| format!("{device}: no tee ring"))?;
         // Its own chain (chain A without a patch); A/B stays on the master.
-        let config = Arc::new(Mutex::new(own_config(master, device)));
+        let mut request = ChainRequest::new(own_config(master, device));
+        if self.worker_order.iter().any(|d| d == device) {
+            request.worker = self.take_worker(device);
+        }
+        let config = Arc::new(Mutex::new(request));
         let opened = Arc::new(Mutex::new(None));
         let (swap_host, swaps) = chain_swaps();
         let status = Arc::new(FollowerStatus::default());
@@ -551,7 +934,7 @@ impl FollowerHost {
             opts,
             status: Arc::clone(&status),
             controls: Arc::clone(&controls),
-            desired_ratio: Arc::clone(&self.desired_ratio),
+            ladder: Arc::clone(&self.ladder),
             opened: Arc::clone(&opened),
             swaps,
         };
@@ -561,6 +944,9 @@ impl FollowerHost {
         let thread = match thread {
             Ok(t) => t,
             Err(e) => {
+                if let Some(worker) = config.lock().unwrap().worker.take() {
+                    self.parked_workers.push(worker);
+                }
                 let _ = tee.remove_follower(device);
                 return Err(format!("follower thread: {e}"));
             }
@@ -576,6 +962,7 @@ impl FollowerHost {
                 thread: Some(thread),
                 lag: LagControl::default(),
                 solver: SolverGovernor::default(),
+                reported_rejection: None,
                 patched: has_patch(master, device),
             },
         );
@@ -600,6 +987,11 @@ impl FollowerHost {
             return Ok(());
         };
         h.stop();
+        h.swaps.keep_in_flight(&mut self.retired_in_flight);
+        if let Some(worker) = h.config.lock().unwrap().worker.take() {
+            worker.set_assigned(false);
+            self.parked_workers.push(worker);
+        }
         tee.remove_follower(device)
     }
 
@@ -615,8 +1007,15 @@ impl FollowerHost {
     /// the ones it no longer lists, start the new ones, and set the
     /// controls of the others (a trim that moves a late follower earlier
     /// goes into its lateness, [`FollowerControls::retrim`]).
-    pub fn sync(&mut self, tee: &mut TeeHost, master_device: &str, master: &EngineConfig) {
+    pub(crate) fn sync(
+        &mut self,
+        tee: &mut TeeHost,
+        master_device: &str,
+        master: &EngineConfig,
+        master_workers: usize,
+    ) {
         self.set_master(master_device);
+        self.update_worker_order(master, master_workers);
         let want = &master.outputs.followers;
         let listed = |d: &str| want.iter().any(|f| f.device == d);
         let gone: Vec<String> = self
@@ -632,6 +1031,7 @@ impl FollowerHost {
             }
         }
         self.failed.retain(|d, _| listed(d));
+        self.assign_workers();
         for f in want {
             if let Some(c) = self.controls(&f.device) {
                 if c.trim_ms() != f.trim_ms {
@@ -712,38 +1112,39 @@ impl FollowerHost {
             if !master.outputs.followers.iter().any(|f| f.device == *device) {
                 continue;
             }
-            let Some((rate, ratio, _, _)) = h.opened.lock().ok().and_then(|g| *g) else {
+            let Some((rate, ratio, _, _, displaced)) = h.opened.lock().ok().and_then(|g| *g) else {
                 continue;
             };
             let cfg = own_config(master, device);
             if !cfg.dsp_enabled || cfg.chain.harmonics.is_none() {
                 continue;
             }
-            let Ok(old) = h.config.lock().map(|c| c.clone()) else {
+            let Ok(old) = h.config.lock().map(|c| c.config.clone()) else {
                 continue;
             };
-            let desired = (self.desired_ratio)(&cfg, rate);
+            let caps = h.status.caps();
+            let ladder = |cfg: &EngineConfig| {
+                let view = caps
+                    .as_deref()
+                    .map(|c| crate::control::follower_chain::output_view(c, cfg.output_channels));
+                (self.ladder)(cfg, rate, view.as_ref())
+            };
+            let choices = ladder(&cfg);
+            let inputs_changed = chain_inputs_differ(&old, &cfg);
             let reopening = old.output_channels != cfg.output_channels
-                || ((h.patched || has_patch(master, device))
-                    && (self.desired_ratio)(&old, rate) != desired);
-            if !reopening && !chain_inputs_differ(&old, &cfg) {
+                || (displaced && inputs_changed)
+                || ((h.patched || has_patch(master, device)) && ladder(&old) != choices);
+            if !reopening && !inputs_changed {
                 continue;
             }
             let ratio = if reopening {
-                let landed = h.status.caps().and_then(|caps| {
-                    let map = cfg
-                        .output_channels
-                        .map(|p| p.0.to_vec())
-                        .unwrap_or_default();
-                    let formats = &audivane_io_alsa::FORMAT_PREFERENCE;
-                    let view =
-                        caps.for_output(audivane_io_alsa::min_device_channels(2, &map), formats);
-                    let ladder = audivane_io_alsa::ratio_ladder(desired);
-                    audivane_io_alsa::plan_open(&view, rate, &ladder, formats)
-                        .ok()
-                        .map(|(ratio, _)| ratio)
-                });
-                landed.unwrap_or(desired)
+                match caps.as_deref().and_then(|c| {
+                    crate::control::follower_chain::probed_landing(c, &cfg, rate, &choices)
+                }) {
+                    Some(Ok((landing, _))) => landing,
+                    Some(Err(_)) => ratio,
+                    None => choices.first().copied().unwrap_or(ratio),
+                }
             } else {
                 ratio
             };
@@ -753,60 +1154,103 @@ impl FollowerHost {
         Ok(())
     }
 
+    pub(crate) fn post_measurement(&self, job: &Arc<MeasureJob>) -> Result<(), String> {
+        // Hold each landing open until all routes are validated and posted.
+        // A closer either clears its landing first, or sees the job when it
+        // takes its measurement slot after dropping the PCM.
+        let mut routes = Vec::new();
+        for (index, device) in job.devices.iter().enumerate() {
+            let Some(name) = &device.follower else {
+                continue;
+            };
+            let not_open = || format!("{name} is not a running follower");
+            let follower = self.by_device.get(name).ok_or_else(not_open)?;
+            let open = follower.opened.lock().map_err(|_| not_open())?;
+            let Some((_, _, _, generation, _)) = *open else {
+                return Err(not_open());
+            };
+            let requested = follower.status.requested(generation);
+            if job.arm_guard.get().is_some_and(|guard| guard.calibration)
+                && follower.status.playing() != requested
+                && follower.status.rejected(requested)
+            {
+                return Err(format!(
+                    "the requested follower chain for {name} was rejected"
+                ));
+            }
+            routes.push((index, &follower.controls, open));
+        }
+        for (index, controls, _open) in routes {
+            controls.measure_slot().post(Some((Arc::clone(job), index)));
+        }
+        Ok(())
+    }
+
     /// The master's config changed: every follower's slot follows, with
     /// its own chain patch; an open follower whose chain changed gets one
     /// built for its device (swapped in on its thread), or reopens when its
-    /// own chain asks for another ratio.
-    pub fn config_changed(&mut self, master: &EngineConfig) {
+    /// own chain asks for another ratio. Returns whether a reload
+    /// invalidated a follower's IR inputs.
+    pub fn config_changed(&mut self, master: &EngineConfig, reload_calibration: bool) -> bool {
+        let mut fresh_irs = IrCache::new();
+        let mut irs_changed = false;
         for (device, h) in &mut self.by_device {
             let cfg = own_config(master, device);
             h.reap();
-            let (old, generation) = match h.config.lock() {
-                Ok(mut c) => {
-                    let generation = if c.output_channels != cfg.output_channels
-                        || chain_inputs_differ(&c, &cfg)
-                    {
-                        h.status
-                            .config_generation
-                            .fetch_add(1, Ordering::AcqRel)
-                            .wrapping_add(1)
-                    } else {
-                        h.status.config_generation.load(Ordering::Acquire)
-                    };
-                    (Some(std::mem::replace(&mut *c, cfg.clone())), generation)
-                }
-                Err(_) => (None, 0),
+            let Ok(mut request) = h.config.lock() else {
+                continue;
             };
+            let opened = h.opened.lock().ok().and_then(|g| *g);
+            let old = std::mem::replace(&mut request.config, cfg.clone());
+            let worker = if h.status.worker_pending.load(Ordering::Acquire) {
+                None
+            } else {
+                request.worker.clone()
+            };
+            let inputs_changed = chain_inputs_differ(&old, &cfg);
+            // An in-progress open has no accepted build to compare. Its
+            // config generation must change before it can publish stale IRs.
+            let reload = reload_calibration
+                && !inputs_changed
+                && cfg.dsp_enabled
+                && cfg.chain.convolution.iter().any(|item| item.enabled)
+                && (opened.is_none()
+                    || request
+                        .convolution
+                        .as_ref()
+                        .is_none_or(|built| !built.matches(&mut fresh_irs)));
+            let channels_changed = old.output_channels != cfg.output_channels;
+            let generation = if reload || channels_changed || inputs_changed {
+                request.convolution = None;
+                h.status
+                    .config_generation
+                    .fetch_add(1, Ordering::AcqRel)
+                    .wrapping_add(1)
+            } else {
+                h.status.config_generation.load(Ordering::Acquire)
+            };
+            drop(request);
+            irs_changed |= reload;
             // Its chain's ladder decides which engine rates its device
             // plays: recomputed from the probe it keeps (a pure call).
-            publish_playable(
-                &h.status,
-                h.status.caps().as_deref(),
-                &cfg,
-                &self.desired_ratio,
-            );
+            publish_playable(&h.status, h.status.caps().as_deref(), &cfg, &self.ladder);
             // Another output pair: its device opens again, at the channel
             // count the pair needs.
             let configured = master.outputs.followers.iter().any(|f| f.device == *device);
-            if configured
-                && old
-                    .as_ref()
-                    .is_some_and(|o| o.output_channels != cfg.output_channels)
-            {
+            if configured && channels_changed {
                 log::info!("follower {device}: its output channels changed, it reopens");
                 h.patched = has_patch(master, device);
                 h.controls.request_reopen();
                 continue;
             }
-            let Some(old) = old.filter(|c| chain_inputs_differ(c, &cfg)) else {
+            if !reload && !inputs_changed {
                 h.patched = has_patch(master, device);
                 continue;
-            };
+            }
             h.solver = SolverGovernor::default();
             h.status.clear_auto_solver_rate();
-            let opened = h.opened.lock().ok().and_then(|g| *g);
             let patched = std::mem::replace(&mut h.patched, has_patch(master, device));
-            let Some((rate, ratio, format, open)) = opened else {
+            let Some((rate, ratio, format, open, displaced)) = opened else {
                 continue;
             };
             // A patch that sets (or set, until this edit) its own upsampler
@@ -814,27 +1258,53 @@ impl FollowerHost {
             // asks for changes. (What it asks for and what its device gave
             // may differ: the device stepped down, and keeps that.) Without
             // a patch, a follower keeps the ratio it opened at.
-            if (patched || h.patched)
-                && (self.desired_ratio)(&old, rate) != (self.desired_ratio)(&cfg, rate)
+            if displaced
+                || (patched || h.patched)
+                    && (self.ladder)(&old, rate, h.status.caps().as_deref())
+                        != (self.ladder)(&cfg, rate, h.status.caps().as_deref())
             {
-                // Its own upsampler target: a device open at another rate.
-                log::info!("follower {device}: its chain asks for another ratio, it reopens");
+                // A prior build refusal is specific to the old chain generation.
+                log::info!("follower {device}: rechecking its landing after a chain edit");
                 h.controls.request_reopen();
                 continue;
             }
             // Built here, off its audio thread; it swaps in there. A
             // follower that reopens meanwhile builds from the slot anyway.
-            match (self.build)(&cfg, rate, ratio, format) {
-                Ok(chain) => h.swaps.offer(
-                    chain,
-                    PlaybackIdentity {
-                        open,
-                        config: generation,
-                    },
-                ),
-                Err(e) => log::warn!("follower {device}: chain not rebuilt: {e}"),
+            match (self.build)(
+                &cfg,
+                rate,
+                ratio,
+                format,
+                worker.as_deref(),
+                crate::control::cpu_budget::measured(),
+            ) {
+                Ok(BuiltFollowerChain {
+                    chain, convolution, ..
+                }) => {
+                    if let Ok(mut request) = h.config.lock()
+                        && h.opened
+                            .lock()
+                            .is_ok_and(|at| at.is_some_and(|at| at.3 == open))
+                    {
+                        request.convolution = Some(convolution);
+                        h.swaps.offer(
+                            chain,
+                            PlaybackIdentity {
+                                open,
+                                config: generation,
+                            },
+                        );
+                    }
+                }
+                Err(e) => {
+                    log::warn!("follower {device}: chain not rebuilt: {e}");
+                    if matches!(e, ChainBuildError::Landing(_)) {
+                        h.controls.request_reopen();
+                    }
+                }
             }
         }
+        irs_changed
     }
 
     /// Rebuild any open follower whose opened rate's upsampler substitute
@@ -848,20 +1318,45 @@ impl FollowerHost {
         for (device, h) in &mut self.by_device {
             let cfg = own_config(master, device);
             h.reap();
-            let Some((rate, ratio, format, open)) = h.opened.lock().ok().and_then(|g| *g) else {
+            let Some((rate, ratio, format, open, displaced)) =
+                h.opened.lock().ok().and_then(|g| *g)
+            else {
                 continue;
             };
             if old.substitute(&cfg, rate) == new.substitute(&cfg, rate) {
                 continue;
             }
-            match (self.build)(&cfg, rate, ratio, format) {
-                Ok(chain) => {
+            if displaced {
+                if let Ok(mut request) = h.config.lock()
+                    && h.opened
+                        .lock()
+                        .is_ok_and(|at| at.is_some_and(|at| at.3 == open))
+                {
+                    request.convolution = None;
+                    h.status.config_generation.fetch_add(1, Ordering::AcqRel);
+                    h.controls.request_reopen();
+                }
+                continue;
+            }
+            let worker = h.build_worker();
+            match (self.build)(
+                &cfg,
+                rate,
+                ratio,
+                format,
+                worker.as_deref(),
+                crate::control::cpu_budget::measured(),
+            ) {
+                Ok(BuiltFollowerChain {
+                    chain, convolution, ..
+                }) => {
                     h.solver = SolverGovernor::default();
                     h.status.clear_auto_solver_rate();
                     // The request slot serializes this generation with a new open.
-                    if let Ok(_slot) = h.config.lock() {
+                    if let Ok(mut request) = h.config.lock() {
                         let current_open = h.opened.lock().ok().and_then(|g| *g).map(|at| at.3);
                         if current_open == Some(open) {
+                            request.convolution = Some(convolution);
                             let config = h
                                 .status
                                 .config_generation
@@ -871,7 +1366,12 @@ impl FollowerHost {
                         }
                     }
                 }
-                Err(e) => log::warn!("follower {device}: chain not rebuilt for rate plan: {e}"),
+                Err(e) => {
+                    log::warn!("follower {device}: chain not rebuilt for rate plan: {e}");
+                    if matches!(e, ChainBuildError::Landing(_)) {
+                        h.controls.request_reopen();
+                    }
+                }
             }
         }
     }
@@ -882,7 +1382,8 @@ impl FollowerHost {
         use crate::control::overload::{auto_requested, reduced_rate};
 
         for (device, h) in &mut self.by_device {
-            let Some((source, ratio, format, open)) = h.opened.lock().ok().and_then(|g| *g) else {
+            let Some((source, ratio, format, open, _)) = h.opened.lock().ok().and_then(|g| *g)
+            else {
                 continue;
             };
             if source != graph_rate
@@ -896,10 +1397,10 @@ impl FollowerHost {
             let Some(output) = ratio.output_rate(source) else {
                 continue;
             };
-            let identity = PlaybackIdentity {
-                open,
-                config: h.status.config_generation.load(Ordering::Acquire),
-            };
+            let identity = h.status.playing();
+            if identity.open != open {
+                continue;
+            }
             let timing = h.status.take_period_timing(identity);
             let missed = h.status.take_pcm_miss(identity);
             h.solver.state(identity);
@@ -918,10 +1419,13 @@ impl FollowerHost {
                 SolverState::Requested => {}
                 _ => continue,
             }
-            if !h.solver.pressured(timing, missed) {
+            if !h.solver.pressured(timing, missed) || identity != h.status.requested(open) {
+                // A rebuild uses the requested config, which may differ
+                // from the surviving chain after a rejected offer.
                 continue;
             }
-            let Ok(mut cfg) = h.config.lock().map(|cfg| cfg.clone()) else {
+            let worker = h.build_worker();
+            let Ok(mut cfg) = h.config.lock().map(|slot| slot.config.clone()) else {
                 continue;
             };
             if !auto_requested(&cfg) {
@@ -940,8 +1444,28 @@ impl FollowerHost {
             };
             circuit.solver_rate = CircuitSolverRate::Reduced;
             cfg.auto_solver_landing = Some((source, output));
-            match (self.build)(&cfg, source, ratio, format) {
-                Ok(chain) => {
+            match (self.build)(
+                &cfg,
+                source,
+                ratio,
+                format,
+                worker.as_deref(),
+                crate::control::cpu_budget::measured(),
+            ) {
+                Ok(BuiltFollowerChain {
+                    chain, convolution, ..
+                }) => {
+                    let Ok(mut request) = h.config.lock() else {
+                        continue;
+                    };
+                    if !h
+                        .opened
+                        .lock()
+                        .is_ok_and(|at| at.is_some_and(|at| at.3 == open))
+                    {
+                        continue;
+                    }
+                    request.convolution = Some(convolution);
                     h.swaps.offer(chain, identity);
                     *h.solver.state(identity) = SolverState::Pending(solver);
                     log::warn!(
@@ -956,11 +1480,111 @@ impl FollowerHost {
         }
     }
 
-    /// Drop the chains the followers handed back.
+    pub(in crate::engine) fn reconcile_master_workers(
+        &mut self,
+        cfg: &EngineConfig,
+        master_workers: usize,
+    ) {
+        if master_workers != self.master_workers {
+            self.update_worker_order(cfg, master_workers);
+        }
+    }
+
+    fn update_worker_order(&mut self, cfg: &EngineConfig, master_workers: usize) {
+        self.master_workers = master_workers;
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        self.worker_order = workers::follower_worker_devices(cfg, cores, master_workers)
+            .map(str::to_owned)
+            .collect();
+        for (device, h) in &mut self.by_device {
+            if !self.worker_order.contains(device) {
+                let mut request = h.config.lock().unwrap();
+                if let Some(worker) = request.worker.take() {
+                    worker.set_assigned(false);
+                    self.parked_workers.push(worker);
+                    h.status.config_generation.fetch_add(1, Ordering::AcqRel);
+                    h.controls.request_reopen();
+                }
+            }
+        }
+    }
+
+    fn take_worker(&mut self, device: &str) -> Option<Arc<FollowerWorker>> {
+        if let Some(i) = self
+            .parked_workers
+            .iter()
+            .position(|worker| Arc::strong_count(worker) == 1 && worker.idle())
+        {
+            let worker = self.parked_workers.swap_remove(i);
+            worker.set_assigned(true);
+            return Some(worker);
+        }
+        // Move retired slots only once their old playback loop and lane
+        // have let go. A new slot must fit alongside those still retiring.
+        let assigned = self
+            .by_device
+            .values()
+            .filter(|h| h.config.lock().unwrap().worker.is_some())
+            .count();
+        if assigned + self.parked_workers.len() >= self.worker_order.len()
+            || self.worker_retry_at.is_some_and(|at| Instant::now() < at)
+        {
+            return None;
+        }
+        match FollowerWorker::spawn() {
+            Ok(worker) => Some(worker),
+            Err(e) => {
+                self.worker_retry_at = Some(Instant::now() + PCM_REPROBE_DELAY);
+                log::warn!("follower {device}: cannot start channel worker: {e}");
+                None
+            }
+        }
+    }
+
+    fn assign_workers(&mut self) {
+        for i in 0..self.worker_order.len() {
+            let device = &self.worker_order[i];
+            let vacant = self
+                .by_device
+                .get(device)
+                .and_then(|h| h.config.try_lock().ok())
+                .is_some_and(|request| request.worker.is_none());
+            if vacant {
+                let device = device.clone();
+                if let Some(worker) = self.take_worker(&device) {
+                    let h = &self.by_device[&device];
+                    let mut request = h.config.lock().unwrap();
+                    if h.opened.lock().unwrap().is_some() {
+                        // A lock reading can precede the first audible
+                        // write. Let the write barrier authorize the reopen.
+                        worker.set_pending_pickup(true);
+                        h.status.worker_pending.store(true, Ordering::Release);
+                    }
+                    request.worker = Some(worker);
+                }
+            }
+        }
+    }
+
+    /// Drop chains off the audio loops, then reconcile worker reservations.
     pub fn reap(&mut self) {
+        self.retired_in_flight
+            .retain(ActiveChain::follower_worker_pending);
         for h in self.by_device.values_mut() {
             h.reap();
+            if h.status.worker_pending.load(Ordering::Acquire)
+                && h.status.worker_can_reopen.load(Ordering::Acquire)
+                && let Ok(request) = h.config.try_lock()
+                && request.worker.as_ref().is_some_and(|worker| worker.ready())
+                && h.status.worker_can_reopen.swap(false, Ordering::AcqRel)
+            {
+                // Keep edits inline until the scheduled reopen actually
+                // takes the worker.
+                h.status.config_generation.fetch_add(1, Ordering::AcqRel);
+                h.controls.request_reopen();
+            }
         }
+        self.assign_workers();
     }
 
     pub fn status(&self) -> Vec<(String, FollowerSnapshot)> {
@@ -1102,7 +1726,7 @@ impl FollowerHost {
 impl FollowerHost {
     /// A follower with no thread: its status and config slot only, for the
     /// control side's edits in tests.
-    pub(super) fn insert_idle(
+    pub(in crate::engine) fn insert_idle(
         &mut self,
         device: &str,
         master: &EngineConfig,
@@ -1118,12 +1742,13 @@ impl FollowerHost {
             FollowerHandle {
                 controls: Arc::new(FollowerControls::new(0.0, 0.0)),
                 status,
-                config: Arc::new(Mutex::new(own_config(master, device))),
+                config: Arc::new(Mutex::new(ChainRequest::new(own_config(master, device)))),
                 opened: Arc::new(Mutex::new(None)),
                 swaps,
                 thread: None,
                 lag: LagControl::default(),
                 solver: SolverGovernor::default(),
+                reported_rejection: None,
                 patched: has_patch(master, device),
             },
         );
@@ -1149,7 +1774,7 @@ fn fixed_circuit_preflight_uses_the_open_followers_own_chain() {
     use audivane_protocol::{CircuitSolverRate, harmonics_system};
 
     let mut host = FollowerHost::new(
-        Arc::new(|_, _, _, _| panic!("preflight should only build the circuit")),
+        Arc::new(|_, _, _, _, _, _| panic!("preflight should only build the circuit")),
         Arc::new(|_, _| RateRatio::ONE),
     );
     let device = "hw:follower";
@@ -1168,7 +1793,8 @@ fn fixed_circuit_preflight_uses_the_open_followers_own_chain() {
     cfg.outputs.followers.push(f);
     host.insert_idle(device, &cfg, None);
     let handle = &host.by_device[device];
-    *handle.opened.lock().unwrap() = Some((48_000, RateRatio::integer(3), SampleFormat::S32, 1));
+    *handle.opened.lock().unwrap() =
+        Some((48_000, RateRatio::integer(3), SampleFormat::S32, 1, false));
 
     harmonics.active_circuits_mut().next().unwrap().solver_rate = CircuitSolverRate::High;
     cfg.outputs.followers[0].chain_patch = Some(serde_json::json!({ "harmonics": harmonics }));
@@ -1177,7 +1803,8 @@ fn fixed_circuit_preflight_uses_the_open_followers_own_chain() {
     assert!(error.contains("384000 Hz solver"), "{error}");
     let old = handle.config.lock().unwrap();
     assert_eq!(
-        old.chain
+        old.config
+            .chain
             .harmonics
             .as_ref()
             .unwrap()
@@ -1217,7 +1844,7 @@ fn follower_auto_uses_its_own_deadline_and_keeps_other_dacs_and_settings() {
         let mut host = FollowerHost::new(
             Arc::new({
                 let calls = calls.clone();
-                move |cfg, source, ratio, format| {
+                move |cfg, source, ratio, format, _, _| {
                     let tier = cfg
                         .chain
                         .harmonics
@@ -1229,7 +1856,10 @@ fn follower_auto_uses_its_own_deadline_and_keeps_other_dacs_and_settings() {
                     calls.lock().unwrap().push((source, ratio, format, tier));
                     // The policy is exercised with fake timings. The
                     // follower serial swap is tested with real chains.
-                    Ok(ActiveChain::Bypass)
+                    Ok(BuiltFollowerChain {
+                        chain: ActiveChain::Bypass,
+                        convolution: ConvolutionSources::default(),
+                    })
                 }
             }),
             Arc::new(|_, _| RateRatio::ONE),
@@ -1242,6 +1872,7 @@ fn follower_auto_uses_its_own_deadline_and_keeps_other_dacs_and_settings() {
                 RateRatio::integer(if i == 0 { 4 } else { 1 }),
                 SampleFormat::S32,
                 1,
+                false,
             ));
             h.status.set_state(FollowerState::Locked);
         }
@@ -1256,6 +1887,9 @@ fn follower_auto_uses_its_own_deadline_and_keeps_other_dacs_and_settings() {
             reduced: false,
         };
         let identity = PlaybackIdentity { open: 1, config: 0 };
+        for h in host.by_device.values() {
+            h.status.publish_playing(identity);
+        }
         for i in 0..12 {
             host.by_device["hw:hot"]
                 .status
@@ -1315,7 +1949,591 @@ fn follower_auto_uses_its_own_deadline_and_keeps_other_dacs_and_settings() {
         );
         for f in &cfg.outputs.followers {
             let handle = &host.by_device[&f.device];
-            assert_eq!(handle.config.lock().unwrap().chain, cfg.chain);
+            assert_eq!(handle.config.lock().unwrap().config.chain, cfg.chain);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn follower_closed_after_readiness_refuses_the_entire_post() {
+    use crate::engine::measure::MeasureDevice;
+    use audivane_protocol::ipc::MeasureChain;
+
+    let mut host = FollowerHost::new(
+        Arc::new(|_, _, _, _, _, _| {
+            Ok(BuiltFollowerChain {
+                chain: ActiveChain::Bypass,
+                convolution: ConvolutionSources::default(),
+            })
+        }),
+        Arc::new(|_, _| RateRatio::ONE),
+    );
+    let cfg = EngineConfig::default();
+    let devices = ["hw:CARD=USB,DEV=0", "hw:CARD=USB,DEV=1"];
+    for device in devices {
+        host.insert_idle(device, &cfg, None);
+        let follower = &host.by_device[device];
+        follower.status.set_state(FollowerState::Locked);
+        *follower.opened.lock().unwrap() =
+            Some((48_000, RateRatio::ONE, SampleFormat::S32, 1, false));
+    }
+    // The close clears the live handle before the status switches to Lost.
+    *host.by_device[devices[1]].opened.lock().unwrap() = None;
+    let job = Arc::new(
+        MeasureJob::new(
+            MeasureChain::Active,
+            true,
+            0.0,
+            2400,
+            48_000,
+            devices
+                .into_iter()
+                .map(|name| {
+                    MeasureDevice::new(
+                        Some(name.into()),
+                        48_000,
+                        48_000,
+                        vec![(0, vec![0.1])],
+                        2400,
+                    )
+                })
+                .collect(),
+        )
+        .with_ceiling_dbfs(-12.0),
+    );
+    assert!(
+        host.post_measurement(&job)
+            .unwrap_err()
+            .contains(devices[1])
+    );
+    assert_eq!(
+        Arc::strong_count(&job),
+        1,
+        "no follower received a partial job"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn same_path_reload_replaces_a_follower_chain_only_if_its_ir_changed() {
+    use crate::engine::builder_tests::{temp_ir_path, write_reload_test_ir};
+
+    let ir = temp_ir_path("reload-follower-ir");
+    write_reload_test_ir(&ir, 0.5);
+    let calibrated = "hw:CARD=USB,DEV=0";
+    let other = "hw:CARD=USB,DEV=1";
+    let mut cfg = EngineConfig {
+        dsp_enabled: true,
+        ..EngineConfig::default()
+    };
+    let mut follower = FollowerConfig::new(calibrated);
+    follower.chain_patch = Some(serde_json::json!({
+        "convolution": [{"ir_path": ir, "calibration": true}]
+    }));
+    cfg.outputs.followers = vec![follower, FollowerConfig::new(other)];
+    let mut host = FollowerHost::new(
+        Arc::new(|cfg, rate, ratio, _, _, _| {
+            IrCache::new()
+                .capture_convolution(|cache| {
+                    crate::engine::build_active_chain(cfg, cache, rate, ratio, ipc::AbSide::A)
+                })
+                .map(|((chain, _, _), convolution)| BuiltFollowerChain { chain, convolution })
+                .map_err(|e| ChainBuildError::Other(e.message))
+        }),
+        Arc::new(|_, _| RateRatio::ONE),
+    );
+    let mut receivers = Vec::new();
+    for device in [calibrated, other] {
+        host.insert_idle(device, &cfg, None);
+        let h = host.by_device.get_mut(device).unwrap();
+        *h.opened.lock().unwrap() = Some((48_000, RateRatio::ONE, SampleFormat::S32, 1, false));
+        let mut slot = h.config.lock().unwrap();
+        let built = (host.build)(
+            &slot.config,
+            48_000,
+            RateRatio::ONE,
+            SampleFormat::S32,
+            None,
+            None,
+        )
+        .unwrap();
+        slot.convolution = Some(built.convolution);
+        let (tx, rx) = chain_swaps();
+        h.swaps = tx;
+        receivers.push(rx);
+    }
+    host.config_changed(&cfg, false);
+    assert!(receivers[0].incoming.is_empty());
+    assert!(!host.config_changed(&cfg, true));
+    assert!(receivers[0].incoming.is_empty());
+    write_reload_test_ir(&ir, 0.25);
+    assert!(host.config_changed(&cfg, true));
+    let offer = receivers[0].incoming.pop().unwrap();
+    assert_eq!(offer.identity, PlaybackIdentity { open: 1, config: 1 });
+    assert_eq!(
+        host.by_device[calibrated]
+            .status
+            .config_generation
+            .load(Ordering::Acquire),
+        1
+    );
+    assert!(receivers[1].incoming.is_empty());
+    assert!(!host.config_changed(&cfg, true));
+    assert!(receivers[0].incoming.is_empty());
+    std::fs::remove_file(&ir).unwrap();
+    std::fs::remove_dir(ir.parent().unwrap()).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn rejected_follower_landing_steps_down_and_is_kept_until_inputs_change() {
+    use std::cell::{Cell, RefCell};
+
+    let high = RateRatio::from_rates(44_100, 3_072_000);
+    let low = RateRatio::from_rates(44_100, 1_536_000);
+    let caps = Arc::new(DeviceCapabilities {
+        device: "hw:CARD=USB,DEV=0".into(),
+        ..Default::default()
+    });
+    let builds = RefCell::new(Vec::new());
+    let high_open = Cell::new(false);
+    struct Pcm<'a>(&'a Cell<bool>);
+    impl Drop for Pcm<'_> {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+    let open = |refused: &Rungs| {
+        let ratio = [high, low]
+            .into_iter()
+            .find(|&r| !refused.contains(r))
+            .ok_or(OpenFailure::Exhausted)?;
+        assert!(!high_open.replace(true));
+        Ok((
+            Pcm(&high_open),
+            ratio,
+            SampleFormat::S32,
+            Some(caps.clone()),
+        ))
+    };
+    let build = |ratio, _| {
+        builds.borrow_mut().push(ratio);
+        if ratio == high {
+            return Err(ChainBuildError::Landing("callback too heavy".into()));
+        }
+        Ok(ratio)
+    };
+    let mut retry = LandingRefusals::default();
+    retry.refresh(44_100, 1, Some(caps.clone()));
+    let (pcm, ratio) = retry.open_chain(open, build).ok().unwrap();
+    assert_eq!(ratio, low);
+    drop(pcm);
+    assert_eq!(*builds.borrow(), [high, low]);
+
+    retry.refresh(44_100, 1, Some(caps.clone()));
+    drop(retry.open_chain(open, build).ok().unwrap());
+    assert_eq!(*builds.borrow(), [high, low, low]);
+    retry.refresh(44_100, 2, Some(caps.clone()));
+    assert!(!retry.ratios.contains(high));
+    retry.ratios.push(high);
+    retry.refresh(48_000, 2, Some(caps));
+    assert!(!retry.ratios.contains(high));
+    retry.ratios.push(high);
+    retry.refresh(48_000, 2, Some(Arc::new(DeviceCapabilities::default())));
+    assert!(!retry.ratios.contains(high));
+}
+
+#[cfg(test)]
+fn mock_follower_caps(rates: &[u32]) -> Arc<DeviceCapabilities> {
+    use audivane_protocol::ipc::{FormatCapability, RateCapability};
+    Arc::new(DeviceCapabilities {
+        device: "hw:CARD=USB,DEV=0".into(),
+        channels: 2,
+        rates: rates
+            .iter()
+            .map(|&rate| RateCapability {
+                rate,
+                formats: vec![FormatCapability {
+                    format: SampleFormat::S32,
+                    sbits: Some(32),
+                }],
+            })
+            .collect(),
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn an_exhausted_follower_reprobes_while_present_and_reuses_identical_refusals() {
+    use std::cell::{Cell, RefCell};
+
+    let high = RateRatio::from_rates(44_100, 3_072_000);
+    let low = RateRatio::from_rates(44_100, 1_536_000);
+    let initial = mock_follower_caps(&[3_072_000]);
+    let actual_caps = RefCell::new(initial.clone());
+    let cached_caps = RefCell::new(initial.clone());
+    let opens = RefCell::new(Vec::new());
+    let probes = Cell::new(0);
+    let cfg = EngineConfig::default();
+    let open = |refused: &Rungs| {
+        let cached = cached_caps.borrow().clone();
+        let ladder: Vec<_> = [high, low]
+            .into_iter()
+            .filter(|&r| !refused.contains(r))
+            .collect();
+        let (ratio, format) =
+            crate::control::follower_chain::probed_landing(&cached, &cfg, 44_100, &ladder)
+                .ok_or(OpenFailure::Exhausted)?
+                .map_err(|_| OpenFailure::Exhausted)?;
+        opens.borrow_mut().push(ratio);
+        Ok(((), ratio, format, Some(cached)))
+    };
+    let build = |ratio, _| {
+        if ratio == high {
+            Err(ChainBuildError::Landing("callback too heavy".into()))
+        } else {
+            Ok(ratio)
+        }
+    };
+    let probe = || {
+        probes.set(probes.get() + 1);
+        let fresh = actual_caps.borrow().clone();
+        *cached_caps.borrow_mut() = fresh.clone();
+        Some(fresh)
+    };
+
+    let mut state = LandingRefusals::default();
+    state.refresh(44_100, 1, Some(initial.clone()));
+    let now = Instant::now();
+    assert!(matches!(
+        state.open_chain(open, build),
+        Err(OpenFailure::Exhausted)
+    ));
+    assert!(state.reprobe_if_due(now, false, probe).is_none());
+    assert_eq!(probes.get(), 0);
+
+    let next = state.next_probe.expect("exhaustion schedules a probe");
+    assert_eq!(state.reprobe_if_due(next, false, probe), Some(initial));
+    assert!(matches!(
+        state.open_chain(open, build),
+        Err(OpenFailure::Exhausted)
+    ));
+    assert_eq!(*opens.borrow(), [high]);
+
+    *actual_caps.borrow_mut() = mock_follower_caps(&[3_072_000, 1_536_000]);
+    let next = state
+        .next_probe
+        .expect("exhaustion schedules another probe");
+    assert!(state.reprobe_if_due(next, false, probe).is_some());
+    assert_eq!(state.open_chain(open, build).ok(), Some(((), low)));
+    assert_eq!(*opens.borrow(), [high, high, low]);
+    assert_eq!(probes.get(), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn reediting_a_follower_retries_the_displaced_landing() {
+    let device = "hw:CARD=USB,DEV=0";
+    let mut cfg = EngineConfig::default();
+    cfg.outputs.followers.push(FollowerConfig::new(device));
+    let mut host = FollowerHost::new(
+        Arc::new(|_, _, _, _, _, _| panic!("reopening builds the new chain")),
+        Arc::new(|_, _| RateRatio::integer(4)),
+    );
+    host.insert_idle(device, &cfg, None);
+    *host.by_device[device].opened.lock().unwrap() =
+        Some((48_000, RateRatio::integer(2), SampleFormat::S32, 1, true));
+    cfg.chain.upsampler.target = audivane_protocol::RateTarget::Ratio(4);
+    host.config_changed(&cfg, false);
+    assert!(host.by_device[device].controls.take_reopen());
+}
+
+#[cfg(test)]
+#[test]
+fn failed_follower_pcm_open_reprobes_stale_planned_and_blind_ladders() {
+    use std::cell::{Cell, RefCell};
+
+    let high = RateRatio::from_rates(44_100, 3_072_000);
+    let stale = RateRatio::from_rates(44_100, 48_000);
+    let recovered = RateRatio::from_rates(44_100, 96_000);
+    let cfg = EngineConfig::default();
+
+    for blind in [false, true] {
+        let initial = if blind {
+            mock_follower_caps(&[])
+        } else {
+            mock_follower_caps(&[3_072_000, 48_000])
+        };
+        let fresh = mock_follower_caps(&[96_000]);
+        let cached = RefCell::new(initial.clone());
+        let replugged = Cell::new(false);
+        let attempts = RefCell::new(Vec::new());
+        let open = |refused: &Rungs| {
+            let caps = cached.borrow().clone();
+            let ladder = [high, stale, recovered];
+            let candidates = if caps.rates.is_empty() {
+                &ladder[..2]
+            } else {
+                &ladder[..]
+            };
+            let candidates: Vec<_> = candidates
+                .iter()
+                .copied()
+                .filter(|&ratio| !refused.contains(ratio))
+                .collect();
+            let ratio = match crate::control::follower_chain::probed_landing(
+                &caps,
+                &cfg,
+                44_100,
+                &candidates,
+            ) {
+                Some(plan) => plan.map_err(|_| OpenFailure::Exhausted)?.0,
+                None => candidates.first().copied().ok_or(OpenFailure::Exhausted)?,
+            };
+            attempts.borrow_mut().push(ratio);
+            if replugged.get() && ratio != recovered {
+                return Err(OpenFailure::Device("PCM rejected the old rate".into()));
+            }
+            Ok(((), ratio, SampleFormat::S32, Some(caps)))
+        };
+        let build = |ratio, _| {
+            if ratio == high {
+                replugged.set(true);
+                Err(ChainBuildError::Landing("callback too heavy".into()))
+            } else {
+                Ok(ratio)
+            }
+        };
+        let mut state = LandingRefusals::default();
+        state.refresh(44_100, 1, Some(initial.clone()));
+
+        for probe in [None, Some(initial.clone())] {
+            assert!(matches!(
+                state.open_chain(open, build),
+                Err(OpenFailure::Device(_))
+            ));
+            let due = state
+                .next_probe
+                .expect("a PCM open failure schedules a probe");
+            assert!(
+                state
+                    .reprobe_if_due(due - Duration::from_millis(1), false, || {
+                        panic!("the probe must respect the backoff")
+                    })
+                    .is_none()
+            );
+            assert_eq!(state.reprobe_if_due(due, false, || probe.clone()), probe);
+            assert!(state.ratios.contains(high));
+        }
+
+        assert!(matches!(
+            state.open_chain(open, build),
+            Err(OpenFailure::Device(_))
+        ));
+        let due = state.next_probe.unwrap();
+        *cached.borrow_mut() = state
+            .reprobe_if_due(due, false, || Some(fresh.clone()))
+            .unwrap();
+        assert!(!state.ratios.contains(high));
+        assert_eq!(state.open_chain(open, build).ok(), Some(((), recovered)));
+        assert_eq!(*attempts.borrow(), [high, stale, stale, stale, recovered]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn assigned_follower_worker_waits_for_the_pcm_write_barrier() {
+    let device = "hw:CARD=USB,DEV=0";
+    let mut host = FollowerHost::new(
+        Arc::new(|_, _, _, _, _, _| panic!("the PCM loop builds after a reopen")),
+        Arc::new(|_, _| RateRatio::ONE),
+    );
+    host.insert_idle(device, &EngineConfig::default(), None);
+    let h = &host.by_device[device];
+    *h.opened.lock().unwrap() = Some((48_000, RateRatio::ONE, SampleFormat::S32, 1, false));
+    h.status.set_state(FollowerState::Locked);
+    h.status.audible.store(true, Ordering::Relaxed);
+
+    let pool = audivane_dsp_core::workers::LanePool::spawn(1, |_| ()).unwrap();
+    assert!(pool.wait_started(Duration::from_secs(2)));
+    let worker = Arc::new(FollowerWorker::with_test_pool(pool));
+    worker.set_test_realtime(false);
+    host.parked_workers.push(worker);
+    host.worker_order.push(device.to_string());
+    host.reap();
+    host.reap();
+    let h = &host.by_device[device];
+    let worker = h.config.lock().unwrap().worker.clone().unwrap();
+    assert!(worker.pending_pickup());
+    assert!(h.status.worker_pending.load(Ordering::Acquire));
+    assert_eq!(h.status.config_generation.load(Ordering::Acquire), 0);
+    assert!(!h.controls.take_reopen());
+
+    // The PCM thread has written a buffer of successful audible periods.
+    h.status.worker_can_reopen.store(true, Ordering::Release);
+    host.reap();
+    assert!(!host.by_device[device].controls.take_reopen());
+    worker.set_test_realtime(true);
+    host.reap();
+    host.reap();
+    let h = &host.by_device[device];
+    assert!(h.controls.take_reopen());
+    assert_eq!(h.status.config_generation.load(Ordering::Acquire), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn measured_follower_price_retries_an_exhausted_floor_landing() {
+    use std::cell::Cell;
+
+    let ratio = RateRatio::integer(64);
+    let caps = mock_follower_caps(&[2_822_400]);
+    let open = |refused: &Rungs| {
+        if refused.contains(ratio) {
+            Err(OpenFailure::Exhausted)
+        } else {
+            Ok(((), ratio, SampleFormat::S32, Some(caps.clone())))
+        }
+    };
+    let mut refusals = LandingRefusals::default();
+    refusals.refresh(44_100, 1, Some(caps.clone()));
+    let measured = Cell::new(false);
+    let build = |ratio, _| {
+        if measured.get() {
+            Ok(ratio)
+        } else {
+            Err(ChainBuildError::Landing(
+                "floor-priced shared stage exceeds budget".into(),
+            ))
+        }
+    };
+    assert!(matches!(
+        refusals.open_chain(open, build),
+        Err(OpenFailure::Exhausted)
+    ));
+
+    // The measurement arrives in the existing off-state retry sleep.
+    let polls = Cell::new(0);
+    assert!(nap_until(
+        &FollowerControls::new(0.0, 0.0),
+        PCM_REPROBE_DELAY,
+        || {
+            polls.set(polls.get() + 1);
+            measured.set(polls.get() == 2);
+            refusals.pricing_changed(measured.get())
+        }
+    ));
+    assert_eq!(polls.get(), 2);
+    refusals.refresh_price(measured.get());
+    refusals.refresh(44_100, 1, Some(caps.clone()));
+    assert_eq!(refusals.open_chain(open, build).ok(), Some(((), ratio)));
+}
+
+#[cfg(test)]
+#[test]
+fn governor_and_calibration_use_the_surviving_follower_identity_after_rollback() {
+    use super::status::PeriodTiming;
+    use crate::api::StageLoad;
+    use crate::control::overload::class_ab::CapLanding;
+    use crate::engine::measure::{ArmGuard, MeasureDevice, Revision};
+    use audivane_protocol::ipc::{ClassAbWorkCap, MeasureChain};
+
+    let device = "hw:CARD=USB,DEV=0";
+    let mut host = FollowerHost::new(
+        Arc::new(|_, _, _, _, _, _| panic!("the governor must not rebuild the rejected request")),
+        Arc::new(|_, _| RateRatio::ONE),
+    );
+    host.insert_idle(device, &EngineConfig::default(), None);
+    let status = host.by_device[device].status.clone();
+    *host.by_device[device].opened.lock().unwrap() =
+        Some((48_000, RateRatio::ONE, SampleFormat::S32, 1, false));
+    status.set_state(FollowerState::Locked);
+    let playing = PlaybackIdentity { open: 1, config: 1 };
+    let failed = PlaybackIdentity {
+        config: 2,
+        ..playing
+    };
+    status
+        .config_generation
+        .store(failed.config, Ordering::Release);
+    status.publish_playing(playing);
+    status.reject(failed);
+    host.reap();
+    assert!(status.snapshot().error.unwrap().contains("previous chain"));
+
+    let landing = CapLanding::follower(playing.bits());
+    for _ in 0..10 {
+        status
+            .class_ab_cap
+            .rendered(landing, ClassAbWorkCap::Extended, true);
+        status.record_period_timing(
+            playing,
+            PeriodTiming {
+                load: 1.1,
+                stages: StageLoad {
+                    upsampler: 0.05,
+                    circuit: 0.9,
+                    class_ab: 0.82,
+                },
+                reduced: false,
+            },
+        );
+        host.govern_solver_rates(48_000);
+    }
+    assert_eq!(
+        status.class_ab_cap.desired(landing),
+        ClassAbWorkCap::Reduced
+    );
+    status
+        .class_ab_cap
+        .rendered(landing, ClassAbWorkCap::Reduced, false);
+    status
+        .class_ab_cap
+        .acknowledge(landing, ClassAbWorkCap::Reduced);
+    assert_eq!(
+        status.snapshot().class_ab_work_cap,
+        Some(ClassAbWorkCap::Reduced)
+    );
+
+    let revision = Arc::new(Revision::default());
+    let job = Arc::new(MeasureJob::new(
+        MeasureChain::Active,
+        true,
+        0.0,
+        0,
+        48_000,
+        vec![MeasureDevice::new(
+            Some(device.into()),
+            48_000,
+            48_000,
+            vec![(0, vec![0.1])],
+            0,
+        )],
+    ));
+    job.arm_guard
+        .set(ArmGuard {
+            epoch: revision.epoch(),
+            revision,
+            pending_main_swap: Arc::default(),
+            calibration: true,
+        })
+        .unwrap();
+    assert!(
+        host.post_measurement(&job)
+            .unwrap_err()
+            .contains("rejected")
+    );
+    let repaired = PlaybackIdentity {
+        config: 3,
+        ..playing
+    };
+    status
+        .config_generation
+        .store(repaired.config, Ordering::Release);
+    status.publish_playing(repaired);
+    host.reap();
+    assert!(host.post_measurement(&job).is_ok());
+    assert!(status.snapshot().error.is_none());
 }

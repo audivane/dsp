@@ -7,6 +7,7 @@ use super::*;
 #[cfg(test)]
 mod stream_volume_tests {
     use super::*;
+    use audivane_protocol::ipc::StreamVolumeLimit;
 
     /// The guard never writes a channel volume above 1.0: a level that
     /// would need more (an app master turned far down) stays lower, with

@@ -20,7 +20,7 @@
 use anyhow::{Context, Result};
 use audivane_dsp_daemon::api::{Engine, EngineSnapshot};
 use audivane_dsp_daemon::engine::RealEngine;
-use audivane_io_pw::DriverGapCounters;
+use audivane_io_core::driver::DriverGapCounters;
 use audivane_protocol::SampleFormat;
 use audivane_protocol::ipc::{AbSide, AbStatus, EngineConfig, EngineState, SinkChoice};
 use serde::Serialize;

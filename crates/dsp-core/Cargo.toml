@@ -18,6 +18,10 @@ serde_json.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
+# WaitOnAddress/WakeByAddressAll for the channel workers.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
+
 [features]
 # Long playback qualification (clipping sweeps, optional music corpus): test
 # code only, outside the routine suite. See DEV.md.

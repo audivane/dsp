@@ -12,12 +12,30 @@ use audivane_protocol::ipc::RpcError;
 use hound::{SampleFormat, WavReader};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
-#[derive(Clone, Debug)]
+#[derive(Debug, PartialEq)]
 struct DecodedIr {
     native_rate: u32,
     channels: Vec<Vec<f64>>,
+}
+
+/// The decoded WAV inputs used by a chain build. Keep these independently
+/// of the cache so validation and failed edits cannot replace the baseline.
+#[derive(Debug, Default)]
+pub struct ConvolutionSources(Vec<(PathBuf, Arc<DecodedIr>)>);
+
+impl ConvolutionSources {
+    /// Compare against a cache refreshed for this reload.
+    pub(super) fn matches(&self, cache: &mut IrCache) -> bool {
+        self.0.iter().all(|(path, before)| {
+            let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+            cache
+                .decoded_ir(path, mtime)
+                .is_ok_and(|now| now == *before)
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -30,8 +48,9 @@ struct CacheKey {
 /// Off-RT impulse response loader and per-rate resampled cache.
 #[derive(Debug, Default)]
 pub struct IrCache {
-    decoded: HashMap<(PathBuf, Option<SystemTime>), DecodedIr>,
+    decoded: HashMap<(PathBuf, Option<SystemTime>), Arc<DecodedIr>>,
     resampled: HashMap<CacheKey, Vec<Vec<f64>>>,
+    build_sources: Option<ConvolutionSources>,
     /// Measured binaural sets, at the file's own rate (the stage resamples).
     brir: Vec<BrirEntry>,
     /// The convolution guards' row gains of recent combined convolutions
@@ -71,10 +90,28 @@ impl IrCache {
 
     /// Clear all cached IRs (e.g. if path or gain/convolution settings are reset).
     pub fn clear(&mut self) {
-        self.decoded.clear();
-        self.resampled.clear();
+        self.refresh_convolution();
         self.brir.clear();
         self.row_gains.clear();
+    }
+
+    /// An explicit reload rereads convolution files even if mtime is unchanged.
+    pub(super) fn refresh_convolution(&mut self) {
+        self.decoded.clear();
+        self.resampled.clear();
+    }
+
+    pub(super) fn capture_convolution<T, E>(
+        &mut self,
+        build: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<(T, ConvolutionSources), E> {
+        self.build_sources = Some(ConvolutionSources::default());
+        let result = build(self);
+        let sources = self
+            .build_sources
+            .take()
+            .expect("capturing convolution inputs");
+        result.map(|built| (built, sources))
     }
 
     /// The guards' gains of each output row of `irs` at `rate`
@@ -173,16 +210,18 @@ impl IrCache {
             mtime,
             target_rate,
         };
+        let raw = self.decoded_ir(path, mtime)?;
+        if let Some(sources) = &mut self.build_sources
+            && !sources
+                .0
+                .iter()
+                .any(|(seen, ir)| seen == path && Arc::ptr_eq(ir, &raw))
+        {
+            sources.0.push((path.to_path_buf(), Arc::clone(&raw)));
+        }
         if let Some(hit) = self.resampled.get(&rate_key) {
             return Ok(hit.clone());
         }
-
-        let raw_key = (path.to_path_buf(), mtime);
-        if !self.decoded.contains_key(&raw_key) {
-            let decoded = decode_wav_ir(path)?;
-            self.decoded.insert(raw_key.clone(), decoded);
-        }
-        let raw = self.decoded.get(&raw_key).expect("just inserted");
 
         let out_chans: Vec<Vec<f64>> = if raw.native_rate == target_rate {
             raw.channels.clone()
@@ -195,6 +234,20 @@ impl IrCache {
 
         self.resampled.insert(rate_key, out_chans.clone());
         Ok(out_chans)
+    }
+
+    fn decoded_ir(
+        &mut self,
+        path: &Path,
+        mtime: Option<SystemTime>,
+    ) -> Result<Arc<DecodedIr>, EngineError> {
+        let key = (path.to_path_buf(), mtime);
+        if let Some(ir) = self.decoded.get(&key) {
+            return Ok(Arc::clone(ir));
+        }
+        let ir = Arc::new(decode_wav_ir(path)?);
+        self.decoded.insert(key, Arc::clone(&ir));
+        Ok(ir)
     }
 }
 

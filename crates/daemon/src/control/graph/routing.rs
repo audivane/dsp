@@ -1,7 +1,7 @@
 //! Per-stream routing: which of our sinks a stream plays on, and the app
 //! rules that move new ones there.
 
-use super::facts::sink_name;
+use super::publish::sink_name;
 use super::*;
 
 impl Graph {

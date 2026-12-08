@@ -668,6 +668,166 @@ pub(crate) fn branch_dc_dev_db(h: &[f64], branches: usize) -> f64 {
         .fold(0.0, f64::max)
 }
 
+/// Measure the composed phase DC and bound its tone gain. For each input
+/// tone the primary produces K images on the intermediate grid. The
+/// bridge's per-phase gain on each image is bounded separately so the
+/// bound remains valid when signed coefficients mix primary phases.
+pub(crate) fn check_composed(
+    d: &FilterDesign,
+    kd: &KernelDesign,
+    kernel: &Kernel,
+    bridge: super::fractional::Bridge,
+    h: &[f64],
+    cx: &super::BuildContext,
+    primary: Safety,
+) -> Result<Safety, DesignError> {
+    let r = bridge.rung as usize;
+    let l = bridge.ratio.up as usize;
+    let m = bridge.ratio.down as usize;
+    let u = cx.ratio.up as usize;
+    let hash = crate::bypass::hash_u64(
+        [primary.hash, bridge.ratio.to_bits(), cx.ratio.to_bits()]
+            .into_iter()
+            .chain(h.iter().map(|v| v.to_bits())),
+    );
+    let measured = cached(crate::bypass::hash_u64([hash, cx.workspace]), || {
+        let mut dc = vec![0.0; r];
+        for (j, &v) in kernel.taps.iter().enumerate() {
+            dc[j % r] += v;
+        }
+        let mut dev = 0.0_f64;
+        let mut bridge_l1 = 0.0_f64;
+        for p in 0..u {
+            let point = p * m;
+            let (base, phase) = (point / l % r, point % l);
+            let mut sum = 0.0;
+            let mut l1 = 0.0;
+            for (j, &v) in h.iter().skip(phase).step_by(l).enumerate() {
+                sum += dc[(base + r - j % r) % r] * v;
+                l1 += v.abs();
+            }
+            dev = dev.max(db(sum).abs());
+            bridge_l1 = bridge_l1.max(l1);
+        }
+        let custom = kd.numerics.path == ArithmeticPath::Standard && !super::novel(kd);
+        let mut bound = primary.boost_bound_db + db(bridge_l1);
+        let mut sampled = primary.boost_sampled_db + db(bridge_l1);
+        let mut nfft = primary.nfft;
+        if l > 1 && !custom && bound > db(MAX_BOOST) {
+            let (gain, fft) = image_bound(&kernel.taps, h, r, l, bridge_l1, cx.workspace)?;
+            bound = bound.min(db(gain));
+            nfft = nfft.max(fft);
+            sampled = sampled.min(bound);
+        }
+        Ok(Measured {
+            branches: u,
+            finite: h.iter().all(|v| v.is_finite()),
+            nonzero: h.iter().any(|&v| v != 0.0),
+            dc_dev_db: dev,
+            boost_bound_db: bound,
+            boost_sampled_db: sampled,
+            nfft,
+            l1_db: primary.l1_db + db(bridge_l1),
+            hash,
+        })
+    })?;
+    measured.verdict(Policy {
+        dc_tol_db: primary.dc_tol_db,
+        delay_ok: true,
+        custom: kd.numerics.path == ArithmeticPath::Standard && !super::novel(kd),
+        design: Some(d),
+        ratio: cx.ratio,
+    })
+}
+
+/// A real FFT on the primary grid estimates the sum of its images, with
+/// the bridge's near-unity bound through ±Fs and its L1 bound elsewhere.
+/// Centred second moments bound complex interpolation between FFT bins.
+fn image_bound(
+    primary: &[f64],
+    bridge: &[f64],
+    rung: usize,
+    phases: usize,
+    bridge_l1: f64,
+    workspace: u64,
+) -> Result<(f64, usize), DesignError> {
+    use std::f64::consts::TAU;
+    const BRIDGE_FFT: usize = 512;
+    let mut planner = RealFftPlanner::<f64>::new();
+    let bfft = planner.plan_fft_forward(BRIDGE_FFT);
+    let mut bx = bfft.make_input_vec();
+    let mut by = bfft.make_output_vec();
+    let mut bs = bfft.make_scratch_vec();
+    let mut protected = 0.0_f64;
+    for phase in 0..phases {
+        bx.fill(0.0);
+        let mut moment = 0.0;
+        let centre = (bridge.len() / 2) as f64 / phases as f64;
+        for (j, &v) in bridge.iter().skip(phase).step_by(phases).enumerate() {
+            bx[j] = v;
+            moment += v.abs() * (j as f64 - centre).powi(2);
+        }
+        bfft.process_with_scratch(&mut bx, &mut by, &mut bs)
+            .expect("FFT buffers match");
+        let max = by[..=BRIDGE_FFT.div_ceil(rung)]
+            .iter()
+            .map(|v| v.norm())
+            .fold(0.0, f64::max);
+        protected = protected.max(max + (TAU / BRIDGE_FFT as f64).powi(2) * moment / 8.0);
+    }
+
+    let centre = (primary.len() - 1) as f64 * 0.5;
+    let moment = primary
+        .iter()
+        .enumerate()
+        .map(|(j, &h)| h.abs() * (j as f64 - centre).powi(2))
+        .sum::<f64>();
+    let bytes = |n: usize| n as u64 * 64 + primary.len() as u64 * 8;
+    let initial = primary.len().next_power_of_two().max(2 * rung);
+    let mut n = initial;
+    loop {
+        // Room for the input, spectrum, plans and scratch.
+        super::budget::check_workspace(bytes(n), workspace, "the fractional bridge safety FFT")?;
+        let fft = RealFftPlanner::<f64>::new().plan_fft_forward(n);
+        let mut x = fft.make_input_vec();
+        x[..primary.len()].copy_from_slice(primary);
+        let mut y = fft.make_output_vec();
+        fft.process(&mut x, &mut y).expect("FFT buffers match");
+        let stride = n / rung;
+        let peak = (0..=stride / 2)
+            .map(|bin| {
+                (0..rung)
+                    .map(|i| {
+                        let j = bin + i * stride;
+                        let j = j.min(n - j);
+                        y[j].norm()
+                            * if j < stride {
+                                protected.min(bridge_l1)
+                            } else {
+                                bridge_l1
+                            }
+                    })
+                    .sum::<f64>()
+                    / rung as f64
+            })
+            .fold(0.0, f64::max);
+        let interpolation = (TAU / n as f64).powi(2) * moment * bridge_l1 / 8.0;
+        let bound = peak + interpolation;
+        if bound <= MAX_BOOST || peak >= MAX_BOOST {
+            return Ok((bound, n));
+        }
+        let base = n.next_power_of_two() / 2;
+        let base = if n.is_power_of_two() { n } else { base };
+        let doubled = base * 2;
+        n = [doubled, base * 3 / 2, base * 5 / 4]
+            .into_iter()
+            .find(|&candidate| {
+                candidate > n && candidate % (2 * rung) == 0 && bytes(candidate) <= workspace
+            })
+            .unwrap_or(doubled);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

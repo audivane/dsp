@@ -4,8 +4,9 @@
 //! The control plane only talks to the engine through [`Engine`]; tests use a
 //! mock. The engine never calls back into the control plane.
 
-pub use audivane_io_pw::varispeed_rt::VarispeedHold;
-use audivane_io_pw::{DriverGapCounters, SinkVolumeRequest};
+use audivane_io_core::driver::DriverGapCounters;
+use audivane_io_core::sink_volume::SinkVolumeRequest;
+pub use audivane_io_core::varispeed_rt::VarispeedHold;
 use audivane_protocol::SampleFormat;
 use audivane_protocol::ipc::{
     AbSide, AbStatus, BypassResamplerStatus, DeviceCapabilities, EngineConfig, EngineState, Meters,
@@ -52,6 +53,7 @@ pub struct EngineSnapshot {
     pub latency_ms: f64,
     /// Filter delay part of `latency_ms`.
     pub filter_latency_ms: f64,
+    pub fractional_bridges: [Option<audivane_protocol::design::FractionalBridge>; 2],
     /// The convolution's own delay (its IRs' bulk delay plus the
     /// convolver's block) at the graph rate, ms; part of
     /// `filter_latency_ms`. 0 without convolution.
@@ -149,6 +151,8 @@ pub enum ApplyKind {
     /// A user edit, refused when it brings in a floor-bound circuit this
     /// machine timed too slow.
     Edit,
+    /// A bundle load creates a new calibration identity even at the same path.
+    CalibrationReload,
     /// The service rebuilding what it already plays or falls back to (an
     /// overload step, its end, a rate plan, a device rename): never refused
     /// for that timing; a slow circuit keeps or raises the status warning.
@@ -162,6 +166,10 @@ pub trait Engine: Send + Sync + 'static {
     /// swap it in without a gap (EQ/A-B changes) or with a short mute ramp
     /// (device/rate/ratio changes). A user edit ([`ApplyKind::Edit`]).
     fn apply(&self, cfg: &EngineConfig) -> Result<(), EngineError>;
+    fn apply_calibration_reload(&self, cfg: &EngineConfig) -> Result<(), EngineError> {
+        self.apply(cfg)
+    }
+
     /// [`Self::apply`] for an [`ApplyKind::Internal`] rebuild.
     fn apply_internal(&self, cfg: &EngineConfig) -> Result<(), EngineError> {
         self.apply(cfg)
@@ -198,6 +206,12 @@ pub trait Engine: Send + Sync + 'static {
     /// last call to `out`. Nothing by default.
     fn take_ab_hops(&self, _out: &mut Vec<(u64, audivane_dsp_core::ab_measure::AbHop)>) {}
     fn snapshot(&self) -> EngineSnapshot;
+    fn direct_precision_limited(&self) -> bool {
+        false
+    }
+    fn windows_endpoint_status(&self) -> Option<audivane_protocol::ipc::WindowsEndpointStatus> {
+        None
+    }
     /// Consume the latest stage timing for this installed chain.
     fn take_stage_load(&self, _chain_swap_seq: u64) -> Option<StageLoad> {
         None
@@ -300,8 +314,12 @@ pub trait Engine: Send + Sync + 'static {
     fn refresh_sink_volume(&self) {}
     fn release_device(&self) -> Result<(), EngineError>;
     fn acquire_device(&self) -> Result<(), EngineError>;
-    /// `true` when the engine can no longer play and has to be started again
-    /// (its audio thread ended because the device failed or disappeared).
+    /// The output driver is waiting to reconnect to PipeWire.
+    fn pipewire_reconnecting(&self) -> bool {
+        false
+    }
+
+    /// The audio thread ended and the engine needs to start again.
     fn needs_restart(&self) -> bool {
         false
     }
@@ -309,6 +327,10 @@ pub trait Engine: Send + Sync + 'static {
     /// Multi-device: the master's alignment and each configured follower's
     /// state. `None` (the default): the control plane reports the config
     /// with every follower `off`.
+    fn follower_device_caps(&self, _device: &str) -> Option<std::sync::Arc<DeviceCapabilities>> {
+        None
+    }
+
     fn outputs(&self) -> Option<OutputsStatus> {
         None
     }
@@ -347,6 +369,21 @@ pub trait Engine: Send + Sync + 'static {
     /// fallback. Default: not requested.
     fn varispeed_request(&self) -> VarispeedRequest {
         VarispeedRequest::default()
+    }
+
+    fn calibration_revision(&self) -> u64 {
+        0
+    }
+
+    fn calibration_status_revision(
+        &self,
+        _cfg: &audivane_protocol::ipc::CalibrationConfig,
+    ) -> Option<u64> {
+        Some(self.calibration_revision())
+    }
+
+    fn calibration_change_message(&self, _expected: u64) -> &'static str {
+        "the calibration revision changed"
     }
 
     /// Measurement playback (`measure_play`): hand `job` to the master's

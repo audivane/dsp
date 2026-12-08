@@ -2,6 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vitest";
 import { App } from "./App";
+import { StatusBar } from "./components/StatusBar";
 import { MockTransport } from "./api/mock";
 import type { HarmonicsConfig } from "./api/types";
 import { AppStore, type AppState } from "./store/store";
@@ -25,4 +26,17 @@ it("shows upgrade instructions when a legacy Harmonics config arrives before sta
   const html = renderToStaticMarkup(createElement(App));
   expect(html).toContain("Update the Audivane DSP engine");
   expect(html).toContain("avdsp upgrade");
+});
+
+it("shows the PipeWire outage and returns to the current device state on reconnect", () => {
+  const transport = new MockTransport();
+  const app = fixture.store = new AppStore(transport);
+  const status = transport.daemon.status();
+  app.set({ status: { ...status, state: "ready", pipewire_reconnecting: true } });
+  const during = renderToStaticMarkup(createElement(StatusBar));
+  expect(during).toContain("Waiting for PipeWire");
+  expect(during).not.toContain("Engine error");
+
+  app.set({ status: { ...status, state: "idle", pipewire_reconnecting: false } });
+  expect(renderToStaticMarkup(createElement(StatusBar))).toContain("Device released");
 });

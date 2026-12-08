@@ -51,7 +51,7 @@ fn key(taps: &[f64], claim: &Claim, grid: &Grid) -> u64 {
             claim.stop.to_bits(),
             claim.db.to_bits(),
             grid.up as u64,
-            grid.design_ratio as u64,
+            grid.reference_ratio().to_bits(),
             taps.len() as u64,
         ]
         .into_iter()
@@ -76,7 +76,7 @@ pub fn measure(
     if let Some(m) = cache().lock().ok().and_then(|c| c.get(&k).copied()) {
         return m;
     }
-    let edge = 2.0 * grid.design_ratio.max(1) as f64;
+    let edge = 2.0 * grid.reference_ratio().max(1.0);
     let bound = 10f64.powf(-claim.db / 20.0);
     let (gain, pass, stop) = (
         grid.up.max(1) as f64,

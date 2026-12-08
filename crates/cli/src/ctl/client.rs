@@ -42,6 +42,16 @@ impl Client {
         let path = daemon_socket_path(explicit)?;
         let stream = match UnixStream::connect(&path) {
             Ok(stream) => stream,
+            // Windows reports a missing socket as a raw Winsock error
+            // ("a socket operation encountered a dead network"): say what
+            // it means and how to start the engine.
+            Err(err) if cfg!(windows) && audivane_platform::transport::nothing_listening(&err) => {
+                anyhow::bail!(
+                    "audivane-dsp is not running (nothing answers at {}). Start it with \
+                     `avdsp service start` or from the Audivane DSP app.",
+                    path.display()
+                )
+            }
             Err(err) => anyhow::bail!(
                 "audivane-dsp is not running (cannot connect to {}: {err})",
                 path.display()
@@ -107,22 +117,7 @@ pub(crate) fn daemon_socket_path(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("AUDIVANE_DSP_SOCKET") {
         return Ok(PathBuf::from(path));
     }
-    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-        return Ok(PathBuf::from(runtime).join("audivane-dsp.sock"));
-    }
-    // SAFETY: getuid has no preconditions.
-    let uid = libc_getuid();
-    Ok(PathBuf::from(format!("/tmp/audivane-dsp-{uid}.sock")))
-}
-
-// Kept in a tiny wrapper so the crate does not need a `libc` dependency just
-// for one call.
-pub(crate) fn libc_getuid() -> u32 {
-    unsafe extern "C" {
-        fn getuid() -> u32;
-    }
-    // SAFETY: getuid has no preconditions.
-    unsafe { getuid() }
+    Ok(audivane_platform::paths::default_socket_path())
 }
 
 /// The running engine's version from `status`, or None when nothing answers

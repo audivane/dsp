@@ -4,7 +4,7 @@ use audivane_dsp_core::chain::{AbChain, Chain, ChainSpec};
 use audivane_dsp_core::harmonics_calibration::{load_level_db, path_order};
 use audivane_dsp_core::harmonics_volume::{LOAD_GAIN_RISE_S, LoadCalibration};
 use audivane_dsp_core::loudness::Weighting;
-use audivane_io_pw::EngineAudioProcessor;
+use audivane_io_core::driver::EngineAudioProcessor;
 use audivane_protocol::ipc::{AbHeadroom, AbSide, SinkChoice};
 use audivane_protocol::{
     ChainConfig, DitherKind, EqProfile, HarmonicsConfig, HarmonicsVolumePosition, LimiterMode,

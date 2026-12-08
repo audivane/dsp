@@ -17,7 +17,6 @@ mod device;
 mod handle;
 mod messages;
 mod pcm;
-mod processor;
 mod pw_loop;
 mod pw_registry;
 mod rt;
@@ -27,14 +26,14 @@ mod state;
 #[cfg(test)]
 mod tests;
 
+pub use audivane_io_core::driver::*;
 pub use audivane_protocol::scaled_quantum;
 pub use config::*;
 pub use control::*;
 pub(crate) use device::*;
 pub use handle::*;
 pub(crate) use messages::*;
-pub use pcm::*;
-pub use processor::*;
+pub(crate) use pcm::*;
 pub(crate) use pw_loop::*;
 pub use pw_registry::*;
 pub(crate) use rt::*;

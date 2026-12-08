@@ -209,6 +209,18 @@ pub enum Call {
         #[cfg_attr(feature = "ts", ts(type = "number"))]
         if_revision: u64,
     },
+    /// Read the hardware level of each DAC Audivane plays on (the master,
+    /// then the followers; outputs on one card share one entry) from its
+    /// mixer. Linux; it works whether or not Audivane holds the DAC.
+    /// → `HardwareVolume[]`
+    GetHardwareVolume,
+    /// Set one DAC's hardware level, dB: `device` is the master's or a
+    /// follower's (any output on that card). Rounded down to a card step
+    /// and clamped to the element's audible range (never its mute step),
+    /// then read back. Calls for a card that arrive while a write to it
+    /// runs wait, and only the newest of them is written. Nothing is
+    /// stored; the card keeps the level. → [`HardwareVolume`]
+    SetHardwareVolume { device: String, level_db: f64 },
     /// Enable, disable, or change the varispeed stage without rebuilding
     /// the DSP chain. Omitted fields keep their current configured value;
     /// explicit `null` values are rejected. → [`VarispeedStatus`]
@@ -408,6 +420,9 @@ pub enum Call {
     MeasureStop,
     /// The running (or last) measurement. → [`MeasureStatus`]
     MeasureStatus,
+    /// Reserve, start, inspect or stop a specifically named run.
+    /// → [`MeasureRunReply`]
+    MeasureRun(MeasureRunRequest),
     /// Load a room-calibration bundle (a manifest of per-device filter
     /// matrices, gains and trims), replacing the loaded one: everything is
     /// checked first and applied as one config edit; on any error nothing
@@ -507,7 +522,7 @@ fn default_fade() -> f64 {
 
 /// Deserialize a present field as `Some(T)`, rejecting explicit `null` while
 /// letting `#[serde(default)]` yield `None` when the key is omitted.
-fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(super) fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     T: Deserialize<'de>,
     D: serde::Deserializer<'de>,

@@ -2,7 +2,7 @@ use super::*;
 use audivane_dsp_core::chain::Chain;
 use audivane_dsp_core::chain::ChainSpec;
 use audivane_dsp_core::dither::ClipStats;
-use audivane_io_pw::EngineAudioProcessor;
+use audivane_io_core::driver::EngineAudioProcessor;
 use audivane_protocol::RateRatio;
 use audivane_protocol::ipc::SinkChoice;
 use std::f64::consts::PI;
@@ -1695,6 +1695,8 @@ fn ordinary_approximation_edits_crossfade_without_serial_fade() {
                     output_network: None,
                     pp_supply: None,
                     circuit_fit: None,
+                    input_gain_db: None,
+                    input_high_pass: None,
                 });
             crate::harmonics_test_wiring::set_circuit(&mut harmonics, false);
         }

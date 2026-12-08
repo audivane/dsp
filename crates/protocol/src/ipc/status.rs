@@ -18,6 +18,15 @@ pub enum EngineState {
     Error,
 }
 
+/// Owner connection to the Windows virtual audio driver.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct WindowsEndpointStatus {
+    pub attached: bool,
+    /// Most recent connection failure, if any, during this engine's lifetime.
+    pub last_error: Option<String>,
+}
+
 /// Stage overlap on the output route currently playing.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
@@ -78,6 +87,10 @@ pub struct LoadCalibrationStatus {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct Status {
     pub version: String,
+    /// The reservation-based measurement API is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub measure_run: Option<bool>,
     pub state: EngineState,
     pub device: String,
     /// Last error, if `state == Error` (or a recent recoverable one).
@@ -108,6 +121,10 @@ pub struct Status {
     /// DSP off, where the chain is not in the path.
     #[serde(default)]
     pub filter_latency_ms: f64,
+    /// Fractional bridges on the active DSP chain, sides A and B.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub fractional_bridges: Option<[Option<crate::design::FractionalBridge>; 2]>,
     /// Requested and applied stage overlap. Omitted by older daemons.
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional))]
@@ -208,6 +225,25 @@ pub struct Status {
     /// Audivane DSP) or when there is no other output.
     #[serde(default)]
     pub normal_output: Option<String>,
+    /// Why routing does not work as configured, when it does not: on
+    /// Windows, per-app routing or setting the default output can be
+    /// missing (both use undocumented system interfaces); per-app mode
+    /// then routes system-wide. `None` when routing works as set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub routing_note: Option<String>,
+    /// Windows handles volume keys for the current default endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub endpoint_volume_keys: Option<bool>,
+    /// A limit of the current Direct input format, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub direct_note: Option<String>,
+    /// The Windows virtual endpoint owner. Absent on other backends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub windows_endpoints: Option<WindowsEndpointStatus>,
     /// The fallback in effect after a DSP overload (see [`OverloadReport`]);
     /// `None` when the engine runs the config as saved.
     #[serde(default)]
@@ -261,6 +297,9 @@ pub struct Status {
     /// device that keeps failing to open is retried).
     #[serde(default)]
     pub waiting_for_device: bool,
+    /// A PipeWire client is waiting to reconnect.
+    #[serde(default)]
+    pub pipewire_reconnecting: bool,
     /// Multi-device: the master's alignment and each follower's state.
     #[serde(default)]
     pub outputs: OutputsStatus,

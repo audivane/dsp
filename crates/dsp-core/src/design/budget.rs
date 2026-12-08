@@ -525,6 +525,11 @@ pub enum Callback {
     Polyphase { taps: usize, ratio: usize },
     /// The direct polyphase rational runtime.
     Rational { grid_taps: usize, ratio: RateRatio },
+    /// An FFT primary with a short rational bridge.
+    Staged {
+        taps: usize,
+        bridge: super::fractional::Bridge,
+    },
     /// The x2/x3 stage cascade at the integer `ratio`.
     Cascade {
         stage: super::CascadeStage,
@@ -783,6 +788,28 @@ impl Callback {
                 fft_polyphase_secs(rates, taps, ratio, engine_block(max_block), fs, max_block)
             }
             Self::Rational { grid_taps, ratio } => rational_secs(rates, grid_taps, ratio, fs),
+            Self::Staged { taps, bridge } => {
+                let rung = bridge.rung as usize;
+                let intermediate = fs * rung as f64;
+                let output = intermediate * bridge.ratio.as_f64();
+                let block = engine_block(max_block);
+                let mut primary = fft_polyphase_secs(rates, taps, rung, block, fs, max_block);
+                if output < fs && taps.div_ceil(rung) > 8 * block {
+                    // Long decimators can render several primary blocks before
+                    // the bridge drains them. Reserve for the cold tail and
+                    // intermediate traffic missing from the isolated FFT prices.
+                    let blocks = (max_block / block).saturating_sub(1);
+                    primary *= 1.0 + (blocks as f64 / 7.0).min(1.0);
+                    // At four or more primary blocks, long tails still
+                    // overran near the steady gate with serial handovers.
+                    if blocks >= 3 {
+                        primary *= 1.25;
+                    }
+                }
+                primary
+                    + rates.bridge_seconds(bridge, intermediate, output)
+                    + out_overhead(rates, intermediate + output)
+            }
             Self::Cascade { stage, ratio } => {
                 use super::CascadeStage::{Elliptic, InverseChebyshev};
                 let mut secs = 0.0;
@@ -882,6 +909,9 @@ pub fn callback(
     if cx.ratio.is_unity() {
         return Ok(Callback::None);
     }
+    if !cx.ratio.is_integer() {
+        return super::fractional::plan(d, cx, true, None).map(|plan| plan.callback);
+    }
     let d = &d.with_output(&cx.output);
     let super::FilterDesign::Kernel(k) = d else {
         return runtime_callback(d, cx.ratio);
@@ -912,6 +942,9 @@ pub fn callback(
 /// is the cheap, checked counterpart (an automatic length at its
 /// estimate). Run it with `pipelines` 1 for one pipeline's cost.
 pub fn plan(d: &super::FilterDesign, cx: &super::BuildContext) -> Result<Plan, DesignError> {
+    if !cx.ratio.is_integer() {
+        return super::fractional::plan(d, cx, true, None);
+    }
     let d = &d.with_output(&cx.output);
     let super::FilterDesign::Kernel(k) = d else {
         super::rates::check(d, cx.ratio)?;
@@ -964,6 +997,7 @@ pub(crate) fn standard_priced_taps(
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Plan {
     pub grid: Grid,
+    pub bridge: Option<super::fractional::Bridge>,
     /// Taps of the kernel on the grid (0 for the runtime kinds): exact, or
     /// an upper bound (`grid_taps_exact` false) where the length is only
     /// known once designed (a reflected intermediate phase grows up to
@@ -1007,6 +1041,7 @@ impl Plan {
         let grid = cx.grid();
         Self {
             grid,
+            bridge: None,
             grid_taps,
             grid_taps_exact: exact,
             // The design's grids are freed before the gate runs on the
@@ -1027,6 +1062,7 @@ impl Plan {
     pub(crate) fn runtime(d: &super::FilterDesign, cx: &super::BuildContext) -> Self {
         Self {
             grid: cx.grid(),
+            bridge: None,
             grid_taps: 0,
             grid_taps_exact: true,
             // The gate's instance and measurement (prepare), then the
@@ -1046,6 +1082,7 @@ impl Plan {
         bounded_peak_db: Option<f64>,
     ) -> audivane_protocol::design::DesignPlan {
         audivane_protocol::design::DesignPlan {
+            bridge: self.bridge.map(super::fractional::Bridge::wire),
             grid_up: self.grid.up as u32,
             grid_down: self.grid.down as u32,
             grid_taps: self.grid_taps,

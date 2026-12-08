@@ -43,6 +43,7 @@ mod harmonics_alias;
 pub mod harmonics_calibration;
 pub mod harmonics_circuit;
 mod harmonics_clip;
+mod harmonics_input_hp;
 mod harmonics_layer;
 mod harmonics_load;
 mod harmonics_set_primary;

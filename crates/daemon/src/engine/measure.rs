@@ -49,6 +49,7 @@
 //! thread. Per block the work is a copy and a few multiplications per frame.
 
 mod follower;
+mod guard;
 mod inject;
 mod job;
 mod master;
@@ -59,6 +60,7 @@ mod slot;
 pub const MAX_BLOCK: usize = super::tee::MAX_BLOCK_FRAMES;
 
 pub use follower::FollowerMeasure;
+pub(crate) use guard::{ArmGuard, Revision, RevisionChange};
 pub use inject::{Injector, PostKeepalive};
 pub use job::{MeasureDevice, MeasureFault, MeasureJob, READING_INTERVAL_NS, Readings};
 pub use master::{BlockCtx, MasterMeasure};

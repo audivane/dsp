@@ -1,0 +1,36 @@
+[package]
+name = "audivane-io-win"
+description = "Windows engine driver for Audivane DSP: the DAC-paced audio loop over the virtual endpoints"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# The loop, the control thread and the soft endpoints are written against
+# small traits (`EndpointBackend`, `DacSystem`) and build everywhere, so
+# their tests run on Linux with fakes. The WASAPI system is Windows only.
+[dependencies]
+audivane-io-core.workspace = true
+audivane-platform.workspace = true
+audivane-protocol.workspace = true
+log.workspace = true
+rtrb = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+audivane-win-driver-contract = { path = "../win-driver-contract" }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Performance", "Win32_System_Threading"] }
+audivane-io-wasapi.workspace = true
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+] }
+
+[dev-dependencies]
+anyhow.workspace = true
+env_logger.workspace = true
+hound.workspace = true
+sha2 = "0.10"

@@ -21,13 +21,10 @@ pub const SAVE_EVERY_S: f64 = 30.0;
 /// A change of the rate smaller than this is not worth a write, ppm.
 const PPM_STEP: f64 = 0.2;
 
-/// `$XDG_STATE_HOME/audivane-dsp/follower-clocks.json`.
+/// `$XDG_STATE_HOME/audivane-dsp/follower-clocks.json` (Windows:
+/// `%LOCALAPPDATA%\Audivane\DSP\follower-clocks.json`).
 pub fn default_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(base.join("audivane-dsp").join("follower-clocks.json"))
+    Some(audivane_platform::paths::state_dir()?.join("follower-clocks.json"))
 }
 
 /// The two rate families' base rates, as the file names them.

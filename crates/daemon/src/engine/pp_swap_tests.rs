@@ -31,6 +31,8 @@ pub(super) fn chain(id: &str, room: bool, circuit_active: bool) -> ActiveChain {
                 output_network: Some(HarmonicsOutputNetwork::from_stage(&network)),
                 pp_supply: None,
                 circuit_fit: None,
+                input_gain_db: None,
+                input_high_pass: None,
             });
         crate::harmonics_test_wiring::set_circuit(&mut harmonics, false);
     }

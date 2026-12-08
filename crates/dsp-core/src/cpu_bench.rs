@@ -40,8 +40,33 @@ pub struct KernelRates {
     /// Quantized samples per second of the output quantizer, per dither
     /// kind, in [`QUANTIZER_KINDS`] order.
     pub quantizer: Vec<(DitherKind, f64)>,
+    /// Output time of the actual short-phase rational traversal.
+    pub bridge_profile: BridgeProfile,
     /// How long the measurement took.
     pub elapsed: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BridgeProfile {
+    /// Seconds per output and channel, worst of mono and stereo at each rung.
+    seconds: [f64; 3],
+    /// Seconds per intermediate input and channel when the bridge decimates.
+    decimation: [f64; 3],
+    pub optimized: bool,
+}
+
+impl BridgeProfile {
+    fn cost(&self) -> f64 {
+        self.seconds.iter().chain(&self.decimation).sum()
+    }
+
+    fn floor() -> Self {
+        Self {
+            seconds: [75.0e-9, 55.0e-9, 48.0e-9],
+            decimation: [9.0e-9, 7.0e-9, 6.0e-9],
+            optimized: false,
+        }
+    }
 }
 
 /// Linear interpolation of `points` (ascending in x) in `log2 x`, held
@@ -67,6 +92,29 @@ fn interpolate(points: &[(usize, f64)], x: usize) -> f64 {
 }
 
 impl KernelRates {
+    pub(crate) fn bridge_seconds(
+        &self,
+        bridge: crate::design::fractional::Bridge,
+        intermediate: f64,
+        output: f64,
+    ) -> f64 {
+        let index = match bridge.rung {
+            4 => 0,
+            8 => 1,
+            _ => 2,
+        };
+        let output_time = if bridge.ratio.up == 1 {
+            output * 2.0 / self.reference_rate()
+        } else {
+            output * self.bridge_profile.seconds[index]
+        };
+        if bridge.ratio.is_decimating() {
+            output_time.max(intermediate * self.bridge_profile.decimation[index])
+        } else {
+            output_time
+        }
+    }
+
     /// Dot multiply-adds per second per channel for a kernel of `bytes`.
     pub fn dot_rate(&self, bytes: usize) -> f64 {
         interpolate(&self.dot, bytes)
@@ -132,6 +180,7 @@ impl KernelRates {
             fft: vec![(FFT_SIZES[0], 1.0e-9), (FFT_SIZES[1], 1.0e-9)],
             mul_add: 0.05e9,
             quantizer: QUANTIZER_KINDS.iter().map(|&k| (k, 4.0e6)).collect(),
+            bridge_profile: BridgeProfile::floor(),
             elapsed: Duration::ZERO,
         }
     }
@@ -173,6 +222,11 @@ impl KernelRates {
                     (x.0, x.1.max(y.1))
                 })
                 .collect(),
+            bridge_profile: if self.bridge_profile.cost() <= other.bridge_profile.cost() {
+                self.bridge_profile
+            } else {
+                other.bridge_profile
+            },
             elapsed: self.elapsed + other.elapsed,
         }
     }
@@ -181,6 +235,7 @@ impl KernelRates {
     pub fn at_least(&self, floor: &Self) -> Self {
         Self {
             elapsed: self.elapsed,
+            bridge_profile: self.bridge_profile,
             ..self.best_of(floor)
         }
     }
@@ -379,6 +434,74 @@ fn fft_point(n: usize, span: Duration) -> f64 {
     1.0 / (rate * n as f64 * (n as f64).log2())
 }
 
+fn measure_bridge() -> BridgeProfile {
+    use crate::design::fractional::Bridge;
+    use crate::rational::RationalResampler;
+    use audivane_protocol::RateRatio;
+
+    let mut legacy = [[0.0_f64; 3]; 2];
+    let mut short = legacy;
+    let mut improved = crate::dot::Kernels::short().is_some();
+    for (i, rung) in [4, 8, 16].into_iter().enumerate() {
+        let deep_source = 3_072_000 / rung;
+        for (kind, (source, target, long_block)) in [
+            (44_100, 3_072_000, 1024),
+            (deep_source, 44_100, 32_768 / rung as usize),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let outer = RateRatio::from_rates(source, target);
+            let bridge = Bridge::new(source, outer, rung).expect("benchmark geometry");
+            let kernel = bridge.kernel();
+            for channels in [1, 2] {
+                for frames in [512, long_block] {
+                    let block = rung as usize * frames;
+                    let input = vec![0.17; block];
+                    let mut a = vec![0.0; bridge.ratio.max_frames_out(block)];
+                    let mut b = a.clone();
+                    let mut measure = |optimized| {
+                        let mut rt = RationalResampler::from_kernel(
+                            &kernel,
+                            bridge.ratio,
+                            0.0,
+                            channels,
+                            block,
+                        );
+                        rt.configure_bridge(optimized);
+                        let input = [&input[..], &input[..]];
+                        let units = if kind == 0 {
+                            block as f64 * bridge.ratio.as_f64()
+                        } else {
+                            block as f64
+                        };
+                        best_rate(2, Duration::from_millis(2), units * channels as f64, || {
+                            let n = rt.output_frames(block);
+                            let mut output = [&mut a[..n], &mut b[..n]];
+                            rt.process(&input[..channels], &mut output[..channels]);
+                            std::hint::black_box(&output);
+                        })
+                        .recip()
+                    };
+                    let old = measure(false);
+                    legacy[kind][i] = legacy[kind][i].max(old);
+                    if improved {
+                        let new = measure(true);
+                        short[kind][i] = short[kind][i].max(new);
+                        improved &= new < old * 0.98;
+                    }
+                }
+            }
+        }
+    }
+    let [seconds, decimation] = if improved { short } else { legacy };
+    BridgeProfile {
+        seconds,
+        decimation,
+        optimized: improved,
+    }
+}
+
 /// Measure the machine (about 0.2 s; allocates about 70 MB for the
 /// duration). Call off the real-time thread, once; callers cache it.
 pub fn measure() -> KernelRates {
@@ -410,6 +533,7 @@ pub fn measure() -> KernelRates {
         fft,
         mul_add: mul_add_point(span),
         quantizer,
+        bridge_profile: measure_bridge(),
         elapsed: t0.elapsed(),
     }
 }
@@ -427,6 +551,7 @@ mod tests {
             fft: floor.fft.iter().map(|&(n, t)| (n, t * 3.0)).collect(),
             mul_add: floor.mul_add,
             quantizer: floor.quantizer.iter().map(|&(k, r)| (k, r / 2.0)).collect(),
+            bridge_profile: BridgeProfile::floor(),
             elapsed: Duration::from_millis(200),
         };
         assert!(slow.below(&floor));

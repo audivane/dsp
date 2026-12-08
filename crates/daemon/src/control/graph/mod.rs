@@ -25,7 +25,7 @@
 //! - `watcher`: the handle the control plane holds, and the loop thread it
 //!   starts,
 //! - `facts`: the snapshot published to the control plane and the options the
-//!   watcher starts with,
+//!   watcher starts with (`publish` builds it),
 //! - `snapshot`, `default`: the session default sink, taken, kept and given
 //!   back,
 //! - `routing`: per-stream routing and app rules,
@@ -38,6 +38,7 @@ mod default;
 mod facts;
 mod guard;
 mod node;
+mod publish;
 mod pw_thread;
 mod registry;
 mod routing;
@@ -48,16 +49,18 @@ mod watcher;
 #[cfg(test)]
 mod tests;
 
-pub use facts::{Facts, GraphOptions, SinkFact, StreamFact};
+pub use facts::{DIRECT_SINK_NAME, DSP_SINK_NAME, Facts, GraphOptions, SinkFact, StreamFact};
 pub use snapshot::default_restore_path;
+
+/// What the control plane's messages call the graph and its watcher.
+pub const GRAPH_NAME: &str = "PipeWire graph";
+pub const WATCHER_NAME: &str = "PipeWire graph watcher";
 pub use watcher::GraphWatcher;
 
-use crate::control::volume_guard::{
-    StreamGuards, StreamWrite, VolumeEventLog, stream_cap_db, user_stream_level,
-};
+use crate::control::volume_guard::{StreamGuards, StreamWrite, VolumeEventLog};
 use audivane_protocol::ipc::{
-    AppRule, BlockReason, GuardMode, RpcError, SinkChoice, StreamVolume, StreamVolumeLimit,
-    VOLUME_MIN_DB, VolumeGuard, VolumeSource,
+    AppRule, BlockReason, GuardMode, RpcError, SinkChoice, StreamVolume, VOLUME_MIN_DB,
+    VolumeGuard, VolumeSource,
 };
 use pipewire as pw;
 use pw::metadata::Metadata;
@@ -78,26 +81,18 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use guard::SettledLog;
+use crate::control::stream_level::SettledLog;
 use snapshot::{DefaultSnapshot, RestoreJournalTracker};
 use stream_volume::{Ticket, played_db, report_db};
 
-pub const DSP_SINK_NAME: &str = "audivane_dsp";
-pub const DIRECT_SINK_NAME: &str = "audivane_direct";
-
 /// How often the supervisor re-asserts the system default.
 const DEFAULT_ASSERT_INTERVAL: Duration = Duration::from_millis(500);
-
-/// Supervisor ticks to wait for the `default` metadata contents before
-/// treating "nothing observed" as "no keys set" (only when the metadata global
-/// appeared after start-up; normally the start-up barrier already knows).
-const METADATA_SETTLE_TICKS: u32 = 3;
 
 /// Bounded wait during `Command::Quit` for PipeWire `core.sync` to confirm
 /// default-sink restoration before disconnecting.
@@ -111,6 +106,34 @@ struct Shared {
     /// The `default` metadata global is bound and writable.
     meta_ready: AtomicBool,
     quit: AtomicBool,
+    connected: AtomicBool,
+    connection: Mutex<Connection>,
+    wake: Condvar,
+}
+
+struct Connection {
+    sender: Option<pw::channel::Sender<Command>>,
+    rules: Vec<AppRule>,
+    guard: Option<(VolumeGuard, Arc<VolumeEventLog>)>,
+}
+
+impl Shared {
+    fn on_core_error(&self, id: u32) -> bool {
+        if id != pw::core::PW_ID_CORE {
+            return false;
+        }
+        self.connected.store(false, Ordering::Release);
+        self.meta_ready.store(false, Ordering::Release);
+        true
+    }
+
+    fn disconnect(&self) {
+        self.connected.store(false, Ordering::Release);
+        self.connection.lock().unwrap().sender = None;
+        self.meta_ready.store(false, Ordering::Release);
+        *self.facts.lock().unwrap() = Facts::default();
+        self.generation.fetch_add(1, Ordering::Release);
+    }
 }
 
 enum Command {
@@ -222,8 +245,8 @@ struct Graph {
     /// Other `Audio/Sink` nodes: id -> (`node.name`, `node.description`).
     /// Only read from the registry globals; never bound.
     other_sinks: HashMap<u32, (String, Option<String>)>,
-    meta: Option<Metadata>,
     meta_listener: Option<pw::metadata::MetadataListener>,
+    meta: Option<Metadata>,
     /// Parsed `default.audio.sink`.
     default_sink: Option<String>,
     /// Raw `default.audio.sink` value, `None` when the key is absent.
@@ -235,8 +258,8 @@ struct Graph {
     /// True once the contents of the `default` metadata are known (so
     /// "nothing observed" can be trusted as "no keys set").
     defaults_known: bool,
-    /// Supervisor ticks spent waiting for [`Self::defaults_known`].
-    settle_ticks: u32,
+    /// Sync issued after binding the current `default` metadata proxy.
+    default_metadata_sync: Option<spa::utils::result::AsyncSeq>,
     rules: Vec<AppRule>,
     system_default: bool,
     /// What the default was before we took it over; kept until it is restored.

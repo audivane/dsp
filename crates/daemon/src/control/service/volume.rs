@@ -4,6 +4,50 @@ use super::helpers::*;
 use super::*;
 
 impl Service {
+    /// The outputs whose cards get a hardware slider: the master, then
+    /// the followers.
+    fn hardware_outputs(&self) -> Vec<String> {
+        let cfg = self.config();
+        std::iter::once(cfg.device.clone())
+            .chain(cfg.outputs.followers.iter().map(|f| f.device.clone()))
+            .collect()
+    }
+
+    /// `get_hardware_volume`: each DAC's level, read now.
+    pub(super) fn get_hardware_volume(&self) -> Result<Value, RpcError> {
+        to_value(&self.hw_volume.get_all(&self.hardware_outputs()))
+    }
+
+    /// `set_hardware_volume`: write one DAC's level (coalesced with the
+    /// calls around it) and read it back. Takes no config or mutation
+    /// lock: nothing is stored.
+    pub(super) fn set_hardware_volume(
+        &self,
+        device: &str,
+        level_db: f64,
+    ) -> Result<Value, RpcError> {
+        if !level_db.is_finite() {
+            return Err(RpcError {
+                code: RpcError::INVALID_PARAMS,
+                message: "level_db must be a number of dB".into(),
+            });
+        }
+        match self
+            .hw_volume
+            .set(&self.hardware_outputs(), device, level_db)
+        {
+            Ok(v) => to_value(&v),
+            Err(e) => Err(RpcError {
+                code: if e == crate::control::hardware_volume::MixerError::NotAnOutput {
+                    RpcError::INVALID_PARAMS
+                } else {
+                    RpcError::BAD_STATE
+                },
+                message: crate::control::hardware_volume::reason(device, &e),
+            }),
+        }
+    }
+
     /// `set_volume` (`guard: None`) and `set_volume_guarded` (`guard:
     /// Some((if_instance, if_revision))`, compare-and-set).
     /// Absent level fields keep their current value.

@@ -17,7 +17,7 @@ import { MAX_STAGE_OVERLAP_FRAMES, MIN_STAGE_OVERLAP_FRAMES, validStageOverlapFr
 import { MAX_QUANTUM, MIN_QUANTUM, validQuantum } from "../../lib/bufferSize";
 import { normalizeTilt } from "../../lib/tilt";
 import { parseApo } from "../../lib/apo";
-import { type ChainConfig, type ConvolutionConfig, type EngineConfig, type FilterDesign, type HarmonicsSpectrumTrace, type PresetPart, type RateTarget, type ResponseWindowRequest, type SelfTestResult, type SetStreamVolumeParams, type SetVarispeedParams, type SetVolumeGuardedParams, type SetVolumeParams, type SinkChoice, type UpsamplerConfig, type UpsamplerResponse, BALANCE_MAX_DB, VOLUME_MAX_DB, VOLUME_MIN_DB } from "../types";
+import { type ChainConfig, type ConvolutionConfig, type EngineConfig, type FilterDesign, type HardwareVolume, type HarmonicsSpectrumTrace, type PresetPart, type RateTarget, type ResponseWindowRequest, type SelfTestResult, type SetStreamVolumeParams, type SetVarispeedParams, type SetVolumeGuardedParams, type SetVolumeParams, type SinkChoice, type UpsamplerConfig, type UpsamplerResponse, BALANCE_MAX_DB, VOLUME_MAX_DB, VOLUME_MIN_DB } from "../types";
 import { type MockPreset, capsFor, chainB, defaultChain, normalizeAbWithChainA, normalizeDcBlock, presetKey } from "./model";
 import type { MockDaemon } from "./daemon";
 import { mockFitSources } from "./harmonicsFit";
@@ -504,6 +504,26 @@ export const handleMethods = {
         cfg.volume = { ...cfg.volume, volume_db: this.volume.volume_db, balance_db: v.balance_db, muted: v.muted };
         this.emitConfig();
         return this.volumeStatus();
+      }
+      case "get_hardware_volume":
+      case "set_hardware_volume": {
+        const card = (d: string) => /CARD=([^,]+)/.exec(d)?.[1] ?? d;
+        const outputs = [cfg.device, ...cfg.outputs.followers.map((f) => f.device)];
+        const groups: string[][] = [];
+        for (const o of outputs) {
+          const g = groups.find((x) => card(x[0]) === card(o));
+          if (g) {
+            if (!g.includes(o)) g.push(o);
+          } else groups.push([o]);
+        }
+        const entry = (g: string[]): HardwareVolume => ({ device: g[0], outputs: g, available: true, control: "PCM", level_db: this.hwLevels.get(card(g[0])) ?? -20, min_db: -100, max_db: 0 });
+        if (method === "get_hardware_volume") return groups.map(entry);
+        const q = params as { device: string; level_db: number };
+        const g = groups.find((x) => x.includes(q.device));
+        if (!g) this.bad(`${JSON.stringify(q.device)} is not one of Audivane's outputs.`);
+        if (!Number.isFinite(q.level_db)) this.bad("level_db must be a number of dB");
+        this.hwLevels.set(card(g[0]), Math.floor(Math.max(-100, Math.min(0, q.level_db)) * 2) / 2);
+        return entry(g);
       }
       case "list_presets":
         return this.listPresets();

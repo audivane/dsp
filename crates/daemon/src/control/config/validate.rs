@@ -8,14 +8,19 @@ use audivane_protocol::ipc::{MAX_STAGE_OVERLAP_FRAMES, MIN_STAGE_OVERLAP_FRAMES}
 /// Validate a complete engine config. Errors are user-facing strings that name
 /// the offending field; the IPC layer turns them into `INVALID_PARAMS`.
 pub fn validate(cfg: &EngineConfig) -> Result<(), String> {
-    if cfg.device.trim().is_empty() {
-        return Err("device must not be empty (e.g. \"hw:0,0\")".into());
-    }
-    if !cfg.device.starts_with("hw:") {
-        return Err(format!(
-            "device {:?} must be an ALSA `hw:` device such as \"hw:0,0\"",
-            cfg.device
-        ));
+    // Without an output driver on this OS nothing opens the device, so any
+    // name (or none) is kept as it is. On Windows the device is an endpoint
+    // id or name, and an empty one waits for an endpoint to appear.
+    if crate::engine::HAS_OUTPUT_DRIVER && cfg!(target_os = "linux") {
+        if cfg.device.trim().is_empty() {
+            return Err("device must not be empty (e.g. \"hw:0,0\")".into());
+        }
+        if !cfg.device.starts_with("hw:") {
+            return Err(format!(
+                "device {:?} must be an ALSA `hw:` device such as \"hw:0,0\"",
+                cfg.device
+            ));
+        }
     }
     if cfg.formats.is_empty() {
         return Err("formats must list at least one sample format".into());
@@ -270,10 +275,10 @@ pub fn validate_varispeed_budget(cfg: &EngineConfig) -> Result<(), String> {
         let ratio = resolve_rate_ratio(cfg.chain.upsampler.target, rate);
         check_varispeed_budget(cfg, rate, ratio)?;
         if let Some((cap, buildable)) = max_any {
-            for candidate in audivane_io_pw::lifecycle::max_rate_any_ladder(
+            for candidate in audivane_io_core::lifecycle::max_rate_any_ladder(
                 rate,
                 cap,
-                &audivane_io_pw::lifecycle::MASK_OUTPUT_RATES,
+                &audivane_io_core::lifecycle::MASK_OUTPUT_RATES,
                 audivane_protocol::MAX_INTEGER_RATIO,
                 buildable,
             ) {
@@ -475,7 +480,7 @@ pub fn caps_view(
 
 /// Check an explicit output rate against what the open device reports: it must
 /// play that rate in one of the configured formats (the check ALSA's open plan
-/// makes, [`audivane_io_alsa::plan_open`]; empty formats mean the driver's
+/// makes, [`audivane_io_core::output_plan::plan_open`]; empty formats mean the driver's
 /// preference). `caps` is the probe of the device the engine has open (`None`:
 /// anything [`validate`] accepts passes).
 pub fn validate_against_device(
@@ -489,7 +494,7 @@ pub fn validate_against_device(
     // viewed for: a return to a pair with more rates is never refused.
     let caps = &caps_view(cfg, caps);
     let formats: &[audivane_protocol::SampleFormat] = if cfg.formats.is_empty() {
-        &audivane_io_alsa::FORMAT_PREFERENCE
+        &audivane_io_core::output_plan::FORMAT_PREFERENCE
     } else {
         &cfg.formats
     };
@@ -630,7 +635,7 @@ pub(super) fn validate_automatic(
     let cheapest_input = |r: RateRatio| {
         ALLOWED_RATES.iter().copied().find(|&input| {
             r.output_rate(input)
-                .is_some_and(|out| audivane_io_pw::lifecycle::MASK_OUTPUT_RATES.contains(&out))
+                .is_some_and(|out| audivane_io_core::lifecycle::MASK_OUTPUT_RATES.contains(&out))
         })
     };
     let mut rational: Vec<_> = rational

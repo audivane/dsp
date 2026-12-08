@@ -86,7 +86,7 @@ export function Sidebar() {
   // that (a fallback or a fractional landing) rather than the target.
   const upsLive =
     status && cfg.dsp_enabled && status.active_sink !== "direct" && (status.state === "playing" || status.state === "ready") && status.rate_ratio
-      ? { graphRate: status.graph_rate, outputRate: status.output_rate, ratio: status.rate_ratio }
+      ? { graphRate: status.graph_rate, outputRate: status.output_rate, ratio: status.rate_ratio, bridge: status.fractional_bridges?.[status.ab?.current === "b" ? 1 : 0] }
       : null;
   const dev = devices.length ? st.currentDevice() : undefined;
   const eqSub = (() => {

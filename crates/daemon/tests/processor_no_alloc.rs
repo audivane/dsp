@@ -8,7 +8,7 @@ use audivane_dsp_daemon::engine::processor::{
     ActiveChain, DaemonProcessor, MeterBank, PendingSwap, RtDspCmd,
 };
 use audivane_dsp_daemon::engine::spectrum::SpectrumRt;
-use audivane_io_pw::EngineAudioProcessor;
+use audivane_io_core::driver::EngineAudioProcessor;
 use audivane_protocol::RateRatio;
 use audivane_protocol::ipc::{AbSide, SinkChoice};
 use audivane_protocol::{Band, ChainConfig, ConvolutionConfig, EqProfile, FilterType, RateTarget};
@@ -973,10 +973,10 @@ fn rt_x64_blocks_swaps_and_taps_never_allocate() {
 fn rt_varispeed_stage_and_reopen_never_allocate() {
     use audivane_dsp_core::varispeed::{Varispeed, VarispeedSpec};
     use audivane_dsp_daemon::engine::varispeed::VarispeedRtCmd;
-    use audivane_io_pw::varispeed_rt::{
+    use audivane_io_core::varispeed_rt::{
         VarispeedCommandSlot, VarispeedDriver, VarispeedDriverStatus,
     };
-    use audivane_io_pw::varispeed_sched::{PullKind, Timing};
+    use audivane_io_core::varispeed_sched::{PullKind, Timing};
 
     let (_cmd_tx, cmd_rx) = rtrb::RingBuffer::new(16);
     let (mut swap_tx, swap_rx) = rtrb::RingBuffer::new(8);
@@ -1130,9 +1130,9 @@ fn rt_varispeed_stage_and_reopen_never_allocate() {
 fn rt_varispeed_driver_steps_never_allocate() {
     use audivane_dsp_core::varispeed::{Varispeed, VarispeedSpec};
     use audivane_dsp_daemon::engine::varispeed::VarispeedRtCmd;
-    use audivane_io_pw::varispeed_loop::{self as vsl, PeriodBufs, PeriodPlan, VsDelay, VsGraph};
-    use audivane_io_pw::varispeed_rt::{Pull, VarispeedCommandSlot, VarispeedDriver};
-    use audivane_io_pw::varispeed_sched::{PullKind, RING_ALLOC_FRAMES, Timing};
+    use audivane_io_core::varispeed_loop::{self as vsl, PeriodBufs, PeriodPlan, VsDelay, VsGraph};
+    use audivane_io_core::varispeed_rt::{Pull, VarispeedCommandSlot, VarispeedDriver};
+    use audivane_io_core::varispeed_sched::{PullKind, RING_ALLOC_FRAMES, Timing};
 
     struct Graph {
         now: u64,
@@ -2020,8 +2020,8 @@ fn rt_measurement_playback_never_allocates() {
         master_block(&mut proc, pcm.t_ns);
     }
     prime_device(&mut pcm, &mut rt).unwrap();
-    let job = |chain| {
-        Arc::new(MeasureJob::new(
+    let job = |chain, ceiling| {
+        let job = MeasureJob::new(
             chain,
             true,
             1e-5,
@@ -2039,9 +2039,17 @@ fn rt_measurement_playback_never_allocates() {
                 )
                 .with_readings(4096),
             ],
-        ))
+        );
+        Arc::new(match ceiling {
+            Some(db) => job.with_ceiling_dbfs(db),
+            None => job,
+        })
     };
-    let jobs = [job(MeasureChain::Bypass), job(MeasureChain::Active)];
+    let jobs = [
+        job(MeasureChain::Bypass, None),
+        job(MeasureChain::Active, None),
+        job(MeasureChain::Active, Some(-24.0)),
+    ];
     for (n, j) in jobs.iter().enumerate() {
         // The control side's posts (they box the job) stay outside.
         controls.measure_slot().post(Some((Arc::clone(j), 1)));
@@ -2073,6 +2081,12 @@ fn rt_measurement_playback_never_allocates() {
         slot.reclaim();
         controls.measure_slot().reclaim();
         assert!(j.s0().is_some(), "armed");
+        if n == 2 {
+            assert_eq!(
+                j.any_fault(),
+                audivane_dsp_daemon::engine::measure::MeasureFault::OverCeiling
+            );
+        }
         // The master's DAC readings were taken (into the buffer built on
         // the control side).
         assert!(!j.devices[0].readings.snapshot().is_empty());
@@ -2080,4 +2094,33 @@ fn rt_measurement_playback_never_allocates() {
         assert!(j.released.load(Ordering::Acquire));
         assert_eq!(Arc::strong_count(j), 1, "the threads let go of the job");
     }
+
+    let job = Arc::new(MeasureJob::new(
+        MeasureChain::Active,
+        true,
+        1e-5,
+        4_800,
+        48_000,
+        vec![MeasureDevice::new(
+            None,
+            48_000,
+            48_000,
+            vec![(1, vec![0.25; 48_000])],
+            4_800,
+        )],
+    ));
+    slot.post(Some((Arc::clone(&job), 0)));
+    assert_no_alloc("restarting a measurement output", || {
+        for i in 0..8 {
+            master_block(&mut proc, pcm.t_ns + i * 21_333_333);
+        }
+        let device = &job.devices[0];
+        assert!(device.pos.load(Ordering::Acquire) > 0 && !device.finished(false));
+        proc.stream_prepared();
+        assert!(device.finished(false));
+    });
+    slot.post(None);
+    proc.poll_updates(SinkChoice::Dsp, 48_000, RateRatio::ONE, true);
+    slot.reclaim();
+    assert_eq!(Arc::strong_count(&job), 1);
 }

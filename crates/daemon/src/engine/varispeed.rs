@@ -5,7 +5,7 @@
 //!
 //! The stage (`dsp_core::varispeed::Varispeed`) runs once, in the
 //! processor, before the chains. The driver's scheduler reaches it through
-//! [`audivane_io_pw::varispeed_rt::VarispeedPort`]; the processor asks the
+//! [`audivane_io_core::varispeed_rt::VarispeedPort`]; the processor asks the
 //! slot whether a stage runs for a block, and runs it on the block's
 //! source frames before handing the chains its output.
 //!

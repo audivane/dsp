@@ -560,6 +560,7 @@ impl AbChain {
             a.irs,
             ratio_a,
             binaural_a,
+            2 * crate::design::budget::RATIONAL_SWAP_PIPELINES,
         )?;
         // B's stages are built with A's bits and dither: an automatic
         // (`match_output`) filter budget then resolves the same on both
@@ -579,6 +580,7 @@ impl AbChain {
             b.irs,
             ratio_b,
             binaural_b,
+            2 * crate::design::budget::RATIONAL_SWAP_PIPELINES,
         )?;
 
         let latency_out = pipeline_a.latency_out.max(pipeline_b.latency_out);
@@ -774,8 +776,8 @@ impl AbChain {
     /// [`Chain::attach_workers`] for both sides (one block hands out both
     /// sides' lanes, then waits). Returns whether either side uses them.
     pub fn attach_workers(&mut self, pool: &Arc<LanePool>) -> bool {
-        let a = self.a.split(pool);
-        let b = self.b.split(pool);
+        let a = self.a.split(pool, true);
+        let b = self.b.split(pool, true);
         a || b
     }
 
@@ -834,6 +836,11 @@ impl AbChain {
     /// The word A's quantizer writes, bits.
     pub fn output_bits(&self) -> u32 {
         self.quantizer.bits()
+    }
+
+    /// Whether only the A chain is routed to the output.
+    pub fn settled_on_a(&self) -> bool {
+        self.current == Side::A && self.fade.pos >= self.fade.len
     }
 
     fn side_has_harmonics(&self, side: Side) -> bool {
@@ -1186,6 +1193,27 @@ impl AbChain {
 
     pub fn dc_block_b_mut(&mut self) -> Option<&mut DcBlock> {
         self.b.dc_block.as_mut()
+    }
+
+    pub fn upsampler_callbacks(&self) -> [crate::design::budget::Callback; 2] {
+        [self.a.upsampler_callback, self.b.upsampler_callback]
+    }
+
+    /// Identities of the prepared upsamplers on sides A and B.
+    pub fn upsampler_hashes(&self) -> [u64; 2] {
+        [self.a.upsampler_hash, self.b.upsampler_hash]
+    }
+
+    pub fn swap_load(&self) -> f64 {
+        self.a.swap_load
+    }
+
+    pub fn set_swap_load(&mut self, load: f64) {
+        self.a.swap_load = load;
+    }
+
+    pub fn fractional_rungs(&self) -> [Option<u32>; 2] {
+        [self.a.fractional_rung, self.b.fractional_rung]
     }
 
     pub fn ratio(&self) -> RateRatio {

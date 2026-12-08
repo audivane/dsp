@@ -1,5 +1,5 @@
 // Screenshots of the mock-transport app for the website and README.
-// Usage: npm run build && npm run screenshots:showcase -- <outDir> [--skins light,graphite]
+// Usage: npm run build && npm run screenshots:showcase -- <outDir> [--skins light,dark]
 // Add --set readme for the README captures, or --shots app,harmonics to select a subset.
 //
 // Every shot runs the real UI against the in-memory mock daemon (no engine,
@@ -7,6 +7,7 @@
 // meters, upsampling plots and scripted view selections. Output: PNG files
 // named `<shot>-<skin>.png` at 2x device scale by default.
 import { preview } from "vite";
+import { availableParallelism } from "node:os";
 import { chromium } from "@playwright/test";
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
@@ -17,7 +18,7 @@ const opt = (name, def) => {
   return i >= 0 ? args[i + 1] : def;
 };
 const outDir = resolve(args.find((a, i) => !a.startsWith("--") && !(i > 0 && args[i - 1].startsWith("--"))) ?? "test-results/showcase");
-const skins = opt("--skins", "light,graphite").split(",");
+const skins = opt("--skins", "light,dark").split(",");
 const scale = Number(opt("--scale", "2"));
 mkdirSync(outDir, { recursive: true });
 
@@ -35,6 +36,8 @@ const WEBSITE_SHOTS = [
   // The full window: sidebar signal path, spectrum behind the EQ, status bar meters.
   // Harmonics plays a stock system, so the sidebar shows it on.
   { name: "app", view: "eq", viewport: [1440, 900], clip: null, closeEditor: true, prepare: harmonicsOn },
+  // The full window on the custom Kaiser upsampler: the home page's Upsampling visual.
+  { name: "app-upsampling", view: "ups", viewport: [1440, 900], clip: null, prepare: customRecommended },
 ];
 
 const README_SHOTS = [
@@ -177,45 +180,52 @@ const server = await preview({ preview: { port: 1432, strictPort: false }, logLe
 const url = server.resolvedUrls.local[0];
 const browser = await chromium.launch();
 const errors = [];
-try {
-  for (const skin of skins) {
-    for (const shot of shots) {
-      const [w, h] = shot.viewport ?? [1440, 900];
-      const ctx = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: scale });
-      await ctx.addInitScript(([s, v]) => {
-        localStorage.setItem("avdsp-skin", s);
-        localStorage.setItem("avdsp-ui", JSON.stringify({ view: v, autoPreamp: true }));
-        localStorage.setItem("avdsp-upsampling-advanced", "0");
-      }, [skin, shot.view]);
-      const page = await ctx.newPage();
-      page.on("pageerror", (e) => errors.push(`${skin} ${shot.name}: ${e.message}`));
-      page.on("console", (m) => m.type() === "error" && errors.push(`${skin} ${shot.name}: ${m.text()}`));
-      await page.goto(`${url}?${QUERY}`);
-      await page.waitForSelector(".app");
-      if (shot.closeEditor) {
-        const close = page.getByRole("button", { name: "Close editor" });
-        if (await close.count()) await close.click();
-      }
-      if (shot.prepare) await shot.prepare(page);
-      if (shot.clip) await page.waitForSelector(shot.clip);
-      const toast = page.locator(".toast").getByRole("button", { name: "Dismiss" }).first();
-      if (await toast.isVisible()) await toast.click();
-      // Let the simulated meters and spectrum settle.
-      await page.waitForTimeout(shot.settleMs ?? 1500);
-      const file = resolve(outDir, `${shot.name}-${skin}.png`);
-      if (shot.clipTo) {
-        // From the top of `clip` to the bottom of `clipTo` (the view head to the plots).
-        const start = page.locator(shot.clip).first();
-        await start.evaluate((el) => el.scrollIntoView({ block: "start" }));
-        const a = await start.boundingBox();
-        const b = await page.locator(shot.clipTo).first().boundingBox();
-        await page.screenshot({ path: file, animations: "disabled", clip: { x: a.x, y: a.y, width: a.width, height: b.y + b.height - a.y } });
-      } else if (shot.clip) await page.locator(shot.clip).first().screenshot({ path: file, animations: "disabled" });
-      else await page.screenshot({ path: file, animations: "disabled" });
-      console.log(file);
-      await ctx.close();
-    }
+// Each shot gets its own browser context, so shots run in parallel: the
+// settle waits dominate, not CPU. AUDIVANE_CPUS (or the CPU count) sizes the pool.
+const jobs = skins.flatMap((skin) => shots.map((shot) => ({ skin, shot })));
+const poolSize = Math.max(1, Math.min(6, Number(process.env.AUDIVANE_CPUS) || Math.floor(availableParallelism() / 2), jobs.length));
+async function capture({ skin, shot }) {
+  const [w, h] = shot.viewport ?? [1440, 900];
+  const ctx = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: scale });
+  await ctx.addInitScript(([s, v]) => {
+    localStorage.setItem("avdsp-skin", s);
+    localStorage.setItem("avdsp-ui", JSON.stringify({ view: v, autoPreamp: true }));
+    localStorage.setItem("avdsp-upsampling-advanced", "0");
+  }, [skin, shot.view]);
+  const page = await ctx.newPage();
+  page.on("pageerror", (e) => errors.push(`${skin} ${shot.name}: ${e.message}`));
+  page.on("console", (m) => m.type() === "error" && errors.push(`${skin} ${shot.name}: ${m.text()}`));
+  await page.goto(`${url}?${QUERY}`);
+  await page.waitForSelector(".app");
+  if (shot.closeEditor) {
+    const close = page.getByRole("button", { name: "Close editor" });
+    if (await close.count()) await close.click();
   }
+  if (shot.prepare) await shot.prepare(page);
+  if (shot.clip) await page.waitForSelector(shot.clip);
+  const toast = page.locator(".toast").getByRole("button", { name: "Dismiss" }).first();
+  // The toast can leave on its own while we click: never wait on it.
+  if (await toast.isVisible()) await toast.click({ timeout: 2000 }).catch(() => {});
+  // Let the simulated meters and spectrum settle.
+  await page.waitForTimeout(shot.settleMs ?? 1500);
+  const file = resolve(outDir, `${shot.name}-${skin}.png`);
+  if (shot.clipTo) {
+    // From the top of `clip` to the bottom of `clipTo` (the view head to the plots).
+    const start = page.locator(shot.clip).first();
+    await start.evaluate((el) => el.scrollIntoView({ block: "start" }));
+    const a = await start.boundingBox();
+    const b = await page.locator(shot.clipTo).first().boundingBox();
+    await page.screenshot({ path: file, animations: "disabled", clip: { x: a.x, y: a.y, width: a.width, height: b.y + b.height - a.y } });
+  } else if (shot.clip) await page.locator(shot.clip).first().screenshot({ path: file, animations: "disabled" });
+  else await page.screenshot({ path: file, animations: "disabled" });
+  console.log(file);
+  await ctx.close();
+}
+try {
+  let next = 0;
+  await Promise.all(Array.from({ length: poolSize }, async () => {
+    while (next < jobs.length) await capture(jobs[next++]);
+  }));
 } finally {
   await browser.close();
   await server.close();

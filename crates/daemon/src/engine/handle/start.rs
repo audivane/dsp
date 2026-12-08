@@ -46,6 +46,7 @@ struct Startup {
     dac_bits: Option<Arc<AtomicU32>>,
     swap_state: Option<Arc<AtomicU64>>,
     chain_generation: Arc<AtomicU64>,
+    fractional_rungs: Arc<AtomicU32>,
     rt_drain_paused: Arc<AtomicBool>,
     has_pending_swap: Arc<AtomicBool>,
     vs_host: Option<varispeed::VarispeedHost>,
@@ -53,7 +54,7 @@ struct Startup {
     /// The non-RT side, then the driver and the reaper.
     builder: Option<Arc<Mutex<BuilderState>>>,
     waker_slot: Option<Arc<OnceLock<DriverWaker>>>,
-    driver: Option<EngineDriverHandle>,
+    driver: Option<PlatformDriver>,
     sink_requests: Option<std::sync::mpsc::Receiver<SinkVolumeRequest>>,
     reaper_stop: Option<Arc<AtomicBool>>,
     reaper_paused: Option<Arc<AtomicBool>>,
@@ -109,7 +110,7 @@ impl Startup {
             cfg.dsp_enabled,
             DEFAULT_CHANNELS,
             init_max_block,
-            MAX_DSP_RATIO.max(desired_ratio.up.div_ceil(desired_ratio.down) as usize),
+            MAX_DSP_RATIO.max(audivane_io_core::driver::CARRY_MAX_FRAMES),
             init_rate,
             Arc::clone(&ab_side_atomic),
             Arc::clone(&meters),
@@ -132,6 +133,7 @@ impl Startup {
         let shared_volume = processor.volume_handle();
         let dac_bits = processor.dac_bits_handle();
         let chain_generation = processor.active_generation_handle();
+        let fractional_rungs = processor.fractional_rungs_handle();
         let swap_state = processor.swap_state_handle();
         let rt_drain_paused = processor.swap_drain_paused_handle();
         let has_pending_swap = Arc::new(AtomicBool::new(false));
@@ -166,6 +168,7 @@ impl Startup {
             dac_bits: Some(dac_bits),
             swap_state: Some(swap_state),
             chain_generation,
+            fractional_rungs,
             rt_drain_paused,
             has_pending_swap,
             vs_host: Some(vs_host),
@@ -212,6 +215,7 @@ impl Startup {
         let builder = Arc::new(Mutex::new(BuilderState {
             cfg: cfg.clone(),
             ir_cache: self.ir_cache.take().expect("engine start: IR cache"),
+            built_convolution: None,
             ab_side: AbSide::A,
             ab_gains: None,
             last_rate: self.init_rate,
@@ -341,7 +345,7 @@ impl Startup {
         );
 
         let drv_cfg = to_driver_config(cfg);
-        let driver = EngineDriverHandle::spawn(
+        let driver = PlatformDriver::spawn(
             drv_cfg,
             self.processor.take().expect("engine start: processor"),
             Some(on_negotiated),
@@ -358,7 +362,7 @@ impl Startup {
             let volume_db = mirror.volume_status().volume_db;
             st.reflect_sink_volume(volume_db);
             // The configured followers start with the master.
-            st.sync_followers();
+            st.sync_followers(None);
         }
 
         self.driver = Some(driver);
@@ -479,6 +483,7 @@ impl Startup {
             spectrum: Mutex::new(self.spectrum),
             harmonics_live: Mutex::new(self.harmonics_live),
             chain_generation: self.chain_generation,
+            fractional_rungs: self.fractional_rungs,
             driver: self.driver.expect("engine start: driver"),
             device_name: Mutex::new(cfg.device.clone()),
             reaper_stop: self.reaper_stop.expect("engine start: reaper stop"),
@@ -487,6 +492,7 @@ impl Startup {
             varispeed_applied: self.varispeed_applied,
             reaper_thread: Mutex::new(self.reaper_thread),
             measure_slot: self.measure_slot,
+            measure_revision: Arc::new(measure::Revision::default()),
             measure_retired: self.measure_retired.expect("engine start: measure retired"),
         }
     }

@@ -66,6 +66,144 @@ pub struct MeasurePlayRequest {
     pub lead_in_ms: f64,
 }
 
+/// The reservation-based measurement API. A distinct method keeps older
+/// daemons from ignoring a ceiling or treating a targeted stop as global.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum MeasureRunRequest {
+    Reserve {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        client: Option<String>,
+        /// Replay key for the current reservation, scoped to the client label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        nonce: Option<String>,
+    },
+    Play {
+        run_id: String,
+        #[serde(flatten)]
+        play: MeasurePlayRequest,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "super::envelope::deserialize_some"
+        )]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        ceiling_dbfs: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        expect: Option<MeasureExpect>,
+    },
+    Status {
+        run_id: String,
+    },
+    Stop(MeasureStopTarget),
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(untagged, deny_unknown_fields)]
+pub enum MeasureStopTarget {
+    Run { run_id: String },
+    Reservation { nonce: String, client: String },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct MeasureExpect {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub main_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub calibration_revision: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum MeasureErrorCode {
+    Busy,
+    Cancelled,
+    DuplicateId,
+    ReservationExpired,
+    UnknownId,
+    OverCeiling,
+    PreconditionFailed,
+    RouteInvalid,
+    DeviceLost,
+    StopUnconfirmed,
+    InvalidParams,
+    PlaybackFailed,
+}
+
+/// A machine-readable explanation for a precondition failure or unknown ID.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum MeasureErrorReason {
+    MainDevice,
+    Calibration,
+    /// The engine's configuration changed and the failed check is ambiguous.
+    Configuration,
+    /// This instance issued the ID and discarded its terminal record.
+    Evicted,
+    /// This instance did not issue the supplied ID.
+    NeverIssued,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum MeasureResult {
+    Done,
+    Stopped,
+    Error,
+    Cancelled,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum MeasureRunOutcome {
+    Reserved {
+        run_id: String,
+        expires_in_ms: u32,
+    },
+    Status {
+        status: MeasureStatus,
+    },
+    Stopped {
+        status: MeasureStatus,
+    },
+    AlreadyEnded {
+        status: MeasureStatus,
+    },
+    CancelledBeforeStart {
+        status: MeasureStatus,
+    },
+    Error {
+        code: MeasureErrorCode,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        reason: Option<MeasureErrorReason>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        status: Option<MeasureStatus>,
+    },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct MeasureRunReply {
+    pub instance: String,
+    #[serde(flatten)]
+    pub outcome: MeasureRunOutcome,
+}
+
 /// Where a measurement is.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
@@ -74,6 +212,10 @@ pub enum MeasureState {
     /// None has run since the daemon started.
     #[default]
     Idle,
+    /// A reservation occupies the slot but has yet to submit a file.
+    Reserved,
+    /// A reservation expired or was stopped before submitting a file.
+    Cancelled,
     /// Waiting for the engine to play and the followers to lock, loading
     /// and resampling the file.
     Preparing,
@@ -89,6 +231,26 @@ pub enum MeasureState {
     Stopped,
     /// Ended early: see `error`.
     Error,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct MeasureCeilingPreflight {
+    pub device: String,
+    pub ceiling_dbfs: f64,
+    pub estimated_peak_dbfs: f64,
+    pub by_db: f64,
+    pub gain_db: f64,
+}
+
+/// The first output block that would have exceeded an explicit ceiling.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct MeasureOverCeiling {
+    pub ceiling_dbfs: f64,
+    pub pre_cap_peak_dbfs: f64,
+    /// Seconds from the start of this device's measurement lead-in.
+    pub at_s: f64,
 }
 
 /// One device's part of a measurement, and its timing.
@@ -127,12 +289,17 @@ pub struct MeasureDeviceTiming {
     /// `continuity`).
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub frames_played: u64,
-    /// Samples the measurement clamped at its ceiling (−1 dBFS) on this
-    /// device: the file plus the keepalive (and a resampler's overshoot),
-    /// or in `active` without a limiter the chain's whole output.
+    /// Samples the measurement clamped at its ceiling on this device.
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub clamped_samples: u64,
+    /// Largest submitted PCM sample in dBFS, or null for silence.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub peak_dbfs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub over_ceiling: Option<MeasureOverCeiling>,
     /// The device's DAC played the last frame the measurement touched.
     #[serde(default)]
     pub drained: bool,
@@ -187,6 +354,34 @@ pub struct MeasureStatus {
     /// Counts runs since the daemon started (0: none).
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub run: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub instance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub client: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub result: Option<MeasureResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub error_code: Option<MeasureErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub reason: Option<MeasureErrorReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub ceiling_dbfs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub ceiling_preflight: Option<MeasureCeilingPreflight>,
+    /// The run's output has drained or its PCM queue was dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub output_ended: Option<bool>,
     pub state: MeasureState,
     pub error: Option<String>,
     pub file: Option<String>,
@@ -210,4 +405,94 @@ pub struct MeasureStatus {
     pub devices: Vec<MeasureDeviceTiming>,
     /// What the engine did to play it (e.g. a resampling).
     pub notes: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_stop_accepts_one_complete_target() {
+        use serde_json::json;
+
+        for params in [
+            json!({"op": "stop", "run_id": "opaque"}),
+            json!({"op": "stop", "nonce": "token", "client": "roomcal"}),
+        ] {
+            let raw = json!({"id": 1, "method": "measure_run", "params": params});
+            let request: Request = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(serde_json::to_value(request).unwrap(), raw);
+        }
+        for params in [
+            json!({"op": "stop"}),
+            json!({"op": "stop", "nonce": "token"}),
+            json!({"op": "stop", "client": "roomcal"}),
+            json!({"op": "stop", "run_id": "opaque", "nonce": "token", "client": "roomcal"}),
+        ] {
+            assert!(serde_json::from_value::<MeasureRunRequest>(params).is_err());
+        }
+    }
+
+    #[test]
+    fn scoped_play_uses_the_measurement_fields_inside_params() {
+        let raw = serde_json::json!({
+            "id": 1,
+            "method": "measure_run",
+            "params": {
+                "op": "play",
+                "run_id": "opaque",
+                "file": "/stimulus.wav",
+                "routes": [{"device": "master", "channel": 0}],
+                "chain": "active",
+                "ceiling_dbfs": -18.0,
+                "expect": {"main_device": "hw:CARD=USB,DEV=0", "calibration_revision": "opaque-rev"}
+            },
+        });
+        let request: Request = serde_json::from_value(raw).unwrap();
+        let Call::MeasureRun(MeasureRunRequest::Play {
+            play,
+            ceiling_dbfs,
+            expect,
+            ..
+        }) = &request.call
+        else {
+            panic!("expected scoped play");
+        };
+        assert_eq!(play.chain, MeasureChain::Active);
+        assert_eq!(*ceiling_dbfs, Some(-18.0));
+        assert_eq!(
+            expect.as_ref().unwrap().calibration_revision.as_deref(),
+            Some("opaque-rev")
+        );
+        let wire = serde_json::to_value(request).unwrap();
+        assert_eq!(wire["params"]["file"], "/stimulus.wav");
+        assert_eq!(wire["params"]["ceiling_dbfs"], -18.0);
+        let legacy: Request = serde_json::from_value(serde_json::json!({
+            "id": 2, "method": "measure_stop"
+        }))
+        .unwrap();
+        assert_eq!(legacy.call, Call::MeasureStop);
+    }
+    #[test]
+    fn explicit_null_ceiling_is_never_an_omitted_ceiling() {
+        let mut request = serde_json::json!({
+            "id": 1,
+            "method": "measure_run",
+            "params": {
+                "op": "play",
+                "run_id": "opaque",
+                "file": "/stimulus.wav",
+                "routes": [{"device": "master", "channel": 0}]
+            },
+        });
+        assert!(serde_json::from_value::<Request>(request.clone()).is_ok());
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!("NaN"),
+            serde_json::json!([]),
+        ] {
+            request["params"]["ceiling_dbfs"] = value;
+            assert!(serde_json::from_value::<Request>(request.clone()).is_err());
+        }
+    }
 }

@@ -6,11 +6,12 @@
     <title>Audivane DSP</title>
     <script>
       (function () {
-        var skin = "graphite";
+        var skin = "dark";
         try { skin = localStorage.getItem("avdsp-skin") || skin; } catch (e) {}
+        if (skin === "midnight" || skin === "graphite") skin = "dark";
         var dark = false;
         try { dark = window.matchMedia("(prefers-color-scheme: dark)").matches; } catch (e) {}
-        document.documentElement.setAttribute("data-skin", skin === "system" ? (dark ? "graphite" : "light") : skin);
+        document.documentElement.setAttribute("data-skin", skin === "system" ? (dark ? "dark" : "light") : skin);
       })();
     </script>
   </head>

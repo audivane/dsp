@@ -167,8 +167,12 @@
 //! Value and slope are continuous at `±1`, so a chain at exactly 0 dBFS
 //! has no corner at its peaks (with the excess passed at unity, a
 //! single-ended amp's H7 to H9 jumped from about -120 dBc to -85 there).
-//! In a stage of one layer, the bank passes the excess at unity slope.
-//! A clipping core processes the overs through its own curve.
+//! In a stage of one layer, the bank passes the excess at unity slope,
+//! except in a wired approximation with no current fit: there a single
+//! static Chebyshev layer reads `PastEdge` as in a chain, and plays the
+//! wired clip core instead when the device's certified input reach passes
+//! the curve's own edge `1 / d`. A clipping core processes the overs
+//! through its own curve.
 //!
 //! **Bound.** The single-layer composition `B_bank(L − Σ g) + …` assumes
 //! every part sees the same `x`; in a chain it is composed stage by stage.
@@ -222,6 +226,23 @@
 //! `R ‖h‖₁`, so the stage's is the layers' reach times the filter's
 //! certified L1 norm ([`Harmonics::output_l1`]): `peak_reach(B, 1) · L1`
 //! ([`Harmonics::peak_gain_db`]; the A/B headroom composes it the same way).
+//!
+//! # Input high-pass
+//!
+//! A fitted device (an Approximation in a wired path) can carry its
+//! circuit's sub-sonic coupling as a cascade of first-order high-passes
+//! after its input trim and before its layers
+//! ([`crate::harmonics_input_hp`], [`audivane_protocol::HarmonicsInputHighPass`]):
+//! DC never reaches the layers, so a Source's offset neither passes nor
+//! moves the curves' operating point, as in the circuit. Its corners are
+//! measured from the circuit when it is fitted.
+//!
+//! **Bound.** The cascade is linear, so for inputs within `±R` it puts out
+//! at most `R ‖h‖₁` (its certified L1 norm, just under 2 for one corner);
+//! the layers' reach is then composed from that (`peak_reach` continues
+//! past full scale), and the output stage multiplies the result as above:
+//! `L1_out · peak_reach([trim, ‖h‖₁, B], 1)`. A sub-sonic square within
+//! full scale reaches that bound; music does not come near it.
 //!
 //! **Live tap.** The chain's live tap ([`crate::chain::HarmonicsTap`])
 //! reads the whole path, from its input to the output stage and the load

@@ -1,16 +1,19 @@
 // Volume settings (not the level): the ceiling, what the desktop slider
-// does, and the guard against apps getting louder. The volume is digital;
-// the DAC's mixer is never written.
+// does, the guard against apps getting louder, and (Linux) each DAC's own
+// hardware level. The volume is digital; the engine never writes a DAC's
+// mixer, only the hardware slider here does.
 // Written with get_config + set_config, like `avdsp ctl volume`, with the level,
 // balance and mute left out: those stay with the top bar's guarded writes.
 // Each box checks the engine's bounds before anything is sent.
 
 import type { BlockedVolumeChange, GuardMode, SinkVolumePolicy, VolumeConfig } from "../api/types";
 import { fmtDb, fmtInt } from "../lib/format";
+import { onWindows } from "../lib/platform";
 import { hardwareMuteText, volumeFieldProblem } from "../lib/volumeSettings";
 import { store, useApp } from "../store/store";
 import { Seg } from "../components/Seg";
 import { InlineError, NumField } from "../components/StageParts";
+import { HardwareVolumeRows } from "./HardwareVolume";
 
 const REASON: Record<string, string> = {
   locked: "held by the lock",
@@ -40,6 +43,7 @@ export function VolumeSettings() {
   }
   const set = (fn: (v: VolumeConfig) => VolumeConfig) => void st.setVolumeSettings(fn);
   const g = vol.guard;
+  const win = onWindows();
   const noRiseLimit = g.max_rise_db_per_s === 0;
   return (
     <div className="panel vol-panel" aria-labelledby="vol-title">
@@ -57,14 +61,17 @@ export function VolumeSettings() {
         <span className="hint">{vol.max_volume_db === null ? "No ceiling" : `The volume never goes above ${fmtDb(vol.max_volume_db, 1)} dB`}</span>
       </div>
       <div className="row">
-        <span className="k" title="What the desktop volume slider (and media keys, pavucontrol) does on the Audivane outputs.">
+        <span className="k" title={win ? "How Windows endpoint volume controls Audivane." : "What the desktop volume slider (and media keys, pavucontrol) does on the Audivane outputs."}>
           Desktop slider
         </span>
         <Seg<SinkVolumePolicy>
           label="Desktop volume slider"
           value={vol.sink_volume}
           onChange={(sink_volume) => set((v) => ({ ...v, sink_volume }))}
-          options={[
+          options={win ? [
+            ["follow", "Controls Audivane", "Both Windows Audivane sliders control the same volume and mute. The volume ceiling and guard apply to both."],
+            ["ignore", "Off", "The Windows Audivane sliders have no effect. Audivane's own volume controls and shortcuts remain available."],
+          ] : [
             ["follow", "Controls Audivane", "The desktop slider moves Audivane's volume (with the ceiling and guard), and PipeWire passes the audio untouched."],
             ["ignore", "Left to PipeWire", "The desktop slider scales the audio inside PipeWire, before Audivane sees it. Below 100% the output is not bit-perfect."],
           ]}
@@ -125,6 +132,7 @@ export function VolumeSettings() {
         </div>
       )}
       {status?.last_blocked && <p className="blocked">{blockedText(status.last_blocked)}</p>}
+      {!win && <HardwareVolumeRows />}
       <InlineError slot="volume" />
     </div>
   );

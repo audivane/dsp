@@ -11,7 +11,9 @@
 //! looks at it: closing the main window to the tray destroys it (and drops the
 //! meters and spectrum topics), showing it makes it again; the popup and our
 //! OSD window are made when first needed and destroyed
-//! [`crate::window_life::IDLE_FREE`] after they were last hidden. While the
+//! [`crate::window_life::IDLE_FREE`] after they were last hidden (on
+//! Windows they are made soon after start and kept, see
+//! `windows::prewarm_helpers`). While the
 //! main window is gone the volume keys and the tray wheel are handled here
 //! (`volume_step`) instead of by its store.
 //!
@@ -41,6 +43,8 @@ mod tray;
 mod updates;
 mod windows;
 
+// Called by the tray item. No wheel events reach a Windows tray icon.
+#[cfg(target_os = "linux")]
 pub(crate) use keys::on_tray_scroll;
 pub(crate) use tray::tray_action;
 pub(crate) use windows::{on_tray_click, present_main};
@@ -70,6 +74,17 @@ use windows::{
     main_window, show_main,
 };
 
+/// The AppImage file the app runs from (`$APPIMAGE`, as Tauri resolved it).
+pub(crate) fn env_appimage(env: &tauri::Env) -> Option<std::ffi::OsString> {
+    #[cfg(target_os = "linux")]
+    return env.appimage.clone();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = env;
+        None
+    }
+}
+
 /// First run: start in the tray at login by default, and write the
 /// settings so this happens once.
 fn first_run_defaults(app: &AppHandle, settings: &UiSettings) {
@@ -78,7 +93,7 @@ fn first_run_defaults(app: &AppHandle, settings: &UiSettings) {
         autostart::entry_path(),
         tauri::process::current_binary(&env),
     ) {
-        let exe = autostart::launcher(env.appimage.clone(), binary);
+        let exe = autostart::launcher(env_appimage(&env), binary);
         if let Err(e) = autostart::set_enabled(&path, true, &exe) {
             log::warn!("start at login: {e}");
         }
@@ -234,6 +249,8 @@ pub fn run() {
             if settings.volume_keys {
                 start_keys(&handle);
             }
+            #[cfg(windows)]
+            windows::prewarm_helpers(&handle);
 
             // Event subscription: forwards to the webviews and drives the tray.
             let state = shared.clone();
@@ -249,8 +266,15 @@ pub fn run() {
                         .unwrap_or_else(|e| e.into_inner())
                         .observe_status(&v["data"]);
                     osd_from_status(&h, &state, &v["data"]);
+                    #[cfg(windows)]
+                    keys::endpoint_keys(
+                        &h,
+                        v["data"]["endpoint_volume_keys"].as_bool().unwrap_or(false),
+                    );
                 }
                 if matches!(msg, SubMsg::Down(_) | SubMsg::Connecting) {
+                    #[cfg(windows)]
+                    keys::endpoint_keys(&h, false);
                     state
                         .levels
                         .lock()
@@ -344,7 +368,9 @@ pub fn run() {
             if window.label() == OSD {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
-                    let _ = window.hide();
+                    if let Some(w) = app.get_webview_window(OSD) {
+                        osd::hide_quietly(&w);
+                    }
                     let ticket = state
                         .osd_life
                         .lock()

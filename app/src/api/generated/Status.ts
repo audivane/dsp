@@ -7,6 +7,7 @@ import type { ConvWarning } from "./ConvWarning";
 import type { DeviceCapabilities } from "./DeviceCapabilities";
 import type { EngineLimits } from "./EngineLimits";
 import type { EngineState } from "./EngineState";
+import type { FractionalBridge } from "./FractionalBridge";
 import type { LoadCalibrationStatus } from "./LoadCalibrationStatus";
 import type { OutputsStatus } from "./OutputsStatus";
 import type { OverloadReport } from "./OverloadReport";
@@ -22,8 +23,13 @@ import type { TiltStatus } from "./TiltStatus";
 import type { UnresolvedDevice } from "./UnresolvedDevice";
 import type { VarispeedStatus } from "./VarispeedStatus";
 import type { VolumeStatus } from "./VolumeStatus";
+import type { WindowsEndpointStatus } from "./WindowsEndpointStatus";
 
-export type Status = { version: string, state: EngineState, device: string, 
+export type Status = { version: string, 
+/**
+ * The reservation-based measurement API is available.
+ */
+measure_run?: boolean, state: EngineState, device: string, 
 /**
  * Last error, if `state == Error` (or a recent recoverable one).
  */
@@ -68,6 +74,10 @@ latency_ms: number,
  * DSP off, where the chain is not in the path.
  */
 filter_latency_ms: number, 
+/**
+ * Fractional bridges on the active DSP chain, sides A and B.
+ */
+fractional_bridges?: [FractionalBridge | null, FractionalBridge | null], 
 /**
  * Requested and applied stage overlap. Omitted by older daemons.
  */
@@ -175,6 +185,25 @@ limiter_held_db: number,
  */
 normal_output: string | null, 
 /**
+ * Why routing does not work as configured, when it does not: on
+ * Windows, per-app routing or setting the default output can be
+ * missing (both use undocumented system interfaces); per-app mode
+ * then routes system-wide. `None` when routing works as set.
+ */
+routing_note?: string, 
+/**
+ * Windows handles volume keys for the current default endpoint.
+ */
+endpoint_volume_keys?: boolean, 
+/**
+ * A limit of the current Direct input format, when applicable.
+ */
+direct_note?: string, 
+/**
+ * The Windows virtual endpoint owner. Absent on other backends.
+ */
+windows_endpoints?: WindowsEndpointStatus, 
+/**
  * The fallback in effect after a DSP overload (see [`OverloadReport`]);
  * `None` when the engine runs the config as saved.
  */
@@ -234,6 +263,10 @@ limits: EngineLimits | null,
  * device that keeps failing to open is retried).
  */
 waiting_for_device: boolean, 
+/**
+ * A PipeWire client is waiting to reconnect.
+ */
+pipewire_reconnecting: boolean,
 /**
  * Multi-device: the master's alignment and each follower's state.
  */

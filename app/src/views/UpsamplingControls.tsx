@@ -102,7 +102,7 @@ const FIXED_RATES: readonly number[] = [...TARGET_RATES, ...HIGH_OUTPUT_RATES];
 /** "from 44.1 kHz by 160/147", or why the engine refuses that source. */
 function fixedFrom(rate: number, source: number): string {
   const r = resolveRateRatio({ rate }, source);
-  if (r.down !== 1 && pastTermLimit(r)) return `not from ${khz(source)} (${r.up}/${r.down} has a term above the engine's limit)`;
+  if (r.down !== 1 && pastTermLimit(r, source)) return `not from ${khz(source)} (${r.up}/${r.down} has no supported playback geometry)`;
   return `from ${khz(source)} by ${rateRatioText(r)}`;
 }
 

@@ -17,6 +17,68 @@ pub(super) fn test_cfg() -> EngineConfig {
 }
 
 #[test]
+fn fractional_mhz_with_ab_and_a_follower_keeps_its_landing() {
+    use super::landing::open_landing;
+    use crate::control::config::engine_buildable_rate_pairs;
+    use audivane_protocol::MAX_OUTPUT_RATE;
+    use audivane_protocol::ipc::FollowerConfig;
+
+    let mut cfg = test_cfg();
+    cfg.chain.upsampler.target = RateTarget::MaxRateAny(MAX_OUTPUT_RATE);
+    cfg.ab = Some(AbConfig::chain(cfg.chain.clone()));
+    let old = cfg.clone();
+    cfg.outputs
+        .followers
+        .push(FollowerConfig::new("hw:CARD=USB,DEV=0"));
+
+    let mask = engine_buildable_rate_pairs(&cfg);
+    let mut key = probed(&dac(&[1_536_000, MAX_OUTPUT_RATE]));
+    let sink = Some(SinkChoice::Dsp);
+    for input in [44_100, 88_200] {
+        key.graph_rate = input;
+        let high = RateRatio::from_rates(input, MAX_OUTPUT_RATE);
+        assert!(mask.allows_ratio(input, high));
+        assert_eq!(
+            open_landing(&to_driver_config(&cfg), input, Some(&key), sink),
+            Some(high)
+        );
+        assert!(!diff_requires_reopen(
+            &old,
+            &cfg,
+            input,
+            Some(&key),
+            high,
+            sink
+        ));
+    }
+}
+
+#[test]
+fn fixed_fractional_mhz_with_ab_and_a_follower_opens_the_target() {
+    use audivane_io_core::driver::{DspLanding, predicted_dsp_landing};
+    use audivane_protocol::MAX_OUTPUT_RATE;
+
+    let mut cfg = test_cfg();
+    cfg.rate.allowed_rates = vec![44_100, 48_000, 88_200];
+    cfg.rate.default_rate = 48_000;
+    cfg.chain.upsampler.target = RateTarget::Rate(MAX_OUTPUT_RATE);
+    cfg.ab = Some(AbConfig::chain(cfg.chain.clone()));
+    cfg.outputs
+        .followers
+        .push(audivane_protocol::ipc::FollowerConfig::new(
+            "hw:CARD=USB,DEV=0",
+        ));
+    let caps = dac(&[1_536_000, MAX_OUTPUT_RATE]);
+    let driver = to_driver_config(&cfg);
+    for input in [44_100, 88_200] {
+        assert_eq!(
+            predicted_dsp_landing(&driver, Some(&caps), input).unwrap(),
+            DspLanding::Opens(RateRatio::from_rates(input, MAX_OUTPUT_RATE))
+        );
+    }
+}
+
+#[test]
 fn ab_quantum_edit_preflights_at_the_device_landing() {
     use audivane_protocol::{CircuitSolverRate, harmonics_system};
 
@@ -57,7 +119,7 @@ fn ab_quantum_edit_preflights_at_the_device_landing() {
 #[test]
 fn circuit_load_edit_reaches_the_running_processor() {
     use audivane_dsp_core::harmonics::{ReadoutSweeps, wiring_readout};
-    use audivane_io_pw::EngineAudioProcessor;
+    use audivane_io_core::driver::EngineAudioProcessor;
     use audivane_protocol::{LoadRef, harmonics_system};
     use std::f64::consts::TAU;
 
@@ -274,7 +336,7 @@ fn a_load_calibration_landing_is_a_live_gain_not_a_rebuild() {
 /// levels.
 #[test]
 fn a_load_calibration_never_reaches_another_system() {
-    use audivane_io_pw::EngineAudioProcessor;
+    use audivane_io_core::driver::EngineAudioProcessor;
     use audivane_protocol::{LoadRef, harmonics_system};
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
@@ -687,6 +749,7 @@ impl BuilderProcHarness {
         let state = BuilderState {
             cfg: init_cfg,
             ir_cache: IrCache::new(),
+            built_convolution: None,
             ab_side: AbSide::A,
             ab_gains: None,
             last_rate: 48_000,
@@ -781,14 +844,14 @@ impl BuilderProcHarness {
                 inp.push(s);
                 phase += step;
             }
-            audivane_io_pw::EngineAudioProcessor::poll_updates(
+            audivane_io_core::driver::EngineAudioProcessor::poll_updates(
                 &mut self.proc,
                 SinkChoice::Dsp,
                 48_000,
                 RateRatio::integer(ratio),
                 true,
             );
-            audivane_io_pw::EngineAudioProcessor::process_block(
+            audivane_io_core::driver::EngineAudioProcessor::process_block(
                 &mut self.proc,
                 SinkChoice::Dsp,
                 &inp,
@@ -841,14 +904,14 @@ fn render_quiet_tone(h: &mut BuilderProcHarness) -> Vec<i32> {
             inp.push(s);
             phase += step;
         }
-        audivane_io_pw::EngineAudioProcessor::poll_updates(
+        audivane_io_core::driver::EngineAudioProcessor::poll_updates(
             &mut h.proc,
             SinkChoice::Dsp,
             48_000,
             RateRatio::integer(1),
             true,
         );
-        audivane_io_pw::EngineAudioProcessor::process_block(
+        audivane_io_core::driver::EngineAudioProcessor::process_block(
             &mut h.proc,
             SinkChoice::Dsp,
             &inp,
@@ -900,8 +963,14 @@ fn tone_at(h: &mut BuilderProcHarness, rate: u32, sink: SinkChoice, ratio: RateR
             phase += step;
         }
         let mut out = vec![0_i32; ratio.frames_out(pos, block_in) * 2];
-        audivane_io_pw::EngineAudioProcessor::poll_updates(&mut h.proc, sink, rate, ratio, true);
-        audivane_io_pw::EngineAudioProcessor::process_block(
+        audivane_io_core::driver::EngineAudioProcessor::poll_updates(
+            &mut h.proc,
+            sink,
+            rate,
+            ratio,
+            true,
+        );
+        audivane_io_core::driver::EngineAudioProcessor::process_block(
             &mut h.proc,
             sink,
             &inp,
@@ -972,12 +1041,14 @@ fn a_newer_swap_never_strands_a_resume() {
             .unwrap();
     }
     let (db, silent) = tone_peak_44k(&mut h, SinkChoice::Dsp, cross);
-    assert!(audivane_io_pw::EngineAudioProcessor::is_chain_ready(
-        &h.proc,
-        SinkChoice::Dsp,
-        cross,
-        Some(gate)
-    ));
+    assert!(
+        audivane_io_core::driver::EngineAudioProcessor::is_chain_ready(
+            &h.proc,
+            SinkChoice::Dsp,
+            cross,
+            Some(gate)
+        )
+    );
     assert!(!silent);
     assert!((db + 18.0).abs() < 0.5, "{db:.2} dBFS");
 }
@@ -1131,7 +1202,7 @@ fn apply_config_varispeed_only_change_skips_chain_rebuild_and_checks_budget() {
 
 #[test]
 fn rejected_live_varispeed_request_never_retires_accepted_stage() {
-    use audivane_io_pw::EngineAudioProcessor;
+    use audivane_io_core::driver::EngineAudioProcessor;
     let r = RateRatio::new(147, 160);
     let mut cfg = test_cfg();
     cfg.chain.upsampler = audivane_dsp_core::resample::ManualConfig {
@@ -1247,7 +1318,7 @@ fn native_rates_stay_bit_perfect_with_the_engine_resampler() {
         if sink == SinkChoice::Direct {
             assert!(chain.required_chain_seq.is_none());
         }
-        audivane_io_pw::EngineAudioProcessor::poll_updates(
+        audivane_io_core::driver::EngineAudioProcessor::poll_updates(
             &mut h.proc,
             sink,
             44_100,
@@ -1258,19 +1329,21 @@ fn native_rates_stay_bit_perfect_with_the_engine_resampler() {
             h.proc.mode(sink, RateRatio::ONE),
             processor::PlayMode::Bypass
         );
-        assert!(audivane_io_pw::EngineAudioProcessor::is_chain_ready(
-            &h.proc,
-            sink,
-            RateRatio::ONE,
-            None
-        ));
+        assert!(
+            audivane_io_core::driver::EngineAudioProcessor::is_chain_ready(
+                &h.proc,
+                sink,
+                RateRatio::ONE,
+                None
+            )
+        );
         let inp: Vec<f32> = (0..2048)
             .map(|i| ((i as f32) * 0.37).sin() * 0.7 + (i % 3) as f32 * 1e-7)
             .collect();
         let mut want = vec![0_i32; inp.len()];
         audivane_dsp_core::bypass::f32_to_i32(&inp, &mut want);
         let mut out = vec![0_i32; inp.len()];
-        audivane_io_pw::EngineAudioProcessor::process_block(
+        audivane_io_core::driver::EngineAudioProcessor::process_block(
             &mut h.proc,
             sink,
             &inp,
@@ -1283,7 +1356,7 @@ fn native_rates_stay_bit_perfect_with_the_engine_resampler() {
         );
         assert_eq!(out, want, "{sink:?} is not an exact copy");
         assert_eq!(
-            audivane_io_pw::EngineAudioProcessor::latency_out_frames(&h.proc, sink),
+            audivane_io_core::driver::EngineAudioProcessor::latency_out_frames(&h.proc, sink),
             0
         );
         let st = h
@@ -1580,14 +1653,14 @@ fn stream_across_dsp_toggle(from: &EngineConfig, to: &EngineConfig) -> Vec<f64> 
             phase += step;
         }
         let mut out = vec![0_i32; r.frames_out(pos, block_in) * 2];
-        audivane_io_pw::EngineAudioProcessor::poll_updates(
+        audivane_io_core::driver::EngineAudioProcessor::poll_updates(
             &mut h.proc,
             SinkChoice::Dsp,
             44_100,
             r,
             true,
         );
-        audivane_io_pw::EngineAudioProcessor::process_block(
+        audivane_io_core::driver::EngineAudioProcessor::process_block(
             &mut h.proc,
             SinkChoice::Dsp,
             &inp,
@@ -1774,7 +1847,7 @@ fn an_edit_never_discards_the_chain_a_reopen_waits_for() {
         .unwrap();
     h.proc.set_swap_drain_paused(false);
     for _ in 0..8 {
-        audivane_io_pw::EngineAudioProcessor::poll_updates(
+        audivane_io_core::driver::EngineAudioProcessor::poll_updates(
             &mut h.proc,
             SinkChoice::Dsp,
             44_100,
@@ -1786,7 +1859,7 @@ fn an_edit_never_discards_the_chain_a_reopen_waits_for() {
     }
     assert!(h.state.pending_publication.is_none());
     assert!(
-        audivane_io_pw::EngineAudioProcessor::is_chain_ready(
+        audivane_io_core::driver::EngineAudioProcessor::is_chain_ready(
             &h.proc,
             SinkChoice::Dsp,
             cross,
@@ -1798,7 +1871,7 @@ fn an_edit_never_discards_the_chain_a_reopen_waits_for() {
     assert!(!silent && (db + 12.0).abs() < 0.5, "{db:.2} dBFS");
 }
 
-fn temp_ir_path(tag: &str) -> std::path::PathBuf {
+pub(super) fn temp_ir_path(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "audivane_engine_{tag}_{}_{}",
         std::process::id(),
@@ -1933,7 +2006,7 @@ fn expected_fallback_db() -> f64 {
 fn probed(caps: &audivane_protocol::ipc::DeviceCapabilities) -> NegotiatedKey {
     NegotiatedKey {
         graph_rate: 0,
-        rates: audivane_io_pw::lifecycle::DeviceRates::playable(Some(caps), &[]),
+        rates: audivane_io_core::lifecycle::DeviceRates::playable(Some(caps), &[]),
         refused: Rungs::EMPTY,
         transient: Rungs::EMPTY,
         generation: 0,
@@ -2018,25 +2091,29 @@ fn failed_ratio_changing_rebuild_plays_fallback_chain_and_reports_error() {
     let seq = neg
         .required_chain_seq
         .expect("fallback chain must be published for the resume gate");
-    assert!(!audivane_io_pw::EngineAudioProcessor::is_chain_ready(
-        &h.proc,
-        SinkChoice::Dsp,
-        RateRatio::integer(4),
-        Some(seq)
-    ));
-    audivane_io_pw::EngineAudioProcessor::poll_updates(
+    assert!(
+        !audivane_io_core::driver::EngineAudioProcessor::is_chain_ready(
+            &h.proc,
+            SinkChoice::Dsp,
+            RateRatio::integer(4),
+            Some(seq)
+        )
+    );
+    audivane_io_core::driver::EngineAudioProcessor::poll_updates(
         &mut h.proc,
         SinkChoice::Dsp,
         48_000,
         RateRatio::integer(4),
         false,
     );
-    assert!(audivane_io_pw::EngineAudioProcessor::is_chain_ready(
-        &h.proc,
-        SinkChoice::Dsp,
-        RateRatio::integer(4),
-        Some(seq)
-    ));
+    assert!(
+        audivane_io_core::driver::EngineAudioProcessor::is_chain_ready(
+            &h.proc,
+            SinkChoice::Dsp,
+            RateRatio::integer(4),
+            Some(seq)
+        )
+    );
 
     // EQ survived the fallback; only convolution was disabled.
     let db = h.measure_1khz_peak_db(4);
@@ -2078,7 +2155,7 @@ fn matrix_convolution_sums_inputs_into_one_output() {
             .apply_config(&cfg, &h.mirror, EngineState::Ready, 48_000, None, None)
             .unwrap()
     );
-    audivane_io_pw::EngineAudioProcessor::poll_updates(
+    audivane_io_core::driver::EngineAudioProcessor::poll_updates(
         &mut h.proc,
         SinkChoice::Dsp,
         48_000,
@@ -2352,5 +2429,153 @@ fn a_measured_crossfeeds_trim_counts_toward_the_width_off_guard() {
         err.message.contains("binaural_max_boost_db"),
         "{}",
         err.message
+    );
+}
+
+#[test]
+fn reloading_a_follower_only_calibration_keeps_the_master_chain() {
+    use audivane_protocol::harmonics_system;
+    use audivane_protocol::ipc::{CalibrationConfig, CalibrationFollower};
+
+    let ir = temp_ir_path("follower-only-room-ir");
+    write_reload_test_ir(&ir, 0.5);
+    let mut cfg = test_cfg();
+    cfg.chain.harmonics = Some(harmonics_system("pp_triode_amp").unwrap().to_config());
+    let calibration = CalibrationConfig {
+        path: "/filters/room.json".into(),
+        label: "Room".into(),
+        design_rate_hz: 48_000,
+        enabled: true,
+        notes: None,
+        master: None,
+        master_manifest_gain_db: None,
+        followers: vec![CalibrationFollower {
+            device: "hw:CARD=USB,DEV=1".into(),
+            item: ConvolutionConfig {
+                name: None,
+                enabled: true,
+                ir_path: ir.clone(),
+                gain_db: 0.0,
+                matrix: None,
+                calibration: true,
+            },
+            trim_ms: 0.0,
+            manifest_gain_db: None,
+            restore: Default::default(),
+        }],
+    };
+    let device = calibration.followers[0].device.clone();
+    crate::control::calibration::install(&mut cfg, calibration.clone(), 0.0);
+    let mut h = BuilderProcHarness::new(cfg.clone());
+    h.state.followers.insert_idle(&device, &cfg, None);
+    let negotiated = h.negotiate(48_000, RateRatio::ONE, SinkChoice::Dsp, SampleFormat::S32);
+    assert!(negotiated.error.is_none(), "{negotiated:?}");
+    assert!(!tone_at(&mut h, 48_000, SinkChoice::Dsp, RateRatio::ONE).silent);
+    let swap = h.mirror.requested_swap_seq.load(Ordering::Acquire);
+
+    crate::control::calibration::install(&mut cfg, calibration, 0.0);
+    let applied = h
+        .state
+        .apply_config_at_landing(
+            &cfg,
+            &h.mirror,
+            EngineState::Playing,
+            48_000,
+            Some(SinkChoice::Dsp),
+            None,
+            None,
+            crate::api::ApplyKind::CalibrationReload,
+        )
+        .unwrap();
+    assert!(!applied.force_reopen);
+    assert_eq!(applied.master_generation, None);
+    assert_eq!(
+        h.mirror.requested_swap_seq.load(Ordering::Acquire),
+        swap,
+        "a follower-only reload must not replace the master chain"
+    );
+    assert!(!tone_at(&mut h, 48_000, SinkChoice::Dsp, RateRatio::ONE).silent);
+    std::fs::remove_file(&ir).unwrap();
+    std::fs::remove_dir(ir.parent().unwrap()).unwrap();
+}
+
+pub(super) fn write_reload_test_ir(path: &std::path::Path, value: f32) {
+    let mtime = std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok();
+    let mut writer = hound::WavWriter::create(
+        path,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        },
+    )
+    .unwrap();
+    writer.write_sample(value).unwrap();
+    writer.finalize().unwrap();
+    if let Some(mtime) = mtime {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
+}
+
+#[test]
+fn reloading_the_same_calibration_path_replaces_the_audible_ir() {
+    let ir = temp_ir_path("reload-room-ir");
+    write_reload_test_ir(&ir, 0.5);
+
+    let mut cfg = test_cfg();
+    cfg.chain.convolution = vec![ConvolutionConfig {
+        name: None,
+        enabled: true,
+        ir_path: ir.clone(),
+        gain_db: 0.0,
+        matrix: None,
+        calibration: true,
+    }];
+    let mut h = BuilderProcHarness::new(cfg.clone());
+    h.negotiate(48_000, RateRatio::ONE, SinkChoice::Dsp, SampleFormat::S32);
+    let before = tone_at(&mut h, 48_000, SinkChoice::Dsp, RateRatio::ONE).peak_db;
+    let old_gen = h.proc.active_generation();
+    let reload = |h: &mut BuilderProcHarness| {
+        h.state
+            .apply_config_at_landing(
+                &cfg,
+                &h.mirror,
+                EngineState::Playing,
+                48_000,
+                Some(SinkChoice::Dsp),
+                None,
+                None,
+                crate::api::ApplyKind::CalibrationReload,
+            )
+            .unwrap()
+    };
+    assert_eq!(reload(&mut h).master_generation, None);
+
+    write_reload_test_ir(&ir, 0.25);
+    let applied = reload(&mut h);
+    assert!(!applied.force_reopen);
+    assert_eq!(applied.master_generation, Some(h.state.config_generation));
+    // A second reload can reuse the accepted build even before it has landed.
+    assert_eq!(reload(&mut h).master_generation, None);
+
+    let after = tone_at(&mut h, 48_000, SinkChoice::Dsp, RateRatio::ONE).peak_db;
+    std::fs::remove_file(&ir).unwrap();
+    std::fs::remove_dir(ir.parent().unwrap()).unwrap();
+    assert!(
+        h.proc.active_generation() > old_gen,
+        "the reloaded chain did not land"
+    );
+    assert_eq!(Some(h.proc.active_generation()), applied.master_generation);
+    assert!(
+        (after - before + 6.0206).abs() < 0.1,
+        "{before} dBFS to {after} dBFS"
     );
 }

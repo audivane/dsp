@@ -157,6 +157,7 @@ export function DeviceView() {
       <div className="view-head">
         <h1 id="dev-title">Device</h1>
       </div>
+      {status?.direct_note && <p className="notice" role="status">{status.direct_note}</p>}
       <div className="dev-cols">
       <div className="panel">
         <div className="row">

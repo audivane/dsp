@@ -12,7 +12,7 @@ use super::channels::output_map;
 use super::config::AlsaConfig;
 use super::negotiate::NegotiatedParams;
 use super::open::{OpenPcm, candidate_formats_from_config};
-use super::pack::{bytes_per_sample, pack_left_justified_i32, pack_mapped_i32};
+use audivane_io_core::pack::{bytes_per_sample, pack_left_justified_i32, pack_mapped_i32};
 
 /// Maximum consecutive zero-progress poll waits before `write_i32_all*` aborts.
 const MAX_ZERO_PROGRESS_WAITS: usize = 10;

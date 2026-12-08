@@ -134,7 +134,7 @@ impl std::error::Error for VarispeedError {}
 
 /// The steep ×2 and ÷2 of the stage, on the 2G grid: the catalogue's
 /// built-in design ([`catalogue::varispeed`]) prepared by the filter
-/// design builder ([`design::prepare`]) at the ratios 2/1 and 1/2, or a
+/// design builder ([`design::prepare_single`]) at the ratios 2/1 and 1/2, or a
 /// user design ([`SteepDesign::from_design`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SteepDesign {
@@ -176,7 +176,7 @@ impl SteepDesign {
 
     /// The steep filters of `design` for graph rate `rate`: its kernels at
     /// the ratios 2/1 (from `rate`) and 1/2 (from `2 · rate`), through
-    /// [`design::prepare`] (its rules, budgets and safety gate). A windowed
+    /// [`design::prepare_single`] (its rules, budgets and safety gate). A windowed
     /// sinc or Lanczos design that builds at both ratios is accepted; the
     /// runtime kinds (cascade, interpolator, block FFT) are refused. Not in
     /// the protocol yet.
@@ -200,7 +200,7 @@ impl SteepDesign {
                 output: audivane_protocol::OutputConfig::default(),
                 workspace: design::budget::design_workspace(),
             };
-            let p = design::prepare(design, &cx)
+            let p = design::prepare_single(design, &cx)
                 .map_err(|e| VarispeedError::Design(format!("at {ratio}: {e}")))?;
             p.kernel
                 .ok_or_else(|| VarispeedError::Design(format!("at {ratio}: no kernel")))

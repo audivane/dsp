@@ -11,6 +11,7 @@ use crate::engine::processor::{
     ActiveChain, MAX_METER_CHANNELS, OutFade, SerialFadeIn, VolumeTarget,
 };
 use crate::engine::tee::{MAX_GRAPH_RATE, TeeReader, TeeShared, VsCommand, max_comp_frames};
+use crate::engine::workers::FollowerWorker;
 use audivane_dsp_core::drift::{
     BiasTracker, DriftLoop, FRAME, LoopConfig, PhaseDetector, PositionMap, RateEstimator, Reading,
     hermite,
@@ -25,6 +26,7 @@ mod reading;
 mod skip;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 /// The source fade around muting, ms.
 pub const FADE_MS: f64 = 5.0;
@@ -66,10 +68,12 @@ enum Swap {
         next: ActiveChain,
         warmed: usize,
         target: usize,
+        first_missed_period: Option<u64>,
     },
     /// The new chain plays; the old one fades out under it.
     Crossfade {
         old: ActiveChain,
+        old_identity: PlaybackIdentity,
         pos: usize,
         len: usize,
     },
@@ -87,6 +91,7 @@ enum Swap {
     SerialFadeOut {
         next: ActiveChain,
         fade: OutFade,
+        waiting_since: Option<u64>,
     },
     SerialFadeIn(SerialFadeIn),
 }
@@ -301,6 +306,7 @@ pub type BuildError = String;
 /// [`Self::advance`] never allocate.
 pub struct FollowerRt {
     p: FollowerParams,
+    pcm_bits: u32,
     reader: TeeReader,
     pub(super) shared: TeeShared,
     status: Arc<FollowerStatus>,
@@ -463,6 +469,12 @@ pub struct FollowerRt {
     swaps: Option<ChainSwaps>,
     swap: Swap,
     swap_buf: Vec<i32>,
+    worker: Option<Arc<FollowerWorker>>,
+    worker_window: Option<Instant>,
+    period_deadline: Option<Instant>,
+    render_period: u64,
+    worker_reopen_after: Option<u64>,
+    render_missed: bool,
     retire_stash: Option<ActiveChain>,
     /// The newest chain that arrived while a swap was in flight, taken off
     /// the queue (latest wins, an older one retired) so the queue never
@@ -535,6 +547,7 @@ impl FollowerRt {
         let ch = p.channels;
         let measure = FollowerMeasure::new(Arc::clone(controls.measure_slot()), ch, STAGE_FRAMES);
         let mut rt = Self {
+            pcm_bits: 32,
             reader,
             shared,
             status,
@@ -618,6 +631,12 @@ impl FollowerRt {
             swaps: None,
             swap: Swap::Idle,
             swap_buf: vec![0; max_out * ch],
+            worker: None,
+            worker_window: None,
+            period_deadline: None,
+            render_period: 0,
+            worker_reopen_after: None,
+            render_missed: false,
             retire_stash: None,
             held: None,
             identity: PlaybackIdentity::default(),
@@ -684,11 +703,32 @@ impl FollowerRt {
 
     pub(super) fn set_playback_identity(&mut self, identity: PlaybackIdentity) {
         self.identity = identity;
+        self.status.publish_playing(identity);
+    }
+
+    pub(super) fn set_worker(&mut self, worker: Option<Arc<FollowerWorker>>) {
+        self.worker = worker;
     }
 
     /// Device frames written so far (a reading's `written`).
     pub fn written(&self) -> u64 {
         self.written
+    }
+
+    /// The old output is closed, including its queued measurement samples.
+    pub(in crate::engine::follower) fn measurement_device_closed(&mut self) {
+        self.measure.poll();
+        if let Some(device) = self.measure.device()
+            && !device.finished(false)
+        {
+            self.measure
+                .fault(crate::engine::measure::MeasureFault::Interrupted);
+            device.output_gone.store(true, Ordering::Release);
+        }
+    }
+
+    pub(in crate::engine::follower) fn set_pcm_bits(&mut self, bits: u32) {
+        self.pcm_bits = bits;
     }
 
     pub fn locked(&self) -> bool {
@@ -704,6 +744,7 @@ impl FollowerRt {
     /// The device's buffer was dropped and refilled from silence (an xrun):
     /// what was written before is gone, the loop sees the jump.
     pub fn xrun(&mut self) {
+        self.worker_reopen_after = None;
         self.note_pcm_miss();
         self.status.xruns.fetch_add(1, Ordering::Relaxed);
         self.measure.interrupted();
@@ -764,9 +805,32 @@ impl FollowerRt {
 }
 
 impl FollowerRt {
-    /// Make sure at least `n` device frames are rendered (at most the
-    /// buffer).
+    fn begin_render_period(&mut self, deadline: Option<Instant>, dispatch_ready: bool) {
+        self.period_deadline = deadline;
+        self.worker_window = deadline.filter(|_| dispatch_ready);
+        self.render_period = self.render_period.wrapping_add(1);
+        self.render_missed = false;
+    }
+
     pub fn fill(&mut self, n: usize) {
+        let dispatch_ready = self.worker.as_ref().is_some_and(|worker| {
+            (cfg!(test) || crate::platform::rt::thread_is_realtime(0)) && worker.ready()
+        });
+        self.fill_period(n, dispatch_ready);
+    }
+
+    /// Prime the PCM using the admitted inline layout without a worker wait.
+    pub(super) fn fill_for_prime(&mut self, n: usize) {
+        self.fill_period(n, false);
+    }
+
+    /// All chunks and both sides of a swap share one deadline. Leave
+    /// the last twentieth of the period for padding and the PCM write.
+    fn fill_period(&mut self, n: usize, dispatch_ready: bool) {
+        self.begin_render_period(
+            Some(Instant::now() + Duration::from_secs_f64(period_seconds(&self.p) * 0.95)),
+            dispatch_ready,
+        );
         let ch = self.p.channels;
         let n = n.min(self.fifo.len() / ch);
         let mut guard = 0;
@@ -978,6 +1042,7 @@ impl FollowerRt {
         // A measurement: the file on the routed channels by source index,
         // before the stage (so the drift loop's correction applies).
         self.measure.poll();
+        self.check_measurement_chain();
         let measuring = self
             .measure
             .inject_s0(self.p.graph_rate, self.p.device_rate, self.p.ratio);

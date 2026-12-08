@@ -17,6 +17,8 @@ mod nulltest;
 mod process;
 mod profile;
 mod render;
+mod service;
+mod setup;
 mod signal;
 mod upgrade;
 mod wavio;
@@ -66,6 +68,12 @@ enum Command {
     Bench(BenchArgs),
     /// Control the running audivane-dsp daemon.
     Ctl(ctl::CtlArgs),
+    /// Start, stop or restart the engine, or start it at login (systemd
+    /// user unit on Linux, a scheduled task on Windows).
+    Service(service::ServiceArgs),
+    /// Windows installer steps (PATH, engine task, start at login).
+    #[command(hide = true)]
+    Setup(setup::SetupArgs),
     /// Update a packaged install to the latest release (or --version TAG).
     Upgrade(upgrade::UpgradeArgs),
 }
@@ -456,6 +464,8 @@ fn run(cli: Cli) -> Result<i32> {
         Command::Gen(args) => gen_signal::run(args),
         Command::Bench(args) => bench::run(args),
         Command::Ctl(args) => ctl::run(args),
+        Command::Service(args) => service::run(args),
+        Command::Setup(args) => setup::run(args),
         Command::Upgrade(args) => upgrade::run(args),
     }
 }

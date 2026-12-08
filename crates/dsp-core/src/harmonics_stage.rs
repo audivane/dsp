@@ -56,6 +56,9 @@ pub struct Harmonics {
     pub(super) load_gain: crate::harmonics_volume::LoadGain,
     /// Voltage conversion at the input of a fitted device.
     pub(super) input_trim: f64,
+    /// A fitted device's sub-sonic input high-pass, after its input trim
+    /// ([`crate::harmonics_input_hp`]; `None`: none).
+    pub(super) input_hp: Option<Box<crate::harmonics_input_hp::InputHighPass>>,
     /// Ideal voltage transfer for a cable endpoint or passive divider.
     pub(super) wire_gain: Option<f64>,
     /// The owning device index for live meters of fitted parts.
@@ -533,6 +536,9 @@ impl Harmonics {
             }
             if self.input_trim != 1.0 {
                 bounds.push(LayerReach::linear(self.input_trim.abs()));
+            }
+            if let Some(hp) = &self.input_hp {
+                bounds.push(LayerReach::linear(hp.l1()));
             }
             if self.is_series() && self.circuit.is_none() {
                 for stage in &self.series {

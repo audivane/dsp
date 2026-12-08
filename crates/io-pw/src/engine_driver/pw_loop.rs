@@ -44,8 +44,8 @@ impl StreamSideData {
 }
 pub(crate) struct PwSession {
     pub(crate) tracker: Rc<RefCell<RegistryTracker>>,
-    pub(crate) pending_init_sync: Rc<std::cell::Cell<Option<AsyncSeq>>>,
     pub(crate) startup_synced: Rc<std::cell::Cell<bool>>,
+    dead: Rc<std::cell::Cell<bool>>,
     pub(crate) _core_listener: pw::core::Listener,
     pub(crate) _reg_listener: pw::registry::Listener,
     pub(crate) _dsp_listener: pw::stream::StreamListener<StreamSideData>,
@@ -95,6 +95,8 @@ impl PwSession {
         let pending_init_sync = Rc::new(std::cell::Cell::new(None::<AsyncSeq>));
         let startup_synced = Rc::new(std::cell::Cell::new(false));
 
+        let dead = Rc::new(std::cell::Cell::new(false));
+        let generation = shared.pipewire_loss.load(Ordering::Acquire);
         let (core_listener, reg_listener) = bind_registry(
             &core,
             &registry,
@@ -102,6 +104,8 @@ impl PwSession {
             &pending_init_sync,
             &startup_synced,
             &on_core_done,
+            &dead,
+            data_efd,
         );
 
         // Issue initial registry sync barrier; if `settings` metadata is bound
@@ -141,8 +145,8 @@ impl PwSession {
         Ok((
             Self {
                 tracker,
-                pending_init_sync,
                 startup_synced,
+                dead,
                 _core_listener: core_listener,
                 _reg_listener: reg_listener,
                 _dsp_listener: dsp_listener,
@@ -155,7 +159,7 @@ impl PwSession {
                 core,
                 _context: context,
             },
-            SendRawStream(raw),
+            SendRawStream(raw, generation),
         ))
     }
 
@@ -173,44 +177,53 @@ impl PwSession {
         }
     }
 
-    pub(crate) fn force_initial_synced(&self) {
-        if !self.startup_synced.get() {
-            self.pending_init_sync.set(None);
-            self.startup_synced.set(true);
-            self.tracker.borrow_mut().on_initial_metadata_synced();
-        }
-    }
-
     pub(crate) fn begin_teardown(&self) -> (Option<AsyncSeq>, bool) {
         let _ = self.direct_stream.disconnect();
         let _ = self.dsp_stream.disconnect();
-        self.shared.direct_streaming.store(false, Ordering::Release);
-        self.shared.dsp_streaming.store(false, Ordering::Release);
-        self.shared.driving.store(false, Ordering::Release);
-        self.shared
-            .direct_node_id
-            .store(pw::constants::ID_ANY, Ordering::Release);
-        self.shared
-            .dsp_node_id
-            .store(pw::constants::ID_ANY, Ordering::Release);
-        self.shared.direct_has_links.store(false, Ordering::Release);
-        self.shared.dsp_has_links.store(false, Ordering::Release);
-        self.shared
-            .direct_client_running
-            .store(false, Ordering::Release);
-        self.shared
-            .dsp_client_running
-            .store(false, Ordering::Release);
-        self.shared.io.clear_all();
+        clear_graph_state(&self.shared);
         let meta_dirty = self.tracker.borrow_mut().restore_metadata();
         (self.core.sync(0).ok(), meta_dirty)
     }
 
     pub(crate) fn finish_teardown(self, remove_restore_file: bool) {
-        if remove_restore_file {
-            self.tracker.borrow_mut().meta_tracker.remove_restore_file();
+        let tracker = self.tracker.borrow();
+        if remove_restore_file && !self.dead.get() && tracker.settings_ready {
+            tracker.meta_tracker.remove_restore_file();
         }
     }
+}
+
+pub(super) fn record_connection_loss(
+    shared: &SharedEngineState,
+    dead: &std::cell::Cell<bool>,
+    id: u32,
+    result: i32,
+) -> bool {
+    if !crate::reconnect::is_connection_loss(id, result) || dead.replace(true) {
+        return false;
+    }
+    shared.pipewire_loss.fetch_add(1, Ordering::AcqRel);
+    shared.clear_pipewire_stream_error();
+    clear_graph_state(shared);
+    true
+}
+
+fn clear_graph_state(shared: &SharedEngineState) {
+    shared.active_sink.store(0, Ordering::Release);
+    shared.direct_streaming.store(false, Ordering::Release);
+    shared.dsp_streaming.store(false, Ordering::Release);
+    shared.driving.store(false, Ordering::Release);
+    shared
+        .direct_node_id
+        .store(pw::constants::ID_ANY, Ordering::Release);
+    shared
+        .dsp_node_id
+        .store(pw::constants::ID_ANY, Ordering::Release);
+    shared.direct_has_links.store(false, Ordering::Release);
+    shared.dsp_has_links.store(false, Ordering::Release);
+    shared.direct_client_running.store(false, Ordering::Release);
+    shared.dsp_client_running.store(false, Ordering::Release);
+    shared.io.clear_all();
 }
 
 /// The two sink streams, each with its properties: the DSP sink is the
@@ -284,6 +297,7 @@ fn create_sink_streams(
 /// `settings` metadata, client nodes, and links.
 type OnCoreDoneCb = Rc<dyn Fn(AsyncSeq)>;
 
+#[allow(clippy::too_many_arguments)]
 fn bind_registry(
     core: &pw::core::CoreRc,
     registry: &pw::registry::RegistryRc,
@@ -291,18 +305,56 @@ fn bind_registry(
     pending_init_sync: &Rc<std::cell::Cell<Option<AsyncSeq>>>,
     startup_synced: &Rc<std::cell::Cell<bool>>,
     on_core_done: &OnCoreDoneCb,
+    dead: &Rc<std::cell::Cell<bool>>,
+    data_efd: &Arc<EventFd>,
 ) -> (pw::core::Listener, pw::registry::Listener) {
     let tracker_done = Rc::clone(tracker);
     let init_sync_done = Rc::clone(pending_init_sync);
     let synced_done = Rc::clone(startup_synced);
     let on_core_done_cb = Rc::clone(on_core_done);
+    let tracker_info = Rc::clone(tracker);
+    let core_done = core.downgrade();
+    let dead_done = Rc::clone(dead);
+    let shared = Arc::clone(&tracker.borrow().shared);
+    let cmd_efd = Arc::clone(&tracker.borrow().cmd_efd);
+    let dead = Rc::clone(dead);
+    let data_efd = Arc::clone(data_efd);
     let core_listener = core
         .add_listener_local()
-        .done(move |_id, seq| {
+        .info(move |info| {
+            tracker_info
+                .borrow_mut()
+                .meta_tracker
+                .set_server_cookie(info.cookie());
+        })
+        .error(move |id, _seq, res, message| {
+            if !record_connection_loss(&shared, &dead, id, res) {
+                return;
+            }
+            log::warn!("PipeWire driver connection lost: {message}");
+            cmd_efd.signal();
+            data_efd.signal();
+        })
+        .done(move |id, seq| {
+            if id != pw::core::PW_ID_CORE || dead_done.get() {
+                return;
+            }
             if init_sync_done.get() == Some(seq) {
                 init_sync_done.set(None);
+                let mut tracker = tracker_done.borrow_mut();
+                if tracker.recover_initial_settings() {
+                    if let Some(core) = core_done.upgrade()
+                        && let Ok(seq) = core.sync(0)
+                    {
+                        init_sync_done.set(Some(seq));
+                    }
+                    return;
+                }
                 synced_done.set(true);
-                tracker_done.borrow_mut().on_initial_metadata_synced();
+                if tracker.metadata.is_some() {
+                    tracker.settings_ready = true;
+                    tracker.apply_policy_to_metadata(None);
+                }
             }
             on_core_done_cb(seq);
         })
@@ -327,31 +379,10 @@ fn bind_registry(
                         .props
                         .is_some_and(|p| p.get("metadata.name") == Some("settings"));
                     if is_settings && let Ok(meta) = reg.bind::<pw::metadata::Metadata, _>(global) {
-                        let t_meta = Rc::clone(&tracker_global);
-                        let meta_id = global.id;
-                        let listener = meta
-                            .add_listener_local()
-                            .property(move |subject, key, type_, value| {
-                                t_meta
-                                    .borrow_mut()
-                                    .meta_tracker
-                                    .on_property(subject, key, type_, value);
-                                0
-                            })
-                            .register();
-                        {
-                            let mut t = tracker_global.borrow_mut();
-                            t.metadata = Some((meta_id, meta, listener));
-                        }
-                        if !synced_global.get() {
-                            if let Ok(seq) = core_global.sync(0) {
-                                init_sync_global.set(Some(seq));
-                            }
-                        } else {
-                            let init = tracker_global.borrow().forced_rate;
-                            tracker_global
-                                .borrow_mut()
-                                .apply_policy_to_metadata(Some(init));
+                        RegistryTracker::track_settings(&tracker_global, global.id, meta);
+                        if let Ok(seq) = core_global.sync(0) {
+                            synced_global.set(false);
+                            init_sync_global.set(Some(seq));
                         }
                     }
                 }
@@ -361,10 +392,6 @@ fn bind_registry(
                         .is_some_and(|p| p.get("media.class") == Some("Stream/Output/Audio"));
                     if is_audio_stream && let Ok(node) = reg.bind::<pw::node::Node, _>(global) {
                         let nid = global.id;
-                        let initial_rate = global
-                            .props
-                            .and_then(|p| p.get("node.rate"))
-                            .and_then(parse_node_rate);
                         let rate_exempt =
                             rate_exempt(global.props.and_then(|p| p.get("node.name")));
                         let name = global
@@ -375,59 +402,18 @@ fn bind_registry(
                                     .find_map(|k| p.get(k).filter(|v| !v.is_empty()))
                             })
                             .map_or_else(|| format!("node {nid}"), str::to_string);
-                        let t_node = Rc::clone(&tracker_global);
-                        let listener = node
-                            .add_listener_local()
-                            .info(move |info| {
-                                let running = matches!(info.state(), pw::node::NodeState::Running);
-                                let parsed_rate = info
-                                    .props()
-                                    .and_then(|p| p.get("node.rate"))
-                                    .and_then(parse_node_rate);
-                                t_node
-                                    .borrow_mut()
-                                    .on_client_info(nid, running, parsed_rate);
-                            })
-                            .register();
-                        let mut t = tracker_global.borrow_mut();
-                        t.clients.insert(
+                        RegistryTracker::track_client(
+                            &tracker_global,
                             nid,
-                            ClientNodeEntry {
-                                running: false,
-                                native_rate: initial_rate,
-                                rate_exempt,
-                                name,
-                                since: None,
-                                _node: node,
-                                _listener: listener,
-                            },
+                            node,
+                            name,
+                            rate_exempt,
                         );
                     }
                 }
                 pw::types::ObjectType::Link => {
                     if let Ok(link) = reg.bind::<pw::link::Link, _>(global) {
-                        let lid = global.id;
-                        let t_link = Rc::clone(&tracker_global);
-                        let listener = link
-                            .add_listener_local()
-                            .info(move |info| {
-                                let out_node = info.output_node_id();
-                                let in_node = info.input_node_id();
-                                let state = info.state();
-                                log::debug!("link {lid}: {out_node} -> {in_node} state={state:?}");
-                                let mut t = t_link.borrow_mut();
-                                t.links_by_id.insert(lid, (out_node, in_node));
-                                t.recompute_routing_and_rate();
-                            })
-                            .register();
-                        let mut t = tracker_global.borrow_mut();
-                        t.links.insert(
-                            lid,
-                            LinkEntry {
-                                _link: link,
-                                _listener: listener,
-                            },
-                        );
+                        RegistryTracker::track_link(&tracker_global, global.id, link);
                     }
                 }
                 _ => {}
@@ -560,7 +546,9 @@ fn register_stream_callbacks(
                 }
                 S::Error(msg) => {
                     log::error!("PipeWire sink error (direct={}): {msg}", data.is_direct);
-                    data.shared.set_error(format!("PipeWire error: {msg}"));
+                    if !data.shared.pipewire_reconnecting() {
+                        data.shared.set_error(format!("PipeWire sink error: {msg}"));
+                    }
                     data.cmd_efd.signal();
                 }
                 _ => {}
@@ -651,6 +639,7 @@ pub(crate) enum TeardownAction {
 pub(crate) struct PendingTeardown {
     pub(crate) session: PwSession,
     pub(crate) sync_seq: Option<AsyncSeq>,
+    acknowledged: bool,
     pub(crate) meta_dirty_at_teardown: bool,
     pub(crate) action: TeardownAction,
 }
@@ -698,16 +687,18 @@ pub(crate) fn run_pw_loop(
         deadline: None,
     }));
 
-    let on_done_slot: Rc<RefCell<Option<OnCoreDoneCb>>> = Rc::new(RefCell::new(None));
-    let on_core_done = core_done_callback(
-        Rc::clone(&state),
-        mainloop.clone(),
-        Rc::clone(&on_done_slot),
-        Arc::clone(&shared),
-        Arc::clone(&cmd_efd),
-        Arc::clone(&data_efd),
-    );
-    *on_done_slot.borrow_mut() = Some(Rc::clone(&on_core_done));
+    let on_core_done: OnCoreDoneCb = Rc::new({
+        let state = Rc::downgrade(&state);
+        move |seq| {
+            if let Some(state) = state.upgrade()
+                && let Some(td) = state.borrow_mut().teardown.as_mut()
+                && !td.session.dead.get()
+                && td.sync_seq == Some(seq)
+            {
+                td.acknowledged = true;
+            }
+        }
+    });
 
     let _fallback_timer = mainloop.loop_().add_timer({
         let st_rc = Rc::clone(&state);
@@ -746,8 +737,14 @@ pub(crate) fn run_pw_loop(
     state.borrow_mut().session = Some(init_session);
 
     wait_initial_sync(&state, &mainloop);
-    if let Some(ref sess) = state.borrow().session {
-        sess.force_initial_synced();
+    if state
+        .borrow()
+        .session
+        .as_ref()
+        .is_some_and(|sess| sess.dead.get())
+    {
+        let _ = ready_tx.send(Err(connection_lost()));
+        return;
     }
     let _ = ready_tx.send(Ok(raw_stream));
 
@@ -790,8 +787,9 @@ fn complete_teardown(
     let Some(td) = taken else {
         return;
     };
-    let remove_restore = !timed_out || !td.meta_dirty_at_teardown;
-    if timed_out && td.meta_dirty_at_teardown {
+    let dead = td.session.dead.get();
+    let remove_restore = !dead && (!timed_out || !td.meta_dirty_at_teardown);
+    if timed_out && !dead && td.meta_dirty_at_teardown {
         log::error!(
             "PipeWire teardown sync timed out; preserving settings-restore.json for crash recovery"
         );
@@ -799,7 +797,7 @@ fn complete_teardown(
     td.session.finish_teardown(remove_restore);
     match td.action {
         TeardownAction::Disconnect { ack_tx } => {
-            let res = if timed_out {
+            let res = if timed_out && !dead {
                 Err(PwError::Init(
                     "PipeWire teardown acknowledgement timed out".into(),
                 ))
@@ -833,49 +831,6 @@ fn complete_teardown(
     }
 }
 
-/// The core's done callback: finish a teardown its sync completed, or hand a
-/// reconnected session over once it synced.
-#[allow(clippy::too_many_arguments)]
-fn core_done_callback(
-    st_rc: Rc<RefCell<PwLoopState>>,
-    mainloop: pw::main_loop::MainLoopRc,
-    on_done_slot: Rc<RefCell<Option<OnCoreDoneCb>>>,
-    shared: Arc<SharedEngineState>,
-    cmd_efd: Arc<EventFd>,
-    data_efd: Arc<EventFd>,
-) -> OnCoreDoneCb {
-    let slot_weak = Rc::downgrade(&on_done_slot);
-    Rc::new(move |seq: AsyncSeq| {
-        let mut teardown_ready = false;
-        let mut reconnect_ready: Option<(mpsc::SyncSender<Result<SendRawStream>>, SendRawStream)> =
-            None;
-        {
-            let mut st = st_rc.borrow_mut();
-            if let Some(ref td) = st.teardown
-                && td.sync_seq == Some(seq)
-            {
-                teardown_ready = true;
-            }
-            if st.reconnect_sync.is_some()
-                && st.session.as_ref().is_some_and(|s| s.startup_synced.get())
-                && let Some(rc) = st.reconnect_sync.take()
-            {
-                st.deadline = None;
-                reconnect_ready = Some((rc.reply_tx, rc.raw));
-            }
-        }
-        if let Some((tx, raw)) = reconnect_ready {
-            let _ = tx.send(Ok(raw));
-        }
-        if teardown_ready
-            && let Some(slot_rc) = slot_weak.upgrade()
-            && let Some(me) = slot_rc.borrow().clone()
-        {
-            complete_teardown(&st_rc, &mainloop, &me, false, &shared, &cmd_efd, &data_efd);
-        }
-    })
-}
-
 /// The 100 ms timer: poll the rate recheck, and finish what a deadline
 /// holds up.
 #[allow(clippy::too_many_arguments)]
@@ -887,35 +842,60 @@ fn on_fallback_timer(
     cmd_efd: &Arc<EventFd>,
     data_efd: &Arc<EventFd>,
 ) {
-    if let Some(ref sess) = st_rc.borrow().session {
+    let mut st = st_rc.borrow_mut();
+    let expired = st.deadline.is_some_and(|d| Instant::now() >= d);
+    if let Some(td) = st.teardown.as_ref()
+        && (td.acknowledged || td.session.dead.get() || expired)
+    {
+        let timed_out = !td.acknowledged;
+        drop(st);
+        complete_teardown(
+            st_rc, mainloop, on_done, timed_out, shared, cmd_efd, data_efd,
+        );
+        return;
+    }
+    if let Some(sess) = st.session.as_ref()
+        && !sess.dead.get()
+    {
         let mut tracker = sess.tracker.borrow_mut();
         tracker.poll_rate_recheck();
         tracker.reconcile_latency(Instant::now());
     }
-    let expired = st_rc.borrow().deadline.is_some_and(|d| Instant::now() >= d);
-    if !expired {
+    if st.reconnect_sync.is_none() {
         return;
     }
-    let has_teardown = st_rc.borrow().teardown.is_some();
-    if has_teardown {
-        complete_teardown(st_rc, mainloop, on_done, true, shared, cmd_efd, data_efd);
+    let Some(sess) = st.session.as_ref() else {
         return;
-    }
-    let reconnect = {
-        let mut st = st_rc.borrow_mut();
-        st.deadline = None;
-        if let Some(rc) = st.reconnect_sync.take() {
-            if let Some(ref sess) = st.session {
-                sess.force_initial_synced();
-            }
-            Some(rc)
-        } else {
-            None
-        }
     };
-    if let Some(rc) = reconnect {
-        let _ = rc.reply_tx.send(Ok(rc.raw));
+    let ready = sess.startup_synced.get()
+        && [&shared.dsp_node_id, &shared.direct_node_id]
+            .iter()
+            .all(|id| id.load(Ordering::Acquire) != pw::constants::ID_ANY);
+    let dead = sess.dead.get();
+    if !dead && !expired && !ready {
+        return;
     }
+    st.deadline = None;
+    let rc = st
+        .reconnect_sync
+        .take()
+        .expect("pending PipeWire connection");
+    let result = if dead || !ready {
+        clear_graph_state(shared);
+        st.session.take();
+        Err(if dead {
+            connection_lost()
+        } else {
+            PwError::Init("PipeWire reconnect did not register both sinks".into())
+        })
+    } else {
+        Ok(rc.raw)
+    };
+    let _ = rc.reply_tx.send(result);
+}
+
+fn connection_lost() -> PwError {
+    PwError::Init("PipeWire connection lost".into())
 }
 
 /// Wait for initial metadata snapshot + core.sync barrier before advertising
@@ -927,7 +907,7 @@ fn wait_initial_sync(state: &Rc<RefCell<PwLoopState>>, mainloop: &pw::main_loop:
             .borrow()
             .session
             .as_ref()
-            .is_some_and(|s| s.startup_synced.get());
+            .is_some_and(|s| s.startup_synced.get() || s.dead.get());
         if done {
             break;
         }
@@ -951,29 +931,31 @@ fn handle_pw_msg(
             apply_rate_policy(st_rc, shared, policy, last_rate)
         }
         PwMsg::SinkVolume { follow_changed } => {
-            if let Some(ref s) = st_rc.borrow().session {
+            if let Some(ref s) = st_rc.borrow().session
+                && !s.dead.get()
+            {
                 s.apply_sink_volume(follow_changed);
             }
         }
         PwMsg::DisconnectAndRestore { ack_tx } => {
-            let prev = st_rc.borrow_mut().session.take();
+            let prev = cancel_pending_reconnect(st_rc);
             if let Some(sess) = prev {
-                let (sync_seq, meta_dirty) = sess.begin_teardown();
-                if sync_seq.is_some() {
-                    let mut st = st_rc.borrow_mut();
-                    st.teardown = Some(PendingTeardown {
-                        session: sess,
-                        sync_seq,
-                        meta_dirty_at_teardown: meta_dirty,
-                        action: TeardownAction::Disconnect { ack_tx },
-                    });
-                    st.deadline = Some(Instant::now() + Duration::from_millis(600));
-                } else {
-                    sess.finish_teardown(!meta_dirty);
-                    let _ = ack_tx.send(Err(PwError::Init(
-                        "PipeWire teardown sync failed before acknowledgement".into(),
-                    )));
+                if sess.dead.get() {
+                    let _ = ack_tx.send(Ok(()));
+                    return;
                 }
+                let (sync_seq, meta_dirty) = sess.begin_teardown();
+                // A failed sync call can precede delivery of the core error.
+                let wait = if sync_seq.is_some() { 600 } else { 100 };
+                let mut st = st_rc.borrow_mut();
+                st.teardown = Some(PendingTeardown {
+                    session: sess,
+                    sync_seq,
+                    acknowledged: false,
+                    meta_dirty_at_teardown: meta_dirty,
+                    action: TeardownAction::Disconnect { ack_tx },
+                });
+                st.deadline = Some(Instant::now() + Duration::from_millis(wait));
             } else {
                 let _ = ack_tx.send(Ok(()));
             }
@@ -985,14 +967,14 @@ fn handle_pw_msg(
             direct_prod,
             reply_tx,
         } => {
-            let prev = st_rc.borrow_mut().session.take();
-            if let Some(old) = prev {
+            if let Some(old) = cancel_pending_reconnect(st_rc).filter(|old| !old.dead.get()) {
                 let (sync_seq, meta_dirty) = old.begin_teardown();
                 if sync_seq.is_some() {
                     let mut st = st_rc.borrow_mut();
                     st.teardown = Some(PendingTeardown {
                         session: old,
                         sync_seq,
+                        acknowledged: false,
                         meta_dirty_at_teardown: meta_dirty,
                         action: TeardownAction::Reconnect {
                             config,
@@ -1023,14 +1005,17 @@ fn handle_pw_msg(
             );
         }
         PwMsg::Stop => {
-            let prev = st_rc.borrow_mut().session.take();
-            if let Some(sess) = prev {
+            let prev = cancel_pending_reconnect(st_rc);
+            if let Some(sess) = prev
+                && !sess.dead.get()
+            {
                 let (sync_seq, meta_dirty) = sess.begin_teardown();
                 if sync_seq.is_some() {
                     let mut st = st_rc.borrow_mut();
                     st.teardown = Some(PendingTeardown {
                         session: sess,
                         sync_seq,
+                        acknowledged: false,
                         meta_dirty_at_teardown: meta_dirty,
                         action: TeardownAction::Stop,
                     });
@@ -1046,13 +1031,24 @@ fn handle_pw_msg(
     }
 }
 
+fn cancel_pending_reconnect(st_rc: &Rc<RefCell<PwLoopState>>) -> Option<PwSession> {
+    let mut st = st_rc.borrow_mut();
+    if let Some(reconnect) = st.reconnect_sync.take() {
+        st.deadline = None;
+        let _ = reconnect.reply_tx.send(Err(connection_lost()));
+    }
+    st.session.take()
+}
+
 fn apply_rate_policy(
     st_rc: &Rc<RefCell<PwLoopState>>,
     shared: &Arc<SharedEngineState>,
     policy: audivane_protocol::ipc::RatePolicy,
     last_rate: u32,
 ) {
-    if let Some(ref s) = st_rc.borrow().session {
+    if let Some(ref s) = st_rc.borrow().session
+        && !s.dead.get()
+    {
         let mut t = s.tracker.borrow_mut();
         let rates_changed = t.policy.allowed_rates != policy.allowed_rates
             || t.policy.default_rate != policy.default_rate;
@@ -1114,16 +1110,10 @@ fn create_session_and_reply(
         Rc::clone(on_done),
     ) {
         Ok((sess, raw)) => {
-            let synced = sess.startup_synced.get();
             let mut st = st_rc.borrow_mut();
             st.session = Some(sess);
-            if synced {
-                drop(st);
-                let _ = reply_tx.send(Ok(raw));
-            } else {
-                st.reconnect_sync = Some(PendingReconnectSync { raw, reply_tx });
-                st.deadline = Some(Instant::now() + Duration::from_millis(1000));
-            }
+            st.reconnect_sync = Some(PendingReconnectSync { raw, reply_tx });
+            st.deadline = Some(Instant::now() + Duration::from_secs(2));
         }
         Err(e) => {
             let _ = reply_tx.send(Err(e));
@@ -1136,7 +1126,9 @@ fn shutdown(state: &Rc<RefCell<PwLoopState>>) {
     if let Some(td) = state.borrow_mut().teardown.take() {
         td.session.finish_teardown(!td.meta_dirty_at_teardown);
     }
-    if let Some(sess) = state.borrow_mut().session.take() {
+    if let Some(sess) = state.borrow_mut().session.take()
+        && !sess.dead.get()
+    {
         let (_seq, meta_dirty) = sess.begin_teardown();
         sess.finish_teardown(!meta_dirty);
     }

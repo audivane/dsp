@@ -27,14 +27,12 @@ impl ConfigStore {
         Self { path: path.into() }
     }
 
-    /// `$XDG_CONFIG_HOME/audivane-dsp/config.json`.
+    /// `$XDG_CONFIG_HOME/audivane-dsp/config.json` (Windows:
+    /// `%APPDATA%\Audivane\DSP\config.json`).
     pub fn default_path() -> PathBuf {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .unwrap_or_else(|| PathBuf::from(".config"));
-        base.join("audivane-dsp").join("config.json")
+        audivane_platform::paths::config_dir()
+            .unwrap_or_else(|| PathBuf::from(".config").join("audivane-dsp"))
+            .join("config.json")
     }
 
     pub fn path(&self) -> &Path {
@@ -114,12 +112,16 @@ impl ConfigStore {
             }
         };
 
-        if config.device.is_empty() {
+        // Without an output driver (`HAS_OUTPUT_DRIVER`) there is no
+        // device to pick, and none is needed.
+        if config.device.is_empty() && crate::engine::HAS_OUTPUT_DRIVER {
             match default_playback_device() {
                 Some(device) => config.device = device,
-                None => warnings.push(
-                    "no ALSA playback device found; set `device` in the config file".to_string(),
-                ),
+                None => warnings.push(if cfg!(windows) {
+                    "no active output device found; the engine waits for one".to_string()
+                } else {
+                    "no ALSA playback device found; set `device` in the config file".to_string()
+                }),
             }
         }
         // A migrated file is written back once, so the next start reads the
@@ -197,12 +199,12 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     let tmp = tmp_path(path);
     {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        // Windows: the folder's access list (the user's profile) applies.
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
     }

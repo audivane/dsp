@@ -69,10 +69,9 @@ pub(super) fn target_error(target: RateTarget, rates: &[u32]) -> Option<String> 
         }
     }
     for (rate, r) in rational_ratios(target) {
-        let limit = audivane_io_pw::lifecycle::MAX_RATIONAL_TERM;
-        if rates.contains(&rate) && (r.up > limit || r.down > limit) {
+        if rates.contains(&rate) && !audivane_protocol::ratio::rational_geometry(rate, r) {
             return Some(format!(
-                ": at {rate} Hz the ratio {r} has a term above {limit}"
+                ": at {rate} Hz the ratio {r} has no supported playback geometry"
             ));
         }
     }
@@ -160,38 +159,19 @@ pub(super) fn validate_upsampler_variants(
             ..
         } = &k.shape
             && let Ok(manual) = design::paths::standard::legacy_config(k, ALLOWED_RATES[0])
+            && ratio > 1
         {
-            if ratio > 1 {
-                let eff_taps = match manual.taps_unit {
-                    audivane_protocol::TapsUnit::Output => manual.taps,
-                    audivane_protocol::TapsUnit::Input => {
-                        manual.taps.saturating_mul(ratio as usize)
-                    }
-                };
-                audivane_dsp_core::resample::nyquist_stop_check_for(
-                    manual.window,
-                    eff_taps,
-                    ratio as usize,
-                    manual.kaiser_beta,
-                )
-                .map_err(|e| format!("{field}.design.cutoff: {e}"))?;
-            }
-            for &(rate, r) in &rational {
-                let grid_ratio = design::paths::standard::design_ratio(r);
-                let grid_taps = match manual.taps_unit {
-                    audivane_protocol::TapsUnit::Output => {
-                        manual.taps.saturating_mul(r.down as usize)
-                    }
-                    audivane_protocol::TapsUnit::Input => manual.taps.saturating_mul(r.up as usize),
-                };
-                audivane_dsp_core::resample::nyquist_stop_check_for(
-                    manual.window,
-                    grid_taps,
-                    grid_ratio,
-                    manual.kaiser_beta,
-                )
-                .map_err(|e| format!("{field}.design.cutoff: at {rate} Hz ({r}), {e}"))?;
-            }
+            let eff_taps = match manual.taps_unit {
+                audivane_protocol::TapsUnit::Output => manual.taps,
+                audivane_protocol::TapsUnit::Input => manual.taps.saturating_mul(ratio as usize),
+            };
+            audivane_dsp_core::resample::nyquist_stop_check_for(
+                manual.window,
+                eff_taps,
+                ratio as usize,
+                manual.kaiser_beta,
+            )
+            .map_err(|e| format!("{field}.design.cutoff: {e}"))?;
         }
     }
 
@@ -415,43 +395,6 @@ pub fn check_rational_at(
             "{field}.design.preserve_samples needs an output rate at or above the input rate \
              (at {rate} Hz the target resamples by {r})"
         ));
-    }
-    // An automatic standard design over the limits is refused from its cheap
-    // lower bound before running the search.
-    if let FilterDesign::Kernel(k) = &named.design
-        && k.numerics.path == design::ArithmeticPath::Standard
-        && matches!(
-            k.shape,
-            Shape::WindowedSinc {
-                length: Length::Auto(_),
-                ..
-            }
-        )
-        && let Ok(manual) = design::paths::standard::legacy_config_for(k, rate, r)
-    {
-        let lower = audivane_dsp_core::filter_design::automatic_taps_lower_bound(&manual, r)
-            .map_err(|e| format!("{field}.design.length: at {rate} Hz ({r}), {e}"))?;
-        let mixed_phase = manual.phase == FilterPhase::Intermediate
-            && manual.phase_mix > 0.0
-            && manual.phase_mix < 1.0;
-        let growth = if mixed_phase {
-            INTERMEDIATE_MAX_GROWTH
-        } else {
-            1.0
-        };
-        design::budget::check_rational(
-            (lower as f64 * growth) as usize,
-            r,
-            rate,
-            design::budget::MAX_RATIONAL_GRID_TAPS,
-            pipelines,
-        )
-        .map_err(|e| {
-            format!(
-                "{field}.design.length: at {rate} Hz, {e}: widen the transition or lower the target, \
-                 or use a preset {hint}"
-            )
-        })?;
     }
     design::searched_feasibility(&named.design, &design_context(rate, r, pipelines))
         .map(|_| ())

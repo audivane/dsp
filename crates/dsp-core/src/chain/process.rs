@@ -115,6 +115,11 @@ impl Chain {
             Readiness::Ready => {}
             Readiness::Recovered => self.reset_to(self.pipeline.pos),
             Readiness::Silent => {
+                if let Some(split) = &mut self.pipeline.split
+                    && split.follower.is_some()
+                {
+                    split.note_silence();
+                }
                 let out_frames = self.pipeline.skip(frames);
                 return silence(out, out_frames, channels, tap, gain);
             }
@@ -246,6 +251,11 @@ impl Chain {
             }
         }
         pipeline.complete_feedback_block(frames);
+        // Output processing can use up the rest of the follower's window
+        // after all the lanes have returned valid samples.
+        if let Some(split) = &mut pipeline.split {
+            split.note_follower_overrun();
+        }
         stats
     }
 }

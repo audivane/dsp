@@ -9,14 +9,7 @@ impl Graph {
             Command::AssertSystemDefault => {
                 if self.system_default {
                     if !self.defaults_known {
-                        // The metadata appeared after start-up; give its
-                        // contents a few ticks to arrive before believing
-                        // "nothing set".
-                        self.settle_ticks += 1;
-                        if self.settle_ticks < METADATA_SETTLE_TICKS {
-                            return;
-                        }
-                        self.defaults_known = true;
+                        return;
                     }
                     if !self.dsp_sink_present() {
                         // Our sink is gone (its device was unplugged and the

@@ -9,15 +9,20 @@ impl Service {
         &self,
         cfg: &EngineConfig,
     ) -> Option<audivane_protocol::ipc::CalibrationStatus> {
-        cfg.calibration.as_ref()?;
+        let calibration = cfg.calibration.as_ref()?;
         let snap = self.engine.snapshot();
         let playing = snap.state == EngineState::Playing;
-        crate::control::calibration::status(
+        let mut status = crate::control::calibration::status(
             cfg,
             if playing { snap.graph_rate } else { 0 },
             if playing { snap.output_rate } else { 0 },
             &self.outputs_status(cfg),
-        )
+        )?;
+        status.calibration_revision = self
+            .engine
+            .calibration_status_revision(calibration)
+            .map(|epoch| format!("{}-{epoch}", self.instance));
+        Some(status)
     }
 
     /// `bundle_load`: read and check the manifest, then install it as one
@@ -33,9 +38,10 @@ impl Service {
         let cal = loaded.calibration.clone();
         let master_db = self.master_level_db(&current);
         let cfg = self
-            .edit_locked(
+            .edit_locked_kind(
                 |cfg| crate::control::calibration::install(cfg, cal, master_db),
                 None,
+                ApplyKind::CalibrationReload,
             )
             .map_err(|e| RpcError {
                 code: e.code,

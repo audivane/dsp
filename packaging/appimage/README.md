@@ -1,67 +1,66 @@
 # AppImage
 
-`packaging/release/appimage.sh` (run by `release.sh`) packs the staged release
-tree into `Audivane-DSP-<version>-x86_64.AppImage`: the app, the engine
-(`audivane-dsp`) and the CLI (`avdsp`), the same binaries as the packages
-(Ubuntu 24.04 baseline, glibc 2.39).
+`packaging/release/appimage.sh` (invoked by `release.sh`) packs the staged
+release tree into `Audivane-DSP-<version>-x86_64.AppImage`. The image contains
+the desktop app, the `audivane-dsp` engine and the `avdsp` CLI, built on the
+same Ubuntu 24.04 baseline (glibc 2.39) as the distribution packages.
 
 | File | Role |
-|---|---|
-| `AppRun` | entry point: opens the app, or `--install` / `--uninstall` / `--status`, or runs the bundled `avdsp` / `audivane-dsp` |
-| `setup.sh` | the per-user install, update and removal (also copied into the install) |
-| `RUNTIME-LICENSES.txt` | notices for the AppImage runtime embedded at the front of the image |
+| --- | --- |
+| `AppRun` | Entry point: opens the app, handles `--install`, `--uninstall` and `--status`, or runs the bundled `avdsp` or `audivane-dsp` binary. |
+| `setup.sh` | Performs per-user install, update and removal, and is copied into the installed directory. |
+| `RUNTIME-LICENSES.txt` | License notices for the embedded AppImage runtime. |
 
-## What it bundles
+## Bundled libraries
 
-Nothing besides our own files. The engine needs libasound, libpipewire and
-libstdc++; the app GTK 3, WebKitGTK 4.1 (with libsoup 3 and JavaScriptCore)
-and D-Bus; the tray is our own StatusNotifierItem over D-Bus, so no
-appindicator library. PipeWire and ALSA must come from the host anyway.
-WebKitGTK is deliberately not bundled: its helper processes are found by a
-compiled-in path, and a bundled copy brings its own GLib, GTK and Mesa
-expectations, which is where webview AppImages usually break on newer
-distributions. When it is missing, `AppRun` says which package to install
-(and the engine and CLI still work).
+The image bundles only Audivane DSP files. The engine relies on host
+`libasound`, `libpipewire` and `libstdc++`; the desktop app relies on host
+GTK 3, WebKitGTK 4.1 (with libsoup 3 and JavaScriptCore) and D-Bus. The tray
+uses StatusNotifierItem over D-Bus directly and does not require an
+appindicator library.
 
-## Install, update, removal
+WebKitGTK is left to the host because its helper processes use compiled-in
+paths and depend tightly on host GLib, GTK and Mesa libraries. If WebKitGTK is
+missing, `AppRun` prints the package name to install, while the bundled engine
+and CLI remain usable.
 
-Running the AppImage with no user install opens the app from the AppImage;
-its "engine is not running" page offers **Set up and start**
-(`setup.sh install`). That copies the three binaries to
-`~/.local/lib/audivane-dsp/` with links in `~/.local/bin`, writes
-`~/.config/systemd/user/audivane-dsp.service` (pointing at the copy),
-`~/.local/share/applications/audivane-dsp-ui.desktop` and the icons, enables
-and starts the service, and lists everything it created in
-`~/.local/lib/audivane-dsp/MANIFEST`. The app then relaunches into the
+## Install, update and removal
+
+Running the AppImage without an existing user install launches the app directly
+from the image and offers **Set up and start** (`setup.sh install`). Setup
+copies the three binaries into `~/.local/lib/audivane-dsp/`, symlinks them into
+`~/.local/bin/`, writes `~/.config/systemd/user/audivane-dsp.service`,
+`~/.local/share/applications/audivane-dsp-ui.desktop` and icons, enables and
+starts the service, and records every created path in
+`~/.local/lib/audivane-dsp/MANIFEST`. The app then relaunches from the
 installed copy.
 
-It copies rather than runs from the AppImage: the engine is a sandboxed
-service (`NoNewPrivileges`), which cannot FUSE-mount an AppImage, and a copy
-keeps working when the AppImage file is moved, renamed or deleted.
+Copying out of the AppImage is required because the engine service runs under
+`NoNewPrivileges` and cannot FUSE-mount an AppImage. It also allows the
+AppImage file to be moved or deleted after setup.
 
-With an install present, the AppImage opens the installed app. A newer
-AppImage first updates it: each file is written anew and renamed into place,
-the service restarts if it was running, and a running app notices its binary
-was replaced and relaunches itself, as after a package upgrade. An older
-AppImage does not downgrade by itself (`--install` does it on request).
+When a user install already exists, running the AppImage opens the installed
+app. If the AppImage is newer, it first atomically replaces the installed
+files, restarts the engine service if running, and lets a running app relaunch
+into the new version. An older AppImage does not downgrade automatically; pass
+`--install` to force that version.
 
-`--uninstall` (or `~/.local/lib/audivane-dsp/setup.sh uninstall`) stops and
-disables the service, closes the installed app and removes what the manifest
-lists, folders only when empty. `--purge` also deletes the settings, presets
-and state, like removing a package.
+Pass `--uninstall` (or run `~/.local/lib/audivane-dsp/setup.sh uninstall`) to
+stop and disable the service, close the app and remove every file listed in the
+manifest along with empty parent directories. Add `--purge` to delete user
+settings, presets and state as well.
 
-A system package wins: with `/usr/bin/audivane-dsp` present, `--install`
-refuses and the AppImage's app uses the package's engine (one engine, one
-socket). If a package is installed after a user install, the user's unit in
-`~/.config/systemd/user` takes precedence over the package's until the user
-install is removed; `--status` says so.
+System packages take precedence. When `/usr/bin/audivane-dsp` exists,
+`--install` refuses to run and the AppImage's app connects to the packaged
+engine. If a system package is installed on top of an existing user install,
+the user unit under `~/.config/systemd/user/` still overrides the package unit
+until the user install is removed; `--status` reports this condition.
+`avdsp upgrade` updates distribution packages only and directs AppImage
+installs to run a newer AppImage instead.
 
-`avdsp upgrade` updates packages only; it tells a user install to use a new
-AppImage.
+## Build tools
 
-## Tools
-
-appimagetool 1.9.1 and the type 2 runtime 20251108 (static, needs only
-`fusermount`, not libfuse2) are downloaded once into
-`~/.cache/audivane-release-tools/` and checked against pinned SHA-256s.
-appimagetool runs extracted, so building needs no FUSE.
+`appimagetool` 1.9.1 and the static type 2 runtime `20251108` (which requires
+only `fusermount`, not `libfuse2`) are downloaded once into
+`~/.cache/audivane-release-tools/` and verified against pinned SHA-256 digests.
+`appimagetool` runs extracted, so building the AppImage does not require FUSE.

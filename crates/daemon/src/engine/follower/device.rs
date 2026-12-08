@@ -2,13 +2,26 @@
 //! implementation, and the loop itself.
 
 use super::controls::FollowerControls;
-use super::host::RatioFn;
+use super::host::LadderFn;
 use super::rt::FollowerRt;
 use audivane_dsp_core::drift::Reading;
 use audivane_protocol::ipc::{DeviceCapabilities, EngineConfig};
 use audivane_protocol::{ALLOWED_RATES, RateRatio, SampleFormat};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+
+#[cfg(target_os = "linux")]
+mod alsa;
+#[cfg(target_os = "linux")]
+pub use alsa::AlsaFollowerPcm;
+/// The follower device of this OS ([`FollowerPcm`]).
+#[cfg(target_os = "linux")]
+pub type PlatformFollowerPcm = AlsaFollowerPcm;
+
+#[cfg(not(target_os = "linux"))]
+mod unsupported;
+#[cfg(not(target_os = "linux"))]
+pub type PlatformFollowerPcm = unsupported::UnsupportedFollowerPcm;
 
 // ---------------------------------------------------------------------------
 // The device.
@@ -25,8 +38,11 @@ pub enum PcmFault {
 
 /// What a fault's errno means (off the audio path).
 pub fn fault_text(errno: i32) -> String {
+    #[cfg(target_os = "linux")]
+    if errno == libc::ESTRPIPE {
+        return "suspended".into();
+    }
     match errno {
-        libc::ESTRPIPE => "suspended".into(),
         e if e > 0 => std::io::Error::from_raw_os_error(e).to_string(),
         _ => "device error".into(),
     }
@@ -78,7 +94,7 @@ pub fn prime_device<P: FollowerPcm>(pcm: &mut P, rt: &mut FollowerRt) -> Result<
     let p = rt.params();
     let periods = (p.buffer / p.period).max(1);
     for _ in 0..periods {
-        rt.fill(p.period);
+        rt.fill_for_prime(p.period);
         let n = pcm.write(rt.pending(p.period))?;
         rt.advance(n);
         if n < p.period {
@@ -177,124 +193,17 @@ pub fn run_device<P: FollowerPcm>(
     }
 }
 
-/// The follower's ALSA device.
-pub struct AlsaFollowerPcm {
-    pub(super) out: audivane_io_alsa::AlsaOutput,
-    guard: audivane_io_alsa::RunGuard,
-    /// `ReserveDevice1`, so a session server lets the device go (dropped
-    /// after the device).
-    _reservation: Option<audivane_io_alsa::DeviceReservation>,
-}
-
-fn lost(e: audivane_io_alsa::AlsaError) -> PcmFault {
-    match e {
-        audivane_io_alsa::AlsaError::Alsa(a) => PcmFault::Lost(a.errno()),
-        // Not reached (the per-period calls fail with ALSA errors only).
-        _ => PcmFault::Lost(0),
-    }
-}
-
-impl AlsaFollowerPcm {
-    /// Open `device` at `graph_rate × ratio` (the ratio's ladder from
-    /// `desired`), `period_graph` graph frames per period and
-    /// `buffer_periods` periods, its left and right on `output_channels`
-    /// (`None`: the first two; allocates, off the audio path).
-    ///
-    /// `caps`: a probe from an earlier open, which then needs no probe of
-    /// its own; without one it probes the device it opens (once, on the
-    /// same handle) at two channels, as the master does, and keeps the
-    /// probe there even when the configure below fails: the rates it plays
-    /// are what greys the master's, and a rate the device cannot play is
-    /// one reason the open fails.
-    pub fn open(
-        device: &str,
-        graph_rate: u32,
-        desired: RateRatio,
-        period_graph: u32,
-        buffer_periods: u32,
-        output_channels: Option<audivane_protocol::ipc::OutputChannels>,
-        caps: &mut Option<Arc<DeviceCapabilities>>,
-    ) -> Result<FollowerPcmOpen, String> {
-        let channel_map = output_channels.map(|p| p.0.to_vec()).unwrap_or_default();
-        let cfg = audivane_io_alsa::AlsaConfig {
-            device: device.to_string(),
-            rate: graph_rate,
-            channels: 2,
-            channel_map: channel_map.clone(),
-            period_frames: desired.scale_to_output(period_graph),
-            buffer_periods: buffer_periods.max(2),
-            preferred_format: None,
-            strict_format: false,
-            nonblock: true,
-        };
-        let reservation = match audivane_io_alsa::DeviceReservation::acquire_for_device(
-            device,
-            audivane_io_alsa::DEFAULT_RESERVE_PRIORITY,
-        ) {
-            Ok(r) => Some(r),
-            Err(e) => {
-                log::warn!("follower {device}: no reservation ({e}); opening anyway");
-                None
-            }
-        };
-        let ladder = audivane_io_alsa::ratio_ladder(desired);
-        let open =
-            audivane_io_alsa::OpenPcm::open(device, true).map_err(|e| format!("{device}: {e}"))?;
-        // Probe the handle it is about to configure (no second open, so a
-        // device it already reserved is never EBUSY): the status says which
-        // engine rates it plays, which greys the master's. Two channels,
-        // as the master: which of them an output pair uses is picked from
-        // the probe later (`for_output`, `modes_for`).
-        if caps.is_none() {
-            let rates = audivane_io_pw::engine_driver::engine_probe_rates(
-                crate::engine::MAX_DSP_RATIO as u32,
-            );
-            match open.probe(2, &rates) {
-                Ok(c) => {
-                    log::info!("follower {device}: supports {}", c.summary());
-                    *caps = Some(Arc::new(c));
-                }
-                Err(e) => {
-                    log::warn!("follower {device}: probing failed ({e}); rates unknown");
-                }
-            }
-        }
-        let (mut out, ratio) = open
-            .configure_with_ratio_fallback(
-                &cfg,
-                graph_rate,
-                &ladder,
-                period_graph,
-                &audivane_io_alsa::FORMAT_PREFERENCE,
-                caps.as_deref(),
-            )
-            .map_err(|e| format!("{device}: {e}"))?;
-        // A suspend ends the run (resumed by the reopen, off the audio
-        // loop): alsa-lib's own resume waits in 1 s steps.
-        out.set_suspend_recovery(false);
-        let p = out.params();
-        Ok(FollowerPcmOpen {
-            pcm: Self {
-                out,
-                guard: audivane_io_alsa::RunGuard::new(audivane_io_alsa::rt::MAX_RUN_WITHOUT_SLEEP),
-                _reservation: reservation,
-            },
-            ratio,
-            format: p.format,
-            period: p.period_frames,
-            buffer: p.buffer_frames,
-        })
-    }
-}
-
 /// What one open of a follower's device took (its probe is the caller's,
 /// kept in the slot it was passed).
 pub struct FollowerPcmOpen {
-    pub pcm: AlsaFollowerPcm,
+    pub pcm: PlatformFollowerPcm,
     pub ratio: RateRatio,
     pub format: SampleFormat,
     pub period: u32,
     pub buffer: u32,
+    /// Channels the device was opened with, and the most it has.
+    pub device_channels: u32,
+    pub device_channels_max: u32,
 }
 
 /// Every engine rate (`ALLOWED_RATES`) the device `caps` describes plays for
@@ -304,65 +213,16 @@ pub struct FollowerPcmOpen {
 pub(super) fn playable_engine_rates(
     caps: &DeviceCapabilities,
     cfg: &EngineConfig,
-    desired_ratio: &RatioFn,
+    ladder: &LadderFn,
 ) -> Vec<u32> {
-    let map = cfg
-        .output_channels
-        .map(|p| p.0.to_vec())
-        .unwrap_or_default();
-    let view = caps.for_output(
-        audivane_io_alsa::min_device_channels(2, &map),
-        &audivane_io_alsa::FORMAT_PREFERENCE,
-    );
+    let view = crate::control::follower_chain::output_view(caps, cfg.output_channels);
     ALLOWED_RATES
         .iter()
         .copied()
         .filter(|&rate| {
-            let ladder = audivane_io_alsa::ratio_ladder(desired_ratio(cfg, rate));
-            audivane_io_alsa::plan_open(&view, rate, &ladder, &audivane_io_alsa::FORMAT_PREFERENCE)
-                .is_ok()
+            let ladder = ladder(cfg, rate, Some(&view));
+            crate::control::follower_chain::probed_landing(caps, cfg, rate, &ladder)
+                .is_some_and(|plan| plan.is_ok())
         })
         .collect()
-}
-
-impl FollowerPcm for AlsaFollowerPcm {
-    fn status(&mut self) -> Result<(i64, i64), PcmFault> {
-        let (ts, delay) = self.out.status_timestamp_ns().map_err(lost)?;
-        Ok((delay, ts as i64))
-    }
-
-    fn avail(&mut self) -> Result<usize, PcmFault> {
-        Ok(self.out.avail().map_err(lost)? as usize)
-    }
-
-    fn write(&mut self, samples: &[i32]) -> Result<usize, PcmFault> {
-        self.out.write_i32_interleaved(samples).map_err(lost)
-    }
-
-    fn start(&mut self) -> Result<(), PcmFault> {
-        self.out.start().map_err(lost)
-    }
-
-    fn wait(&mut self, timeout_ms: u32) -> Result<bool, PcmFault> {
-        self.out.wait_for_period(timeout_ms).map_err(lost)
-    }
-
-    fn needs_restart(&self) -> bool {
-        self.out.needs_restart()
-    }
-
-    fn discard(&mut self) -> Result<(), PcmFault> {
-        self.out.drop_frames().map_err(lost)?;
-        self.out.prepare().map_err(lost)
-    }
-
-    fn checkpoint(&mut self) {
-        self.guard.check();
-    }
-}
-
-impl Drop for AlsaFollowerPcm {
-    fn drop(&mut self) {
-        let _ = self.out.drop_frames();
-    }
 }

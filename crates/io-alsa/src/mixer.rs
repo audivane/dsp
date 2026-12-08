@@ -197,6 +197,42 @@ pub fn playback_level(device: &str) -> Result<Option<f64>> {
     })
 }
 
+/// The volume element [`apply_playback_volume`] uses: its name, its
+/// audible range and its level ([`playback_level`]), dB.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaybackVolume {
+    pub control: String,
+    pub level_db: f64,
+    pub min_db: f64,
+    pub max_db: f64,
+}
+
+/// The volume element [`apply_playback_volume`] uses on the card of
+/// `device`, read in one go, or `None` when no element qualifies.
+///
+/// Must NEVER be called on the real-time audio thread.
+pub fn playback_volume(device: &str) -> Result<Option<PlaybackVolume>> {
+    with_playback_element(device, |selem, cand| {
+        let Some(range) = cand.db_range else {
+            return Ok(None);
+        };
+        let mut levels = Vec::new();
+        for ch in SelemChannelId::all() {
+            if selem.has_playback_channel(*ch) {
+                levels.push(selem.get_playback_vol_db(*ch)?.0 as f64 / 100.0);
+            }
+        }
+        Ok(
+            quietest_level(&levels, range).map(|level_db| PlaybackVolume {
+                control: cand.name.clone(),
+                level_db,
+                min_db: range.0,
+                max_db: range.1,
+            }),
+        )
+    })
+}
+
 /// One playback channel of the volume element [`apply_playback_volume`]
 /// uses: its level (clamped to the control's range) and its switch (`None`:
 /// the element has none).

@@ -91,14 +91,22 @@ pub(crate) fn limits(source_rate: u32, ratio: RateRatio) -> BuildContext {
 /// The grid taps of `k`'s automatic length in `cx` (see the module docs).
 /// Off the real-time thread.
 pub(crate) fn search(k: &KernelDesign, cx: &BuildContext) -> Found {
+    search_grid(k, cx, cx.grid())
+}
+
+pub(crate) fn search_grid(k: &KernelDesign, cx: &BuildContext, grid: Grid) -> Found {
     let key = format!(
-        "{k:?}|{}|{}|{}|{}",
-        cx.source_rate, cx.ratio, cx.workspace, cx.pipelines
+        "{k:?}|{}|{}|{}|{}|{}",
+        cx.source_rate,
+        cx.ratio,
+        cx.workspace,
+        cx.pipelines,
+        grid.external_ratio()
     );
     if let Some(hit) = cache().lock().ok().and_then(|c| c.get(&key).cloned()) {
         return hit;
     }
-    let found = uncached(k, cx);
+    let found = uncached(k, cx, &grid);
     if let Ok(mut c) = cache().lock() {
         if c.len() >= CACHE_CAPACITY {
             c.clear();
@@ -114,9 +122,8 @@ fn taps_at(t_low: usize, r: usize) -> usize {
     (t_low * r).max(1)
 }
 
-fn uncached(k: &KernelDesign, cx: &BuildContext) -> Found {
+fn uncached(k: &KernelDesign, cx: &BuildContext, grid: &Grid) -> Found {
     let source_rate = cx.source_rate;
-    let grid = &cx.grid();
     let estimate = general::recipe(k, source_rate, grid, None)?;
     let Some(claim) = estimate.claim else {
         return Err(DesignError::Unsupported(
@@ -142,7 +149,7 @@ fn uncached(k: &KernelDesign, cx: &BuildContext) -> Found {
         (Shape::WindowedSinc { length, cutoff, .. }, Some(window)) => {
             // The linear twin on the measuring grid, with the real grid's
             // window (a fallback applies there, not on the x16 grid).
-            let proxy = r > AUTO_EXACT_MAX_SCALE;
+            let proxy = !grid.is_primary() && r > AUTO_EXACT_MAX_SCALE;
             let mgrid = if proxy {
                 Grid::new(source_rate, RateRatio::integer(AUTO_EXACT_MAX_SCALE as u32))
             } else {
@@ -171,7 +178,7 @@ fn uncached(k: &KernelDesign, cx: &BuildContext) -> Found {
         }
     };
     let mr = mgrid.design_ratio;
-    let edge = 2.0 * mr as f64;
+    let edge = 2.0 * mgrid.reference_ratio();
     let (pass, stop) = (claim.pass / edge, (claim.stop / edge).min(0.5));
     let bound = 10f64.powf(-(claim.db + AUTO_MEASURE_MARGIN_DB) / 20.0);
     let mut planner = RealFftPlanner::<f64>::new();

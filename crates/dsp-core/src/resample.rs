@@ -35,10 +35,12 @@ pub use dft::{dft_complex, dft_magnitudes};
 pub use engine::{MAX_UPSAMPLER_RATIO, Upsampler};
 pub use measure::{
     DEFAULT_MEASURE_MAX_BLOCK, MeasuredUpsampler, measure_upsampler, measure_upsampler_at,
-    upsampler_response,
+    measure_upsampler_for_playback, upsampler_response,
 };
 pub use offline::{resample_ir, resample_offline};
 pub use stopband::STOPBAND_PEAK_TOLERANCE_DB;
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) use cutoff::{band_length_design_exact, half_transition_exact};

@@ -1,0 +1,44 @@
+[package]
+name = "audivane-driver-probe"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+description = "Test tool for the Audivane DSP Windows driver's control device"
+
+# Standalone: not a member of the main Cargo workspace.
+[workspace]
+
+[[bin]]
+name = "driver-probe"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+audivane-win-driver-contract = { path = "../../crates/win-driver-contract" }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
+windows-core = "0.62.2"
+windows = { version = "0.62.2", features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+
+[profile.release]
+opt-level = 2
+debug = false

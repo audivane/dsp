@@ -7,6 +7,7 @@ import { VOLUME_STEPS_DB, type KeysState, type OsdMode, type TrayClick } from ".
 import { Seg } from "../components/Seg";
 import { useEffect, useState } from "react";
 import { Close } from "../components/Icons";
+import { onWindows } from "../lib/platform";
 import { setAutostart, setUiSettings, useShell } from "../store/shell";
 import { store, useApp } from "../store/store";
 
@@ -35,6 +36,8 @@ function KeysStatus({ keys }: { keys: KeysState }) {
   switch (keys.state) {
     case "off":
       return null;
+    case "system_endpoint":
+      return <span className="hint" role="status">Windows handles the keys through the default Audivane endpoint.</span>;
     case "starting":
       return (
         <span className="hint" role="status">
@@ -55,7 +58,7 @@ function KeysStatus({ keys }: { keys: KeysState }) {
       );
     case "active": {
       const missing = keys.bound.filter((b) => !b.trigger);
-      const via = keys.via === "portal" ? "through the desktop's shortcuts" : "by grabbing the keys (X11)";
+      const via = keys.via === "portal" ? "through the desktop's shortcuts" : keys.via === "windows" ? "as global hotkeys" : "by grabbing the keys (X11)";
       return (
         <span className="keys-status" role="status">
           <span className="hint">
@@ -83,7 +86,14 @@ function EngineAtLogin() {
   }, []);
   return (
     <>
-      <label className="ups-check" title="Enables the engine's user service (systemctl --user enable audivane-dsp), so it starts every time you log in.">
+      <label
+        className="ups-check"
+        title={
+          onWindows()
+            ? "Turns on the logon start of the engine's scheduled task (Task Scheduler, your user only), so it starts every time you log in."
+            : "Enables the engine's user service (systemctl --user enable audivane-dsp), so it starts every time you log in."
+        }
+      >
         <input type="checkbox" checked={atLogin === true} disabled={atLogin === null} onChange={(e) => void store().setEngineAtLogin(e.target.checked)} />
         <span>Start the engine when I log in</span>
       </label>
@@ -98,6 +108,7 @@ export function TraySettings() {
   if (!view) return null;
   const s = view.settings;
   const keysOn = s.volume_keys;
+  const win = onWindows();
   return (
     <div className="panel tray-panel" aria-labelledby="tray-title">
       <h2 id="tray-title">Tray and volume keys</h2>
@@ -118,10 +129,20 @@ export function TraySettings() {
         {!view.tray && <span className="hint">No tray icon: this desktop has no tray (StatusNotifier) host.</span>}
       </div>
       <div className="row">
-        <span className="k" title="Starts the app hidden in the tray when you log in, so the tray popup and the volume keys are there from the start. The engine starts on its own (systemd user service) either way.">
+        <span
+          className="k"
+          title={`Starts the app hidden in the tray when you log in, so the tray popup and the volume keys are there from the start. The engine starts on its own (${win ? "its scheduled task" : "systemd user service"}) either way.`}
+        >
           Start at login
         </span>
-        <label className="ups-check" title="Writes ~/.config/autostart/audivane-dsp-ui.desktop (removed again when you untick this). Nothing outside your home folder is changed.">
+        <label
+          className="ups-check"
+          title={
+            win
+              ? "Adds Audivane DSP to your startup apps (your user's Run key; Settings → Apps → Startup lists it). Removed again when you untick this."
+              : "Writes ~/.config/autostart/audivane-dsp-ui.desktop (removed again when you untick this). Nothing outside your home folder is changed."
+          }
+        >
           <input type="checkbox" checked={view.autostart} onChange={(e) => void setAutostart(e.target.checked)} />
           <span>Start in the tray when I log in</span>
         </label>
@@ -131,7 +152,14 @@ export function TraySettings() {
         <span className="k" title="The keyboard's volume up, down and mute keys change Audivane's volume in dB, through the same guarded write as the slider (the ceiling and the guard apply). Off by default.">
           Volume keys
         </span>
-        <label className="ups-check" title="Registers the three keys as global shortcuts through the desktop's shortcuts portal (KDE Plasma; asks you to confirm), or by grabbing them on X11.">
+        <label
+          className="ups-check"
+          title={
+            win
+              ? "Registers global hotkeys when Windows is not already sending the keys through an Audivane endpoint."
+              : "Registers the three keys as global shortcuts through the desktop's shortcuts portal (KDE Plasma; asks you to confirm), or by grabbing them on X11."
+          }
+        >
           <input type="checkbox" checked={keysOn} onChange={(e) => void setUiSettings({ volume_keys: e.target.checked })} />
           <span>Use the keyboard's volume keys for Audivane</span>
         </label>
@@ -148,6 +176,7 @@ export function TraySettings() {
           options={VOLUME_STEPS_DB.map((db) => [db, `${db} dB`, `${db} dB per key press or wheel notch`])}
         />
       </div>
+      {!win && (
       <div className="row">
         <span className="k" title="Which way the mouse wheel over the tray icon turns the volume. Wheel-up is louder on KDE Plasma and GNOME alike; tick this if your tray turns it the wrong way.">
           Tray wheel
@@ -157,6 +186,7 @@ export function TraySettings() {
           <span>Reverse wheel direction</span>
         </label>
       </div>
+      )}
       <div className="row">
         <span className="k" title="A small display of the new level that shows for about a second and never takes the focus.">
           On-screen display
@@ -167,12 +197,14 @@ export function TraySettings() {
           onChange={(osd) => void setUiSettings({ osd })}
           options={[
             ["off", "Off", "Never show it."],
-            ["keys", "Volume keys", "After a volume key or the wheel over the tray icon."],
+            ["keys", "Volume keys", win ? "After a volume key." : "After a volume key or the wheel over the tray icon."],
             ["any", "Any change", "After any change of the level: keys, the desktop slider, the command line, a guard step. Not while an Audivane window has the focus."],
           ]}
         />
         <span className="hint osd-where">
-          {view.kde
+          {win
+            ? "Shows near the bottom of the screen without taking the focus."
+            : view.kde
             ? "On KDE, untick 'Show OSD popups for changes to: Audio volume' (right-click the speaker icon → Configure Audio Volume), or both popups will show."
             : "On KDE Plasma the desktop's own display shows it. Elsewhere on Wayland, Audivane's display only appears while an Audivane window has the focus, since it could take the focus from another app."}
         </span>

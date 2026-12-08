@@ -780,6 +780,7 @@ pub fn status(
         }
     }
     Some(CalibrationStatus {
+        calibration_revision: None,
         label: cal.label.clone(),
         path: cal.path.display().to_string(),
         design_rate_hz: cal.design_rate_hz,

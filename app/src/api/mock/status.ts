@@ -150,6 +150,7 @@ export const statusMethods = {
       varispeed,
       limits: { ...MOCK_LIMITS },
       waiting_for_device: false,
+      pipewire_reconnecting: false,
       outputs: this.outputsStatus(sink, outputRate),
     };
   },

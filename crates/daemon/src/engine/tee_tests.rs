@@ -9,7 +9,7 @@ use crate::engine::varispeed::{FOLLOWED_MAX_SPEED, VarispeedRtCmd};
 use audivane_dsp_core::chain::{Chain, ChainSpec};
 use audivane_dsp_core::drift::FRAME;
 use audivane_dsp_core::varispeed::{Varispeed, VarispeedSpec};
-use audivane_io_pw::EngineAudioProcessor;
+use audivane_io_core::driver::EngineAudioProcessor;
 use audivane_protocol::ipc::EngineConfig;
 use audivane_protocol::ipc::SinkChoice;
 use audivane_protocol::{ChainConfig, DitherKind, EqProfile, OutputConfig, RateRatio, RateTarget};

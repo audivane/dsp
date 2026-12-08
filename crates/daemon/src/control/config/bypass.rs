@@ -77,6 +77,9 @@ pub(super) fn bypass_pair_builds(output_cfg: &OutputConfig, input: u32, output: 
     if r.is_integer() {
         return true;
     }
+    if !audivane_protocol::ratio::direct_rational_geometry(r) {
+        return false;
+    }
     // Recommended's band (a passband end in Hz converted at the lower
     // rate, as the build does), at the output's budget.
     let Some(rec) = design::band_of(&catalogue::recommended()).copied() else {
@@ -125,7 +128,18 @@ pub fn check_bypass_design(
             true,
         );
     }
-    check_rational_at("bypass resampler", &up, input, r, rational_pipelines(false))
+    if !audivane_protocol::ratio::direct_rational_geometry(r) {
+        return Err(format!(
+            "bypass resampler: {r} exceeds the direct ratio term limit"
+        ));
+    }
+    let named = design::Named::of(&up).map_err(|e| e.to_string())?;
+    design::searched_single(
+        &named.design,
+        &design_context(input, r, rational_pipelines(false)),
+    )
+    .map(|_| ())
+    .map_err(|e| format!("bypass resampler: {e}"))
 }
 
 /// The rate pairs the engine bypass resampler's chain can be built for: graph
@@ -134,17 +148,19 @@ pub fn check_bypass_design(
 /// a pair outside it falls back to PipeWire. Empty with
 /// `rate.bypass_resampler: pipewire`. The designs are cached, as the mask only
 /// depends on the output section.
-pub fn bypass_buildable_rate_pairs(cfg: &EngineConfig) -> audivane_io_pw::RatePairMask {
+pub fn bypass_buildable_rate_pairs(
+    cfg: &EngineConfig,
+) -> audivane_io_core::lifecycle::RatePairMask {
     use std::sync::{Mutex, OnceLock};
-    type Cache = Mutex<Vec<(OutputConfig, audivane_io_pw::RatePairMask)>>;
+    type Cache = Mutex<Vec<(OutputConfig, audivane_io_core::lifecycle::RatePairMask)>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
     if cfg.rate.bypass_resampler != audivane_protocol::ipc::BypassResampler::Engine {
-        return audivane_io_pw::RatePairMask::NONE;
+        return audivane_io_core::lifecycle::RatePairMask::NONE;
     }
     let output = cfg.chain.output;
     let compute = || {
         let outputs = runtime_outputs(&output);
-        audivane_io_pw::RatePairMask::from_fn(|input, out| {
+        audivane_io_core::lifecycle::RatePairMask::from_fn(|input, out| {
             ALLOWED_RATES.contains(&out)
                 && outputs.iter().all(|o| bypass_pair_builds(o, input, out))
         })

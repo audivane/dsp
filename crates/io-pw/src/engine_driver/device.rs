@@ -749,6 +749,12 @@ impl crate::lifecycle::BypassOpen for DeviceOpen<'_> {
         ((negotiated, key), miss)
     }
 
+    fn dsp_miss(&self, out: &Self::Output, result: &Self::Negotiated) -> Option<(u32, u32)> {
+        result
+            .0
+            .dsp_miss(out.graph_rate, out.actual_ratio, self.sink)
+    }
+
     fn republish(&mut self, desired: DesiredDspConfig) {
         if let Some(Ok(eff)) = self.backend.refresh_effective(desired) {
             self.published
@@ -879,6 +885,10 @@ impl crate::lifecycle::BypassOpen for StartupOpen<'_> {
             .unwrap_or_default();
         let miss = negotiated.bypass_miss(out.rate, params.rate);
         ((negotiated, key), miss)
+    }
+
+    fn dsp_miss(&self, out: &Self::Output, result: &Self::Negotiated) -> Option<(u32, u32)> {
+        result.0.dsp_miss(out.rate, out.plan.ratio, SinkChoice::Dsp)
     }
 
     fn republish(&mut self, desired: DesiredDspConfig) {

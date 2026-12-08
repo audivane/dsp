@@ -15,7 +15,7 @@ const fail = (m) => {
   errors.push(m);
   console.error("FAIL:", m);
 };
-async function page(query = "", skin = "midnight", size = [1440, 900]) {
+async function page(query = "", skin = "dark", size = [1440, 900]) {
   const ctx = await browser.newContext({ viewport: { width: size[0], height: size[1] } });
   await ctx.addInitScript((s) => localStorage.setItem("avdsp-skin", s), skin);
   const p = await ctx.newPage();
@@ -784,7 +784,7 @@ try {
   await p.close();
 
   // --- Device: "Also play on" (multi-device followers)
-  for (const skin of ["midnight", "light"]) {
+  for (const skin of ["dark", "light"]) {
     p = await page("?followers=USB,SPK", skin);
     await p.waitForSelector(".app");
     await p.locator(".side .nav-main", { hasText: "Device" }).click();
@@ -794,7 +794,7 @@ try {
     await panel.locator(".follower-chip", { hasText: "In sync" }).waitFor({ timeout: 3000 }).catch(() => fail(`followers (${skin}): no "In sync" chip`));
     await panel.locator(".follower-chip", { hasText: "ms late" }).waitFor({ timeout: 3000 }).catch(() => fail(`followers (${skin}): no "ms late" chip for the unaligned follower`));
     if (!(await panel.textContent())?.includes("1.996")) fail(`followers (${skin}): no speed cap note`);
-    if (skin === "midnight") {
+    if (skin === "dark") {
       await panel.getByLabel("Device to add").selectOption("hw:CARD=PCH,DEV=0");
       await panel.getByRole("button", { name: "Add device" }).click();
       await p
@@ -809,7 +809,7 @@ try {
     }
     await p.waitForTimeout(300);
     await panel.screenshot({ path: resolve(out, `device-followers-${skin}.png`) });
-    if (skin === "midnight") {
+    if (skin === "dark") {
       // Moving the main device onto a follower is refused, with an offer to remove it first.
       await p.locator("#device-page").selectOption("hw:CARD=USB,DEV=0");
       const conflict = p.locator(".device-conflict");
@@ -825,7 +825,7 @@ try {
   }
 
   // --- a 48 kHz-only DAC, Device: who converts a rate the DAC lacks for Direct and DSP off
-  for (const skin of ["midnight", "light"]) {
+  for (const skin of ["dark", "light"]) {
     p = await page("?device=USB48", skin);
     await p.waitForSelector(".app");
     await p.evaluate(() => window.avdsp.routeStream(window.avdsp.getState().streams.find((s) => s.node === 81), "direct"));
@@ -855,7 +855,7 @@ try {
   // --- x32 / x64: the 1.5M and 3M caps and the ×32 / ×64 multiples. A DAC
   // that stops at 768 kHz (the default mock DAC) shows them disabled with
   // the reason, reachable by keyboard; a hi-res DAC to 3.072 MHz runs them.
-  for (const skin of ["midnight", "light"]) {
+  for (const skin of ["dark", "light"]) {
     p = await page("", skin);
     await p.waitForSelector(".app");
     await p.locator(".nav-main", { hasText: "Upsampling" }).click();
@@ -1488,8 +1488,8 @@ try {
   await tiltShape("Whole band").click();
   await tiltIs({ start_hz: 20, end_hz: 20000 }, "tilt whole band from both");
   if ((await highOf()) !== null) fail("leaving Both should drop the treble section");
-  // The tilt panel in Graphite and Light, set to Above.
-  for (const skin of ["graphite", "light"]) {
+  // The tilt panel in Dark and Light, set to Above.
+  for (const skin of ["dark", "light"]) {
     const q = await page("", skin);
     await q.evaluate(() => window.avdsp.setEqEnabled(true));
     await q.locator(".side .nav-main", { hasText: "Parametric EQ" }).click();
@@ -1631,7 +1631,7 @@ try {
   await shot(p, "routing-stream-volume-light");
   await p.close();
 
-  p = await page("?legacy_streams", "midnight");
+  p = await page("?legacy_streams", "dark");
   await p.waitForSelector(".app");
   await p.locator(".nav-main", { hasText: "Routing" }).click();
   {
@@ -1645,7 +1645,7 @@ try {
   await p.close();
 
   // --- engine down, then start
-  p = await page("?engine=down", "graphite", [1000, 700]);
+  p = await page("?engine=down", "dark", [1000, 700]);
   await p.waitForSelector(".down-card");
   await shot(p, "engine-down");
   await p.getByRole("button", { name: "Start engine" }).click();
@@ -1805,7 +1805,7 @@ try {
   await p.close();
 
   // --- tray popup (its own window: ?window=popup), keyboard and mouse
-  for (const skin of ["midnight", "light"]) {
+  for (const skin of ["dark", "light"]) {
     const ctx = await browser.newContext({ viewport: { width: 320, height: 184 } });
     await ctx.addInitScript((s) => localStorage.setItem("avdsp-skin", s), skin);
     p = await ctx.newPage();
@@ -1837,14 +1837,14 @@ try {
   // --- on-screen display (?window=osd): matches the popup's level row, bar fill and muted state
   {
     const popCtx = await browser.newContext({ viewport: { width: 320, height: 184 } });
-    await popCtx.addInitScript(() => localStorage.setItem("avdsp-skin", "midnight"));
+    await popCtx.addInitScript(() => localStorage.setItem("avdsp-skin", "dark"));
     const pop = await popCtx.newPage();
     pop.on("pageerror", (e) => fail(`osd-ref popup pageerror: ${e.message}`));
     await pop.goto(url + "?window=popup");
     await pop.waitForSelector(".popup .fine-slider:not([aria-disabled])", { timeout: 4000 });
 
     const osdCtx = await browser.newContext({ viewport: { width: 280, height: 104 } });
-    await osdCtx.addInitScript(() => localStorage.setItem("avdsp-skin", "midnight"));
+    await osdCtx.addInitScript(() => localStorage.setItem("avdsp-skin", "dark"));
     p = await osdCtx.newPage();
     p.on("pageerror", (e) => fail(`osd pageerror: ${e.message}`));
     p.on("console", (m) => m.type() === "error" && fail(`osd console: ${m.text()}`));
@@ -1859,7 +1859,7 @@ try {
     const mutedVal = await p.locator(".osd-value").innerText();
     const mutedTag = await p.locator(".osd-muted-tag").innerText();
     if (!/6\.0 dB/.test(mutedVal) || !/muted/i.test(mutedTag)) fail(`osd muted state "${mutedVal}" / "${mutedTag}"`);
-    await shot(p, "osd-muted-midnight");
+    await shot(p, "osd-muted-dark");
 
     // Bar fill percentage matches the tray popup's slider for the same levels (including a ceiling).
     for (const [db, maxDb] of [[-40, 0], [-20, 0], [-3, 0], [-10, -10]]) {
@@ -1897,10 +1897,10 @@ try {
     }
     await popCtx.close();
 
-    // Unmuted screenshots in dark (midnight) and light themes at -3.0 dB, plus muted light.
+    // Unmuted screenshots in dark and light themes at -3.0 dB, plus muted light.
     await p.evaluate(() => window.avdspShell.emitShell({ kind: "osd", payload: { volume_db: -3, muted: false, min_db: -80, max_db: 0 } }));
     await p.waitForFunction(() => /3\.0 dB/.test(document.querySelector(".osd-value")?.textContent ?? ""), null, { timeout: 3000 });
-    await shot(p, "osd-midnight");
+    await shot(p, "osd-dark");
     await osdCtx.close();
 
     const lightCtx = await browser.newContext({ viewport: { width: 280, height: 104 } });
@@ -1966,7 +1966,7 @@ try {
   await p.locator(".tray-panel .notice.warn").waitFor({ timeout: 3000 }).catch(() => fail("volume keys: no portal not reported"));
   await p.close();
   // On KDE: the On-screen display help text warns to turn off Plasma's own volume popup.
-  for (const skin of ["midnight", "light"]) {
+  for (const skin of ["dark", "light"]) {
     p = await page("?kde", skin);
     await p.waitForSelector(".app");
     await p.getByRole("button", { name: /^Device/ }).click();
@@ -1983,7 +1983,7 @@ try {
   // again comes back on the same view and scroll position (the mock keeps
   // them in session storage, so a reload stands for the window being made
   // again).
-  p = await page("", "midnight", [1100, 640]);
+  p = await page("", "dark", [1100, 640]);
   await p.waitForSelector(".app");
   await p.getByRole("button", { name: /^Device/ }).click();
   {
@@ -2026,7 +2026,7 @@ try {
   // --- A/B quick compare: a stage header's Compare sets side B and turns
   // A/B on, the top bar names B, the backquote flips, the A/B view shows
   // B's description, the level panel and overs, and the overload stop.
-  for (const skin of ["midnight", "light"]) {
+  for (const skin of ["dark", "light"]) {
     p = await page("?followers=USB", skin);
     await p.waitForSelector(".app");
     const abOf = () => p.evaluate(() => window.avdsp.getState().config.ab);

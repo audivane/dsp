@@ -231,16 +231,86 @@ pub(crate) fn migrate_chain(chain: &mut Value, at: &str) -> Result<bool, String>
         serde_json::from_value(stage.clone()).map_err(|err| err.to_string())?;
     let floored = raise_to_floor(&mut config, at);
     let edited = mark_edited_fits(&mut config, at);
+    let high_pass = add_input_high_passes(&mut config, at);
     // Only a path saved before the calibration rules still had a Volume
     // device: a copy of a stock system resets once.
     let reset = volume && reset_stock_copy(&mut config, at);
-    if floored || reset || edited {
+    if floored || reset || edited || high_pass {
         *stage = serde_json::to_value(&config).map_err(|err| err.to_string())?;
     }
     if changed || floored || reset {
         validate_harmonics(at, &config)?;
     }
-    Ok(changed || floored || reset || edited)
+    Ok(changed || floored || reset || edited || high_pass)
+}
+
+/// A fit from a circuit saved before input high-passes were measured gets
+/// the measured corners of the stock fit of the same circuit (the same
+/// source hash, else the same circuit), else one section at
+/// [`HARMONICS_INPUT_HIGH_PASS_FLOOR_HZ`], which keeps DC from its layers
+/// and leaves the response alone. Fits not made from a circuit keep none.
+///
+/// [`HARMONICS_INPUT_HIGH_PASS_FLOOR_HZ`]: audivane_protocol::HARMONICS_INPUT_HIGH_PASS_FLOOR_HZ
+fn add_input_high_passes(config: &mut HarmonicsConfig, at: &str) -> bool {
+    use audivane_protocol::{HARMONICS_INPUT_HIGH_PASS_FLOOR_HZ, HarmonicsInputHighPass};
+    let stock: Vec<(&HarmonicsAmplifier, &HarmonicsInputHighPass)> =
+        audivane_protocol::harmonics_systems()
+            .iter()
+            .flat_map(|system| &system.config.devices)
+            .filter_map(|device| match &device.kind {
+                HarmonicsDeviceKind::Amplifier(amp) => Some(&**amp),
+                _ => None,
+            })
+            .filter_map(|amp| {
+                let high_pass = amp.approximation.as_ref()?.input_high_pass.as_ref()?;
+                Some((amp, high_pass))
+            })
+            .collect();
+    let hash = |amp: &HarmonicsAmplifier| {
+        amp.approximation
+            .as_ref()
+            .and_then(|fit| fit.circuit_fit.as_ref())
+            .map(|fit| fit.source_hash.clone())
+    };
+    let mut changed = false;
+    for device in &mut config.devices {
+        let HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind else {
+            continue;
+        };
+        let Some(fit) = amp.approximation.as_ref() else {
+            continue;
+        };
+        if fit.input_high_pass.is_some() || fit.circuit_fit.is_none() {
+            continue;
+        }
+        let own_hash = hash(amp);
+        let matched = stock
+            .iter()
+            .find(|(stock, _)| hash(stock) == own_hash)
+            .or_else(|| {
+                stock
+                    .iter()
+                    .find(|(stock, _)| amp.circuit.is_some() && stock.circuit == amp.circuit)
+            })
+            .map(|(_, high_pass)| (*high_pass).clone());
+        let message = match &matched {
+            Some(high_pass) => format!(
+                "device {:?}: input high-pass at {:?} Hz, measured on the stock fit of its circuit",
+                device.id, high_pass.corners_hz
+            ),
+            None => format!(
+                "device {:?}: input high-pass at {HARMONICS_INPUT_HIGH_PASS_FLOOR_HZ} Hz; fit from circuit to measure its own",
+                device.id
+            ),
+        };
+        note(at, &message);
+        amp.approximation.as_mut().unwrap().input_high_pass =
+            Some(matched.unwrap_or(HarmonicsInputHighPass {
+                corners_hz: vec![HARMONICS_INPUT_HIGH_PASS_FLOOR_HZ],
+            }));
+        changed = true;
+    }
+    changed
 }
 
 fn migrate_fit_volume_ranges(stage: &mut Map<String, Value>) -> bool {
@@ -1155,6 +1225,8 @@ fn fitted_model(
         // The legacy fit already owns its user-editable empirical sag.
         pp_supply: None,
         circuit_fit: None,
+        input_gain_db: None,
+        input_high_pass: None,
     })
 }
 
@@ -1520,6 +1592,102 @@ mod tests {
         assert!(fit.get("across_volume").is_none());
         assert!(fit.get("across_volume_overdrive").is_none());
         assert!(!migrate_chain(&mut chain, "chain").unwrap());
+    }
+
+    #[test]
+    fn a_fit_saved_before_input_high_passes_gets_its_measured_corners() {
+        let system = audivane_protocol::harmonics_system("tube_preamps_class_a").unwrap();
+        let mut chain = json!({ "harmonics": system.config });
+        let devices = chain["harmonics"]["devices"].as_array_mut().unwrap();
+        let mut stripped = Vec::new();
+        for (i, device) in devices.iter_mut().enumerate() {
+            if let Some(fit) = device
+                .pointer_mut("/approximation")
+                .and_then(Value::as_object_mut)
+                && let Some(corners) = fit.remove("input_high_pass")
+            {
+                stripped.push((i, corners));
+            }
+        }
+        assert_eq!(stripped.len(), 3);
+        // One fit of the power amp's circuit with a different hash still
+        // matches on the circuit; one with no stock circuit gets the floor.
+        let power = stripped.last().unwrap().0;
+        chain["harmonics"]["devices"][power]["approximation"]["circuit_fit"]["source_hash"] =
+            json!("v3-0000000000000000");
+        let first = stripped[0].0;
+        chain["harmonics"]["devices"][first]["circuit"]["model"]["plate_ohm"] = json!(9_900);
+        chain["harmonics"]["devices"][first]["approximation"]["circuit_fit"]["source_hash"] =
+            json!("v3-1111111111111111");
+        assert!(migrate_chain(&mut chain, "chain").unwrap());
+        for (i, corners) in &stripped {
+            let got = chain
+                .pointer(&format!(
+                    "/harmonics/devices/{i}/approximation/input_high_pass"
+                ))
+                .unwrap();
+            if *i == first {
+                assert_eq!(
+                    got,
+                    &json!({ "corners_hz": [audivane_protocol::HARMONICS_INPUT_HIGH_PASS_FLOOR_HZ] })
+                );
+            } else {
+                assert_eq!(got, corners);
+            }
+        }
+        assert!(!migrate_chain(&mut chain, "chain").unwrap());
+        // A fit not made from a circuit keeps none.
+        let system = audivane_protocol::harmonics_system("class_d_amp").unwrap();
+        let mut chain = json!({ "harmonics": system.config });
+        assert!(!migrate_chain(&mut chain, "chain").unwrap());
+    }
+
+    /// A current fit behind an active upstream Approximation stays current
+    /// when migration adds the upstream device's corners: the drive key
+    /// leaves an upstream input high-pass out.
+    #[test]
+    fn migrated_corners_upstream_keep_a_current_fit_current() {
+        use audivane_dsp_core::harmonics::fit::circuit_fit_hash;
+        use audivane_protocol::{HarmonicsConfig, HarmonicsDeviceKind, HarmonicsModelKind};
+
+        let mut config = audivane_protocol::harmonics_system("tube_preamps_class_a")
+            .unwrap()
+            .to_config();
+        let mut ids = Vec::new();
+        for device in &mut config.devices {
+            if let HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind {
+                amp.active_model = HarmonicsModelKind::Approximation;
+                amp.approximation.as_mut().unwrap().input_high_pass = None;
+                ids.push(device.id.clone());
+            }
+        }
+        assert_eq!(ids.len(), 3);
+        // Saved before the corners, each fit current for this graph.
+        for id in &ids {
+            let hash = circuit_fit_hash(&config, id).unwrap();
+            let device = config.devices.iter_mut().find(|d| &d.id == id).unwrap();
+            let HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind else {
+                unreachable!()
+            };
+            let fit = amp.approximation.as_mut().unwrap();
+            fit.circuit_fit.as_mut().unwrap().source_hash = hash;
+        }
+        let mut chain = json!({ "harmonics": config });
+        assert!(migrate_chain(&mut chain, "chain").unwrap());
+        let migrated: HarmonicsConfig = serde_json::from_value(chain["harmonics"].clone()).unwrap();
+        for id in &ids {
+            let device = migrated.devices.iter().find(|d| &d.id == id).unwrap();
+            let HarmonicsDeviceKind::Amplifier(amp) = &device.kind else {
+                unreachable!()
+            };
+            let fit = amp.approximation.as_ref().unwrap();
+            assert!(fit.input_high_pass.is_some(), "{id}");
+            assert_eq!(
+                circuit_fit_hash(&migrated, id).unwrap(),
+                fit.circuit_fit.as_ref().unwrap().source_hash,
+                "{id}"
+            );
+        }
     }
 
     /// A stock system as saved before the calibration rules: a Volume

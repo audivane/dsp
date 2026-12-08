@@ -87,7 +87,7 @@ pub(crate) fn set_autostart(app: AppHandle, enabled: bool) -> Result<Value, Call
     let env = app.env();
     let binary = tauri::process::current_binary(&env)
         .map_err(|e| err(format!("cannot find the app's own binary: {e}")))?;
-    let exe = autostart::launcher(env.appimage.clone(), binary);
+    let exe = autostart::launcher(super::env_appimage(&env), binary);
     autostart::set_enabled(&path, enabled, &exe).map_err(err)?;
     let view = settings_view(&state);
     let _ = app.emit("ui-settings", view.clone());

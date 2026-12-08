@@ -17,7 +17,7 @@ use std::f64::consts::PI;
 
 use super::crossings::{CROSSING_STOPBAND_MARGIN_DB, find_earliest_crossings};
 use super::cutoff::kaiser_attenuation_db;
-use super::dft::dft_magnitudes;
+use super::dft::{dft_complex, dft_magnitudes};
 use super::engine::Upsampler;
 use super::stopband::{StopbandStart, stopband_summary};
 
@@ -55,7 +55,7 @@ fn measurement_block(taps: usize, ratio: usize) -> usize {
 /// Frequency grid of [`upsampler_response`]: 0, ~600 log-spaced points up to
 /// the output Nyquist, plus dense linear points over the transition around the
 /// source Nyquist (0.8x .. 1.25x), sorted and deduplicated.
-fn response_freqs(source_rate: u32, output_rate: u32) -> Vec<f64> {
+fn response_freqs(source_rate: u32, output_rate: u64) -> Vec<f64> {
     let nyquist_out = output_rate as f64 / 2.0;
     let nyquist_in = source_rate as f64 / 2.0;
     let lo = 20.0_f64.min(nyquist_out / 2.0).max(1.0);
@@ -92,7 +92,8 @@ pub struct MeasuredUpsampler {
     pub(super) gain: f64,
     /// Sample rate of `impulse`: the output rate, or the intermediate grid
     /// rate for a rational ratio.
-    impulse_rate: u32,
+    impulse_rate: u64,
+    factored: Option<Factored>,
     /// The plan of the prepared design (none at x1).
     plan: Option<crate::design::Plan>,
 }
@@ -104,6 +105,12 @@ impl MeasuredUpsampler {
     /// full engine impulse, on its own grid ([`design_ratio`] impulse
     /// samples per sample at the lower rate).
     pub fn protected_band_error(&self, passband_end: f64, stopband_start: f64) -> f64 {
+        if let Some(factored) = &self.factored {
+            let nyquist = f64::from(self.response.source_rate.min(self.response.output_rate)) / 2.0;
+            return factored
+                .scan(passband_end * nyquist, stopband_start * nyquist, self.gain)
+                .0;
+        }
         let scale = 2.0 * design_ratio(self.response.rate_ratio) as f64;
         crate::design::auto::protected_error(
             &self.impulse,
@@ -141,19 +148,30 @@ impl MeasuredUpsampler {
 
     /// Rate the response runs to the Nyquist of: the output rate, or the
     /// intermediate grid rate (source x `up`) for a rational ratio.
-    pub fn impulse_rate(&self) -> u32 {
+    pub fn impulse_rate(&self) -> u64 {
         self.impulse_rate
     }
 
     /// Number of impulse samples kept (for cache accounting).
     pub fn impulse_len(&self) -> usize {
         self.impulse.len()
+            + self
+                .factored
+                .as_ref()
+                .map_or(0, |f| f.primary.len() + f.bridge.len())
     }
 
     /// Magnitude in dB at each frequency, evaluated directly from the
     /// impulse.
     pub fn magnitude_db_at(&self, freqs: &[f64]) -> Vec<f64> {
-        let rate = f64::from(self.impulse_rate);
+        if let Some(factored) = &self.factored {
+            return factored
+                .complex(freqs)
+                .into_iter()
+                .map(|v| crate::lin_to_db((v.norm() / self.gain).max(1.0e-30)))
+                .collect();
+        }
+        let rate = self.impulse_rate as f64;
         dft_magnitudes(&self.impulse, rate, freqs)
             .into_iter()
             .map(|m| crate::lin_to_db((m / self.gain).max(1.0e-30)))
@@ -263,11 +281,20 @@ pub fn measure_upsampler_at(
     source_rate: u32,
     max_block: usize,
 ) -> Result<MeasuredUpsampler, String> {
+    measure_upsampler_for_playback(cfg, source_rate, max_block, RATIONAL_SWAP_PIPELINES)
+}
+
+pub fn measure_upsampler_for_playback(
+    cfg: &UpsamplerConfig,
+    source_rate: u32,
+    max_block: usize,
+    pipelines: usize,
+) -> Result<MeasuredUpsampler, String> {
     let max_block = max_block.max(1);
     let source_rate = source_rate.max(1);
     let rate_ratio = resolve_rate_ratio(cfg.target, source_rate);
     if !rate_ratio.is_integer() {
-        return measure_rational(cfg, source_rate, rate_ratio);
+        return measure_rational(cfg, source_rate, rate_ratio, max_block, pipelines);
     }
     let ratio = rate_ratio.up;
     let output_rate = source_rate
@@ -285,7 +312,7 @@ pub fn measure_upsampler_at(
     };
 
     if ratio == 1 {
-        let freqs = response_freqs(source_rate, output_rate);
+        let freqs = response_freqs(source_rate, u64::from(output_rate));
         let (taps, filter_window, effective_kaiser_beta) = match &standard_manual {
             Some(m) => (m.taps, m.window, m.kaiser_beta),
             None => (0, WindowKind::default(), 0.0),
@@ -321,7 +348,8 @@ pub fn measure_upsampler_at(
             },
             impulse: vec![1.0],
             gain: 1.0,
-            impulse_rate: output_rate,
+            impulse_rate: u64::from(output_rate),
+            factored: None,
             plan: None,
         });
     }
@@ -636,7 +664,7 @@ fn analyze_measured_impulse(
     let stopband_start_hz = summary.start_hz;
 
     // The plotted points, evaluated directly from the impulse.
-    let freqs_hz = response_freqs(meta.source_rate, meta.output_rate);
+    let freqs_hz = response_freqs(meta.source_rate, u64::from(meta.output_rate));
     let magnitude_db: Vec<f64> = dft_magnitudes(&kept, rate, &freqs_hz)
         .into_iter()
         .map(|m| crate::lin_to_db((m / gain).max(1.0e-30)))
@@ -711,7 +739,8 @@ fn analyze_measured_impulse(
         },
         impulse: kept,
         gain,
-        impulse_rate: meta.output_rate,
+        impulse_rate: u64::from(meta.output_rate),
+        factored: None,
         plan: None,
     }
 }
@@ -725,6 +754,8 @@ fn measure_rational(
     cfg: &UpsamplerConfig,
     source_rate: u32,
     ratio: RateRatio,
+    max_block: usize,
+    pipelines: usize,
 ) -> Result<MeasuredUpsampler, String> {
     let output_rate = ratio
         .output_rate(source_rate)
@@ -757,13 +788,16 @@ fn measure_rational(
     let cx = crate::design::BuildContext {
         source_rate,
         ratio,
-        channels: 1,
-        max_block: 1024,
-        pipelines: 1,
+        channels: 2,
+        max_block,
+        pipelines,
         output: audivane_protocol::OutputConfig::default(),
         workspace: crate::design::budget::design_workspace(),
     };
     let prepared = crate::design::upsampler::prepare(&named, &cx).map_err(|e| e.to_string())?;
+    if let Some(bridge) = prepared.plan.bridge {
+        return measure_staged(cfg, prepared, bridge, output_rate, &cx);
+    }
     let b = if let Some(manual) = standard_manual {
         let k = prepared
             .kernel
@@ -830,4 +864,400 @@ fn measure_rational(
         m.response.sample_leak_db = 0.0;
     }
     Ok(m.with_prepared(cfg, &prepared))
+}
+
+/// The external-grid FIR is the stride-L expansion of the primary convolved
+/// with the bridge, retaining only every Gth coefficient.
+#[derive(Clone, Debug)]
+struct Factored {
+    primary: Vec<f64>,
+    bridge: Vec<f64>,
+    geometry: crate::design::fractional::Bridge,
+    grid_rate: u64,
+    decimation: u64,
+}
+
+impl Factored {
+    fn complex(&self, freqs: &[f64]) -> Vec<Complex64> {
+        let fi = f64::from(self.geometry.intermediate_rate);
+        let l = self.geometry.ratio.up as usize;
+        let g = self.decimation as usize;
+        let f0 = self.grid_rate as f64;
+        let mut result = vec![Complex64::default(); freqs.len()];
+        // Group factors by residue before evaluating the same coherent
+        // sum. In primary residue i, only bridge residue -i*L survives
+        // decimation. Each FIR's taps are visited once per frequency.
+        for i in 0..g {
+            let k = (g - (i * l) % g) % g;
+            let primary: Vec<_> = self.primary.iter().skip(i).step_by(g).copied().collect();
+            let bridge: Vec<_> = self.bridge.iter().skip(k).step_by(g).copied().collect();
+            if primary.is_empty() || bridge.is_empty() {
+                continue;
+            }
+            let primary = dft_complex(&primary, fi / g as f64, freqs);
+            let bridge = dft_complex(&bridge, f0, freqs);
+            let shift = ((i * l + k) / g) as f64;
+            for (((out, p), b), &f) in result.iter_mut().zip(primary).zip(bridge).zip(freqs) {
+                let rot = Complex64::from_polar(1.0, -2.0 * PI * (f / f0) * shift);
+                *out += p * b * rot;
+            }
+        }
+        result
+    }
+
+    fn coefficient(&self, external_index: u64) -> f64 {
+        let index = external_index * self.decimation;
+        let l = u64::from(self.geometry.ratio.up);
+        let first = index
+            .saturating_sub(self.bridge.len() as u64 - 1)
+            .div_ceil(l);
+        let last = (index / l).min(self.primary.len() as u64 - 1);
+        (first..=last)
+            .map(|i| self.primary[i as usize] * self.bridge[(index - i * l) as usize])
+            .sum()
+    }
+
+    fn len(&self) -> u64 {
+        ((self.primary.len() as u64 - 1) * u64::from(self.geometry.ratio.up)
+            + self.bridge.len() as u64
+            - 1)
+            / self.decimation
+            + 1
+    }
+
+    /// Scan the principal bands on the primary FFT grid. Away from them the
+    /// sparse grid tracks the bridge's image floor. Point and zoom
+    /// evaluations use the exact factorization.
+    fn scan(&self, pass: f64, stop: f64, gain: f64) -> (f64, f64) {
+        let fi = f64::from(self.geometry.intermediate_rate);
+        let fg = fi * f64::from(self.geometry.ratio.up);
+        let p = NativeSpectrum::new(&self.primary, fi);
+        let b = NativeSpectrum::new(&self.bridge, fg);
+        let nyquist = self.grid_rate as f64 / 2.0;
+        let amplitude = |f: f64| {
+            let mut result = Complex64::default();
+            for a in 0..self.decimation {
+                let f = f + (a * self.grid_rate) as f64;
+                result += p.at(f) * b.at(f);
+            }
+            result.norm() / (self.decimation as f64 * gain)
+        };
+        let bin_hz = fi / p.len as f64;
+        let last = fi.min(nyquist);
+        let mut pass_error = (amplitude(pass) - 1.0).abs();
+        let mut stop_peak = amplitude(stop);
+        for i in 0..=(last / bin_hz) as usize {
+            let f = i as f64 * bin_hz;
+            if f <= pass {
+                pass_error = pass_error.max((amplitude(f) - 1.0).abs());
+            }
+            if f >= stop {
+                stop_peak = stop_peak.max(amplitude(f));
+            }
+        }
+        if last < nyquist {
+            for i in 1..=4096 {
+                let f = last + (nyquist - last) * f64::from(i) / 4096.0;
+                if f >= stop {
+                    stop_peak = stop_peak.max(amplitude(f));
+                }
+            }
+        }
+        (pass_error.max(stop_peak), stop_peak)
+    }
+}
+
+/// A native-grid FFT with the impulse centred before interpolation.
+struct NativeSpectrum {
+    bins: Vec<Complex64>,
+    len: usize,
+    centre: usize,
+    rate: f64,
+}
+
+impl NativeSpectrum {
+    fn new(h: &[f64], rate: f64) -> Self {
+        let len = response_fft_len(h.len()).expect("bounded prepared kernel");
+        let centre = h.len() / 2;
+        let mut fft = RealFftPair::new(len);
+        let mut x = vec![0.0; len];
+        x[..h.len() - centre].copy_from_slice(&h[centre..]);
+        x[len - centre..].copy_from_slice(&h[..centre]);
+        let mut bins = vec![Complex64::default(); fft.spec_len()];
+        fft.forward_padded_complex(&x, &mut bins);
+        Self {
+            bins,
+            len,
+            centre,
+            rate,
+        }
+    }
+
+    fn at(&self, f: f64) -> Complex64 {
+        let cycles = (f / self.rate).rem_euclid(1.0);
+        let negative = cycles > 0.5;
+        let fraction = if negative { 1.0 - cycles } else { cycles };
+        let at = fraction * self.len as f64;
+        let k = at as usize;
+        let t = at - k as f64;
+        let upper = (k + 1).min(self.bins.len() - 1);
+        let v = self.bins[k] * (1.0 - t) + self.bins[upper] * t;
+        let v = if negative { v.conj() } else { v };
+        v * Complex64::from_polar(1.0, -2.0 * PI * (cycles * self.centre as f64).fract())
+    }
+}
+
+fn measure_staged(
+    cfg: &UpsamplerConfig,
+    mut prepared: crate::design::Prepared,
+    geometry: crate::design::fractional::Bridge,
+    output_rate: u32,
+    cx: &crate::design::BuildContext,
+) -> Result<MeasuredUpsampler, String> {
+    let source_rate = prepared.source_rate;
+    let delay_fifo = crate::design::budget::engine_block(cx.max_block) * geometry.rung as usize;
+    let ratio = prepared.ratio;
+    let kernel = prepared.kernel.take().ok_or("missing primary kernel")?;
+    let bridge = prepared
+        .bridge_taps
+        .take()
+        .ok_or("missing fractional bridge")?;
+    let grid_rate = u64::from(source_rate) * u64::from(ratio.up);
+    let decimation =
+        u64::from(geometry.intermediate_rate) * u64::from(geometry.ratio.up) / grid_rate;
+    let factored = Factored {
+        primary: kernel.taps,
+        bridge,
+        geometry,
+        grid_rate,
+        decimation,
+    };
+    let gain = factored.complex(&[0.0])[0].norm();
+    let primary_delay = kernel.delay_exact + geometry.delay as f64;
+    let peak = (primary_delay * f64::from(geometry.ratio.up) / decimation as f64).round() as u64;
+    let search = u64::from(geometry.ratio.up).div_ceil(decimation) * 2 + 128;
+    let peak = (peak.saturating_sub(search)..=(peak + search).min(factored.len() - 1))
+        .max_by(|&a, &b| {
+            factored
+                .coefficient(a)
+                .abs()
+                .total_cmp(&factored.coefficient(b).abs())
+        })
+        .unwrap_or(peak);
+    let start = peak
+        .saturating_sub(128)
+        .min(factored.len().saturating_sub(256));
+    let impulse = (start..(start + 256).min(factored.len()))
+        .map(|n| factored.coefficient(n))
+        .collect::<Vec<_>>();
+    let input_stride = u64::from(ratio.up);
+    let peak_mag = factored.coefficient(peak).abs();
+    let leakiest = (peak % input_stride..factored.len())
+        .step_by(ratio.up as usize)
+        .filter(|&n| n != peak)
+        .map(|n| factored.coefficient(n).abs())
+        .fold(0.0, f64::max);
+    let cutoff_rate = source_rate.min(output_rate);
+    let nyquist = f64::from(cutoff_rate) * 0.5;
+    let freqs_hz = response_freqs(cutoff_rate, grid_rate);
+    let magnitude_db: Vec<_> = factored
+        .complex(&freqs_hz)
+        .iter()
+        .map(|v| lin_to_db_floor(v.norm() / gain))
+        .collect();
+    let mut brackets: Vec<_> = RESPONSE_CROSSING_LEVELS_DB
+        .iter()
+        .filter_map(|&level| {
+            let i = magnitude_db.iter().position(|&v| v <= level)?;
+            Some((level, freqs_hz[i.saturating_sub(1)], freqs_hz[i]))
+        })
+        .collect();
+    while brackets.iter().any(|&(_, lo, hi)| hi - lo > 0.001) {
+        let points: Vec<_> = brackets
+            .iter()
+            .map(|&(_, lo, hi)| (lo + hi) * 0.5)
+            .collect();
+        let values = factored.complex(&points);
+        for (((level, lo, hi), f), value) in brackets.iter_mut().zip(points).zip(values) {
+            if lin_to_db_floor(value.norm() / gain) <= *level {
+                *hi = f;
+            } else {
+                *lo = f;
+            }
+        }
+    }
+    let crossings: Vec<_> = brackets
+        .into_iter()
+        .map(
+            |(level_db, _, freq_hz)| audivane_protocol::ipc::ResponseCrossing { level_db, freq_hz },
+        )
+        .collect();
+    let crossing_at = |level| {
+        crossings
+            .iter()
+            .find(|c| c.level_db == level)
+            .map_or(0.0, |c| c.freq_hz)
+    };
+    let (minimum, maximum) = freqs_hz
+        .iter()
+        .zip(&magnitude_db)
+        .take_while(|(f, _)| **f <= 0.9 * nyquist)
+        .fold((0.0_f64, 0.0_f64), |(lo, hi), (_, &v)| {
+            (lo.min(v), hi.max(v))
+        });
+    let band = crate::design::band_of(&prepared.design);
+    let stopband_start_hz = band.map_or(nyquist, |b| b.stopband_start * nyquist);
+    let (_, stop_peak) = factored.scan(0.0, stopband_start_hz, gain);
+    let latency = (delay_fifo as f64 + primary_delay) * geometry.ratio.as_f64();
+    let preset = crate::design::Named::of(cfg)
+        .map_err(|e| e.to_string())?
+        .preset;
+    let standard_meta = if let crate::design::FilterDesign::Kernel(k) = &prepared.design
+        && k.numerics.path == crate::design::ArithmeticPath::Standard
+    {
+        use crate::design::paths::standard;
+        let grid = crate::design::Grid::primary(source_rate, ratio, geometry.rung);
+        let cx = crate::design::BuildContext {
+            ratio: grid.ratio,
+            ..*cx
+        };
+        let design = standard::combos::twin(k);
+        let (r, _) =
+            standard::primary_recipe(&design, &cx, &grid, true).map_err(|e| e.to_string())?;
+        Some((
+            r.window,
+            r.cutoff * grid.reference_ratio() / grid.up as f64,
+            r.kaiser_beta,
+        ))
+    } else {
+        None
+    };
+    let (filter_window, effective_cutoff, effective_kaiser_beta) =
+        standard_meta.unwrap_or((WindowKind::default(), 1.0, 0.0));
+    let response = UpsamplerResponse {
+        source_rate,
+        output_rate,
+        ratio: 0,
+        rate_ratio: ratio,
+        taps: factored.primary.len(),
+        phase: prepared.design.filter_phase(),
+        filter_window,
+        effective_cutoff,
+        effective_kaiser_beta,
+        sample_leak_db: if ratio.up == 1 || peak_mag == 0.0 {
+            0.0
+        } else {
+            lin_to_db_floor(leakiest / peak_mag)
+        },
+        freqs_hz,
+        magnitude_db,
+        impulse,
+        impulse_peak: (peak - start) as usize,
+        passband_ripple_db: maximum - minimum,
+        minus_0_1_db_hz: crossing_at(-0.1),
+        minus_3_db_hz: crossing_at(-3.0),
+        stopband_start_hz,
+        stopband_atten_db: (-lin_to_db_floor(stop_peak)).max(0.0),
+        latency_samples: latency.round() as usize,
+        crossings,
+        window: None,
+        preset,
+        design: None,
+        plan: None,
+        device_landings: Vec::new(),
+    };
+    Ok(MeasuredUpsampler {
+        response,
+        impulse: Vec::new(),
+        gain,
+        impulse_rate: grid_rate,
+        factored: Some(factored),
+        plan: None,
+    }
+    .with_prepared(cfg, &prepared))
+}
+
+#[cfg(test)]
+mod factored_tests {
+    use super::*;
+    use crate::design::fractional::{Bridge, Staged};
+    use crate::presets::UpsamplerRuntime;
+
+    #[test]
+    fn factored_grid_agrees_with_expanded_fir_and_dac_phases() {
+        for (fs, fo, rung) in [
+            (96_000, 44_100, 16),
+            (44_100, 48_000, 4),
+            (192_000, 48_000, 4),
+        ] {
+            let outer = RateRatio::from_rates(fs, fo);
+            let geometry = Bridge::new(fs, outer, rung).unwrap();
+            let bridge = geometry.kernel();
+            let primary = vec![0.125, 0.5, 1.0, 0.75, -0.125, 0.0625];
+            let l = geometry.ratio.up as usize;
+            let m = geometry.ratio.down as usize;
+            let grid_rate = u64::from(fs) * u64::from(outer.up);
+            let g = (u64::from(geometry.intermediate_rate) * l as u64 / grid_rate) as usize;
+            let mut expanded = vec![0.0; (primary.len() - 1) * l + bridge.len()];
+            for (j, &p) in primary.iter().enumerate() {
+                for (k, &b) in bridge.iter().enumerate() {
+                    expanded[j * l + k] += p * b;
+                }
+            }
+            let fir: Vec<_> = expanded.into_iter().step_by(g).collect();
+            let f = Factored {
+                primary: primary.clone(),
+                bridge: bridge.clone(),
+                geometry,
+                grid_rate,
+                decimation: g as u64,
+            };
+            assert_eq!(f.len(), fir.len() as u64);
+            for (n, &value) in fir.iter().enumerate() {
+                assert_eq!(f.coefficient(n as u64), value);
+            }
+            let freqs = [0.0, 2000.0, 22050.0, 59000.0, grid_rate as f64 / 2.0];
+            for (observed, expected) in
+                f.complex(&freqs)
+                    .iter()
+                    .zip(dft_complex(&fir, grid_rate as f64, &freqs))
+            {
+                assert!(
+                    (*observed - expected).norm() < 5e-12,
+                    "{fs} to {fo}: {observed} vs {expected}"
+                );
+            }
+
+            let max_block = 32;
+            let up = Upsampler::from_kernel(&primary, rung as usize, 2, 1, max_block);
+            let fifo = up.block_latency_out_frames();
+            let mut runtime = Staged::new(outer, geometry, up, 2.5, &bridge, 1, max_block);
+            for pos in [0, 1, 9, 17] {
+                runtime.reset_to(pos);
+                let mut impulse = [0.0; 32];
+                impulse[0] = 1.0;
+                let first = outer.frames_out_total(pos) as usize;
+                let mut written = 0;
+                for _ in 0..5 {
+                    let mut out = vec![0.0; runtime.output_frames(impulse.len())];
+                    runtime.process(&[&impulse], &mut [&mut out]);
+                    impulse[0] = 0.0;
+                    for (j, &sample) in out.iter().enumerate() {
+                        let grid = (first + written + j) * m;
+                        let start = (pos as usize * rung as usize + fifo) * l;
+                        let expected = grid
+                            .checked_sub(start)
+                            .and_then(|n| fir.get(n / g))
+                            .copied()
+                            .unwrap_or(0.0);
+                        assert!(
+                            (sample - expected).abs() < 2e-13,
+                            "{fs} to {fo}, phase {pos}: {sample} vs {expected}"
+                        );
+                    }
+                    written += out.len();
+                }
+            }
+        }
+    }
 }

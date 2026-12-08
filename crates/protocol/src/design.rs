@@ -620,6 +620,10 @@ impl std::error::Error for FieldError {}
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct DesignPlan {
+    /// FFT primary and final bridge when playback uses both stages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub bridge: Option<FractionalBridge>,
     /// L: polyphase branches (the grid runs at the source rate times L).
     pub grid_up: u32,
     /// M: the grid is decimated by M to the output rate (1 at an integer
@@ -650,6 +654,16 @@ pub struct DesignPlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub bounded_peak_db: Option<f64>,
+}
+
+/// The short stage from the primary grid to the negotiated output.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct FractionalBridge {
+    pub intermediate_rate: u32,
+    pub ratio: crate::RateRatio,
+    pub taps: u32,
+    pub delay_intermediate_frames: u32,
 }
 
 // ---------------------------------------------------------------- wire serde

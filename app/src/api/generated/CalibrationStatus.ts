@@ -4,7 +4,11 @@ import type { CalibrationDeviceStatus } from "./CalibrationDeviceStatus";
 /**
  * The loaded room calibration (`Status.calibration`, [`Call::BundleShow`]).
  */
-export type CalibrationStatus = { label: string, path: string, design_rate_hz: number, 
+export type CalibrationStatus = { 
+/**
+ * Opaque revision for measurement expectations, scoped to this daemon.
+ */
+calibration_revision?: string, label: string, path: string, design_rate_hz: number, 
 /**
  * Whether the calibration plays (`bundle_enable`).
  */

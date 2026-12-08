@@ -260,6 +260,9 @@ fn fir_window(w: Window) -> Result<fir::Window, DesignError> {
 
 /// The build ratio of `k` on `grid`.
 fn build_ratio(k: &KernelDesign, grid: &Grid) -> usize {
+    if grid.is_primary() {
+        return grid.up;
+    }
     match k.numerics.grid_cutoff {
         GridCutoff::Scaled => grid.up,
         GridCutoff::DesignRatio => grid.design_ratio,
@@ -298,9 +301,12 @@ pub(crate) fn recipe(
              the source rate",
         );
     }
-    let target = target(k, crate::design::band_rate(source_rate, grid.ratio))?;
+    let target = target(
+        k,
+        crate::design::band_rate(source_rate, grid.external_ratio()),
+    )?;
     let per_input = |k: &KernelDesign| -> Result<usize, DesignError> {
-        let mut t = length::per_input(k, grid.up, source_rate)?;
+        let mut t = length::on_grid(k, grid, source_rate)?;
         if grid.decimating && k.numerics.grid_cutoff == GridCutoff::Scaled {
             t = length::decimated(t, &k.decimation, grid);
         }
@@ -308,11 +314,12 @@ pub(crate) fn recipe(
     };
     // A decimating `scaled` grid builds at L with every frequency times
     // out / in.
-    let freq_scale = if grid.decimating && k.numerics.grid_cutoff == GridCutoff::Scaled {
-        grid.ratio.as_f64()
-    } else {
-        1.0
-    };
+    let freq_scale =
+        if grid.decimating && (grid.is_primary() || k.numerics.grid_cutoff == GridCutoff::Scaled) {
+            grid.external_ratio().as_f64()
+        } else {
+            1.0
+        };
     let (window, fir_win, fc) = match &k.shape {
         Shape::Optimal {
             method,
@@ -365,7 +372,7 @@ pub(crate) fn recipe(
         (Shape::Lanczos { .. }, None) => per_input(k)? * grid.up,
         (Shape::Optimal { length, .. }, None) => match length {
             Length::PerInput(_) => per_input(k)? * grid.up,
-            Length::Fixed(n) => n * grid.down,
+            Length::Fixed(n) => grid.fixed_taps(*n),
             _ => {
                 let (pe, se, a) = target.expect("an automatic length has a target");
                 let fir::Window::Optimal { method, .. } = fir_win else {
@@ -379,14 +386,20 @@ pub(crate) fn recipe(
         },
         (Shape::WindowedSinc { length, .. }, None) => match length {
             Length::PerInput(_) | Length::OutputSpan(_) => per_input(k)? * grid.up,
-            Length::Fixed(n) => n * grid.down,
+            Length::Fixed(n) => grid.fixed_taps(*n),
             Length::Band | Length::Auto(_) => {
                 let (pe, se, a) = target.expect("a band or automatic length has a target");
                 let w = window.expect("a windowed sinc has a window");
                 if !window_model::reaches(&w, a) {
                     return Err(too_deep(&w, a));
                 }
-                match window_model::taps_for(&w, a, r, 0.5 * (se - pe), max) {
+                match window_model::taps_for_exact(
+                    &w,
+                    a,
+                    grid.reference_ratio(),
+                    0.5 * (se - pe),
+                    max,
+                ) {
                     Some(n) => n,
                     None => {
                         return Err(DesignError::Claim(format!(
@@ -449,7 +462,8 @@ pub(crate) fn recipe(
                 "{w:?} has no calibrated stopband: stop at Nyquist needs one"
             )));
         };
-        let fc = window_model::half_width(&w, a, n, r).map_or(f64::NEG_INFINITY, |h| 1.0 - h);
+        let fc = window_model::half_width_exact(&w, a, n, grid.reference_ratio())
+            .map_or(f64::NEG_INFINITY, |h| 1.0 - h);
         if fc < crate::resample::NYQUIST_STOP_MIN_CUTOFF {
             let min = window_model::taps_for(
                 &w,
@@ -926,7 +940,7 @@ pub(crate) fn claimed(
 }
 
 /// Whether `k` has an automatic length.
-fn automatic(k: &KernelDesign) -> bool {
+pub(crate) fn automatic(k: &KernelDesign) -> bool {
     matches!(
         k.shape,
         Shape::WindowedSinc {

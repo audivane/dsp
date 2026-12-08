@@ -2,6 +2,7 @@
 
 use super::helpers::*;
 use super::*;
+use crate::control::graph::{GRAPH_NAME, WATCHER_NAME};
 
 impl Service {
     /// `set_stream_volume`: one app stream's level and/or mute, through the
@@ -20,7 +21,7 @@ impl Service {
         let Some(graph) = &self.graph else {
             return Err(RpcError {
                 code: RpcError::BAD_STATE,
-                message: "the PipeWire graph is not available; cannot set stream volumes".into(),
+                message: format!("the {GRAPH_NAME} is not available; cannot set stream volumes"),
             });
         };
         graph
@@ -44,7 +45,7 @@ impl Service {
         let Some(graph) = &self.graph else {
             return Err(RpcError {
                 code: RpcError::BAD_STATE,
-                message: "the PipeWire graph is not available; cannot route streams".into(),
+                message: format!("the {GRAPH_NAME} is not available; cannot route streams"),
             });
         };
         // A watcher whose PipeWire loop has stopped would accept the command
@@ -52,7 +53,13 @@ impl Service {
         if !graph.is_running() {
             return Err(RpcError {
                 code: RpcError::BAD_STATE,
-                message: "the PipeWire graph watcher has stopped; cannot route streams".into(),
+                message: format!("the {WATCHER_NAME} has stopped; cannot route streams"),
+            });
+        }
+        if let Some(reason) = graph.app_routing_unavailable() {
+            return Err(RpcError {
+                code: RpcError::BAD_STATE,
+                message: format!("streams cannot be routed one by one here: {reason}"),
             });
         }
         if !graph.has_metadata() {

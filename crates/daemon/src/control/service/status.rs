@@ -15,6 +15,10 @@ impl Service {
         };
         let snap = self.engine.snapshot();
         let facts = self.facts();
+        let pipewire_reconnecting = self.engine.pipewire_reconnecting();
+        #[cfg(target_os = "linux")]
+        let pipewire_reconnecting =
+            pipewire_reconnecting || self.graph.as_ref().is_some_and(|graph| !graph.is_running());
 
         let graph_rate = if snap.graph_rate > 0 {
             snap.graph_rate
@@ -136,6 +140,7 @@ impl Service {
         // first guard lives to the end of the statement).
         let upsampler_rates = self.lock_rate_plan().rows.clone();
         Status {
+            measure_run: Some(true),
             version: env!("CARGO_PKG_VERSION").to_string(),
             state: snap.state,
             device,
@@ -150,6 +155,11 @@ impl Service {
             quantum,
             latency_ms: snap.latency_ms,
             filter_latency_ms: snap.filter_latency_ms,
+            fractional_bridges: snap
+                .fractional_bridges
+                .iter()
+                .any(Option::is_some)
+                .then_some(snap.fractional_bridges),
             stage_overlap: Some(stage_overlap),
             conv_latency_ms: snap.conv_latency_ms,
             xruns: snap.xruns,
@@ -194,20 +204,20 @@ impl Service {
                 active_sink,
                 |rate| {
                     let cfg = &cfg;
-                    let rates = audivane_io_pw::lifecycle::DeviceRates::playable(
+                    let rates = audivane_io_core::lifecycle::DeviceRates::playable(
                         snap.device_caps.as_ref(),
                         &cfg.formats,
                     );
-                    audivane_io_pw::DesiredDspConfig {
+                    audivane_io_core::lifecycle::DesiredDspConfig {
                         dsp_enabled: cfg.dsp_enabled,
-                        bypass: audivane_io_pw::BypassLeg {
+                        bypass: audivane_io_core::lifecycle::BypassLeg {
                             engine: true,
                             buildable: crate::control::config::bypass_buildable_rate_pairs(cfg),
-                            allowed: audivane_io_pw::BypassLeg::allowed_bits(
+                            allowed: audivane_io_core::lifecycle::BypassLeg::allowed_bits(
                                 &cfg.rate.allowed_rates,
                             ),
                         },
-                        ..audivane_io_pw::DesiredDspConfig::default()
+                        ..audivane_io_core::lifecycle::DesiredDspConfig::default()
                     }
                     .bypass_landing(rate, rates)
                 },
@@ -225,6 +235,15 @@ impl Service {
                 0.0
             },
             normal_output: facts.normal_output.clone(),
+            routing_note: self.routing_note(&cfg),
+            endpoint_volume_keys: (facts.default_audivane
+                && cfg.volume.sink_volume == SinkVolumePolicy::Follow)
+                .then_some(true),
+            windows_endpoints: self.engine.windows_endpoint_status(),
+            direct_note: self
+                .engine
+                .direct_precision_limited()
+                .then(|| "Direct rounds 32-bit integer input to float32 precision.".into()),
             overload,
             circuit_floor,
             class_ab_work_cap: (snap.state == EngineState::Playing
@@ -250,6 +269,7 @@ impl Service {
             ),
             limits: Some(crate::control::cpu_budget::engine_limits()),
             waiting_for_device: snap.waiting_for_device,
+            pipewire_reconnecting,
             outputs: self.outputs_status(&cfg),
             conv_warnings: self.engine.conv_warnings(),
             calibration: self.calibration_status(&cfg),

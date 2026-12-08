@@ -5,7 +5,7 @@ use audivane_protocol::ipc::{DeviceCapabilities, EngineConfig};
 
 use crate::control::follower_chain;
 
-use super::cost::admission_case;
+use super::cost::{admission_case, follower_worst_case};
 use super::load::{Worst, followers_enabled};
 use super::machine::{CHANNELS, RT_BUDGET, sustained_macs};
 use super::plan::khz;
@@ -77,8 +77,8 @@ fn upsampler_part(cfg: &EngineConfig) -> impl PartialEq + '_ {
         cfg.quantum,
         &cfg.device,
         &cfg.formats,
-        // Turning the workers off, or a follower on (which runs chain A on
-        // one thread), doubles the busiest thread's share.
+        // Turning workers off or enabling a follower can raise the master
+        // configuration's price to the full inline share.
         cfg.channel_workers,
         followers_enabled(cfg),
     )
@@ -141,31 +141,44 @@ pub fn admit(
     }
 }
 
-/// [`admit`] for follower `f`'s own chain (its chain patch over `next`'s
-/// chain A; `old` holds its chain before the edit, chain A alone for a new
-/// patch). It runs at every allowed rate on its own thread, without the
-/// master's per-rate substitutes, so it is priced at its worst landing,
-/// not where the master plays: a refusal names that rate.
+/// Price a follower on its own PCM landing at every allowed graph rate.
 pub fn admit_follower(
     rates: &KernelRates,
     old: &EngineConfig,
     next: &EngineConfig,
     f: &audivane_protocol::ipc::FollowerConfig,
+    caps: Option<&DeviceCapabilities>,
 ) -> Result<(), String> {
-    let before = old
+    let previous = old
         .outputs
         .followers
         .iter()
-        .find(|g| g.device == f.device)
-        .cloned()
-        .unwrap_or_else(|| {
-            let mut plain = f.clone();
-            plain.chain_patch = None;
-            plain
-        });
-    let mut old_view = follower_chain::config(old, &before);
-    old_view.outputs = next.outputs.clone();
-    let next_view = follower_chain::config(next, f);
-    admit(rates, &old_view, &next_view, None, None)
-        .map_err(|e| format!("follower {}: {e}", f.device))
+        .find(|g| g.enabled && g.device == f.device && g.identity == f.identity);
+    let mut next_view = follower_chain::config(next, f);
+    next_view.channel_workers = false;
+    let before = previous.map(|g| {
+        let mut view = follower_chain::config(old, g);
+        view.channel_workers = false;
+        view
+    });
+    if before.as_ref().is_some_and(|view| {
+        upsampler_part(view) == upsampler_part(&next_view)
+            && convolution_part(view) == convolution_part(&next_view)
+            && view.output_channels == next_view.output_channels
+    }) {
+        return Ok(());
+    }
+    let worst = follower_worst_case(rates, &next_view, caps)
+        .map_err(|e| format!("follower {}: {e}", f.device))?;
+    if let Some(w) = worst
+        && w.load > RT_BUDGET
+    {
+        let before = before
+            .as_ref()
+            .and_then(|view| follower_worst_case(rates, view, caps).ok().flatten());
+        if !before.is_some_and(|b| w.load <= b.load) {
+            return Err(format!("follower {}: {}", f.device, refusal(rates, &w)));
+        }
+    }
+    Ok(())
 }

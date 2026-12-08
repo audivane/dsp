@@ -1,6 +1,21 @@
 //! Applying a config: what it validates, builds and publishes, or why it
 //! needs the device reopened.
 use super::*;
+use crate::engine::ir::ConvolutionSources;
+
+#[derive(Debug)]
+pub(crate) struct AppliedConfig {
+    pub(crate) force_reopen: bool,
+    /// Minimum playing generation for an edit that replaces the master chain.
+    pub(crate) master_generation: Option<u64>,
+}
+
+struct BuiltEdit {
+    chain: ActiveChain,
+    ab_gains: Option<AbGains>,
+    effect: bool,
+    convolution: Option<ConvolutionSources>,
+}
 
 /// What one edit decided before it touched any state: the facts its phases
 /// share, and the chain a phase builds for the next one.
@@ -21,13 +36,15 @@ struct ApplyPlan {
     /// Only the volume, the levels and what follows them changed: no chain
     /// is built and no generation is published.
     volume_only: bool,
+    reload_calibration: bool,
+    master_ir_changed: bool,
     /// A/B's level alone changed, to this fixed offset (ramped, no rebuild).
     level_offset: Option<f64>,
     wanted_key: Option<bypass_design::DesignKey>,
     resample_key: Option<bypass_design::DesignKey>,
     resample_design: Option<bypass_design::Design>,
     /// The chain this edit builds now, when it builds one.
-    built: Option<(ActiveChain, Option<AbGains>, bool)>,
+    built: Option<BuiltEdit>,
     varispeed_changed: bool,
     negotiated: bool,
     playing_dsp: bool,
@@ -46,7 +63,7 @@ impl BuilderState {
         drv_state: EngineState,
         drv_rate: u32,
         drv_sink: Option<SinkChoice>,
-        driver: Option<&EngineDriverHandle>,
+        driver: Option<&PlatformDriver>,
     ) -> Result<bool, EngineError> {
         self.apply_config_at_landing(
             cfg,
@@ -58,6 +75,7 @@ impl BuilderState {
             None,
             ApplyKind::Edit,
         )
+        .map(|applied| applied.force_reopen)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -68,19 +86,23 @@ impl BuilderState {
         drv_state: EngineState,
         drv_rate: u32,
         drv_sink: Option<SinkChoice>,
-        driver: Option<&EngineDriverHandle>,
+        driver: Option<&PlatformDriver>,
         landing: Option<(u32, u32)>,
         kind: ApplyKind,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<AppliedConfig, EngineError> {
         // What this edit is, and the chain it builds for it if it builds
         // one (every check that refuses it is here).
         let mut plan =
             self.apply_plan(cfg, drv_state, drv_rate, drv_sink, driver, landing, kind)?;
         // The edit is accepted: commit it, in this order.
         let waker = self.apply_commit(cfg, &mut plan, mirror, driver)?;
+        let applied = AppliedConfig {
+            force_reopen: plan.force_reopen,
+            master_generation: (!plan.volume_only).then_some(plan.next_gen),
+        };
         if plan.volume_only {
             self.apply_volume_only(cfg, &mut plan, mirror, waker.as_ref());
-            return Ok(false);
+            return Ok(applied);
         }
         // The chain, or the reopen that builds it.
         self.apply_publish(cfg, &mut plan, mirror, driver, waker.as_ref());
@@ -97,7 +119,7 @@ impl BuilderState {
             plan.target_ratio.output_rate(plan.current_rate),
             plan.current_rate,
         );
-        Ok(plan.force_reopen)
+        Ok(applied)
     }
 
     /// Validate the edit, derive what it means for the running engine, check
@@ -109,7 +131,7 @@ impl BuilderState {
         drv_state: EngineState,
         drv_rate: u32,
         drv_sink: Option<SinkChoice>,
-        driver: Option<&EngineDriverHandle>,
+        driver: Option<&PlatformDriver>,
         landing: Option<(u32, u32)>,
         kind: ApplyKind,
     ) -> Result<ApplyPlan, EngineError> {
@@ -119,6 +141,10 @@ impl BuilderState {
         let negotiated = !matches!(drv_state, EngineState::Idle | EngineState::Error)
             && self.out_format.is_some();
         let current_rate = if negotiated { self.last_rate } else { drv_rate }.max(8_000);
+        let reload_calibration = kind == ApplyKind::CalibrationReload;
+        if reload_calibration {
+            self.ir_cache.refresh_convolution();
+        }
         let conv_warnings = validate_engine_config(cfg, &mut self.ir_cache, current_rate)?;
 
         let old_cfg = self.cfg.clone();
@@ -206,6 +232,10 @@ impl BuilderState {
         old_without_volume.varispeed = cfg.varispeed;
         // The followers are their own threads: the master is untouched.
         old_without_volume.outputs = cfg.outputs.clone();
+        if reload_calibration {
+            // Bundle bookkeeping can change without changing the DSP inputs.
+            old_without_volume.calibration = cfg.calibration.clone();
+        }
         // The per-rate plan's upsampler at this rate: a chain built with
         // another one is rebuilt.
         let substitute = self
@@ -215,14 +245,29 @@ impl BuilderState {
             .substitute(cfg, current_rate)
             .cloned();
         let plan_moved = !resample_only && substitute != self.built_substitute;
-        let volume_only =
-            !force_reopen && !plan_moved && (old_without_volume == *cfg || resample_kept);
+        let master_has_ir = cfg.chain.convolution.iter().any(|item| item.enabled)
+            || cfg
+                .ab
+                .as_ref()
+                .is_some_and(|ab| ab.chain_b.convolution.iter().any(|item| item.enabled));
+        let master_ir_changed = reload_calibration
+            && cfg.dsp_enabled
+            && master_has_ir
+            && !resample_only
+            && self
+                .built_convolution
+                .as_ref()
+                .is_none_or(|built| !built.matches(&mut self.ir_cache));
+        let volume_only = !master_ir_changed
+            && !force_reopen
+            && !plan_moved
+            && (old_without_volume == *cfg || resample_kept);
         // Only A/B's level changes, to a fixed offset: the running pair takes it
         // through a 50 ms ramp instead of a rebuild, whose cold stages would be
         // heard. The audio thread applies it to every pair it holds; a chain not
         // handed to it yet (still queued or deferred) would miss it, so that case
         // rebuilds.
-        let level_offset = (!force_reopen && !volume_only)
+        let level_offset = (!master_ir_changed && !force_reopen && !volume_only)
             .then(|| ab_level_only_offset(&old_without_volume, cfg))
             .flatten()
             .filter(|_| {
@@ -260,6 +305,8 @@ impl BuilderState {
             target_ratio,
             running,
             volume_only,
+            reload_calibration,
+            master_ir_changed,
             level_offset,
             wanted_key,
             resample_key,
@@ -276,7 +323,7 @@ impl BuilderState {
         // (or moves one to another tier or output rate) is refused; an
         // internal rebuild, or an edit that leaves it as it plays, keeps
         // or raises the warning instead.
-        if kind == ApplyKind::Edit
+        if kind != ApplyKind::Internal
             && !plan.volume_only
             && let Some(rate) = plan.target_ratio.output_rate(plan.current_rate)
         {
@@ -365,13 +412,18 @@ impl BuilderState {
         cfg: &EngineConfig,
         plan: &ApplyPlan,
         substitute: Option<UpsamplerConfig>,
-    ) -> Result<Option<(ActiveChain, Option<AbGains>, bool)>, EngineError> {
+    ) -> Result<Option<BuiltEdit>, EngineError> {
         let built = if let Some(key) = &plan.resample_key {
             let chain = match &plan.resample_design {
                 Some(bypass_design::Design::Ready) => self.designer.take(key),
                 _ => None,
             };
-            chain.map(|c| (c, None, chain_has_effect(cfg)))
+            chain.map(|chain| BuiltEdit {
+                chain,
+                ab_gains: None,
+                effect: chain_has_effect(cfg),
+                convolution: None,
+            })
         } else if !plan.volume_only && !plan.force_reopen {
             let planned = self
                 .rate_plan
@@ -379,15 +431,23 @@ impl BuilderState {
                 .unwrap_or_else(|e| e.into_inner())
                 .apply(cfg, plan.current_rate);
             let built_cfg = cap_dither_bits(&planned, self.out_format);
-            let built = build_active_chain(
-                &built_cfg,
-                &mut self.ir_cache,
-                plan.current_rate,
-                plan.target_ratio,
-                plan.next_side,
-            )?;
+            let ((chain, ab_gains, effect), convolution) =
+                self.ir_cache.capture_convolution(|cache| {
+                    build_active_chain(
+                        &built_cfg,
+                        cache,
+                        plan.current_rate,
+                        plan.target_ratio,
+                        plan.next_side,
+                    )
+                })?;
             self.built_substitute = substitute;
-            Some(built)
+            Some(BuiltEdit {
+                chain,
+                ab_gains,
+                effect,
+                convolution: Some(convolution),
+            })
         } else {
             None
         };
@@ -403,7 +463,7 @@ impl BuilderState {
         cfg: &EngineConfig,
         plan: &mut ApplyPlan,
         mirror: &SharedMirror,
-        driver: Option<&EngineDriverHandle>,
+        driver: Option<&PlatformDriver>,
     ) -> Result<Option<DriverWaker>, EngineError> {
         self.apply_rt_commands(cfg, plan, driver)?;
 
@@ -452,29 +512,33 @@ impl BuilderState {
                 fits,
             );
             if let Some(n) = &self.bypass_notify {
-                n(audivane_io_pw::BypassNote::Epoch(self.design_epoch));
+                n(audivane_io_core::lifecycle::BypassNote::Epoch(
+                    self.design_epoch,
+                ));
             }
         }
         self.config_generation = plan.next_gen;
         mirror
             .config_generation
             .store(plan.next_gen, Ordering::Release);
-        if follower_paths_differ(&self.cfg, cfg) {
-            // What the followers needed of the alignment was for the old
-            // paths.
-            self.align.forget_need();
-        }
+        let paths_changed = plan.master_ir_changed || follower_paths_differ(&self.cfg, cfg);
         self.cfg = cfg.clone();
         self.tee.master_config_changed(&self.cfg);
-        self.followers.config_changed(&self.cfg);
-        self.sync_followers();
+        let follower_ir_changed = self
+            .followers
+            .config_changed(&self.cfg, plan.reload_calibration);
+        if paths_changed || follower_ir_changed {
+            // What the followers needed of the alignment was for the old paths.
+            self.align.forget_need();
+        }
+        self.sync_followers(Some(&plan.old_cfg));
         mirror
             .output_bits
             .store(cfg.chain.output.bits, Ordering::Release);
         mirror.set_bypass_config(cfg);
         self.ab_side = plan.next_side;
 
-        let waker = driver.map(EngineDriverHandle::waker);
+        let waker = driver.map(PlatformDriver::waker);
         self.sync_volume(mirror, waker.as_ref());
         if plan.varispeed_changed {
             // Budget was already checked before committing when enabling.
@@ -504,7 +568,7 @@ impl BuilderState {
         &mut self,
         cfg: &EngineConfig,
         plan: &ApplyPlan,
-        driver: Option<&EngineDriverHandle>,
+        driver: Option<&PlatformDriver>,
     ) -> Result<(), EngineError> {
         // Always update `dsp_enabled` first so RT processor reflects toggle promptly.
         if plan.old_cfg.dsp_enabled != cfg.dsp_enabled {
@@ -587,10 +651,17 @@ impl BuilderState {
         cfg: &EngineConfig,
         plan: &mut ApplyPlan,
         mirror: &SharedMirror,
-        driver: Option<&EngineDriverHandle>,
+        driver: Option<&PlatformDriver>,
         waker: Option<&DriverWaker>,
     ) {
-        if let Some((mut chain, ab_gains, chain_effect)) = plan.built.take() {
+        if let Some(BuiltEdit {
+            mut chain,
+            ab_gains,
+            effect: chain_effect,
+            convolution,
+        }) = plan.built.take()
+        {
+            self.built_convolution = convolution;
             let can_hold =
                 plan.playing_dsp && plan.old_cfg.dsp_enabled && plan.running == plan.target_ratio;
             let wait_load = self.prepare_load_edit(
@@ -635,6 +706,7 @@ impl BuilderState {
         } else {
             // Drop any stale pre-reopen pending chain; `on_negotiated` will build
             // and publish the exact chain once ALSA reopens.
+            self.built_convolution = None;
             self.pending_publication = None;
             mirror.requested_swap_seq.store(0, Ordering::Release);
             mirror

@@ -209,6 +209,8 @@ export class MockDaemon {
    */
   abMeasure: { seconds: number; max: number; target: number; offset: number | null; stable: boolean; history: [number, number][]; pair: string; timer: ReturnType<typeof setInterval> } | null = null;
   abMeasureError: string | null = null;
+  /** Each card's hardware level, dB (`get_hardware_volume`): a -100..0 dB mixer in 0.5 dB steps. */
+  hwLevels = new Map<string, number>();
   /** Mock only: the next measurement hears side B as silent (its no-match path; also `?measure=silent`). */
   measureSilentB = false;
 

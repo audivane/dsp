@@ -96,7 +96,7 @@ impl Graph {
         let Some(snapshot) = self.prev_defaults.clone() else {
             return;
         };
-        if self.meta.is_none() {
+        if !self.defaults_known || self.meta.is_none() {
             // Keep the snapshot (and the file) for the next start instead of
             // pretending the default was restored.
             log::warn!(
@@ -155,6 +155,20 @@ impl Graph {
                 .ok_or(())
                 .and_then(|c| c.sync(0).map_err(|_| ()))
         });
+    }
+
+    pub(super) fn on_core_sync_done(&mut self, seq: spa::utils::result::AsyncSeq) -> bool {
+        if self.default_metadata_sync == Some(seq) {
+            self.default_metadata_sync = None;
+            self.defaults_known = true;
+            self.recover_defaults();
+            // A switch to Apps (or a release) that arrived before this
+            // sync deferred its restore and kept the snapshot: finish it.
+            if !self.system_default && self.prev_defaults.is_some() {
+                self.restore_defaults();
+            }
+        }
+        self.journal.on_sync_done(seq)
     }
 
     /// Repair a session default left behind by a previous run that died before

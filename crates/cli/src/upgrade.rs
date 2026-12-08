@@ -13,6 +13,8 @@
 //! 4. `systemctl --user daemon-reload`, restart the engine if it was running,
 //!    and wait until it answers with the new version.
 //!
+//! Linux only: on Windows it refuses (the installer upgrades there).
+//!
 //! Exit codes: 0 done (or up to date), 10 `--check` found an update,
 //! 1 the update ran but the engine did not come back on the new version,
 //! 3 any other error.
@@ -42,6 +44,7 @@ const TEST_ROOT_ENV: &str = "AUDIVANE_UPGRADE_TEST_AS_ROOT";
 const USER_AGENT: &str = "audivane-dsp-upgrade";
 const PACKAGE: &str = "audivane-dsp";
 const UNIT: &str = "audivane-dsp.service";
+#[cfg(unix)]
 const UI_PROCESS: &str = "audivane-dsp-ui";
 const ENGINE_WAIT: Duration = Duration::from_secs(20);
 
@@ -532,12 +535,18 @@ fn query(args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+#[cfg(unix)]
 fn geteuid() -> u32 {
     unsafe extern "C" {
         fn geteuid() -> u32;
     }
     // SAFETY: geteuid has no preconditions.
     unsafe { geteuid() }
+}
+
+#[cfg(not(unix))]
+fn geteuid() -> u32 {
+    u32::MAX
 }
 
 /// Root may run the package step itself only in a test against a local server.
@@ -558,7 +567,6 @@ fn cache_dir() -> Result<PathBuf> {
 
 /// A new, empty directory for this run's downloads.
 fn fresh_download_dir(tag: &str) -> Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
     let base = cache_dir()?.join("audivane-dsp").join("upgrade");
     std::fs::create_dir_all(&base).with_context(|| format!("cannot create {}", base.display()))?;
     let nanos = SystemTime::now()
@@ -575,8 +583,11 @@ fn fresh_download_dir(tag: &str) -> Result<PathBuf> {
         })
         .collect();
     let dir = base.join(format!("{safe_tag}-{}-{nanos}", std::process::id()));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
         .create(&dir)
         .with_context(|| format!("cannot create {}", dir.display()))?;
     Ok(dir)
@@ -620,7 +631,14 @@ fn wait_for_engine(timeout: Duration) -> Option<String> {
     }
 }
 
+/// Is the desktop app running for this user? (Linux only.)
+#[cfg(not(unix))]
+fn ui_running() -> bool {
+    false
+}
+
 /// Is the desktop app running for this user?
+#[cfg(unix)]
 fn ui_running() -> bool {
     use std::os::unix::fs::MetadataExt;
     let me = geteuid();
@@ -654,6 +672,9 @@ fn confirm(question: &str) -> Result<bool> {
 // ---------------------------------------------------------------- entry
 
 pub fn run(args: UpgradeArgs) -> Result<i32> {
+    if cfg!(windows) {
+        bail!("`avdsp upgrade` installs Linux packages; on Windows, upgrade with the installer");
+    }
     let cli_version = Version::parse(env!("CARGO_PKG_VERSION")).context("bad CLI version")?;
     let as_root = geteuid() == 0;
     if as_root && !args.check && !test_as_root() {

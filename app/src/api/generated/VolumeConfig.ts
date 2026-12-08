@@ -9,8 +9,8 @@ export type VolumeConfig = { volume_db: number, balance_db: number, muted: boole
  */
 max_volume_db: number | null, 
 /**
- * What a volume change on our PipeWire sinks (desktop slider, media
- * keys, `wpctl`) does.
+ * What a volume change on an Audivane endpoint (desktop slider, media
+ * keys, `wpctl` on Linux) does.
  */
 sink_volume: SinkVolumePolicy, 
 /**

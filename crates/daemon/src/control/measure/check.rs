@@ -1,9 +1,9 @@
 //! The request checked against the config and the file: what plays where.
 
-use crate::api::EngineError;
-use audivane_protocol::ipc::{EngineConfig, MeasureChain, MeasurePlayRequest};
+use super::registry::RunFailure;
+use audivane_protocol::ipc::{EngineConfig, MeasureChain, MeasureErrorCode, MeasurePlayRequest};
 
-use super::limits::{KEEPALIVE_DB, LEAD_IN_MS, invalid, max_peak_dbfs, peak_dbfs};
+use super::limits::{KEEPALIVE_DB, LEAD_IN_MS, max_peak_dbfs, peak_dbfs};
 use super::wav::Wav;
 
 /// A route resolved against the config: the device (`None`: the master)
@@ -23,9 +23,11 @@ pub(super) fn check_request(
     cfg: &EngineConfig,
     channels: usize,
     wav: &Wav,
-) -> Result<DeviceRoutes, EngineError> {
+) -> Result<DeviceRoutes, RunFailure> {
+    let invalid = |msg: String| RunFailure::invalid(MeasureErrorCode::InvalidParams, msg);
+    let route = |msg: String| RunFailure::invalid(MeasureErrorCode::RouteInvalid, msg);
     if req.routes.is_empty() {
-        return Err(invalid("measure_play: routes is empty"));
+        return Err(route("measure_play: routes is empty".into()));
     }
     if let Some(db) = req.keepalive_db
         && !(KEEPALIVE_DB.0..=KEEPALIVE_DB.1).contains(&db)
@@ -48,34 +50,34 @@ pub(super) fn check_request(
             None
         } else if let Some(f) = cfg.outputs.followers.iter().find(|f| f.device == device) {
             if !f.enabled {
-                return Err(invalid(format!(
+                return Err(route(format!(
                     "measure_play: routes[{i}]: follower {device} is disabled"
                 )));
             }
             Some(f.device.clone())
         } else {
-            return Err(invalid(format!(
+            return Err(route(format!(
                 "measure_play: routes[{i}]: {device} is neither the main device ({}) nor a follower",
                 cfg.device
             )));
         };
         let channel = r.channel as usize;
         if channel >= channels {
-            return Err(invalid(format!(
+            return Err(route(format!(
                 "measure_play: routes[{i}]: channel {channel} (the engine plays {channels} channels, from 0)"
             )));
         }
-        let route = Route { follower, channel };
-        if routes.contains(&route) {
-            return Err(invalid(format!(
+        let resolved = Route { follower, channel };
+        if routes.contains(&resolved) {
+            return Err(route(format!(
                 "measure_play: routes[{i}]: {device} channel {channel} is listed twice"
             )));
         }
-        routes.push(route);
+        routes.push(resolved);
     }
     let file_ch = wav.channels.len();
     if file_ch != 1 && file_ch != routes.len() {
-        return Err(invalid(format!(
+        return Err(route(format!(
             "measure_play: the file has {file_ch} channels: give one route per channel ({} routes), or a mono file",
             routes.len()
         )));

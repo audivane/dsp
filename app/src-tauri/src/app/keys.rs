@@ -1,13 +1,17 @@
 //! The volume keys and the tray wheel: the desktop's GlobalShortcuts portal
-//! or X11 grabs, the steps they make and the state the settings view shows.
+//! or X11 grabs (Windows: global hotkeys), the steps they make and the
+//! state the settings view shows.
 
 use super::osd::osd_show_payload;
 use super::shared::{AppState, Shared};
 use crate::shortcuts::{self, KeyAction, KeyEvent, KeysState, PortalKeys};
 use crate::volume_step;
+#[cfg(target_os = "linux")]
 use crate::wheel;
 use serde_json::Value;
+#[cfg(target_os = "linux")]
 use std::sync::Mutex;
+#[cfg(target_os = "linux")]
 use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -59,6 +63,7 @@ pub(crate) fn volume_step(app: &AppHandle, action: KeyAction, source: &str) {
 /// The tray icon's wheel: deltas add up, one step per full notch (120),
 /// wheel-up louder on every host (the sign is the host's, see `wheel.rs`),
 /// unless the user reversed it.
+#[cfg(target_os = "linux")]
 pub(crate) fn on_tray_scroll(app: &AppHandle, delta: i32) {
     let state = app.state::<AppState>();
     if !state.tray.lock().unwrap_or_else(|e| e.into_inner()).up {
@@ -97,9 +102,12 @@ pub(crate) fn on_tray_scroll(app: &AppHandle, delta: i32) {
 #[derive(Default)]
 pub(crate) struct Keys {
     pub(crate) portal: Option<PortalKeys>,
-    /// X11 grabs are registered (Tauri's global-shortcut plugin).
-    x11: bool,
-    x11_plugin: bool,
+    /// The keys are grabbed through Tauri's global-shortcut plugin (X11
+    /// grabs, Windows hotkeys).
+    grabbed: bool,
+    #[cfg(windows)]
+    system_endpoint: bool,
+    plugin: bool,
     state: Option<KeysState>,
 }
 
@@ -121,6 +129,7 @@ pub(crate) fn keys_state(state: &Shared) -> KeysState {
 
 /// X11 without a portal: grab the keys directly. A desktop that already
 /// grabbed them (its own volume keys) makes this fail.
+#[cfg(target_os = "linux")]
 fn x11_session() -> bool {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     match var("XDG_SESSION_TYPE").as_deref() {
@@ -130,11 +139,22 @@ fn x11_session() -> bool {
     }
 }
 
-fn start_x11_keys(app: &AppHandle, why_no_portal: String) {
+fn key_name(via: shortcuts::Backend, action: KeyAction) -> &'static str {
+    if via == shortcuts::Backend::Windows {
+        action.windows_key()
+    } else {
+        action.preferred_trigger()
+    }
+}
+
+/// Grab the keys with Tauri's global-shortcut plugin: X11 grabs on Linux
+/// (`why_no_portal` says why the portal is not used), `RegisterHotKey` on
+/// Windows. Main thread.
+fn start_plugin_keys(app: &AppHandle, via: shortcuts::Backend, why_no_portal: String) {
     use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
     let state = app.state::<AppState>().inner().clone();
     let mut keys = state.keys.lock().unwrap_or_else(|e| e.into_inner());
-    if !keys.x11_plugin {
+    if !keys.plugin {
         let st = state.clone();
         let plugin = tauri_plugin_global_shortcut::Builder::new()
             .with_handler(move |_app, shortcut, event| {
@@ -160,15 +180,15 @@ fn start_x11_keys(app: &AppHandle, why_no_portal: String) {
             .build();
         if let Err(e) = app.plugin(plugin) {
             drop(keys);
-            set_keys_state(
-                app,
-                KeysState::Unavailable {
-                    reason: format!("{why_no_portal}, and grabbing the keys failed ({e})."),
-                },
-            );
+            let reason = if via == shortcuts::Backend::Windows {
+                format!("Cannot register the volume keys ({e}).")
+            } else {
+                format!("{why_no_portal}, and grabbing the keys failed ({e}).")
+            };
+            set_keys_state(app, KeysState::Unavailable { reason });
             return;
         }
-        keys.x11_plugin = true;
+        keys.plugin = true;
     }
     let gs = app.global_shortcut();
     let mut bound = Vec::new();
@@ -181,29 +201,28 @@ fn start_x11_keys(app: &AppHandle, why_no_portal: String) {
         match gs.register(Shortcut::new(None, code)) {
             Ok(()) => bound.push(shortcuts::Bound {
                 action,
-                trigger: action.preferred_trigger().to_string(),
+                trigger: key_name(via, action).to_string(),
             }),
-            Err(e) => failed.push(format!("{}: {e}", action.preferred_trigger())),
+            Err(e) => failed.push(format!("{}: {e}", key_name(via, action))),
         }
     }
-    keys.x11 = !bound.is_empty();
+    keys.grabbed = !bound.is_empty();
     drop(keys);
     if failed.is_empty() {
-        set_keys_state(
-            app,
-            KeysState::Active {
-                via: shortcuts::Backend::X11,
-                bound,
-            },
-        );
+        set_keys_state(app, KeysState::Active { via, bound });
     } else {
         let _ = gs.unregister_all();
-        state.keys.lock().unwrap_or_else(|e| e.into_inner()).x11 = false;
+        state.keys.lock().unwrap_or_else(|e| e.into_inner()).grabbed = false;
+        let fix = if via == shortcuts::Backend::Windows {
+            "Close it or turn its volume keys off"
+        } else {
+            "Unbind them in the desktop's settings"
+        };
         set_keys_state(
             app,
             KeysState::Unavailable {
                 reason: format!(
-                    "Another program already uses the volume keys ({}). Unbind them in the desktop's settings, then turn this on again.",
+                    "Another program already uses the volume keys ({}). {fix}, then turn this on again.",
                     failed.join("; ")
                 ),
             },
@@ -214,9 +233,36 @@ fn start_x11_keys(app: &AppHandle, why_no_portal: String) {
 pub(crate) fn start_keys(app: &AppHandle) {
     let state = app.state::<AppState>().inner().clone();
     stop_keys(app);
+    #[cfg(windows)]
+    if state
+        .keys
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .system_endpoint
+    {
+        set_keys_state(app, KeysState::SystemEndpoint);
+        return;
+    }
     let a = app.clone();
     let tx = shortcuts::spawn_repeater(move |action| volume_step(&a, action, "keys"));
     *state.key_events.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
+    // Windows: global hotkeys, nothing to ask first.
+    #[cfg(windows)]
+    {
+        drop(tx);
+        let a = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            start_plugin_keys(&a, shortcuts::Backend::Windows, String::new())
+        });
+    }
+    #[cfg(target_os = "linux")]
+    start_portal_keys(app, tx);
+}
+
+/// Linux: the desktop's GlobalShortcuts portal, else X11 grabs.
+#[cfg(target_os = "linux")]
+fn start_portal_keys(app: &AppHandle, tx: std::sync::mpsc::Sender<KeyEvent>) {
+    let state = app.state::<AppState>().inner().clone();
     let (a1, a2) = (app.clone(), app.clone());
     let tx = Mutex::new(tx);
     let portal = shortcuts::start_portal(
@@ -227,7 +273,9 @@ pub(crate) fn start_keys(app: &AppHandle) {
         move |why| {
             if x11_session() {
                 let a3 = a2.clone();
-                let _ = a2.run_on_main_thread(move || start_x11_keys(&a3, why));
+                let _ = a2.run_on_main_thread(move || {
+                    start_plugin_keys(&a3, shortcuts::Backend::X11, why)
+                });
             } else {
                 set_keys_state(
                     &a2,
@@ -244,6 +292,7 @@ pub(crate) fn start_keys(app: &AppHandle) {
     state.keys.lock().unwrap_or_else(|e| e.into_inner()).portal = Some(portal);
 }
 
+#[cfg(target_os = "linux")]
 fn capitalize(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
@@ -252,18 +301,40 @@ fn capitalize(s: &str) -> String {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn endpoint_keys(app: &AppHandle, system: bool) {
+    let app = app.clone();
+    let handle = app.clone();
+    let _ = handle.run_on_main_thread(move || {
+        let state = app.state::<AppState>();
+        let changed = {
+            let mut keys = state.keys.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut keys.system_endpoint, system) != system
+        };
+        if changed
+            && state
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .volume_keys
+        {
+            start_keys(&app);
+        }
+    });
+}
+
 pub(crate) fn stop_keys(app: &AppHandle) {
     let state = app.state::<AppState>().inner().clone();
-    let (portal, x11) = {
+    let (portal, grabbed) = {
         let mut k = state.keys.lock().unwrap_or_else(|e| e.into_inner());
-        let x11 = std::mem::replace(&mut k.x11, false);
-        (k.portal.take(), x11)
+        let grabbed = std::mem::replace(&mut k.grabbed, false);
+        (k.portal.take(), grabbed)
     };
     // Joining the portal thread may wait for D-Bus: not on the main thread.
     if let Some(mut p) = portal {
         std::thread::spawn(move || p.stop());
     }
-    if x11 {
+    if grabbed {
         use tauri_plugin_global_shortcut::GlobalShortcutExt;
         let _ = app.global_shortcut().unregister_all();
     }

@@ -80,11 +80,9 @@ impl UiSettings {
 
 /// `<config home>/audivane-dsp/app-settings.json`.
 pub fn path() -> Result<PathBuf, String> {
-    crate::paths::config_home()
-        .map(|h| crate::paths::config_dir_under(&h, "app-settings.json"))
-        .ok_or_else(|| {
-            "neither XDG_CONFIG_HOME nor HOME is set, so the app's settings cannot be kept".into()
-        })
+    crate::paths::app_config_path("app-settings.json").ok_or_else(|| {
+        "neither XDG_CONFIG_HOME nor HOME is set, so the app's settings cannot be kept".into()
+    })
 }
 
 /// The stored settings; defaults when there is no file or it cannot be read.

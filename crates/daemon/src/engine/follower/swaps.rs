@@ -17,6 +17,13 @@ pub struct PlaybackIdentity {
 }
 
 impl PlaybackIdentity {
+    pub(super) fn from_bits(bits: u64) -> Self {
+        Self {
+            open: (bits >> 32) as u32,
+            config: bits as u32,
+        }
+    }
+
     pub fn bits(self) -> u64 {
         (u64::from(self.open) << 32) | u64::from(self.config)
     }
@@ -50,19 +57,30 @@ pub struct ChainSwapHost {
     /// at the next [`ChainSwapHost::reap`] (a newer one replaces it, the
     /// older dropped here), so the last edit always lands.
     pending: Option<OfferedChain>,
+    /// Lanes still owned by workers. Off the RT queue so a stall does not
+    /// prevent later edits or unrelated chains from being recycled.
+    in_flight: Vec<ActiveChain>,
 }
 
 impl ChainSwapHost {
     /// Drop the chains handed back; queue a pending one.
     pub fn reap(&mut self) {
-        while let Ok(c) = self.retired.pop() {
-            drop(c);
+        self.in_flight.retain(ActiveChain::follower_worker_pending);
+        while let Ok(chain) = self.retired.pop() {
+            if chain.follower_worker_pending() {
+                self.in_flight.push(chain);
+            }
         }
         if let Some(c) = self.pending.take()
             && let Err(rtrb::PushError::Full(c)) = self.incoming.push(c)
         {
             self.pending = Some(c);
         }
+    }
+
+    pub(super) fn keep_in_flight(&mut self, parked: &mut Vec<ActiveChain>) {
+        self.reap();
+        parked.append(&mut self.in_flight);
     }
 
     /// A chain built for the follower: queued, or pending (the newest
@@ -86,6 +104,7 @@ pub fn chain_swaps() -> (ChainSwapHost, ChainSwaps) {
             incoming: in_tx,
             retired: out_rx,
             pending: None,
+            in_flight: Vec::new(),
         },
         ChainSwaps {
             incoming: in_rx,

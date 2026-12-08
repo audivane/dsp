@@ -7,6 +7,7 @@ import { convList, hasSection, irPaths } from "../../lib/chain";
 import { designKey, RECOMMENDED_PRESET } from "../../lib/filterDesign";
 import { type EqRange, type HarmGraphPrefs, saveEqRange, saveHarmGraph } from "../../lib/graphPrefs";
 import { saveSpectrumPrefs, type SpectrumPrefs } from "../../lib/spectrum";
+import { onWindows } from "../../lib/platform";
 import { rateKind } from "../../lib/upsamplerRate";
 import { meterStore } from "../meters";
 import { blindFingerprint, errorText, stash } from "../shared";
@@ -236,7 +237,9 @@ export const lifecycleMethods = {
               starting: false,
               startError: reason
                 ? `The engine did not start: ${reason}`
-                : "The engine was started but is not answering yet. `journalctl --user -u audivane-dsp` shows why.",
+                : onWindows()
+                  ? "The engine was started but is not answering yet. Its log, %LOCALAPPDATA%\\Audivane\\DSP\\engine.log, shows why."
+                  : "The engine was started but is not answering yet. `journalctl --user -u audivane-dsp` shows why.",
             });
           });
         }

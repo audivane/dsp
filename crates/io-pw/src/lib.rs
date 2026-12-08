@@ -1,18 +1,23 @@
 //! PipeWire driver `Audio/Sink` node paced by an ALSA hardware DAC clock.
+//!
+//! Linux only; the crate is empty elsewhere.
+
+#![cfg(target_os = "linux")]
 
 pub mod clock;
 pub mod engine_driver;
 pub mod error;
-pub mod lifecycle;
 pub mod metadata;
-pub mod rate_arbiter;
-pub mod rate_caps;
+pub mod reconnect;
 pub mod rt_context;
 mod rt_overload;
 pub mod sink_volume;
-pub mod varispeed_loop;
-pub mod varispeed_rt;
-pub mod varispeed_sched;
+
+// The hardware-free half lives in `audivane-io-core`; re-exported under the
+// old paths.
+pub use audivane_io_core::{
+    lifecycle, rate_arbiter, rate_caps, varispeed_loop, varispeed_rt, varispeed_sched,
+};
 
 pub use engine_driver::{
     BypassNotifier, DriverGapCounters, DriverWaker, DspLanding, EngineAudioProcessor,

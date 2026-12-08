@@ -92,26 +92,31 @@ fn assert_calibration_shard(shard: usize) {
         if (source_v - HARMONICS_LINE_PEAK_V).abs() > 1e-9 {
             failures.push(format!("{id}: Source at {source_v} V"));
         }
-        // The pentode approximation fits keep their circuit-matched clip
-        // with the existing input sensitivity.
+        // The push-pull music fit clips above the knob's top with the
+        // stock sensitivity. The tube-rectified music fit has no
+        // crossing in the probe range. The class D curve's edge sits past
+        // full scale at Gain 0 (drive -2.1 dB): it reads its static clip
+        // curve past it, so it crosses above the knob's top.
         let expected_clip_db = match id.as_str() {
-            "pp_amp" => 2.01,
-            "pp_amp_tube_rectifier" => 0.92,
-            _ => 0.0,
+            "pp_amp" => Some(3.04),
+            "class_d_amp" => Some(3.37),
+            "pp_amp_tube_rectifier" => None,
+            _ => Some(0.0),
         };
-        match m.clip_db {
-            Some(clip) if (clip - expected_clip_db).abs() > CLIP_TOLERANCE_DB => {
+        match (m.clip_db, expected_clip_db) {
+            (Some(clip), Some(expected)) if (clip - expected).abs() > CLIP_TOLERANCE_DB => {
                 failures.push(format!(
-                    "{id}: clips at {clip:+.2} dB on the knob, expected {expected_clip_db:+.2}"
+                    "{id}: clips at {clip:+.2} dB on the knob, expected {expected:+.2}"
                 ));
             }
-            None if expected_clip_db != 0.0 => {
-                failures.push(format!(
-                    "{id}: expected a clip at {expected_clip_db:+.2} dB"
-                ));
+            (None, Some(expected)) if expected != 0.0 => {
+                failures.push(format!("{id}: expected a clip at {expected:+.2} dB"));
             }
+            (Some(clip), None) => failures.push(format!(
+                "{id}: clips at {clip:+.2} dB on the knob, expected no crossing"
+            )),
             // A path that never compresses within the probe's range (a
-            // class D or a line stage) has no clip to place.
+            // line stage) has no clip to place.
             _ => {}
         }
         if m.small_signal_db.abs() > LEVEL_TOLERANCE_DB {
@@ -124,13 +129,13 @@ fn assert_calibration_shard(shard: usize) {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The clean-focused power fits have their own clip positions at Gain 0.
+/// These power fits have their own clip positions at Gain 0.
 /// Select the fits explicitly because these systems start in Circuit mode.
 #[test]
-fn clean_focused_power_fit_clips_at_its_calibrated_knob_position() {
+fn power_approximations_clip_at_their_calibrated_knob_positions() {
     use audivane_protocol::{HarmonicsDeviceKind, HarmonicsModelKind};
 
-    for (id, expected_clip_db) in [("set_amp_rectified", 0.36), ("tube_preamps_class_a", 0.17)] {
+    for (id, expected_clip_db) in [("set_amp_rectified", 0.00), ("tube_preamps_class_a", 0.17)] {
         let mut config = harmonics_systems()
             .iter()
             .find(|system| system.id == id)

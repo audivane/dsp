@@ -75,9 +75,8 @@ outputs: OutputsConfig,
  * Run the per-channel stages after crossfeed (EQ, convolution,
  * upsampler, harmonics) on one thread per channel: the audio thread
  * and a worker at its priority. Output is bit for bit the same either
- * way; off runs everything on the audio thread. Only the main output's
- * DSP chains with 2+ channels use it (not Direct, DSP off, bypass or
- * followers).
+ * way; off runs everything on the audio thread. It applies to the
+ * main DSP chain and to enabled followers when a worker is available.
  */
 channel_workers: boolean, 
 /**

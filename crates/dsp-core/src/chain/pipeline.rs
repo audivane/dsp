@@ -46,6 +46,10 @@ pub(super) struct Pipeline {
     /// it, and runs in [`Pipeline::start`].
     pub(super) matrix: Option<MatrixConvolver>,
     pub(super) up: Option<Box<dyn UpsamplerRuntime>>,
+    pub(super) fractional_rung: Option<u32>,
+    pub(super) upsampler_hash: u64,
+    pub(super) upsampler_callback: crate::design::budget::Callback,
+    pub(super) swap_load: f64,
     pub(super) harmonics: Option<Harmonics>,
     pub(super) stage_timing: Option<StageTiming>,
     pub(super) class_ab_work_cap: Option<audivane_protocol::ipc::ClassAbWorkCap>,
@@ -184,6 +188,7 @@ pub(super) enum Readiness {
 }
 
 impl Pipeline {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         config: &ChainConfig,
         sample_rate: u32,
@@ -192,6 +197,7 @@ impl Pipeline {
         irs: Option<ConvIrs>,
         ratio: RateRatio,
         binaural: Option<&BinauralSet>,
+        upsampler_pipelines: usize,
     ) -> Result<Self, ChainError> {
         let sr = f64::from(sample_rate);
 
@@ -311,8 +317,8 @@ impl Pipeline {
 
         // The upsampler: its design checked, designed and built for this
         // rate (none at a unity ratio).
-        let up = if ratio.is_unity() {
-            None
+        let (up, upsampler_callback, upsampler_hash) = if ratio.is_unity() {
+            (None, crate::design::budget::Callback::None, 0)
         } else {
             let named = crate::design::Named::of(&config.upsampler)
                 .map_err(|e| ChainError::Upsampler(e.to_string()))?;
@@ -321,11 +327,11 @@ impl Pipeline {
                 ratio,
                 channels,
                 max_block,
-                pipelines: crate::design::budget::RATIONAL_SWAP_PIPELINES,
+                pipelines: upsampler_pipelines.max(2),
                 output: config.output,
                 workspace: crate::design::budget::design_workspace(),
             };
-            crate::design::upsampler(&named, &cx, 0.0)
+            crate::design::upsampler::upsampler_path(&named, &cx, 0.0, upsampler_pipelines == 0)
                 .map_err(|e| ChainError::Upsampler(e.to_string()))?
         };
 
@@ -403,6 +409,10 @@ impl Pipeline {
             eq,
             conv,
             matrix,
+            fractional_rung: up.as_ref().and_then(|up| up.fractional_rung()),
+            upsampler_hash,
+            upsampler_callback,
+            swap_load: 0.0,
             up,
             stage_timing: config
                 .harmonics
@@ -512,7 +522,7 @@ impl Pipeline {
     /// lanes. Harmonics with shared state and its headroom stay whole
     /// after the lanes. Returns false when there is no lane work or when
     /// the upsampler cannot split.
-    pub(super) fn split(&mut self, pool: &Arc<LanePool>) -> bool {
+    pub(super) fn split(&mut self, pool: &Arc<LanePool>, feedback_workers: bool) -> bool {
         let channels = self.channels;
         let lanes = channels.min(pool.workers() + 1).min(64);
         // A filter matrix couples the channels: it and the EQ before it
@@ -602,13 +612,17 @@ impl Pipeline {
                 })
             })
             .collect();
-        if joint_harmonics && let Some(harmonics) = &mut self.harmonics {
+        if feedback_workers
+            && joint_harmonics
+            && let Some(harmonics) = &mut self.harmonics
+        {
             let frames = self.upsampled.first().unwrap_or(&self.planar[0]).len();
             harmonics.attach_feedback_workers(pool, frames);
         }
         self.split = Some(SplitTail {
             pool: Arc::clone(pool),
             overlap: None,
+            follower: None,
             lanes,
             submitted: 0,
             deadline: Instant::now(),
@@ -870,7 +884,15 @@ impl Pipeline {
                         let pool = &overlap.upsampler_pool;
                         pool.is_idle(k) && pool.submit(k, lane)
                     }
-                    None => k > 0 && idle & (1 << k) != 0 && split.pool.submit(k - 1, lane),
+                    None => {
+                        k > 0
+                            && idle & (1 << k) != 0
+                            && split.follower.as_ref().is_none_or(|f| {
+                                f.assigned.load(std::sync::atomic::Ordering::Acquire)
+                                    && f.deadline.is_some_and(|limit| Instant::now() < limit)
+                            })
+                            && split.pool.submit(k - 1, lane)
+                    }
                 };
                 if submitted {
                     split.submitted |= 1 << k;
@@ -880,6 +902,9 @@ impl Pipeline {
                 split
                     .pool
                     .deadline(start.unwrap_or_else(Instant::now), frames, *sample_rate);
+            if let Some(deadline) = split.follower.as_ref().and_then(|f| f.deadline) {
+                split.deadline = split.deadline.min(deadline);
+            }
         }
         out_frames
     }
@@ -948,7 +973,9 @@ impl Pipeline {
             let separated = split.overlap.is_some();
             for (k, lane) in split.lanes.iter_mut().enumerate() {
                 if split.submitted & (1 << k) == 0 {
-                    if separated || k > 0 {
+                    if (separated || k > 0)
+                        && split.follower.as_ref().is_none_or(|f| f.deadline.is_some())
+                    {
                         up_pool.note_inline();
                     }
                     lane.run_here();
@@ -1036,9 +1063,12 @@ impl Pipeline {
                 timing.frames += frames as u64;
             }
             if !back {
+                if let Some(follower) = &mut split.follower {
+                    // Use the returned state inline after the timeout.
+                    follower.stop_dispatching();
+                }
                 split.stalled = true;
-                split.pool.note_late();
-                split.late += 1;
+                split.note_silence();
                 split.feedback_work = FeedbackWork::Normal;
                 return None;
             }
@@ -1046,8 +1076,12 @@ impl Pipeline {
             // half-written buffers: never copied, the block is silence (and
             // so is every later one, see `ready`).
             if split.poisoned() {
+                if split.follower.is_some() {
+                    split.note_silence();
+                }
                 return None;
             }
+            split.note_follower_overrun();
             let mut c = 0;
             let mut tap = harm_tap
                 .as_mut()

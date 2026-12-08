@@ -19,10 +19,8 @@
 //! budget), `too_long` (the grid length limit), `ratio` (the preset does
 //! not run at this ratio) and `error`.
 //!
-//! For preset cases at a rational ratio, `check_rational_at`'s class must
-//! also equal the preset checks the dsp-core fixture recorded (its
-//! `paths` column), so the two tests agree on which cases production
-//! refuses.
+//! The core fingerprint fixture covers the legacy single-stage runtime.
+//! This fixture covers the designs offered to current playback.
 //!
 //! `AVDSP_FINGERPRINT_WRITE=1` writes the fixture; the default compares.
 
@@ -38,7 +36,7 @@ use audivane_dsp_daemon::control::config::{
     check_rational_at, rational_pipelines, validate_upsampler_at,
 };
 use audivane_protocol::{RateTarget, UpsamplerConfig};
-use matrix::{Case, Design};
+use matrix::Case;
 
 const FIXTURE: &str = "filter-validation.tsv";
 const COLUMNS: &str = "name\tsource_rate\tratio\tvalidate2\tvalidate4\trational2\trational4";
@@ -120,59 +118,12 @@ fn read_rows(text: &str, key_columns: usize) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The dsp-core fixture's preset checks (`c2,c4,build`) per key.
-fn core_paths() -> Option<BTreeMap<String, (String, String)>> {
-    let dir = std::env::var_os("AVDSP_FINGERPRINT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dsp-core/tests/fixtures")
-        });
-    let text = std::fs::read_to_string(dir.join("filter-fingerprints.tsv")).ok()?;
-    Some(
-        read_rows(&text, 3)
-            .into_iter()
-            .filter_map(|(k, rest)| {
-                // kind status paths ...
-                let paths = rest.split('\t').nth(2)?;
-                let mut p = paths.split(',');
-                Some((k, (p.next()?.to_string(), p.next()?.to_string())))
-            })
-            .collect(),
-    )
-}
-
 #[test]
 fn filter_validation_tier_a() {
     let cases = matrix::tier_a();
     let rows: Vec<(String, String)> = cases.iter().map(|c| (c.key(), row(c))).collect();
 
-    // check_rational_at and the dsp-core harness's preset checks agree.
     let mut failures = Vec::new();
-    match core_paths() {
-        Some(core) => {
-            for (c, (key, r)) in cases.iter().zip(&rows) {
-                if !matches!(c.design, Design::Preset(_)) || c.ratio.is_integer() {
-                    continue;
-                }
-                let Some((c2, c4)) = core.get(key) else {
-                    failures.push(format!("{key}: not in the dsp-core fixture"));
-                    continue;
-                };
-                let cols: Vec<&str> = r.split('\t').collect();
-                let short = |s: &str| s.split(':').next().unwrap_or("").to_string();
-                if short(cols[2]) != *c2 || short(cols[3]) != *c4 {
-                    failures.push(format!(
-                        "{}: check_rational_at gives {},{} but the dsp-core fixture {c2},{c4}",
-                        key.replace('\t', " "),
-                        short(cols[2]),
-                        short(cols[3])
-                    ));
-                }
-            }
-        }
-        None => failures.push("no dsp-core fixture to cross-check".into()),
-    }
-
     let path = fixture_path();
     if std::env::var("AVDSP_FINGERPRINT_WRITE").is_ok_and(|v| v == "1") {
         assert!(failures.is_empty(), "{}", failures.join("\n"));

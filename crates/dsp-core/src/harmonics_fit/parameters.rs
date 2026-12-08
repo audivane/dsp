@@ -73,10 +73,18 @@ pub(super) fn fit_network(
         return Ok(None);
     }
     let nominal_ohm = nominal_load(wiring).clamp(1.0, 1000.0);
+    // An output transformer always has a low corner (its primary
+    // inductance), even where the 20 Hz and up response cannot place it:
+    // without one the realised network would pass DC.
+    let keep_low = source_ohm > 0.0
+        && matches!(
+            wiring.circuit.model,
+            CircuitModel::SeTriode(_) | CircuitModel::PpTriode(_) | CircuitModel::PpPentode(_)
+        );
     let mut network = HarmonicsOutputNetwork {
         preset: None,
         nominal_ohm,
-        low_hz: None,
+        low_hz: keep_low.then_some(1.0),
         feedback: None,
         high: None,
     };
@@ -127,7 +135,10 @@ pub(super) fn fit_network(
             .to_vec()
         };
         if source_ohm > 0.0 {
-            for candidate in trial_low {
+            for candidate in trial_low
+                .into_iter()
+                .filter(|low| low.is_some() || !keep_low)
+            {
                 let trial = HarmonicsOutputNetwork {
                     low_hz: candidate,
                     ..network.clone()

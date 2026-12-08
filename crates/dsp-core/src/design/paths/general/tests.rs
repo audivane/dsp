@@ -415,6 +415,6 @@ fn automatic_candidates_are_admitted_before_they_are_built() {
         Phase::Minimum(PhaseMethod::Cepstral),
     );
     let c = cx(44_100, RateRatio::new(2560, 147));
-    let e = crate::design::feasibility(&FilterDesign::Kernel(k), &c).unwrap_err();
+    let e = crate::design::feasibility_single(&FilterDesign::Kernel(k), &c).unwrap_err();
     assert!(matches!(e, DesignError::Budget(_)), "{e:?}");
 }

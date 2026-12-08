@@ -9,8 +9,7 @@ use zbus::fdo::{DBusProxy, RequestNameFlags, RequestNameReply};
 use zbus::names::WellKnownName;
 use zbus::{Connection, Proxy};
 
-/// Default high priority so Audivane takes precedence over WirePlumber (-20).
-pub const DEFAULT_RESERVE_PRIORITY: i32 = 1000;
+pub use audivane_io_core::output_plan::DEFAULT_RESERVE_PRIORITY;
 
 struct ReserveDeviceInterface {
     priority: i32,

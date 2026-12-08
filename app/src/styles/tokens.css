@@ -1,62 +1,68 @@
-/* Skins: Graphite (default dark), Midnight, Light. "System" resolves to
-   Graphite or Light at runtime (src/theme.ts). Same blue accent everywhere.
-   Light is neutral white, shared with the website and the ABX app. */
+/* Skins: Dark (default) and Light. Dark and Light are audivane.app's
+   dark and light modes. "System" resolves to Dark or Light at runtime
+   (src/theme.ts). Same blue accent everywhere. */
 :root {
-  --bg: #ffffff; --panel: #ffffff; --panel-2: #f6f6f7; --raised: #ffffff;
+  --bg: #f3f5f8; --panel: #ebeef2; --panel-2: rgba(255, 255, 255, .3); --raised: #ffffff;
   --line: #dcdde1; --line-strong: #c4c6cc;
-  --fg: #141417; --muted: #55575d; --faint: #7d8088;
-  --accent: #2563eb; --accent-soft: rgba(37, 99, 235, .12); --accent-fg: #ffffff;
-  --graph-bg: #fafafb; --grid: rgba(20, 20, 23, .07); --grid-strong: rgba(20, 20, 23, .22);
-  --spec-fill: rgba(20, 20, 23, .08); --spec-stroke: rgba(20, 20, 23, .26); --spec-pre: rgba(85, 87, 93, .42); --spec-peak: rgba(20, 20, 23, .42);
-  --ch-l: #2563eb; --ch-r: #d9622b;
+  --fg: #141417; --muted: #4f535b; --faint: #6b6f78;
+  --accent: #1d4fd8; --accent-soft: rgba(29, 79, 216, .1); --accent-fg: #ffffff;
+  --graph-bg: #f9fafc; --grid: rgba(25, 35, 60, .07); --grid-strong: rgba(25, 35, 60, .22);
+  --spec-fill: rgba(30, 45, 80, .08); --spec-stroke: rgba(30, 45, 80, .26); --spec-pre: rgba(80, 90, 110, .42); --spec-peak: rgba(25, 35, 60, .42);
+  --ch-l: #1d4fd8; --ch-r: #d9622b;
   --ok: #17915a; --ok-soft: rgba(23, 145, 90, .12);
   --warn: #b7791f; --warn-soft: rgba(183, 121, 31, .14);
   --bad: #d13438; --bad-soft: rgba(209, 52, 56, .12);
   --shadow: 0 10px 30px rgba(20, 20, 23, .1);
+  --chrome: transparent;
+  --card-fill: linear-gradient(145deg, color-mix(in srgb, var(--accent-soft) 15%, color-mix(in srgb, var(--panel) 78%, transparent)), color-mix(in srgb, var(--panel) 62%, transparent) 48%);
+  --card-edge: inset 0 1px 0 color-mix(in srgb, var(--fg) 6%, transparent), 0 14px 36px rgba(16, 24, 48, .1);
+  --card-active: color-mix(in srgb, var(--accent) 42%, var(--line));
   --handle-ink: #0b1020;
   --font: "Geist", system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: "Audivane Mono Latin", ui-monospace, "SFMono-Regular", Menlo, monospace;
+  /* Page tints (app.css): the warm right-channel tint stays faint in light. */
+  --tint-l: 5%; --tint-r: 1.5%; --tint-b: 4.5%;
   color-scheme: light;
 }
-:root[data-skin="midnight"] {
-  --bg: #0b1020; --panel: #10172a; --panel-2: #151e35; --raised: #1a2440;
-  --line: #222d4a; --line-strong: #33415f;
-  --fg: #dce4f5; --muted: #8b98b8; --faint: #5f6c8c;
-  --accent: #4d8dff; --accent-soft: rgba(77, 141, 255, .16); --accent-fg: #ffffff;
-  --graph-bg: #0d1426; --grid: rgba(160, 180, 230, .06); --grid-strong: rgba(160, 180, 230, .22);
-  --spec-fill: rgba(160, 180, 210, .14); --spec-stroke: rgba(180, 198, 230, .38); --spec-pre: rgba(139, 152, 184, .52); --spec-peak: rgba(200, 214, 240, .48);
-  --ch-l: #4d8dff; --ch-r: #f08a4b;
-  --ok: #3ccf8e; --ok-soft: rgba(60, 207, 142, .14);
-  --warn: #f0b24a; --warn-soft: rgba(240, 178, 74, .15);
-  --bad: #ff5c62; --bad-soft: rgba(255, 92, 98, .14);
-  --shadow: 0 14px 40px rgba(0, 0, 0, .45);
-  color-scheme: dark;
-}
-:root[data-skin="graphite"] {
-  --bg: #1e1f22; --panel: #2b2d31; --panel-2: #313338; --raised: #383a40;
-  --line: #3a3c42; --line-strong: #4e5058;
-  --fg: #dbdee1; --muted: #9a9fa8; --faint: #6d717b;
-  --accent: #5b8def; --accent-soft: rgba(91, 141, 239, .17); --accent-fg: #ffffff;
-  --graph-bg: #232428; --grid: rgba(255, 255, 255, .05); --grid-strong: rgba(255, 255, 255, .2);
-  --spec-fill: rgba(210, 214, 222, .13); --spec-stroke: rgba(215, 218, 224, .36); --spec-pre: rgba(154, 159, 168, .50); --spec-peak: rgba(225, 228, 234, .46);
-  --ch-l: #5b8def; --ch-r: #ef8f55;
-  --ok: #43c47f; --ok-soft: rgba(67, 196, 127, .15);
-  --warn: #efb34f; --warn-soft: rgba(239, 179, 79, .15);
-  --bad: #f2555a; --bad-soft: rgba(242, 85, 90, .15);
-  --shadow: 0 14px 40px rgba(0, 0, 0, .5);
+:root[data-skin="dark"] {
+  /* audivane.app dark: the site's obsidian ground and surfaces under its dot
+     grid and channel tints, paper text, cobalt accent with dark ink on accent
+     fills. Surfaces and the backdrop are in app.css ("Site surfaces"). */
+  --bg: #101011; --panel: #171719; --panel-2: rgba(210, 220, 240, .05); --raised: #202024;
+  --line: #28282b; --line-strong: #3b3b40;
+  --fg: #f2efe8; --muted: #bab6ad; --faint: #848077;
+  --accent: #5698ff; --accent-soft: rgba(86, 152, 255, .14); --accent-fg: #0c1018;
+  --graph-bg: #16171a; --grid: rgba(200, 212, 235, .055); --grid-strong: rgba(200, 212, 235, .2);
+  --spec-fill: rgba(190, 205, 235, .1); --spec-stroke: rgba(200, 212, 235, .34); --spec-pre: rgba(170, 180, 200, .46); --spec-peak: rgba(220, 228, 242, .46);
+  --ch-l: #5698ff; --ch-r: #ef8f55;
+  --ok: #4cc38a; --ok-soft: rgba(76, 195, 138, .14);
+  --warn: #e9b04f; --warn-soft: rgba(233, 176, 79, .14);
+  --bad: #ff6b6b; --bad-soft: rgba(255, 107, 107, .14);
+  --shadow: 0 14px 36px rgba(0, 0, 0, .4);
+  --handle-ink: #0c1018;
+  --chrome: transparent;
+  --card-fill: linear-gradient(145deg, color-mix(in srgb, var(--accent-soft) 45%, color-mix(in srgb, var(--panel) 78%, transparent)), color-mix(in srgb, var(--panel) 62%, transparent) 48%);
+  --card-edge: inset 0 1px 0 color-mix(in srgb, var(--fg) 6%, transparent), 0 14px 36px rgba(0, 0, 0, .12);
+  --card-active: color-mix(in srgb, var(--accent) 42%, var(--line));
+  --tint-l: 7%; --tint-r: 5.5%; --tint-b: 6%;
   color-scheme: dark;
 }
 :root[data-skin="light"] {
-  --bg: #ffffff; --panel: #ffffff; --panel-2: #f6f6f7; --raised: #ffffff;
+  --bg: #f3f5f8; --panel: #ebeef2; --panel-2: rgba(255, 255, 255, .3); --raised: #ffffff;
   --line: #dcdde1; --line-strong: #c4c6cc;
-  --fg: #141417; --muted: #55575d; --faint: #7d8088;
-  --accent: #2563eb; --accent-soft: rgba(37, 99, 235, .12); --accent-fg: #ffffff;
-  --graph-bg: #fafafb; --grid: rgba(20, 20, 23, .07); --grid-strong: rgba(20, 20, 23, .22);
-  --spec-fill: rgba(20, 20, 23, .08); --spec-stroke: rgba(20, 20, 23, .26); --spec-pre: rgba(85, 87, 93, .42); --spec-peak: rgba(20, 20, 23, .42);
-  --ch-l: #2563eb; --ch-r: #d9622b;
+  --fg: #141417; --muted: #4f535b; --faint: #6b6f78;
+  --accent: #1d4fd8; --accent-soft: rgba(29, 79, 216, .1); --accent-fg: #ffffff;
+  --graph-bg: #f9fafc; --grid: rgba(25, 35, 60, .07); --grid-strong: rgba(25, 35, 60, .22);
+  --spec-fill: rgba(30, 45, 80, .08); --spec-stroke: rgba(30, 45, 80, .26); --spec-pre: rgba(80, 90, 110, .42); --spec-peak: rgba(25, 35, 60, .42);
+  --ch-l: #1d4fd8; --ch-r: #d9622b;
   --ok: #17915a; --ok-soft: rgba(23, 145, 90, .12);
   --warn: #b7791f; --warn-soft: rgba(183, 121, 31, .14);
   --bad: #d13438; --bad-soft: rgba(209, 52, 56, .12);
   --shadow: 0 10px 30px rgba(20, 20, 23, .1);
+  --chrome: transparent;
+  --card-fill: linear-gradient(145deg, color-mix(in srgb, var(--accent-soft) 15%, color-mix(in srgb, var(--panel) 78%, transparent)), color-mix(in srgb, var(--panel) 62%, transparent) 48%);
+  --card-edge: inset 0 1px 0 color-mix(in srgb, var(--fg) 6%, transparent), 0 14px 36px rgba(16, 24, 48, .1);
+  --card-active: color-mix(in srgb, var(--accent) 42%, var(--line));
+  --tint-l: 5%; --tint-r: 1.5%; --tint-b: 4.5%;
   color-scheme: light;
 }

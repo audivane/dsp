@@ -2,13 +2,14 @@
 
 use super::{Harmonics, HarmonicsAnalysisConfig, HarmonicsError, ReadoutSweeps};
 use crate::harmonics_circuit::{CircuitStage, HarmonicsCircuit, pp_pentode};
+use crate::harmonics_input_hp::InputHighPass;
 use crate::harmonics_volume::{
     AMP_CLIP_COMPRESSION_DB, AMP_PROTECTION_MARGIN_DB, AmpProtect, Knob, PeakLimiter, RealPot,
     SourcePoint,
 };
 use crate::{Stage, db_to_lin};
 use audivane_protocol::{
-    CircuitModel, CircuitSolverRate, HarmonicsApproximation, HarmonicsCircuitModel,
+    ChebyshevLayer, CircuitModel, CircuitSolverRate, HarmonicsApproximation, HarmonicsCircuitModel,
     HarmonicsConfig, HarmonicsDevice, HarmonicsDeviceKind, HarmonicsLayer, HarmonicsModelKind,
     HarmonicsVolumePosition, LoadRef, circuit::LineLoad,
 };
@@ -18,6 +19,11 @@ const MAX_OUTPUT_GAIN_DB: f64 = 60.0;
 /// How far below the stage's loudness reference
 /// [`Harmonics::small_signal_loudness_db`] plays, dB.
 pub const SMALL_SIGNAL_KNOB_DB: f64 = -30.0;
+/// How far a device's certified input reach must pass a single-layer
+/// approximation's curve edge before it plays the wired clip core, dB:
+/// rounding in the certified bound, so a path that reaches the edge
+/// exactly keeps the bank.
+const EDGE_REACH_TOLERANCE_DB: f64 = 0.01;
 
 /// Where a wired path's amp clip is measured ([`probe_amp_clip`]): the
 /// knob's stage, the rate and channels, and the path's key in the shared
@@ -211,13 +217,24 @@ impl<'a> Path<'a> {
     /// The fixed gain at device `i`'s input, dB: its pot trim (none on the
     /// device the knob sits at) and its input gain.
     fn input_db(&self, i: usize) -> f64 {
-        let device = self.device(i);
-        let trim = if self.knob == Some(i) {
+        self.trim_at(i) + self.device(i).input_gain_db()
+    }
+
+    /// [`Self::input_db`] with the device playing `model`.
+    fn input_db_with(&self, i: usize, model: HarmonicsModelKind) -> f64 {
+        let gain = match &self.device(i).kind {
+            HarmonicsDeviceKind::Amplifier(amp) => amp.input_gain_db_for(model),
+            _ => 0.0,
+        };
+        self.trim_at(i) + gain
+    }
+
+    fn trim_at(&self, i: usize) -> f64 {
+        if self.knob == Some(i) {
             0.0
         } else {
-            device.trim_db()
-        };
-        trim + device.input_gain_db()
+            self.device(i).trim_db()
+        }
     }
 
     /// A real pot right before path device `i` (the knob's, or a trim),
@@ -347,6 +364,19 @@ fn fit_config(
         layer.sag = Some(sag);
     }
     Ok(config)
+}
+
+/// The approximation's only active layer when it is a Chebyshev layer the
+/// bank plays (drive at most 0 dB).
+fn single_bank_layer(config: &HarmonicsAnalysisConfig) -> Option<&ChebyshevLayer> {
+    let mut active = config
+        .layers
+        .iter()
+        .filter(|layer| layer.enabled() && layer.amount() > 0.0);
+    match (active.next(), active.next()) {
+        (Some(HarmonicsLayer::Chebyshev(layer)), None) if layer.drive_db <= 0.0 => Some(layer),
+        _ => None,
+    }
 }
 
 fn divider(source_ohm: f64, load: &LoadRef) -> f64 {
@@ -521,7 +551,8 @@ impl Harmonics {
             if recorded > 0 {
                 root.series.push(Self::wire(drive, rate, channels)?);
                 while i <= recorded {
-                    let (mut stage, next) = Self::wired_at(path, i, recorded, rate, channels)?;
+                    let (mut stage, next) =
+                        Self::wired_at(path, i, recorded, rate, channels, &root)?;
                     let frames = stage.latency_frames();
                     align_buffered(&mut stage, latency, frames);
                     latency += frames;
@@ -579,8 +610,14 @@ impl Harmonics {
             if input_trace && i == last {
                 return Ok(root);
             }
-            let (mut stage, next) =
-                Self::wired_at(path, i, last - usize::from(input_trace), rate, channels)?;
+            let (mut stage, next) = Self::wired_at(
+                path,
+                i,
+                last - usize::from(input_trace),
+                rate,
+                channels,
+                &root,
+            )?;
             let frames = stage.latency_frames();
             align_buffered(&mut stage, latency, frames);
             latency += frames;
@@ -663,12 +700,14 @@ impl Harmonics {
 
     /// The stage of path device `i` (with the next one when their circuits
     /// share a solver, up to `last`), and the path index after it.
+    /// `prefix` is the path built so far, up to this device's input.
     fn wired_at(
         path: &Path<'_>,
         i: usize,
         last: usize,
         rate: f64,
         channels: usize,
+        prefix: &Self,
     ) -> Result<(Self, usize), HarmonicsError> {
         let device = path.device(i);
         let (downstream, pad) = path.termination(i);
@@ -680,8 +719,21 @@ impl Harmonics {
                 (&downstream, pad),
                 rate,
                 channels,
+                || Ok(prefix.input_reach_db(device)),
             )?;
             stage.device_index = Some(path.order[i]);
+            // A rebuild carries its input high-pass by system, device and the
+            // circuit its fit came from (an unnamed graph has no system, so
+            // two unrelated amps both called `power` must not pair).
+            let source = fit
+                .circuit_fit
+                .as_ref()
+                .map_or("", |c| c.source_hash.as_str());
+            let key = format!("{}\u{1f}{source}", device.id);
+            stage.input_hp = stage
+                .input_hp
+                .take()
+                .map(|hp| Box::new(hp.owned_by(path.config.system.as_deref(), &key)));
             return Ok((stage, i + 1));
         }
         if let Some(circuit) = device.active_circuit() {
@@ -720,6 +772,78 @@ impl Harmonics {
         unreachable!("validated path devices")
     }
 
+    /// How far a full-scale recording can take `device`'s input past its
+    /// nominal, dB, at the end of `self`, the wired path built up to that
+    /// input ([`Self::playback_reach`]). The knob, trim and pot count at
+    /// their top (0 dB), so it does not move with the volume.
+    fn input_reach_db(&self, device: &HarmonicsDevice) -> f64 {
+        crate::lin_to_db(self.playback_reach(1.0) / device.inputs[0].nominal_peak_v)
+    }
+
+    /// The certified peak of this built stage for an input within `±r` as
+    /// it plays (an input high-pass's L1 gain included): as
+    /// [`Self::peak_gain_db`], except that a linear wire or
+    /// trim scales `r` itself (a level below full scale stays below it,
+    /// where a layer's bound takes any input within full scale at full
+    /// scale) and the Source point starts again at the virtual DAC's full
+    /// scale, where it clips in playback whatever a recording put out.
+    fn playback_reach(&self, r: f64) -> f64 {
+        if !self.enabled {
+            return r;
+        }
+        let r = if self.source.is_some() { 1.0 } else { r };
+        let out = if let Some(gain) = self.wire_gain {
+            r * gain.abs()
+        } else {
+            let r = r * self.input_trim.abs() * self.input_hp.as_ref().map_or(1.0, |hp| hp.l1());
+            if let Some(gain) = self.linear_bank_gain() {
+                r * gain
+            } else if self.is_series() && self.circuit.is_none() {
+                self.series
+                    .iter()
+                    .fold(r, |r, stage| stage.playback_reach(r))
+            } else {
+                self.layer_reach().at(r)
+            }
+        };
+        out * self.output_l1()
+    }
+
+    /// The gain of a stage that plays its bank alone with no curve terms
+    /// (an approximation with every part bypassed or at 0%), `None`
+    /// otherwise: it scales its input exactly.
+    fn linear_bank_gain(&self) -> Option<f64> {
+        (self.groups.is_empty()
+            && self.series.is_empty()
+            && self.circuit.is_none()
+            && self.follow.is_none()
+            && self.bank.top <= 1
+            && self.bank.tilt.is_empty()
+            && self.bank.past.is_none())
+        .then(|| self.bank.linear.abs())
+    }
+
+    /// The config indices of the layers this stage plays through a clip
+    /// core (not a crossover alone), in its chain too.
+    fn clip_core_layers(&self, out: &mut Vec<usize>) {
+        for group in &self.groups {
+            if let crate::harmonics_layer::LayerGroup::Clip(group) = group {
+                for (core, &index) in group.cores.iter().zip(&group.indices) {
+                    if !core.is_crossover_only() {
+                        out.push(index);
+                    }
+                }
+            }
+        }
+        for stage in &self.series {
+            stage.clip_core_layers(out);
+        }
+    }
+
+    /// The stage of approximation `fit` on `device`. `input_reach_db` is
+    /// the device's certified input reach over its nominal, dB, asked only
+    /// for a single-layer approximation with no current fit.
+    #[allow(clippy::too_many_arguments)]
     fn wired_approximation(
         dc_block: bool,
         device: &HarmonicsDevice,
@@ -727,22 +851,67 @@ impl Harmonics {
         (downstream, pad): (&LoadRef, f64),
         rate: f64,
         channels: usize,
+        input_reach_db: impl FnOnce() -> Result<f64, HarmonicsError>,
     ) -> Result<Self, HarmonicsError> {
         let output = &device.outputs[0];
         let source_ohm = fit.source_ohm(output);
         let config =
             fit_config(dc_block, device, fit, downstream).map_err(HarmonicsError::Circuit)?;
         checked_fit(&config).map_err(HarmonicsError::Circuit)?;
-        // Earlier fitted curves were measured with a separate drive-follow
-        // path. Keep their playback behavior until the next fit.
-        let wired_clip = fit.circuit_fit.as_ref().is_some_and(|calibration| {
+        // A current fit plays its wired clip core. Earlier fitted curves
+        // were measured with a separate drive-follow path: they play as an
+        // unfitted approximation until the next fit.
+        let fitted_clip = fit.circuit_fit.as_ref().is_some_and(|calibration| {
             calibration
                 .source_hash
                 .starts_with(super::fit::SOURCE_HASH_PREFIX)
                 || calibration.source_hash.starts_with("v2-")
         });
+        // A single bank layer (drive at most 0 dB) with no current fit: it
+        // plays the wired clip core when the device's input can pass the
+        // curve's own edge (`1 / d`), and otherwise reads its static clip
+        // curve past full scale, as a series layer does.
+        // The input high-pass plays ahead of the curve: its gain (up to 2x
+        // on a sub-sonic step) counts in the reach.
+        let input_hp = match &fit.input_high_pass {
+            Some(high_pass) => InputHighPass::new(high_pass, rate, channels)
+                .map_err(|error| {
+                    HarmonicsError::Circuit(format!(
+                        "device {:?}: approximation.input_high_pass: {error}",
+                        device.id
+                    ))
+                })?
+                .map(Box::new),
+            None => None,
+        };
+        let input_hp_db = input_hp
+            .as_ref()
+            .map_or(0.0, |hp| crate::lin_to_db(hp.l1()));
+        let edge_layer = (!fitted_clip).then(|| single_bank_layer(&config)).flatten();
+        let edge_core = match edge_layer {
+            Some(layer) => {
+                input_reach_db()? + input_hp_db > -layer.drive_db + EDGE_REACH_TOLERANCE_DB
+            }
+            None => false,
+        };
+        let wired_clip = fitted_clip || edge_core;
+        let edge_layer = edge_layer.cloned();
+        let mut config = config;
+        if edge_core {
+            // The core reads the layer's clip curve: the default one when
+            // it has none of its own, as `PastEdge` and the editor do.
+            for layer in &mut config.layers {
+                if let HarmonicsLayer::Chebyshev(curve) = layer {
+                    curve.clip = Some(curve.clip_curve());
+                }
+            }
+        }
         let mut stage = Self::try_analysis_with_clip(&config, rate, channels, wired_clip)?;
+        if let Some(layer) = edge_layer.filter(|_| !wired_clip && !stage.is_series()) {
+            stage.set_past(&layer);
+        }
         stage.input_trim = device.inputs[0].nominal_peak_v.recip();
+        stage.input_hp = input_hp;
         let gain = if let Some(network) = &fit.output_network {
             // An ideal source has no voltage divider, and a resistor
             // pair has no frequency response to approximate.
@@ -1128,12 +1297,35 @@ pub fn wiring_readout(
                         clean_rate_hz: hz,
                     },
                 ));
-                clipping.extend(super::readouts::clipping(&analysis, rate).into_iter().map(
-                    |mut clip| {
-                        clip.layer = path.order[i] as u32;
-                        clip
-                    },
-                ));
+                let mut clips = super::readouts::clipping(&analysis, rate);
+                // A layer at drive 0 dB or below plays a clip core when the
+                // device's input can pass its edge (a fit, or an unfitted
+                // curve the wiring drives past it): from `1 / d` on.
+                let mut cores = Vec::new();
+                if let Some(device_stage) = stage
+                    .series
+                    .iter()
+                    .find(|d| d.device_index == Some(path.order[i]))
+                {
+                    device_stage.clip_core_layers(&mut cores);
+                }
+                for layer in cores {
+                    if clips.iter().any(|clip| clip.layer as usize == layer) {
+                        continue;
+                    }
+                    if let Some(HarmonicsLayer::Chebyshev(curve)) = analysis.layers.get(layer) {
+                        clips.push(audivane_protocol::ipc::HarmonicsClipping {
+                            layer: layer as u32,
+                            onset_dbfs: -curve.drive_db,
+                            oversampling: crate::harmonics_clip::factor(rate) as u32,
+                            latency_frames: crate::harmonics_clip::latency(rate) as u32,
+                        });
+                    }
+                }
+                clipping.extend(clips.into_iter().map(|mut clip| {
+                    clip.layer = path.order[i] as u32;
+                    clip
+                }));
                 if let Some(network) = &analysis.output_stage
                     && let Some(filter) = stage
                         .series
@@ -1233,7 +1425,9 @@ impl<'a> FitWiring<'a> {
                 .device(i + 1)
                 .active_circuit()
                 .is_some_and(|next| circuit.can_couple_to(next));
-        let coupled_to_previous = !path.split_before(i)
+        // The circuit's own input gain decides it, whichever model plays.
+        let coupled_to_previous = path.knob != Some(i)
+            && path.input_db_with(i, HarmonicsModelKind::Circuit) == 0.0
             && path.series_after[i - 1] == 0.0
             && path
                 .device(i - 1)
@@ -1262,18 +1456,7 @@ impl<'a> FitWiring<'a> {
     /// volume fully open. The prefix uses the same loading and pot wiring
     /// as playback. For a coupled pair it ends before the device being fit.
     pub fn playback_drive_db(&self, rate: f64) -> Result<f64, String> {
-        let mut config = self.path.config.clone();
-        config.enabled = true;
-        config.volume_db = Some(0.0);
-        config.amp_protection = audivane_protocol::AmpProtection::Off;
-        let path = Path::new(&config)?;
-        let prefix = Harmonics::compile_wiring(
-            &path,
-            rate,
-            self.channels(),
-            Some(WiringTrace::Input(&self.device.id)),
-        )
-        .map_err(|error| error.to_string())?;
+        let prefix = self.playback_prefix(rate, None)?;
         let drive = prefix.peak_gain_db() - crate::lin_to_db(self.device.inputs[0].nominal_peak_v);
         if !drive.is_finite() {
             return Err("The device's input reach could not be certified.".into());
@@ -1281,12 +1464,50 @@ impl<'a> FitWiring<'a> {
         Ok(drive)
     }
 
+    /// The playback path up to this device's input with the volume fully
+    /// open, the device playing its circuit (`None`) or approximation `fit`.
+    fn playback_prefix(
+        &self,
+        rate: f64,
+        fit: Option<&HarmonicsApproximation>,
+    ) -> Result<Harmonics, String> {
+        let mut config = self.path.config.clone();
+        config.enabled = true;
+        config.volume_db = Some(0.0);
+        config.amp_protection = audivane_protocol::AmpProtection::Off;
+        let device = config
+            .devices
+            .iter_mut()
+            .find(|device| device.id == self.device.id)
+            .unwrap();
+        if let HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind {
+            if let Some(fit) = fit {
+                amp.approximation = Some(fit.clone());
+                amp.active_model = HarmonicsModelKind::Approximation;
+            } else {
+                amp.active_model = HarmonicsModelKind::Circuit;
+            }
+        }
+        let path = Path::new(&config)?;
+        Harmonics::compile_wiring(
+            &path,
+            rate,
+            self.channels(),
+            Some(WiringTrace::Input(&self.device.id)),
+        )
+        .map_err(|error| error.to_string())
+    }
+
     /// The parts of the path that can move the drive range, in signal order.
+    /// An upstream approximation's input high-pass is left out: it is
+    /// measured from that device's own circuit (and added to saved fits by
+    /// migration), so it never makes a fit after it look stale.
     pub fn drive_key(&self) -> serde_json::Value {
         serde_json::json!((
             &self.path.config.volume_position,
             self.path.config.amp_gain,
-            self.path.input_db(self.position),
+            self.path
+                .input_db_with(self.position, HarmonicsModelKind::Circuit),
             self.device.pot(),
             &self.path.series_after[..self.position],
             (0..self.position)
@@ -1295,7 +1516,12 @@ impl<'a> FitWiring<'a> {
                     if let HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind {
                         match amp.active_model {
                             HarmonicsModelKind::Circuit => amp.approximation = None,
-                            HarmonicsModelKind::Approximation => amp.circuit = None,
+                            HarmonicsModelKind::Approximation => {
+                                amp.circuit = None;
+                                if let Some(fit) = &mut amp.approximation {
+                                    fit.input_high_pass = None;
+                                }
+                            }
                         }
                     }
                     device
@@ -1352,6 +1578,12 @@ impl<'a> FitWiring<'a> {
             (&self.load, self.pad),
             rate,
             self.channels(),
+            || {
+                let prefix = self
+                    .playback_prefix(rate, Some(fit))
+                    .map_err(HarmonicsError::Circuit)?;
+                Ok(prefix.input_reach_db(self.device))
+            },
         )
     }
 }

@@ -426,7 +426,12 @@ impl Chain {
     }
 
     pub fn try_new(spec: ChainSpec) -> Result<Self, ChainError> {
-        Self::try_new_with_seed(spec, DEFAULT_SEED, None)
+        Self::try_new_with_seed(
+            spec,
+            DEFAULT_SEED,
+            None,
+            crate::design::budget::RATIONAL_SWAP_PIPELINES,
+        )
     }
 
     /// [`Self::try_new`] with the measured responses a `binaural` crossfeed
@@ -436,13 +441,24 @@ impl Chain {
         spec: ChainSpec,
         binaural: Option<BinauralSet>,
     ) -> Result<Self, ChainError> {
-        Self::try_new_with_seed(spec, DEFAULT_SEED, binaural.as_ref())
+        Self::try_new_with_seed(
+            spec,
+            DEFAULT_SEED,
+            binaural.as_ref(),
+            crate::design::budget::RATIONAL_SWAP_PIPELINES,
+        )
+    }
+
+    /// A resample-only playback chain uses the direct fractional path.
+    pub fn try_new_resample_only(spec: ChainSpec) -> Result<Self, ChainError> {
+        Self::try_new_with_seed(spec, DEFAULT_SEED, None, 0)
     }
 
     fn try_new_with_seed(
         spec: ChainSpec,
         seed: u64,
         binaural: Option<&BinauralSet>,
+        upsampler_pipelines: usize,
     ) -> Result<Self, ChainError> {
         Self::validate(&spec)?;
         let ratio = if spec.config.is_passthrough() {
@@ -465,6 +481,7 @@ impl Chain {
             spec.irs,
             ratio,
             binaural,
+            upsampler_pipelines,
         )?;
         // Cache this before worker attachment moves the stages into channel lanes.
         // Stored circuit models on fitted devices do not run a solver.
@@ -537,6 +554,27 @@ impl Chain {
     }
 
     /// The configuration this chain was built from.
+    pub fn upsampler_callback(&self) -> crate::design::budget::Callback {
+        self.pipeline.upsampler_callback
+    }
+
+    /// Identity of the prepared upsampler, including the route that built.
+    pub fn upsampler_hash(&self) -> u64 {
+        self.pipeline.upsampler_hash
+    }
+
+    pub fn swap_load(&self) -> f64 {
+        self.pipeline.swap_load
+    }
+
+    pub fn set_swap_load(&mut self, load: f64) {
+        self.pipeline.swap_load = load;
+    }
+
+    pub fn fractional_rung(&self) -> Option<u32> {
+        self.pipeline.fractional_rung
+    }
+
     pub fn config(&self) -> &ChainConfig {
         &self.config
     }
@@ -687,7 +725,67 @@ impl Chain {
     /// path, without a worker, without per-channel work, or with an
     /// upsampler that cannot split; it then runs exactly as before.
     pub fn attach_workers(&mut self, pool: &Arc<LanePool>) -> bool {
-        !self.passthrough && self.pipeline.split(pool)
+        !self.passthrough && self.pipeline.split(pool, true)
+    }
+
+    /// Attach a follower's own stereo pool, keeping shared-state
+    /// Harmonics on the follower's audio thread.
+    pub fn attach_follower_workers(
+        &mut self,
+        pool: &Arc<LanePool>,
+        assigned: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> bool {
+        if self.passthrough || self.channels() != 2 || !self.pipeline.split(pool, false) {
+            return false;
+        }
+        if let Some(split) = &mut self.pipeline.split {
+            split.follower = Some(tail::FollowerRender {
+                assigned: Arc::clone(assigned),
+                deadline: None,
+                timed_out: false,
+                incomplete: false,
+            });
+        }
+        true
+    }
+
+    /// Begin a follower render, which may span several chain blocks.
+    /// A window permits dispatch and bounds the wait for each block.
+    pub fn set_follower_worker_window(&mut self, window: Option<std::time::Instant>) {
+        if let Some(follower) = self
+            .pipeline
+            .split
+            .as_mut()
+            .and_then(|s| s.follower.as_mut())
+        {
+            follower.deadline = window.filter(|_| !follower.timed_out);
+            follower.incomplete = false;
+        }
+    }
+
+    /// Whether every block rendered since the caller set its worker window.
+    pub fn follower_render_complete(&self) -> bool {
+        self.pipeline
+            .split
+            .as_ref()
+            .and_then(|split| split.follower.as_ref())
+            .is_none_or(|follower| !follower.incomplete)
+    }
+
+    /// A retired follower chain can be freed once its lane has returned.
+    pub fn follower_worker_pending(&self) -> bool {
+        self.pipeline
+            .split
+            .as_ref()
+            .is_some_and(|split| split.follower.is_some() && !split.all_idle())
+    }
+
+    /// A follower's lane panicked, so its chain cannot recover by waiting.
+    pub fn follower_worker_poisoned(&self) -> bool {
+        self.pipeline
+            .split
+            .as_ref()
+            .is_some_and(|split| split.follower.is_some() && split.all_idle() && split.poisoned())
     }
 
     /// Overlap stereo upsampling and Harmonics using two upsampling workers.
@@ -768,7 +866,13 @@ pub const DEFAULT_SEED: u64 = 0x5EED_0FA0_D100_0001;
 impl Chain {
     /// Like [`Chain::new`], with an explicit quantizer seed.
     pub fn with_seed(spec: ChainSpec, seed: u64) -> Self {
-        Self::try_new_with_seed(spec, seed, None).unwrap_or_else(|e| panic!("chain: {e}"))
+        Self::try_new_with_seed(
+            spec,
+            seed,
+            None,
+            crate::design::budget::RATIONAL_SWAP_PIPELINES,
+        )
+        .unwrap_or_else(|e| panic!("chain: {e}"))
     }
 }
 

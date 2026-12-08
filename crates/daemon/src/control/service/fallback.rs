@@ -143,6 +143,7 @@ impl Service {
         self.sync_rate_plan(cfg);
         let applied = match kind {
             ApplyKind::Edit => self.engine.apply(&effective),
+            ApplyKind::CalibrationReload => self.engine.apply_calibration_reload(&effective),
             ApplyKind::Internal => self.engine.apply_internal(&effective),
         };
         if let Err(e) = applied {

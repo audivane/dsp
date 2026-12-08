@@ -1,4 +1,5 @@
-//! ALSA device discovery and stable device names.
+//! Output device discovery and stable device names: ALSA on Linux, the
+//! WASAPI render endpoints on Windows (`crate::platform::devices`).
 
 use super::*;
 
@@ -9,9 +10,16 @@ use super::*;
 /// Loopback cards are only chosen when nothing else is available (the test
 /// rig uses them heavily).
 pub fn default_playback_device() -> Option<String> {
-    let pcm = fs::read_to_string("/proc/asound/pcm").ok()?;
-    let cards = fs::read_to_string("/proc/asound/cards").unwrap_or_default();
-    default_device_from_listing(&pcm, &cards)
+    #[cfg(windows)]
+    {
+        crate::platform::devices::default_device()
+    }
+    #[cfg(not(windows))]
+    {
+        let pcm = fs::read_to_string("/proc/asound/pcm").ok()?;
+        let cards = fs::read_to_string("/proc/asound/cards").unwrap_or_default();
+        default_device_from_listing(&pcm, &cards)
+    }
 }
 
 /// Pick a default device from the contents of `/proc/asound/pcm` and
@@ -61,8 +69,12 @@ pub fn stable_device_name_in(device: &str, cards: &str) -> Option<String> {
 /// A device whose card name is pinned to another USB device
 /// ([`crate::control::device_identity`]) does not count.
 pub fn device_present(device: &str) -> bool {
+    #[cfg(windows)]
+    if !device.is_empty() {
+        return crate::platform::devices::device_present(device);
+    }
     let mut devices = playback_devices();
-    mark_active(&mut devices, device) && audivane_io_alsa::device_present(device)
+    mark_active(&mut devices, device) && crate::platform::devices::device_present(device)
 }
 
 // ---------------------------------------------------------------- devices
@@ -73,6 +85,9 @@ pub fn device_present(device: &str) -> bool {
 /// and `/proc/asound/cards` maps card indexes to the card ids that `hw:CARD=`
 /// names use.
 pub fn playback_devices() -> Vec<DeviceInfo> {
+    #[cfg(windows)]
+    return crate::platform::devices::playback_devices();
+    #[allow(unreachable_code)]
     let pcm = fs::read_to_string("/proc/asound/pcm").unwrap_or_default();
     let cards = fs::read_to_string("/proc/asound/cards").unwrap_or_default();
     let mut devices = devices_from_listing(&pcm, &cards);
@@ -173,6 +188,16 @@ pub fn devices_from_listing(pcm: &str, cards: &str) -> Vec<DeviceInfo> {
 /// `hw:CARD=USB,DEV=0`, `hw:CARD=USB`, any of them with a subdevice such as
 /// `hw:Loopback,0,0`, …) as active. Returns true when one entry matched.
 pub fn mark_active(devices: &mut [DeviceInfo], configured: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let mut found = false;
+        for d in devices.iter_mut() {
+            d.active = d.id == configured;
+            found |= d.active;
+        }
+        return found;
+    }
+    #[allow(unreachable_code)]
     let cards = fs::read_to_string("/proc/asound/cards").unwrap_or_default();
     mark_active_in(devices, configured, &cards)
 }

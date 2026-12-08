@@ -1,0 +1,41 @@
+[package]
+name = "audivane-io-wasapi"
+description = "WASAPI exclusive output, endpoint listing and DAC clock for Audivane DSP on Windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# The wire-format, period and DAC-tracking logic (`wire`, `tracker`, `error`)
+# is pure and builds everywhere, so its unit tests run on Linux too. The
+# WASAPI half is Windows only (see src/lib.rs).
+[dependencies]
+audivane-io-core.workspace = true
+audivane-protocol.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+log.workspace = true
+windows = { version = "0.62", features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_Media",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+
+# The examples (Windows only; a stub elsewhere).
+[dev-dependencies]
+anyhow.workspace = true
+env_logger.workspace = true
+hound.workspace = true
+sha2 = "0.10"

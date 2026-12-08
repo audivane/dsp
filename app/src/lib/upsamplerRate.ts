@@ -185,24 +185,33 @@ export function landsLowerNote(target: RateTarget, dac: DacRates | null, outputR
   return outputRate ? `${why}, so the engine lands lower: ${kHz(outputRate)} now.` : `${why}, so the engine lands lower.`;
 }
 
-/** Largest term of a fractional ratio the engine runs (`MAX_RATIONAL_TERM`). */
+/** Largest phase count, and largest term on the direct path. */
 export const MAX_RATIONAL_TERM = 4096;
 
-/** Whether `r` has a term past [`MAX_RATIONAL_TERM`]: the engine never runs it. */
-export function pastTermLimit(r: RateRatio): boolean {
-  return r.up > MAX_RATIONAL_TERM || r.down > MAX_RATIONAL_TERM;
+export function fractionalRungs(source: number, r: RateRatio) {
+  if (r.down === 1) return [];
+  const output = (source * r.up) / r.down;
+  return [4, 8, 16, 32, 64].flatMap((rung) => {
+    const intermediate_rate = source * rung;
+    if (intermediate_rate > 3_072_000 || !Number.isInteger(output)) return [];
+    const divisor = gcd(intermediate_rate, output);
+    const ratio = { up: output / divisor, down: intermediate_rate / divisor };
+    if (ratio.up > MAX_RATIONAL_TERM) return [];
+    const delay_intermediate_frames = ratio.up === 1 ? 0 : rung === 4 ? 17 : rung === 8 ? 12 : 10;
+    return [{ rung, intermediate_rate, ratio, delay_intermediate_frames, taps: 2 * delay_intermediate_frames * ratio.up + 1 }];
+  });
 }
 
-/**
- * The allowed source rates `target` cannot be reached from: a fractional
- * ratio with a term past the limit (44.1 kHz → 3072 kHz is 10240/147). The
- * engine refuses such a config while those rates are allowed.
- */
+export function pastTermLimit(r: RateRatio, source?: number): boolean {
+  return (r.up > MAX_RATIONAL_TERM || r.down > MAX_RATIONAL_TERM)
+    && (source === undefined || fractionalRungs(source, r).length === 0);
+}
+
 export function unreachableSources(target: RateTarget, allowedRates: readonly number[]): { rate: number; ratio: RateRatio }[] {
   return [...allowedRates]
     .sort((a, b) => a - b)
     .map((rate) => ({ rate, ratio: resolveRateRatio(target, rate) }))
-    .filter(({ ratio }) => ratio.down !== 1 && pastTermLimit(ratio));
+    .filter(({ rate, ratio }) => ratio.down !== 1 && pastTermLimit(ratio, rate));
 }
 
 /**
@@ -218,12 +227,12 @@ export function unreachableNote(target: RateTarget, allowedRates: readonly numbe
   const fam44 = bad[0].rate % 11025 === 0;
   const twin = fam44 ? Math.round((target.rate * 147) / 160) : Math.round((target.rate * 160) / 147);
   const r = bad[0].ratio;
-  return `${kHz(target.rate)} cannot be reached from ${from}: that takes a fractional ratio (${r.up}/${r.down}), and the engine caps its terms at ${MAX_RATIONAL_TERM}. Use ${kHz(twin)}, the same family, or turn ${off} off on the Device page.`;
+  return `${kHz(target.rate)} cannot be reached from ${from}: that takes a fractional ratio (${r.up}/${r.down}), that the engine cannot build. Use ${kHz(twin)}, the same family, or turn ${off} off on the Device page.`;
 }
 
 /** Whether an engine refusal is the rational term limit ("… has a term above 4096"). */
 export function isTermLimitMessage(message: string): boolean {
-  return /has a term above \d+/.test(message);
+  return /has (a term above \d+|no supported playback geometry)/.test(message);
 }
 
 /**

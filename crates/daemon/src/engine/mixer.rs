@@ -6,11 +6,9 @@ use super::*;
 /// switch, no card, or a failed read).
 pub(crate) type HardwareSwitchFn = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
 
-/// The real ALSA read ([`audivane_io_alsa::playback_switch`]).
+/// The real read ([`crate::platform::devices::playback_switch`]).
 pub(crate) fn read_alsa_switch(device: &str) -> Option<bool> {
-    audivane_io_alsa::mixer::playback_switch(device)
-        .ok()
-        .flatten()
+    crate::platform::devices::playback_switch(device)
 }
 
 /// The processor's volume before the first negotiation: the knob.

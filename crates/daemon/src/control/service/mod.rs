@@ -38,8 +38,8 @@ use crate::control::passthrough::{self, SinkView, StreamView};
 use crate::control::persist::Persister;
 use crate::control::presets::{self, PresetError, PresetStore};
 use crate::control::volume_guard::{self, EPS_DB, LevelGuard, VolumeEventLog};
-use audivane_io_alsa::identity::{CardFacts, Roots};
-use audivane_io_pw::SinkVolumeRequest;
+use crate::platform::devices::{CardFacts, Roots};
+use audivane_io_core::sink_volume::SinkVolumeRequest;
 use audivane_protocol::ipc::{
     AB_MEASURE_DEFAULT_SECONDS, AB_MEASURE_SECONDS, AbConfig, AbSide, AbStatus, BlockReason, Call,
     DeviceAssignment, DeviceInfo, EngineConfig, EngineState, FollowerConfig, GuardMode, LevelMatch,
@@ -208,6 +208,9 @@ pub struct Service {
     /// The cards as last looked at, and the outputs held closed then
     /// ([`super::device_identity`]).
     identity: Mutex<IdentityState>,
+    /// The master DAC's hardware level (`get_hardware_volume`,
+    /// `set_hardware_volume`).
+    hw_volume: crate::control::hardware_volume::HardwareVolumeControl,
 }
 
 /// What [`Service::identity_tick`] saw last.
@@ -301,7 +304,13 @@ use audivane_dsp_core::resample::MeasuredUpsampler;
 
 /// Keyed by design, source rate and the engine's largest input block there
 /// (the latency it reports counts that block).
-type UpsamplerCacheKey = (UpsamplerConfig, u32, usize);
+type UpsamplerCacheKey = (
+    UpsamplerConfig,
+    u32,
+    usize,
+    usize,
+    Option<audivane_dsp_core::design::fractional::Bridge>,
+);
 type UpsamplerCacheEntry = (UpsamplerCacheKey, Arc<MeasuredUpsampler>);
 
 /// How many measured responses to keep. Reopening a view usually replays one
@@ -338,13 +347,10 @@ fn levels_of(cfg: &EngineConfig) -> Levels {
 /// A [`VolumeStatus::instance`] id: 128 bits from the OS's random source,
 /// in hex. Unique per daemon process (and per [`Service`] within one).
 fn new_instance_id() -> String {
-    use std::io::Read;
     let mut bytes = [0u8; 16];
-    if let Err(err) = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes))
-    {
-        // Never expected on Linux. std's hasher keys come from the OS's
-        // random source too (getrandom), freshly per RandomState.
-        log::warn!("cannot read /dev/urandom ({err}); using the hasher's random keys");
+    if !read_urandom(&mut bytes) {
+        // std's hasher keys come from the OS's random source too
+        // (getrandom, or ProcessPrng on Windows), freshly per RandomState.
         use std::hash::{BuildHasher, Hasher};
         for half in bytes.chunks_mut(8) {
             let mut h = std::collections::hash_map::RandomState::new().build_hasher();
@@ -353,6 +359,25 @@ fn new_instance_id() -> String {
         }
     }
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Fill `bytes` from `/dev/urandom`; false where there is none.
+#[cfg(unix)]
+fn read_urandom(bytes: &mut [u8]) -> bool {
+    use std::io::Read;
+    match std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(bytes)) {
+        Ok(()) => true,
+        Err(err) => {
+            // Never expected on Linux.
+            log::warn!("cannot read /dev/urandom ({err}); using the hasher's random keys");
+            false
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn read_urandom(_bytes: &mut [u8]) -> bool {
+    false
 }
 
 impl Service {
@@ -378,9 +403,10 @@ impl Service {
                 audivane_protocol::RateTarget::Off
             );
         let startup_cfg = seed_upsampler.then(|| config.clone());
+        let instance = new_instance_id();
         let service = Arc::new(Self {
             engine,
-            instance: new_instance_id(),
+            instance: instance.clone(),
             levels: Mutex::new(LevelRevision {
                 levels: levels_of(&config),
                 applied_generation: 0,
@@ -400,7 +426,7 @@ impl Service {
             ab_blind: AtomicBool::new(false),
             config_gen: AtomicU64::new(0),
             presets_gen: AtomicU64::new(0),
-            measurer: super::measure::Measurer::default(),
+            measurer: super::measure::Measurer::new(instance),
             harmonics_fits: harmonics_fit::FitJobs::default(),
             upsampler_cache: Mutex::new(Vec::new()),
             conv_response_cache: Default::default(),
@@ -416,6 +442,9 @@ impl Service {
             ab_measure_epoch: AtomicU32::new(0),
             ab_measure_error: Mutex::new(None),
             identity: Mutex::new(IdentityState::default()),
+            hw_volume: crate::control::hardware_volume::HardwareVolumeControl::new(Arc::new(
+                crate::control::hardware_volume::AlsaMixer,
+            )),
         });
         if let Some(cfg) = startup_cfg {
             service.sync_rate_plan(&cfg);
@@ -514,9 +543,37 @@ impl Service {
                 graph.set_system_default(!released);
             }
             RoutingMode::Apps { rules } => {
-                graph.set_system_default(false);
-                graph.set_rules(rules.clone());
+                if let Some(reason) = graph.app_routing_unavailable() {
+                    // No per-app routing here: route everything instead,
+                    // as system mode does (`routing_note` says why).
+                    log::warn!("per-app routing is not available ({reason}); routing system-wide");
+                    graph.set_rules(Vec::new());
+                    let released = self.engine.snapshot().state == EngineState::Idle;
+                    graph.set_system_default(!released);
+                } else {
+                    graph.set_system_default(false);
+                    graph.set_rules(rules.clone());
+                }
             }
+        }
+    }
+
+    /// Why routing does not work as configured, for `Status.routing_note`.
+    pub(super) fn routing_note(&self, cfg: &EngineConfig) -> Option<String> {
+        let graph = self.graph.as_ref()?;
+        if let Some(reason) = graph.default_routing_unavailable() {
+            return Some(format!(
+                "Audivane DSP cannot be made the default output here: {reason}"
+            ));
+        }
+        match &cfg.routing {
+            RoutingMode::Apps { .. } => graph.app_routing_unavailable().map(|reason| {
+                format!(
+                    "Per-app routing is not available here ({reason}). Audivane DSP is the \
+                     default output instead."
+                )
+            }),
+            RoutingMode::System => None,
         }
     }
 
@@ -537,6 +594,12 @@ impl Service {
         let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         gate.closing = true;
         self.gate_cv.notify_all();
+        drop(gate);
+        self.measurer.begin_shutdown();
+    }
+
+    pub(super) fn measurement_engine_closed(&self) {
+        self.measurer.engine_closed();
     }
 
     /// Stop admitting new dispatches and wait until every active dispatch has

@@ -6,7 +6,7 @@
 use super::*;
 use crate::engine::processor::{ActiveChain, DaemonProcessor, MeterBank};
 use audivane_dsp_core::chain::{Chain, ChainSpec};
-use audivane_io_pw::EngineAudioProcessor;
+use audivane_io_core::driver::EngineAudioProcessor;
 use audivane_protocol::ChainConfig;
 use audivane_protocol::RateRatio;
 use audivane_protocol::ipc::{MeasureChain, SinkChoice};
@@ -330,4 +330,272 @@ fn bypass_clamps_the_whole_output_while_it_runs() {
     let peak = (arm..last).map(|fr| p.frame(fr, 0).abs()).max().unwrap();
     assert_eq!(peak, ceiling, "the music on channel 0 (0.25 at +12 dB)");
     assert!(d.clamped.load(Ordering::Relaxed) > 0);
+}
+
+#[test]
+fn calibration_change_between_post_and_arm_refuses_playback() {
+    use std::sync::atomic::AtomicBool;
+
+    let mut p = Proc::new();
+    p.blocks(2);
+    let revision = Arc::new(Revision::default());
+    let job = Arc::new(MeasureJob::new(
+        MeasureChain::Active,
+        true,
+        0.0,
+        2_400,
+        RATE,
+        vec![MeasureDevice::new(
+            None,
+            RATE,
+            RATE,
+            vec![(1, vec![0.5; 9_600])],
+            2_400,
+        )],
+    ));
+    job.arm_guard
+        .set(ArmGuard {
+            epoch: revision.epoch(),
+            revision: Arc::clone(&revision),
+            pending_main_swap: Arc::new(AtomicBool::new(false)),
+            calibration: true,
+        })
+        .unwrap();
+    p.slot.post(Some((Arc::clone(&job), 0)));
+    let before = revision.begin();
+    p.blocks(2);
+    assert!(job.s0().is_none());
+    revision.end(before, Some(RevisionChange::Gain));
+    p.blocks(4);
+    assert_eq!(job.any_fault(), MeasureFault::Precondition);
+    assert!(job.s0().is_none());
+    assert!(!job.devices[0].started.load(Ordering::Acquire));
+}
+
+#[test]
+fn explicit_ceiling_fault_fades_and_drains() {
+    for mode in [MeasureChain::Bypass, MeasureChain::Active] {
+        let mut p = Proc::new();
+        p.blocks(2);
+        let job = Arc::new(
+            MeasureJob::new(
+                mode,
+                true,
+                0.0,
+                2_400,
+                RATE,
+                vec![MeasureDevice::new(
+                    None,
+                    RATE,
+                    RATE,
+                    vec![(1, vec![0.5; 9_600])],
+                    2_400,
+                )],
+            )
+            .with_ceiling_dbfs(-12.0),
+        );
+        let first = p.src as usize;
+        p.slot.post(Some((Arc::clone(&job), 0)));
+        p.blocks(20);
+        let d = &job.devices[0];
+        assert_eq!(job.any_fault(), MeasureFault::OverCeiling);
+        assert!(d.done.load(Ordering::Acquire));
+        assert!(d.pos.load(Ordering::Acquire) < 9_600);
+        assert!(d.over_ceiling(Some(-12.0)).unwrap().pre_cap_peak_dbfs > -12.0);
+        let last = d.last_frame().unwrap() as usize;
+        let cap = job.ceiling.unwrap() as u32;
+        assert!(
+            p.out[first * CH..last * CH]
+                .iter()
+                .all(|x| x.unsigned_abs() <= cap)
+        );
+    }
+}
+
+#[test]
+fn an_active_run_faults_if_live_volume_pushes_the_pcm_over_the_cap() {
+    use crate::engine::processor::VolumeTarget;
+
+    let mut p = Proc::new();
+    let volume = p.p.volume_handle();
+    volume.store(VolumeTarget {
+        volume_db: -24.0,
+        ..VolumeTarget::default()
+    });
+    p.blocks(4);
+    let job = Arc::new(
+        MeasureJob::new(
+            MeasureChain::Active,
+            true,
+            0.0,
+            2_400,
+            RATE,
+            vec![MeasureDevice::new(
+                None,
+                RATE,
+                RATE,
+                vec![(1, vec![0.5; 48_000])],
+                2_400,
+            )],
+        )
+        .with_ceiling_dbfs(-12.0),
+    );
+    let first = p.src as usize;
+    p.slot.post(Some((Arc::clone(&job), 0)));
+    p.blocks(12);
+    assert_eq!(job.any_fault(), MeasureFault::None);
+    let d = &job.devices[0];
+    assert!(d.pos.load(Ordering::Acquire) > 0);
+    assert!(d.peak_dbfs().unwrap() < -12.0);
+
+    volume.store(VolumeTarget::default());
+    p.blocks(20);
+    assert_eq!(job.any_fault(), MeasureFault::OverCeiling);
+    assert!(d.done.load(Ordering::Acquire));
+    assert!(d.over_ceiling(Some(-12.0)).unwrap().at_s > 0.1);
+    let last = d.last_frame().unwrap() as usize;
+    let cap = job.ceiling.unwrap() as u32;
+    assert!(
+        p.out[first * CH..last * CH]
+            .iter()
+            .all(|x| x.unsigned_abs() <= cap)
+    );
+}
+
+#[test]
+fn active_keepalive_is_included_in_the_explicit_ceiling() {
+    use crate::engine::processor::VolumeTarget;
+
+    let mut p = Proc::new();
+    p.p.volume_handle().store(VolumeTarget {
+        muted: true,
+        ..VolumeTarget::default()
+    });
+    p.blocks(4);
+    let job = Arc::new(
+        MeasureJob::new(
+            MeasureChain::Active,
+            true,
+            0.001,
+            4_800,
+            RATE,
+            vec![MeasureDevice::new(
+                None,
+                RATE,
+                RATE,
+                vec![(1, vec![0.0; 9_600])],
+                4_800,
+            )],
+        )
+        .with_ceiling_dbfs(-58.0),
+    );
+    p.slot.post(Some((Arc::clone(&job), 0)));
+    p.blocks(20);
+    let d = &job.devices[0];
+    assert_eq!(job.any_fault(), MeasureFault::OverCeiling);
+    assert!(d.done.load(Ordering::Acquire));
+    assert!(d.over_ceiling(Some(-58.0)).unwrap().at_s < 0.1);
+    assert!(d.peak_dbfs().unwrap() <= -58.0);
+}
+
+#[test]
+fn a_new_master_queue_never_continues_the_old_measurement() {
+    for mode in [MeasureChain::Bypass, MeasureChain::Active] {
+        let mut cfg = ChainConfig::neutral();
+        cfg.output.dither = audivane_protocol::DitherKind::None;
+        if mode == MeasureChain::Active {
+            cfg.eq = Some(audivane_protocol::EqProfile {
+                bands: vec![audivane_protocol::Band {
+                    kind: audivane_protocol::FilterType::LowPass,
+                    freq_hz: 200.0,
+                    gain_db: 0.0,
+                    q: 0.7,
+                    enabled: true,
+                }],
+                ..Default::default()
+            });
+        }
+        let mut p = Proc::with_chain(cfg);
+        p.blocks(2);
+        let job = post(&p, mode, 0.001, 2_400, vec![0.5; 48_000]);
+        p.blocks(16);
+        let d = &job.devices[0];
+        assert!(d.live() && d.pos.load(Ordering::Acquire) > 0);
+        p.p.stream_prepared();
+        assert!(d.finished(false));
+        assert_eq!(job.any_fault(), MeasureFault::Interrupted);
+
+        let silence = [0.0; BLOCK * CH];
+        let mut out = [0; BLOCK * CH];
+        let pos = d.pos.load(Ordering::Acquire);
+        p.p.process_block(
+            SinkChoice::Dsp,
+            &silence,
+            &silence,
+            &mut out,
+            CH,
+            RateRatio::ONE,
+            RATE,
+            p.src,
+        );
+        assert!(
+            out.iter().all(|&x| x == 0),
+            "{mode:?}: old samples reached the new queue"
+        );
+        assert_eq!(d.pos.load(Ordering::Acquire), pos);
+    }
+}
+
+#[test]
+fn a_measurement_waits_for_the_required_calibration_build() {
+    use crate::engine::processor::PendingSwap;
+    use std::sync::atomic::AtomicBool;
+
+    let mut p = Proc::new();
+    p.blocks(2);
+    let revision = Arc::new(Revision::default());
+    revision.require_main_generation(1);
+    let job = Arc::new(MeasureJob::new(
+        MeasureChain::Active,
+        true,
+        0.0,
+        2_400,
+        RATE,
+        vec![MeasureDevice::new(
+            None,
+            RATE,
+            RATE,
+            vec![(1, vec![0.1; 9_600])],
+            2_400,
+        )],
+    ));
+    job.arm_guard
+        .set(ArmGuard {
+            epoch: revision.epoch(),
+            revision,
+            pending_main_swap: Arc::new(AtomicBool::new(false)),
+            calibration: true,
+        })
+        .unwrap();
+    p.slot.post(Some((Arc::clone(&job), 0)));
+    p.blocks(3);
+    assert!(job.s0().is_none(), "the old chain was still playing");
+
+    assert!(
+        p._keep
+            .1
+            .push(PendingSwap {
+                chain: ActiveChain::Single(Box::new(chain(ChainConfig::neutral()))),
+                crossfade: false,
+                generation: 1,
+                swap_seq: 1,
+            })
+            .is_ok()
+    );
+    p.blocks(12);
+    assert_eq!(p.p.active_generation(), 1);
+    assert!(
+        job.s0().is_some(),
+        "the job armed after the replacement landed"
+    );
 }

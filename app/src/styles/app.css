@@ -142,8 +142,9 @@ input[type="range"]:disabled { opacity: .45; }
   position: relative; z-index: 20;
 }
 .brand { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; letter-spacing: .01em; margin-right: 2px; white-space: nowrap; }
-.brand svg { width: 22px; height: 22px; color: var(--accent); }
-.brand b { color: var(--accent); font-weight: 600; }
+.brand svg { width: 24px; height: 24px; color: var(--accent); }
+.brand svg.wordmark { width: auto; height: 14px; color: var(--fg); }
+.brand .wordmark-product { fill: var(--accent); }
 .top-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
 .preset { position: relative; display: flex; gap: 6px; }
@@ -238,10 +239,9 @@ input[type="range"]:disabled { opacity: .45; }
 .menu.page-presets.right { width: 270px; }
 .swatch.big { width: 16px; height: 16px; }
 .swatch { width: 12px; height: 12px; border-radius: 50%; border: 1px solid rgba(128, 128, 128, .45); flex: none; }
-.sw-system { background: linear-gradient(135deg, #f6f6f7 0 50%, #2b2d31 50% 100%); }
-.sw-midnight { background: #10172a; }
-.sw-graphite { background: #2b2d31; }
-.sw-light { background: #f6f6f7; }
+.sw-system { background: linear-gradient(135deg, #f3f5f8 0 50%, #171719 50% 100%); }
+.sw-dark { background: #171719; }
+.sw-light { background: #f3f5f8; }
 
 /* ---------- sidebar ---------- */
 .side {
@@ -1446,6 +1446,9 @@ select.chip { padding-right: 24px; }
 .vspot .knob { width: 14px; height: 14px; }
 .vspot.idle { width: 100%; height: 0; border: 0; border-top: 1.5px solid var(--line-strong); border-radius: 0; background: none; }
 .sp-cell.vsock.end .vspot.idle, .wire.idle { visibility: hidden; }
+/* An unused own pot sits on the slot border; the wire up to the border is the
+   wrap's ::before, so the idle spot would only poke into the box. */
+.pot-in .vspot.idle { visibility: hidden; }
 .pot-in { position: absolute; left: -12px; top: 50%; transform: translateY(-50%); z-index: 1; }
 .pot-in .vspot { width: 26px; height: 26px; }
 
@@ -1624,3 +1627,38 @@ input.nudge:not(:disabled):hover, input.nudge:not(:disabled):focus {
 /* Device: the Advanced disclosure (buffer size). */
 .dev-adv .ups-adv-toggle .hint { color: var(--faint); font-size: 12px; font-weight: 400; }
 .dev-buffer-note { margin: 4px 0 0; }
+
+/* ---------- Site surfaces ----------
+   audivane.app's look in the Dark and Light skins: the page's dot grid and
+   channel tints behind everything, chrome like the site header, and cards
+   with the site's accent-tinted gradient, edge and accent-tinted active
+   border. */
+:root:is([data-skin="dark"], [data-skin="light"]) body {
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(ellipse 75% 42% at 18% 28%, color-mix(in srgb, var(--ch-l) var(--tint-l), transparent), transparent 68%),
+    radial-gradient(ellipse 65% 38% at 86% 62%, color-mix(in srgb, var(--ch-r) var(--tint-r), transparent), transparent 66%),
+    radial-gradient(ellipse 70% 45% at 50% 95%, color-mix(in srgb, var(--ch-l) var(--tint-b), transparent), transparent 70%),
+    radial-gradient(color-mix(in srgb, var(--fg) 4.5%, transparent) 0.6px, transparent 0.6px);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 5px 5px;
+  background-attachment: fixed;
+}
+:root:is([data-skin="dark"], [data-skin="light"]) :is(.top, .side, .status) { background: var(--chrome); }
+:root:is([data-skin="dark"], [data-skin="light"]) :is(.panel, .sp-panel, .ups-plot-card) {
+  background: var(--card-fill);
+  box-shadow: var(--card-edge);
+}
+:root:is([data-skin="dark"], [data-skin="light"]) .sp-panel:focus-within { border-color: var(--card-active); }
+:root:is([data-skin="dark"], [data-skin="light"]) .graph-wrap { box-shadow: var(--card-edge); }
+:root:is([data-skin="dark"], [data-skin="light"]) .nav-item.active { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--card-active); }
+:root:is([data-skin="dark"], [data-skin="light"]) .side-label { font-family: var(--mono); font-weight: 500; }
+:root:is([data-skin="dark"], [data-skin="light"]) .sp-bracket > span { background: transparent; }
+/* One card layer, like the site: top-level surfaces share --card-fill, and
+   anything inside a card adds no fill of its own, so the backdrop shows at
+   one strength everywhere. Popovers, menus and canvas chips stay opaque. */
+:root:is([data-skin="dark"], [data-skin="light"]) :is(.graph-wrap, .bchip, .ab-switch, .sp-slot) {
+  background: var(--card-fill);
+  box-shadow: var(--card-edge);
+}
+:root:is([data-skin="dark"], [data-skin="light"]) :is(.graph-head, .ups-canvas-wrap, .ir-card, .harm-circuit-board) { background: transparent; }
+:root:is([data-skin="dark"], [data-skin="light"]) :is(.miniplot, .harm-live-chart) .mp-bg { fill: transparent; }

@@ -1,5 +1,6 @@
 //! The volume on-screen display: Plasma's own when it has one, else our own
-//! window, and the level changes in status events that show it.
+//! window (on Windows always ours), and the level changes in status events
+//! that show it.
 
 use super::shared::{AppState, Shared};
 use super::windows::{ShowRequest, free_when_idle, place, show_request};
@@ -138,7 +139,7 @@ pub(crate) fn own_osd(app: &AppHandle, payload: Value, gen_: u64) {
         let _ = app2.emit_to(OSD, "osd", payload);
         if ready && !w.is_visible().unwrap_or(false) {
             place(&app2, &w, None, OSD_SIZE, placement::osd);
-            let _ = w.show();
+            show_quietly(&w);
         }
     });
     let app3 = app.clone();
@@ -152,7 +153,7 @@ pub(crate) fn own_osd(app: &AppHandle, payload: Value, gen_: u64) {
         let a = app3.clone();
         let _ = app3.run_on_main_thread(move || {
             if let Some(w) = a.get_webview_window(OSD) {
-                let _ = w.hide();
+                hide_quietly(&w);
                 let ticket = a
                     .state::<AppState>()
                     .osd_life
@@ -165,7 +166,34 @@ pub(crate) fn own_osd(app: &AppHandle, payload: Value, gen_: u64) {
     });
 }
 
-fn osd_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+/// Show the OSD without taking the focus. On Windows a window shown
+/// through Tauri is activated even when it cannot be focused by a click,
+/// so the OSD is shown and hidden with `ShowWindow` directly (its webview
+/// stays visible; only the window is). Main thread.
+pub(crate) fn show_quietly(w: &WebviewWindow) {
+    #[cfg(windows)]
+    if let Ok(hwnd) = w.hwnd() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+        // SAFETY: the OSD's own window handle, on the main thread.
+        unsafe { ShowWindow(hwnd.0, SW_SHOWNOACTIVATE) };
+        return;
+    }
+    let _ = w.show();
+}
+
+/// Hide the OSD (the counterpart of [`show_quietly`]). Main thread.
+pub(crate) fn hide_quietly(w: &WebviewWindow) {
+    #[cfg(windows)]
+    if let Ok(hwnd) = w.hwnd() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+        // SAFETY: the OSD's own window handle, on the main thread.
+        unsafe { ShowWindow(hwnd.0, SW_HIDE) };
+        return;
+    }
+    let _ = w.hide();
+}
+
+pub(crate) fn osd_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     WebviewWindowBuilder::new(app, OSD, WebviewUrl::App("index.html".into()))
         .title("Audivane DSP volume display")
         .inner_size(OSD_SIZE.0, OSD_SIZE.1)
@@ -202,7 +230,7 @@ pub(crate) fn osd_ready(app: AppHandle) -> Option<Value> {
         let _ = app.run_on_main_thread(move || {
             if let Some(w) = app2.get_webview_window(OSD) {
                 place(&app2, &w, None, OSD_SIZE, placement::osd);
-                let _ = w.show();
+                show_quietly(&w);
             }
         });
     }

@@ -676,8 +676,7 @@ impl DaemonProcessor {
                 }
                 if inject {
                     // `bypass`: the file after the chain, with the
-                    // master's digital volume; `active` without a
-                    // limiter: the whole output at the ceiling.
+                    // master's digital volume.
                     let unity = self.dsp_gain.is_unity_settled();
                     let gains = self.dsp_gain.current();
                     let bits = self.dac_bits.load(Ordering::Relaxed);
@@ -686,7 +685,6 @@ impl DaemonProcessor {
                     // the chain wrote.
                     let word = bits.min(self.active_chain.output_bits());
                     self.measure.post_keepalive(out, word);
-                    self.measure.clamp_output(out);
                 }
             }
         }

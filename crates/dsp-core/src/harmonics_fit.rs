@@ -21,6 +21,10 @@ mod network;
 mod parameters;
 #[path = "harmonics_fit/refinement.rs"]
 mod refinement;
+#[path = "harmonics_fit/subsonic.rs"]
+mod subsonic;
+
+pub use subsonic::{InputHighPassFit, SubsonicTone};
 
 use measure::{Bench, MeasuredTone};
 use parameters::{
@@ -282,6 +286,8 @@ pub fn fit_circuit_until(
         output_network,
         pp_supply: None,
         circuit_fit: Some(calibration),
+        input_gain_db: None,
+        input_high_pass: None,
     };
 
     if let Some(edge) = edge {
@@ -363,6 +369,11 @@ pub fn fit_circuit_until(
         polarity,
         edge.is_some(),
     )?;
+    // The circuit's sub-sonic coupling, measured against the finished
+    // model's own low end (its output network).
+    network_fit.input_high_pass =
+        Some(subsonic::measure(&wiring, &network_fit, &cancelled)?.high_pass);
+    wiring.check_playback(&network_fit).map_err(display_error)?;
     let mut stage = wiring
         .approximation(&network_fit, FIT_RATE_HZ)
         .map_err(display_error)?;
@@ -471,6 +482,26 @@ pub fn fit_circuit_until(
         approximation_recovery,
         previous,
     })
+}
+
+/// The input high-pass of the device's Approximation `fit` (its own if
+/// `None`), measured from its circuit in the graph of `config` without
+/// refitting anything else ([`InputHighPassFit`]). Off the audio thread:
+/// seconds of rendering.
+pub fn measure_input_high_pass(
+    config: &HarmonicsConfig,
+    device_id: &str,
+    fit: Option<&HarmonicsApproximation>,
+) -> Result<InputHighPassFit, String> {
+    let wiring = FitWiring::new(config, device_id)?;
+    let own = match &wiring.device.kind {
+        audivane_protocol::HarmonicsDeviceKind::Amplifier(amp) => amp.approximation.as_ref(),
+        _ => None,
+    };
+    let fit = fit
+        .or(own)
+        .ok_or_else(|| format!("device {device_id:?} has no approximation"))?;
+    subsonic::measure(&wiring, fit, &|| false)
 }
 
 fn display_error(error: impl std::fmt::Display) -> String {

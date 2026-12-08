@@ -1172,7 +1172,9 @@ fn bounds_are_refused_with_their_field() {
             None,
         ),
         (
-            k(with_length(Length::PerInput(Stepped::Fixed(65_536)))),
+            k(with_length(Length::PerInput(Stepped::Fixed(
+                check::MAX_PER_INPUT + 1,
+            )))),
             Some("design.length.taps"),
         ),
         (
@@ -1362,7 +1364,7 @@ fn bounds_are_refused_with_their_field() {
 #[test]
 fn ceilings_are_typed_refusals() {
     let long = with_length(Length::PerInput(Stepped::Fixed(65_535)));
-    let e = design::feasibility(
+    let e = design::feasibility_single(
         &FilterDesign::Kernel(long.clone()),
         &cx(44_100, RateRatio::new(2560, 147), 256),
     )
@@ -1371,7 +1373,7 @@ fn ceilings_are_typed_refusals() {
         matches!(e, DesignError::TooLong { .. } | DesignError::Budget(_)),
         "{e:?}"
     );
-    let e = design::feasibility(
+    let e = design::feasibility_single(
         &FilterDesign::Kernel(with_length(Length::PerInput(Stepped::Fixed(4095)))),
         &cx(44_100, RateRatio::new(2560, 147), 256),
     )

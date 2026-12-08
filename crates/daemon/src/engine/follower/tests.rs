@@ -19,7 +19,7 @@ use audivane_dsp_core::chain::{Chain, ChainSpec};
 use audivane_dsp_core::drift::FRAME;
 use audivane_dsp_core::drift::sim::{DeviceModel, Rng};
 use audivane_dsp_core::varispeed::{Varispeed, VarispeedSpec};
-use audivane_io_pw::EngineAudioProcessor;
+use audivane_io_core::driver::EngineAudioProcessor;
 use audivane_protocol::RateRatio;
 use audivane_protocol::ipc::SinkChoice;
 use audivane_protocol::ipc::{EngineConfig, FollowerConfig};
@@ -1189,12 +1189,16 @@ fn a_follower_follows_the_master_speed() {
 
 /// A `bypass` job for the rig's follower (its channel 0), a second of
 /// lead-in, posted to the follower and the master.
-fn follower_job(rig: &Rig, file: Vec<f64>) -> Arc<crate::engine::measure::MeasureJob> {
+fn follower_job(
+    rig: &Rig,
+    file: Vec<f64>,
+    ceiling_dbfs: Option<f64>,
+) -> Arc<crate::engine::measure::MeasureJob> {
     use crate::engine::measure::{MeasureDevice, MeasureJob, NO_DEVICE};
     use audivane_protocol::ipc::MeasureChain;
     let rate = rig.pcm.master.rate;
     let p = rig.rt().params();
-    let job = Arc::new(MeasureJob::new(
+    let job = MeasureJob::new(
         MeasureChain::Bypass,
         true,
         0.0,
@@ -1207,7 +1211,11 @@ fn follower_job(rig: &Rig, file: Vec<f64>) -> Arc<crate::engine::measure::Measur
             vec![(0, file)],
             u64::from(rate),
         )],
-    ));
+    );
+    let job = Arc::new(match ceiling_dbfs {
+        Some(db) => job.with_ceiling_dbfs(db),
+        None => job,
+    });
     rig.controls
         .measure_slot()
         .post(Some((Arc::clone(&job), 0)));
@@ -1240,7 +1248,7 @@ fn a_follower_step_stays_under_the_ceiling() {
         })
         .collect();
     let from = rig.pcm.written_audio.len() / CH;
-    let job = follower_job(&rig, file);
+    let job = follower_job(&rig, file, None);
     rig.run_until(39.0);
     let d = &job.devices[0];
     assert!(d.fed.load(Ordering::Acquire));
@@ -1255,6 +1263,36 @@ fn a_follower_step_stays_under_the_ceiling() {
         d.clamped.load(Ordering::Relaxed) > 0,
         "the resampler overshoots"
     );
+}
+
+#[test]
+fn follower_bypass_resampling_can_fault_an_explicit_ceiling() {
+    use crate::engine::measure::MeasureFault;
+
+    let mut rig = Rig::new(DeviceModel::usb(0.0), follower_usb(60.0, 512, 3), 42.0);
+    rig.pcm.keep = true;
+    rig.start();
+    rig.run_until(35.0);
+    let rate = rig.pcm.master.rate as usize;
+    let file = (0..rate)
+        .map(|k| {
+            if (k / (rate / 100)).is_multiple_of(2) {
+                0.499
+            } else {
+                -0.499
+            }
+        })
+        .collect();
+    let job = follower_job(&rig, file, Some(-6.0));
+    rig.run_until(39.0);
+    let d = &job.devices[0];
+    assert_eq!(job.any_fault(), MeasureFault::OverCeiling);
+    assert!(d.done.load(Ordering::Acquire));
+    assert!(
+        d.over_ceiling(Some(-6.0)).unwrap().at_s > 0.5,
+        "the lead-in stayed under cap"
+    );
+    assert!(d.peak_dbfs().unwrap() <= -6.0);
 }
 
 /// Compensation on, without a chain of its own: the pad stays at zero and
@@ -1546,7 +1584,7 @@ fn a_probe_is_two_channels_and_survives_a_failed_open() {
     let open = AlsaFollowerPcm::open(
         "null",
         48_000,
-        RateRatio::ONE,
+        &|_| vec![RateRatio::ONE],
         1024,
         3,
         Some(OutputChannels([2, 3])),
@@ -1571,7 +1609,7 @@ fn a_probe_is_two_channels_and_survives_a_failed_open() {
     let failed = AlsaFollowerPcm::open(
         "null",
         48_000,
-        RateRatio::ONE,
+        &|_| vec![RateRatio::ONE],
         1024,
         3,
         Some(OutputChannels([0, 0])),

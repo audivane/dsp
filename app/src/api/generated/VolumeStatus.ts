@@ -12,8 +12,8 @@ volume_db: number, balance_db: number, muted: boolean, min_db: number, max_db: n
 /**
  * The master DAC's own playback switch is off (an older Audivane
  * may have left it so): nothing plays until it is turned on in the
- * system mixer. Audivane never writes the DAC's mixer; it only reads
- * the switch when it opens the DAC.
+ * system mixer. Audivane never writes the switch; it only reads it
+ * when it opens the DAC.
  */
 hardware_muted?: boolean, 
 /**

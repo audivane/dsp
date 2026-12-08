@@ -71,14 +71,17 @@ describe("a passband end in Hz", () => {
 
   it("sizes a decimating band at the lower Nyquist, as the daemon does", () => {
     // A Custom craven band pinned at 23.8 kHz, 192 -> 48 kHz: 23.8 of the
-    // 24 kHz Nyquist is a narrow transition, a long kernel past the
-    // rational budget (the daemon estimates 10,635 taps and refuses it).
+    // 24 kHz Nyquist needs a narrow transition and a staged primary.
     const craven = catalogueDesign("craven_apod")!;
     if (craven.kind !== "windowed_sinc" || craven.cutoff.mode !== "band") throw new Error("a band design");
     const pinned: FilterDesign = { ...craven, cutoff: { ...craven.cutoff, passband_end_hz: 23800 } };
     const c = checkDesign(pinned, { ...ctx([192000]), ratioAt: () => ({ up: 1, down: 4 }) });
-    expect(c.plans).toEqual([]);
-    expect(c.errors.map((e) => e.path)).toEqual(["design.length"]);
+    expect(c.errors).toEqual([]);
+    expect(c.plans[0]).toMatchObject({
+      ratio: { up: 1, down: 4 },
+      plan: { grid_up: 4, bridge: { intermediate_rate: 768000, ratio: { up: 1, down: 16 } } },
+    });
+    expect(c.plans[0].plan.grid_taps).toBeGreaterThan(30_000);
   });
 });
 

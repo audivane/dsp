@@ -9,12 +9,13 @@ use audivane_dsp_daemon::api::Engine;
 use audivane_dsp_daemon::control::config::{self, ConfigStore};
 use audivane_dsp_daemon::control::daemon::{Daemon, DaemonOptions};
 use audivane_dsp_daemon::control::ipc;
-use audivane_dsp_daemon::engine::RealEngine;
-use audivane_dsp_daemon::engine::waiting::{WaitingEngine, start_error_text};
+use audivane_dsp_daemon::engine::waiting::{NO_ENGINE_TEXT, WaitingEngine, start_error_text};
+use audivane_dsp_daemon::engine::{HAS_OUTPUT_DRIVER, RealEngine};
+use audivane_dsp_daemon::platform::{lifecycle, rt};
 use clap::Parser;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 #[derive(Parser, Debug)]
@@ -63,7 +64,7 @@ fn run(args: Args) -> anyhow::Result<()> {
     // filters are designed (an automatic-length design takes seconds): the
     // signal's default action ends the process, and a PipeWire context can
     // set a soft `RLIMIT_RTTIME` before the engine's audio thread exists.
-    if let Err(err) = audivane_io_alsa::install_overload_guard() {
+    if let Err(err) = rt::install_overload_guard() {
         log::warn!("could not install the SIGXCPU handler: {err}");
     }
     let socket = ipc::socket_path(args.socket.as_deref()).map_err(anyhow::Error::msg)?;
@@ -71,14 +72,20 @@ fn run(args: Args) -> anyhow::Result<()> {
     // get "device reservation denied" from the first one: say what is going on
     // before touching the config or the device.
     if ipc::probe(&socket) {
+        let how = if cfg!(target_os = "linux") {
+            " (systemctl --user status audivane-dsp)"
+        } else {
+            " (avdsp service status)"
+        };
         anyhow::bail!(
-            "Audivane DSP is already running (systemctl --user status audivane-dsp). \
-             Its control socket {} answers; stop it first to run another copy.",
+            "Audivane DSP is already running{how}. Its control socket {} answers; stop it \
+             first to run another copy.",
             socket.display()
         );
     }
     // The design workspace cap, before the config's designs are validated.
     audivane_dsp_daemon::control::cpu_budget::init_design_workspace();
+    audivane_dsp_daemon::control::cpu_budget::machine();
     let store = Arc::new(ConfigStore::new(
         args.config
             .clone()
@@ -89,7 +96,9 @@ fn run(args: Args) -> anyhow::Result<()> {
         log::warn!("{warning}");
     }
     let mut config = loaded.config;
-    if config.device.is_empty() {
+    // On Windows an empty device is waited for (an endpoint may come up
+    // later); on Linux the config must name one.
+    if config.device.is_empty() && HAS_OUTPUT_DRIVER && cfg!(target_os = "linux") {
         anyhow::bail!(
             "no ALSA output device configured (set `device` in {})",
             store.path().display()
@@ -129,8 +138,18 @@ fn run(args: Args) -> anyhow::Result<()> {
     // leaves the daemon running: the app and `avdsp ctl` then show why and
     // can pick another device, instead of systemd restarting a failing
     // service until it gives up.
+    //
+    // Without an output driver on this OS the daemon runs the waiting
+    // engine from the start: config, presets and the UI work, nothing
+    // plays, and there is no device to wait for.
     let mut waiting = None;
-    let engine: Arc<dyn Engine> = match RealEngine::start(&config) {
+    let started = if HAS_OUTPUT_DRIVER {
+        RealEngine::start(&config).map(|engine| engine as Arc<dyn Engine>)
+    } else {
+        log::warn!("waiting: {NO_ENGINE_TEXT}");
+        Ok(Arc::new(WaitingEngine::new(config.clone(), NO_ENGINE_TEXT.into())) as Arc<dyn Engine>)
+    };
+    let engine: Arc<dyn Engine> = match started {
         Ok(engine) => engine,
         Err(err) => {
             let present = config::device_present(&config.device);
@@ -153,7 +172,18 @@ fn run(args: Args) -> anyhow::Result<()> {
         }
     };
 
-    install_signal_handlers(Arc::clone(&daemon.shutdown_flag()))?;
+    // The software endpoints' feed (Windows, until the driver's endpoints
+    // exist): test clients play WAV data into the engine through it. Next
+    // to the control socket, whose folder exists now.
+    #[cfg(windows)]
+    let _feed =
+        audivane_io_win::soft_endpoints_enabled().then(|| start_soft_feed(daemon.socket_path()));
+    // No device yet (none was active at start): take the default one when
+    // it appears, through the normal config path.
+    #[cfg(windows)]
+    adopt_default_device(daemon.service(), daemon.shutdown_flag())?;
+
+    lifecycle::install_shutdown_handlers(Arc::clone(&daemon.shutdown_flag()))?;
 
     let restart = Arc::new(AtomicBool::new(false));
     if let Some((engine, present)) = waiting {
@@ -167,12 +197,66 @@ fn run(args: Args) -> anyhow::Result<()> {
         watch_engine(engine, daemon.shutdown_flag(), Arc::clone(&restart))?;
     }
 
-    // Block until SIGTERM/SIGINT or `avdsp ctl shutdown`.
+    // Block until SIGTERM/SIGINT (Windows: console close or end of
+    // session) or `avdsp ctl shutdown`.
     daemon.wait();
     daemon.shutdown();
     if restart.load(Ordering::Acquire) {
-        restart_self()?;
+        lifecycle::restart_self()?;
     }
+    lifecycle::finished();
+    Ok(())
+}
+
+/// Listen for software endpoint clients next to the control socket. A
+/// failure only means nothing can play into the engine.
+#[cfg(windows)]
+fn start_soft_feed(control: &std::path::Path) -> Option<audivane_io_win::feed::FeedServer> {
+    let path = audivane_io_win::feed::socket_path_for(control);
+    match audivane_io_win::feed::FeedServer::start(audivane_io_win::soft::SoftCore::global(), &path)
+    {
+        Ok(server) => Some(server),
+        Err(err) => {
+            log::warn!("software endpoint feed unavailable: {err}");
+            None
+        }
+    }
+}
+
+/// While the config names no device, look for a default one every second
+/// and select it (saved, and passed to the engine and its driver together)
+/// once one is there.
+#[cfg(windows)]
+fn adopt_default_device(
+    service: Arc<audivane_dsp_daemon::control::Service>,
+    shutdown: Arc<audivane_dsp_daemon::control::ShutdownFlag>,
+) -> std::io::Result<()> {
+    if !service.config().device.trim().is_empty() {
+        return Ok(());
+    }
+    log::warn!("no output device yet; waiting for one");
+    std::thread::Builder::new()
+        .name("avdsp-default-device".into())
+        .spawn(move || {
+            while !shutdown.is_requested() {
+                std::thread::sleep(DEVICE_POLL);
+                if !service.config().device.trim().is_empty() {
+                    return;
+                }
+                let Some(device) = config::default_playback_device() else {
+                    continue;
+                };
+                match service.adopt_device_if_empty(device.clone()) {
+                    Ok(true) => {
+                        log::info!("output device {device} appeared; selected it");
+                        return;
+                    }
+                    // The user picked one meanwhile.
+                    Ok(false) => return,
+                    Err(e) => log::warn!("cannot select output device {device}: {}", e.message),
+                }
+            }
+        })?;
     Ok(())
 }
 
@@ -247,78 +331,3 @@ fn watch_engine(
 
 /// Pause before restarting an engine whose device failed but is still present.
 const RETRY_PRESENT_DEVICE: Duration = Duration::from_secs(5);
-
-/// Replace this process with a fresh copy (same arguments). The socket and
-/// the config have been released and flushed by `Daemon::shutdown`.
-fn restart_self() -> anyhow::Result<()> {
-    use std::os::unix::process::CommandExt;
-    let mut exe = std::env::current_exe()?;
-    // A package upgrade may have replaced the binary: /proc/self/exe then
-    // reads "<path> (deleted)"; run the new file at the same path.
-    if let Some(path) = exe.to_str().and_then(|p| p.strip_suffix(" (deleted)")) {
-        exe = PathBuf::from(path);
-    }
-    let err = std::process::Command::new(&exe)
-        .args(std::env::args_os().skip(1))
-        .exec();
-    anyhow::bail!("cannot restart {}: {err}", exe.display())
-}
-
-// ---------------------------------------------------------------- signals
-
-/// Write end of the self-pipe used by the signal handlers.
-static SIGNAL_FD: AtomicI32 = AtomicI32::new(-1);
-
-extern "C" fn on_signal(_signal: libc::c_int) {
-    let fd = SIGNAL_FD.load(Ordering::Relaxed);
-    if fd >= 0 {
-        let byte = 0u8;
-        // write(2) is async-signal-safe; a full pipe is harmless.
-        unsafe {
-            libc::write(fd, (&raw const byte).cast(), 1);
-        }
-    }
-}
-
-/// SIGTERM/SIGINT -> shutdown latch. The handler only writes one byte to a
-/// pipe; a helper thread does the actual work.
-fn install_signal_handlers(
-    shutdown: Arc<audivane_dsp_daemon::control::ShutdownFlag>,
-) -> std::io::Result<()> {
-    let mut fds = [0i32; 2];
-    // SAFETY: plain syscall with a valid array of two ints.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    SIGNAL_FD.store(fds[1], Ordering::SeqCst);
-    // SAFETY: the handler is async-signal-safe (an atomic load and write(2)).
-    unsafe {
-        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
-    }
-    let read_fd = fds[0];
-    std::thread::Builder::new()
-        .name("avdsp-signals".into())
-        .spawn(move || {
-            let mut byte = 0u8;
-            loop {
-                // SAFETY: reading into a one-byte buffer from our pipe.
-                let n = unsafe { libc::read(read_fd, (&raw mut byte).cast(), 1) };
-                if n == 1 {
-                    log::info!("signal received, shutting down");
-                    shutdown.request();
-                    return;
-                }
-                if n < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    log::warn!("signal pipe read failed: {err}");
-                    return;
-                }
-                return;
-            }
-        })?;
-    Ok(())
-}

@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use audivane_dsp_core::chain::{Chain, ChainSpec};
 use audivane_dsp_core::harmonics_circuit::CircuitTotals;
 use audivane_dsp_core::workers::LanePool;
-use audivane_io_pw::EngineAudioProcessor;
+use audivane_io_core::driver::EngineAudioProcessor;
 use audivane_protocol::ipc::{ClassAbWorkCap, EngineConfig, SinkChoice};
 use audivane_protocol::{
     ChainConfig, CircuitSolverRate, EqProfile, HarmonicsDeviceKind, RateRatio, harmonics_system,

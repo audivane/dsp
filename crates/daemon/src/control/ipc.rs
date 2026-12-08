@@ -1,4 +1,5 @@
-//! Newline-delimited JSON IPC over a Unix socket.
+//! Newline-delimited JSON IPC over a local socket (AF_UNIX on Linux and
+//! Windows, through `audivane_platform::transport`).
 //!
 //! One JSON object per line (`protocol::ipc`). Requests carry an `id`; replies
 //! echo it. A connection that sends `subscribe` also receives `Event` lines.
@@ -9,13 +10,12 @@
 //! the daemon.
 
 use crate::control::service::{Dispatch, Service};
+use audivane_platform::transport::{self, Listener as UnixListener, Stream as UnixStream};
 use audivane_protocol::ipc::{Call, Event, Outcome, Response, RpcError, Status, StreamInfo, Topic};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
@@ -43,8 +43,10 @@ fn is_known_method(method: &str) -> bool {
 
 /// Where the daemon listens.
 ///
-/// Order: explicit (`--socket`), `$AUDIVANE_DSP_SOCKET`,
-/// `$XDG_RUNTIME_DIR/audivane-dsp.sock`, else `/tmp/audivane-dsp-<uid>.sock`.
+/// Order: explicit (`--socket`), `$AUDIVANE_DSP_SOCKET`, then the platform
+/// default: on Linux `$XDG_RUNTIME_DIR/audivane-dsp.sock`, else
+/// `/tmp/audivane-dsp-<uid>.sock`; on Windows
+/// `%LOCALAPPDATA%\Audivane\DSP\audivane-dsp.sock`.
 pub fn socket_path(explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(path) = explicit {
         return check_path(path.to_path_buf());
@@ -52,16 +54,11 @@ pub fn socket_path(explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("AUDIVANE_DSP_SOCKET") {
         return check_path(PathBuf::from(path));
     }
-    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-        return check_path(PathBuf::from(runtime).join("audivane-dsp.sock"));
-    }
-    // SAFETY: getuid has no preconditions.
-    let uid = unsafe { libc::getuid() };
-    check_path(PathBuf::from(format!("/tmp/audivane-dsp-{uid}.sock")))
+    check_path(audivane_platform::paths::default_socket_path())
 }
 
 fn check_path(path: PathBuf) -> Result<PathBuf, String> {
-    // sun_path is 108 bytes on Linux, including the trailing NUL.
+    // sun_path is 108 bytes on Linux and Windows, including the trailing NUL.
     if path.as_os_str().len() > 107 {
         return Err(format!(
             "socket path is too long ({} bytes, max 107): {}",
@@ -252,7 +249,7 @@ impl IpcServer {
     pub fn serve(service: Arc<Service>, path: PathBuf) -> io::Result<Arc<Self>> {
         prepare_socket(&path)?;
         let listener = UnixListener::bind(&path)?;
-        if let Err(err) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
+        if let Err(err) = transport::restrict_socket(&path) {
             remove_socket(&path);
             return Err(err);
         }
@@ -364,24 +361,28 @@ impl Drop for IpcServer {
 }
 
 fn remove_socket(path: &Path) {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() => {
-            if let Err(err) = fs::remove_file(path) {
-                log::warn!("cannot remove socket {}: {err}", path.display());
-            }
-        }
-        Ok(_) => {}
-        Err(_) => {}
+    if transport::is_socket(path)
+        && let Err(err) = fs::remove_file(path)
+    {
+        log::warn!("cannot remove socket {}: {err}", path.display());
     }
 }
 
 fn prepare_socket(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+        // Windows: our own folder admits only this user (and SYSTEM), which
+        // is what limits who may connect. A folder named by `--socket` is
+        // left as it is.
+        if audivane_platform::paths::default_socket_path().parent() == Some(parent)
+            && let Err(err) = transport::restrict_dir_to_owner(parent)
+        {
+            log::warn!("cannot restrict {} to this user: {err}", parent.display());
+        }
     }
     match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if !meta.file_type().is_socket() {
+        Ok(_) => {
+            if !transport::is_socket(path) {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!("{} exists and is not a socket", path.display()),
@@ -1167,6 +1168,7 @@ mod tests {
                 quantum: 1024,
                 latency_ms: 0.0,
                 filter_latency_ms: 0.0,
+                fractional_bridges: [None; 2],
                 conv_latency_ms: 0.0,
                 xruns: 0,
                 dsp_load: 0.0,
