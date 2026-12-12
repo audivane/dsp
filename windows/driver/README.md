@@ -86,14 +86,18 @@ install is needed.
 ```powershell
 .\build.ps1                     # Release: build, test-sign, infverif
 .\build.ps1 -Configuration Debug
-.\build.ps1 -NoSign             # unsigned package
-.\build.ps1 -DriverVersion 1.0.0.0   # pin the INF DriverVer version
+.\build.ps1 -NoSign             # unsigned package and catalog (local test installers, submissions)
+.\build.ps1 -DriverVersion 2026.1211.930.0   # pin the INF DriverVer version
 ```
 
 The package lands in `out\package\` (`AudivaneDsp.sys`, `.inf`, `.cat`).
+The INF DriverVer version defaults to the UTC build time
+(`<yyyy>.<MMdd>.<HHmm>.<ss>`), so each build outranks every earlier one.
 Signing uses a local test certificate created by `scripts\test-cert.ps1`
-(the first run needs an elevated shell, because it adds the certificate to
-the machine's Root and TrustedPublisher stores).
+(the first run needs an elevated shell, because it creates the certificate
+with a non-exportable key and adds it to the machine's Root and
+TrustedPublisher stores). Installers built from the package trust it on
+other machines; see `packaging/windows/SIGNING.md`.
 
 ## Install on a test machine
 
@@ -117,7 +121,7 @@ changes if a step fails. It checks that the devnode is bound to exactly
 this package (by its INF and binary) and that the service loads its binary. If
 Windows keeps an older package (it does not even stage a build with the
 same version as one it has), it fails with "unchanged binding": build with
-a higher `-DriverVersion`.
+a higher `-DriverVersion` (a fresh build already has one).
 
 To remove everything (close any client of `\\.\AudivaneDsp` first:
 `remove.ps1` refuses while one is open, because the driver could then not

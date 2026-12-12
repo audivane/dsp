@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Run the filter fingerprint suite (Tier A, `--profile fingerprints`) when
+# the diff from a base ref to HEAD touches the code the fixture pins: the
+# filter design, presets, resamplers and their runtimes, the chain's
+# upsampler build, the fingerprint test and fixture, Cargo.lock or the
+# toolchain. Otherwise say why it is skipped.
+#
+#   tools/fingerprints-if-needed [--force] [BASE]   (BASE: engine-features)
+set -euo pipefail
+
+force=0 base=engine-features
+for arg in "$@"; do
+  case "$arg" in
+    --force) force=1 ;;
+    -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) echo "unknown option: $arg" >&2; exit 2 ;;
+    *) base=$arg ;;
+  esac
+done
+
+cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+
+# What the fixture depends on (see the header of filter_fingerprints.rs).
+watched=(
+  crates/dsp-core/src/upsampling/design/
+  crates/dsp-core/src/upsampling/presets/
+  crates/dsp-core/src/upsampling/resample.rs
+  crates/dsp-core/src/upsampling/resample/
+  crates/dsp-core/src/upsampling/rational.rs
+  crates/dsp-core/src/convolution/nupc.rs
+  crates/dsp-core/src/upsampling/minphase.rs
+  crates/dsp-core/src/upsampling/minphase/
+  crates/dsp-core/src/math/window.rs
+  crates/dsp-core/src/math/fft.rs
+  crates/dsp-core/src/math/dot.rs
+  crates/dsp-core/src/output/bypass.rs
+  crates/dsp-core/src/test_support.rs
+  crates/dsp-core/src/chain/pipeline/build.rs
+  crates/protocol/src/design.rs
+  crates/protocol/src/upsampling.rs
+  crates/protocol/src/ratio.rs
+  crates/protocol/src/rates.rs
+  crates/dsp-core/tests/filter_fingerprints.rs
+  crates/dsp-core/tests/fingerprint_common/
+  crates/dsp-core/tests/fixtures/filter-fingerprints.tsv
+  crates/dsp-core/tests/fixtures/filter-safety-exemptions.tsv
+  Cargo.lock
+)
+
+run() {
+  echo "fingerprints: $1; running Tier A"
+  exec cargo nextest run -p audivane-dsp-core --profile fingerprints --test filter_fingerprints
+}
+
+if (( force )); then
+  run "--force"
+fi
+
+merge_base=$(git merge-base "$base" HEAD) || {
+  echo "fingerprints: no merge base between $base and HEAD" >&2
+  exit 2
+}
+mapfile -t changed < <(git diff --name-only "$merge_base" HEAD)
+
+hits=()
+for path in "${changed[@]}"; do
+  case "$path" in
+    rust-toolchain*) hits+=("$path"); continue ;;
+  esac
+  for w in "${watched[@]}"; do
+    if [[ "$w" == */ && "$path" == "$w"* ]] || [[ "$path" == "$w" ]]; then
+      hits+=("$path")
+      break
+    fi
+  done
+done
+
+if (( ${#hits[@]} )); then
+  printf 'fingerprints: %s..HEAD touches:\n' "$base"
+  printf '  %s\n' "${hits[@]}"
+  run "filter code changed"
+fi
+echo "fingerprints: skipped, ${#changed[@]} files changed since $base (merge base ${merge_base:0:8}), none in the filter builders, fingerprint test, Cargo.lock or toolchain (--force runs it anyway)"

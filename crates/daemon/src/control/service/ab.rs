@@ -1,5 +1,6 @@
 //! A/B side configuration, selection, blind tests and level measurement.
 
+use super::chain_edit::Landing;
 use super::helpers::*;
 use super::*;
 
@@ -16,31 +17,34 @@ impl Service {
     /// carries its own, and a rejection would make `ab set` fail after any
     /// chain A change.
     pub(super) fn set_ab(&self, ab: Option<AbConfig>) -> Result<(AbStatus, Vec<String>), RpcError> {
-        let _mutation = self.lock_mutation();
-        let mut notes = Vec::new();
-        let mut next = self.config();
-        if let Some(ab) = &ab {
-            crate::control::ab_side::materialize(&next.chain, &ab.b).map_err(invalid_params)?;
-            notes.extend(crate::control::ab_side::set_notes(&ab.b));
-        }
-        next.ab = ab;
-        if let Some(note) = config::normalize_config(&mut next) {
-            notes.push(note);
-        }
-        config::validate(&next).map_err(invalid_params)?;
-        self.validate_live(&self.config(), &next)?;
-        self.engine_apply(&next, ApplyKind::Edit)?;
-        {
-            let mut guard = self.lock_config();
-            *guard = next.clone();
-            self.note_levels(&guard);
-        }
-        *self.ab_current.lock().unwrap_or_else(|e| e.into_inner()) = AbSide::A;
-        self.ab_blind.store(false, Ordering::Relaxed);
-        self.note_config_change();
-        self.persist(&next)?;
-        notes.extend(self.engine.conv_warnings().into_iter().map(|w| w.message));
-        Ok((self.ab_status(), notes))
+        self.replace_filters(
+            || {
+                let old = self.config();
+                let mut next = old.clone();
+                let mut notes = Vec::new();
+                if let Some(ab) = &ab {
+                    crate::control::ab_side::materialize(&next.chain, &ab.b)
+                        .map_err(invalid_params)?;
+                    notes.extend(crate::control::ab_side::set_notes(&ab.b));
+                }
+                next.ab.clone_from(&ab);
+                notes.extend(config::normalize_config(&mut next));
+                Ok((old, next, notes))
+            },
+            |old, next, mut notes, landing| {
+                if landing == Landing::Full {
+                    config::validate(&next).map_err(invalid_params)?;
+                    self.validate_live(old, &next)?;
+                    self.engine_apply(&next, ApplyKind::Edit)?;
+                }
+                self.remember_edit(&next, None);
+                self.ab_blind.store(false, Ordering::Relaxed);
+                self.note_config_change();
+                self.persist(&next)?;
+                notes.extend(self.engine.conv_warnings().into_iter().map(|w| w.message));
+                Ok((self.ab_status(), notes))
+            },
+        )
     }
 
     pub(super) fn ab_select(&self, side: AbSide, crossfade_ms: f64) -> Result<AbStatus, RpcError> {
@@ -388,7 +392,9 @@ impl Service {
             };
             return self.decorate_ab(status, &cfg);
         }
-        if let Some(engine_ab) = snap.ab.filter(|s| s.enabled) {
+        // A published single-chain fallback explicitly reports A/B off.
+        // Only a missing status calls for an estimate.
+        if let Some(engine_ab) = snap.ab {
             return self.decorate_ab(engine_ab, &cfg);
         }
         let rate = if snap.graph_rate > 0 {
@@ -434,7 +440,7 @@ impl Service {
             status.error = match hit {
                 Some(error) => error,
                 None => {
-                    let error = audivane_dsp_core::tilt::TiltFilter::design_stage(
+                    let error = audivane_dsp_core::eq::tilt::TiltFilter::design_stage(
                         eq.tilt.as_ref(),
                         eq.tilt_high.as_ref(),
                         f64::from(rate),
@@ -519,7 +525,7 @@ pub(super) fn tilt_status(chain: &ChainConfig, rate: u32) -> Option<TiltStatus> 
         audivane_protocol::check_tilt_sections(eq.tilt.as_ref(), eq.tilt_high.as_ref()).err();
     let error = pair_error.or_else(|| {
         on.iter().find_map(|(name, t)| {
-            audivane_dsp_core::tilt::effective_band(t, fs)
+            audivane_dsp_core::eq::tilt::effective_band(t, fs)
                 .err()
                 .map(|e| e.replacen("tilt:", &format!("{name}:"), 1))
         })

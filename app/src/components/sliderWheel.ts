@@ -6,7 +6,9 @@
 //     2. the slider has keyboard focus (clicked or tabbed to), or
 //     3. the pointer has rested on the slider for at least 300 ms with no page
 //        scroll in that time (restarting the timer whenever a page scroll happens).
-// - Never intercepts Ctrl+wheel (browser zoom), and callers preventDefault only
+// - Reads Shift+wheel as the plain wheel, and a WebKitGTK notch as one
+//   notch (see `wheelNotchPx`).
+// - Never intercepts Ctrl+wheel (app zoom), and callers preventDefault only
 //   when a step is actually applied.
 
 export const WHEEL_NOTCH_PX = 100;
@@ -36,6 +38,47 @@ export function deltaToNotchPx(deltaY: number, deltaMode: number): number {
   return deltaY;
 }
 
+/** The parts of a wheel event `wheelNotchPx` reads. */
+export interface WheelDeltas {
+  deltaX: number;
+  deltaY: number;
+  shiftKey: boolean;
+  deltaMode?: number;
+  /** Legacy notch deltas: ±120 per notch of a discrete wheel, against the
+   *  sign of deltaX / deltaY (WebKit and Chromium both send them). */
+  wheelDeltaX?: number;
+  wheelDeltaY?: number;
+}
+
+/**
+ * The vertical wheel movement a control reads from a wheel event, in notch
+ * units (`WHEEL_NOTCH_PX` is one notch, wheel-down positive), or 0 for a
+ * sideways gesture.
+ *
+ * - Shift: WebKitGTK and Chromium (WebView2, Chromium on Linux) turn a
+ *   vertical wheel sideways before the page sees it, so the event arrives
+ *   with deltaY 0 and the notch in deltaX (wheel-down is +deltaX). With
+ *   Shift the larger axis is the wheel; without it, a mostly sideways
+ *   gesture (a touchpad swipe) is ignored.
+ * - A discrete wheel's notch is whole: WebKitGTK reports 82 px per notch,
+ *   less than one notch unit, but its legacy wheelDelta is exactly ±120, as
+ *   Chromium's is. A legacy delta that is a whole number of notches is used
+ *   as such; anything else (touchpads, smooth scrolling) goes by its pixels.
+ */
+export function wheelNotchPx(e: WheelDeltas): number {
+  const x = Number.isFinite(e.deltaX) ? e.deltaX : 0;
+  const y = Number.isFinite(e.deltaY) ? e.deltaY : 0;
+  const sideways = Math.abs(x) > Math.abs(y);
+  if (sideways && !e.shiftKey) return 0;
+  const raw = sideways ? x : y;
+  if (raw === 0) return 0;
+  const legacy = sideways ? e.wheelDeltaX : e.wheelDeltaY;
+  if (legacy !== undefined && Number.isInteger(legacy) && legacy !== 0 && legacy % 120 === 0 && Math.sign(legacy) === -Math.sign(raw)) {
+    return (-legacy / 120) * WHEEL_NOTCH_PX;
+  }
+  return deltaToNotchPx(raw, e.deltaMode ?? 0);
+}
+
 /**
  * Direction of a vertical wheel gesture: +1 for wheel-up (increase), -1 for
  * wheel-down (decrease), or 0 for a horizontal / zero gesture to ignore.
@@ -56,10 +99,14 @@ export class WheelAccumulator {
   private lastAt = -Infinity;
 
   push(deltaY: number, deltaMode: number, now: number, deltaX = 0): { steps: number; dir: -1 | 0 | 1 } {
-    const dir = wheelDirection(deltaY, deltaX);
+    if (wheelDirection(deltaY, deltaX) === 0) return { steps: 0, dir: 0 };
+    return this.pushPx(deltaToNotchPx(deltaY, deltaMode), now);
+  }
+
+  /** One event's movement in notch units, as `wheelNotchPx` gives it. */
+  pushPx(px: number, now: number): { steps: number; dir: -1 | 0 | 1 } {
+    const dir = wheelDirection(px);
     if (dir === 0) return { steps: 0, dir: 0 };
-    const px = deltaToNotchPx(deltaY, deltaMode);
-    if (px === 0) return { steps: 0, dir: 0 };
     const signed = -px; // wheel up (deltaY < 0) → positive step
     if (now - this.lastAt > WHEEL_IDLE_MS || (this.acc !== 0 && Math.sign(this.acc) !== dir)) {
       this.acc = 0;

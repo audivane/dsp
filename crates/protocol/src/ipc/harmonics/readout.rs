@@ -339,14 +339,26 @@ pub enum HarmonicsSpectrumTrace {
     After { layer: u32 },
 }
 
-/// The output word a [`HarmonicsSpectrum`]'s floor and THD+N assume: the
-/// engine's own (`chain.output`, bits capped at the device format).
+/// The words a [`HarmonicsSpectrum`]'s floor and THD+N assume: the engine's
+/// output word (`chain.output`, bits capped at the device format) and, when
+/// known, the playing source's.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct HarmonicsSpectrumWord {
     /// Bit depth the dither targets.
     pub bits: u32,
     pub dither: crate::DitherKind,
+    /// The playing source's integer bit depth when known
+    /// ([`crate::ipc::Status::source_bits`]): its own TPDF-dithered word
+    /// noise rides on the tone. Absent: unknown or float, left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub source_bits: Option<u32>,
+    /// The playing source's own rate, Hz, when known: its noise fills only
+    /// up to half of it. Absent: the output rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub source_rate_hz: Option<u32>,
 }
 
 /// The result of [`Call::HarmonicsSpectrum`].
@@ -358,7 +370,7 @@ pub struct HarmonicsSpectrum {
     /// The tone as run (coherent with the window), Hz.
     pub freq_hz: f64,
     pub level_dbfs: f64,
-    /// The FFT's bin width, Hz.
+    /// FFT bin spacing in Hz, shared by all traces, including windowed lines.
     pub bin_hz: f64,
     pub word: HarmonicsSpectrumWord,
     /// The plotted points' frequencies, Hz (log spaced from 10 Hz to
@@ -366,6 +378,25 @@ pub struct HarmonicsSpectrum {
     pub freqs_hz: Vec<f32>,
     /// One per requested trace, in order.
     pub lines: Vec<HarmonicsSpectrumLine>,
+}
+
+/// The result of [`Call::HarmonicsSpectrum`] with `range_hz`: each line's
+/// per-bin levels over the range, for a zoomed plot.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct HarmonicsSpectrumBins {
+    /// As [`HarmonicsSpectrum`]: the output rate, the tone as run and the
+    /// bin spacing, Hz.
+    pub rate_hz: f64,
+    pub freq_hz: f64,
+    pub bin_hz: f64,
+    /// The first bin's index: entry `i` is at `(first_bin + i) · bin_hz`.
+    pub first_bin: u32,
+    /// One per requested trace, in order: each bin as the plotted points
+    /// take it, dB relative to the fundamental (the same noise draw, so
+    /// the floor holds still on zoom). `None`: the line is not cached (the
+    /// call never simulates), keep the plotted points.
+    pub lines: Vec<Option<Vec<f32>>>,
 }
 
 /// One line of [`HarmonicsSpectrum`].
@@ -379,27 +410,34 @@ pub struct HarmonicsSpectrumLine {
     /// the fundamental (−200: none).
     pub thd_db: f64,
     /// Everything but the fundamental in 20 Hz..=20 kHz (harmonics and
-    /// aliases) plus the output word's dither and rounding noise in that
-    /// band (flat TPDF assumed for the shaped kinds, whose noise sits mostly
-    /// above the band: an upper bound), dB relative to the fundamental.
+    /// aliases) plus the words' dither and rounding noise in that band (the
+    /// output's, flat TPDF assumed for the shaped kinds, whose noise sits
+    /// mostly above the band: an upper bound; and the source's when known),
+    /// dB relative to the fundamental.
     pub thd_n_db: f64,
-    /// The output word's noise per FFT bin on the plot's window, dB
-    /// relative to the fundamental: the floor a measurement of the engine's
-    /// output would show.
+    /// The words' mean noise per FFT bin, dB relative to the fundamental.
+    /// The dashed line includes the output word, the source word when
+    /// known, and the taper's noise bandwidth when `windowed`. Above the
+    /// source's Nyquist, only the output word contributes to the plot.
     pub floor_db: f64,
-    /// `levels_db` is windowed (7-term Blackman-Harris): the steady state is
-    /// not periodic enough over the window for the exact spectrum (a slow
-    /// envelope still moving). Absent: unwindowed and exact, every order in
-    /// one bin.
+    /// The plot uses a 7-term Blackman-Harris window after subtracting the
+    /// frame's mean. Chosen from the trace's modeled state or measured
+    /// frame-boundary leakage, independently of the output and source words.
+    /// Absent: the plot is unwindowed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
     pub windowed: bool,
-    /// The spectrum at `freqs_hz`, peak held over each point's span, dB
-    /// relative to the fundamental (−250 floor). Exact: each bin (one order)
-    /// on the one point whose span holds it, the floor where a span holds
-    /// none. Windowed: interpolated in dB between bins where a span holds
-    /// none.
+    /// The spectrum as an analyser shows it at `freqs_hz`, dB relative to
+    /// the fundamental: each bin plus one draw of the words' noise
+    /// (`floor_db` mean, four averages, the same draw on every line and
+    /// call), highest bin over each point's span. Where a span holds no bin:
+    /// exact, the noise interpolated in dB between the bins around it (a
+    /// coherent order stays on its one point); windowed, the whole spectrum
+    /// interpolated. DC is left out.
     pub levels_db: Vec<f32>,
+    /// As `levels_db`, the lowest bin over each point's span: the bottom of
+    /// the noise band (equal to `levels_db` where a span holds no bin).
+    pub levels_lo_db: Vec<f32>,
     /// Orders H2..=H64 above −200 dB, where they land.
     pub peaks: Vec<HarmonicsSpectrumPeak>,
     /// One cycle of the output in steady state, 512 samples (the input

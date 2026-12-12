@@ -44,7 +44,7 @@ impl DaemonProcessor {
     /// the outgoing chain of a DSP toggle at the same ratio on the DSP sink (the
     /// DSP chain with DSP just turned off, or the resample-only chain with DSP
     /// just turned on) whose incoming chain is on its way
-    /// ([`RtDspCmd::SetDspEnabledHolding`]). The outgoing chain stays audible, on
+    /// ([`RtDspCmd::SetDspEnabledHolding`](super::RtDspCmd::SetDspEnabledHolding)). The outgoing chain stays audible, on
     /// the same input, until the incoming one has warmed up and taken over
     /// ([`Self::begin_swap`]), so the toggle never steps through silence or a
     /// cold filter. Without a chain on its way (PipeWire converts, after a

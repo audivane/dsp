@@ -11,6 +11,7 @@
 //!   ignored and no switch is known.
 
 pub use audivane_io_core::identity::{CardFacts, Pin, card_token};
+use audivane_protocol::ipc::DeviceIdentity;
 
 #[cfg(target_os = "linux")]
 pub use audivane_io_alsa::device_present;
@@ -46,35 +47,98 @@ pub enum MixerError {
     NotACard,
     /// The card is not there now.
     Absent,
+    /// The ALSA name cannot be tied to the configured DAC.
+    Unresolved,
+    /// The requested DAC is no longer the card assigned to the output.
+    CardChanged,
     /// The device asked for is not one of the configured outputs.
     NotAnOutput,
     /// The mixer could not be read or written.
     Failed(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MixerChange {
+    Level(f64),
+    Step { up: bool },
+}
+
 #[cfg(target_os = "linux")]
 fn mixer_error(device: &str, e: audivane_io_alsa::AlsaError) -> MixerError {
     match e {
         audivane_io_alsa::AlsaError::InvalidDeviceName(_) => MixerError::NotACard,
-        _ if !audivane_io_alsa::device_present(device) => MixerError::Absent,
+        audivane_io_alsa::AlsaError::MixerIdentityChanged => MixerError::Unresolved,
+        _ if !device_present(device) => MixerError::Absent,
         e => MixerError::Failed(e.to_string()),
     }
 }
 
-/// What identifies the card of `device` for its mixer (outputs on one card
-/// share it): its index, while the card is there.
 #[cfg(target_os = "linux")]
-pub fn mixer_card(device: &str) -> Option<String> {
-    audivane_io_alsa::card_index_from_device(device)
-        .ok()
-        .map(|i| format!("card:{i}"))
+fn mixer_card_allowed(
+    card: &CardFacts,
+    identity: Option<&DeviceIdentity>,
+    pin: Option<&Pin>,
+) -> bool {
+    pin.is_none_or(|pin| pin.allows(card))
+        && identity.map_or_else(
+            || card.usb_id.is_none(),
+            |id| {
+                card.usb_id.as_ref() == Some(&id.usb_id)
+                    && match &id.serial {
+                        Some(serial) => card.serial.as_ref() == Some(serial),
+                        None => id
+                            .port
+                            .as_ref()
+                            .is_none_or(|port| card.port.as_ref() == Some(port)),
+                    }
+            },
+        )
 }
 
-/// A DAC's hardware level: the element `apply_playback_volume`
-/// sets, its quietest channel. Never on the audio thread.
+/// Resolve the same card ALSA opens and verify both the configured USB
+/// identity and the daemon's current pin, including a pin that holds it.
 #[cfg(target_os = "linux")]
-pub fn hardware_volume(device: &str) -> Result<MixerLevel, MixerError> {
-    match audivane_io_alsa::playback_volume(device) {
+pub fn mixer_card(
+    device: &str,
+    identity: Option<&DeviceIdentity>,
+) -> Result<CardFacts, MixerError> {
+    use audivane_io_alsa::identity::{card_facts, pin_for};
+    let token = card_token(device).ok_or(MixerError::NotACard)?;
+    let pin = pin_for(device);
+    if pin == Some(Pin::Hold) {
+        return Err(MixerError::Unresolved);
+    }
+    let index =
+        audivane_io_alsa::card_index_from_device(device).map_err(|err| mixer_error(device, err))?;
+    let roots = Roots::default();
+    let card = card_facts(&roots, index).ok_or(MixerError::Absent)?;
+    let named = token.parse::<u32>().map_or_else(
+        |_| card.id.eq_ignore_ascii_case(&token),
+        |n| n == card.index,
+    );
+    let ambiguous = identity.is_some_and(|id| {
+        id.serial.is_none()
+            && id.port.is_none()
+            && scan_cards(&roots)
+                .iter()
+                .filter(|c| c.usb_id.as_ref() == Some(&id.usb_id))
+                .count()
+                > 1
+    });
+    if !named || ambiguous || !mixer_card_allowed(&card, identity, pin.as_ref()) {
+        return Err(MixerError::Unresolved);
+    }
+    Ok(card)
+}
+
+/// Read the DAC's own mixer. Never on the audio thread.
+#[cfg(target_os = "linux")]
+pub fn hardware_volume(
+    device: &str,
+    card: &CardFacts,
+    allowed: impl Fn() -> bool,
+) -> Result<MixerLevel, MixerError> {
+    match audivane_io_alsa::mixer::playback_volume_at(card.index, allowed) {
         Ok(Some(v)) => Ok(MixerLevel {
             control: v.control,
             level_db: v.level_db,
@@ -86,14 +150,22 @@ pub fn hardware_volume(device: &str) -> Result<MixerLevel, MixerError> {
     }
 }
 
-/// Set a DAC's hardware level, rounded down to a card step and never on
-/// its mute step; the playback switch is left alone. Never on the audio
-/// thread.
+/// Set the DAC's own mixer, leaving its playback switch alone.
 #[cfg(target_os = "linux")]
-pub fn set_hardware_volume(device: &str, level_db: f64) -> Result<(), MixerError> {
-    match audivane_io_alsa::apply_playback_volume(device, level_db, None) {
-        Ok(o) if o.hardware_volume => Ok(()),
-        Ok(_) => Err(MixerError::NoControl),
+pub fn set_hardware_volume(
+    device: &str,
+    card: &CardFacts,
+    change: MixerChange,
+    allowed: impl Fn() -> bool,
+) -> Result<(), MixerError> {
+    use audivane_io_alsa::mixer::{PlaybackVolumeChange, change_playback_volume_at};
+    let change = match change {
+        MixerChange::Level(db) => PlaybackVolumeChange::Level(db),
+        MixerChange::Step { up } => PlaybackVolumeChange::Step { up },
+    };
+    match change_playback_volume_at(card.index, change, None, allowed) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(MixerError::NoControl),
         Err(e) => Err(mixer_error(device, e)),
     }
 }
@@ -103,7 +175,7 @@ pub use none::*;
 
 #[cfg(not(target_os = "linux"))]
 mod none {
-    use super::{CardFacts, Pin};
+    use super::{CardFacts, DeviceIdentity, MixerChange, MixerError, MixerLevel, Pin};
 
     /// Where cards would be read from (nothing to read here).
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -124,16 +196,28 @@ mod none {
         None
     }
 
-    pub fn mixer_card(_device: &str) -> Option<String> {
-        None
+    pub fn mixer_card(
+        _device: &str,
+        _identity: Option<&DeviceIdentity>,
+    ) -> Result<CardFacts, MixerError> {
+        Err(MixerError::NotACard)
     }
 
-    pub fn hardware_volume(_device: &str) -> Result<super::MixerLevel, super::MixerError> {
-        Err(super::MixerError::NotACard)
+    pub fn hardware_volume(
+        _device: &str,
+        _card: &CardFacts,
+        _allowed: impl Fn() -> bool,
+    ) -> Result<MixerLevel, MixerError> {
+        Err(MixerError::NotACard)
     }
 
-    pub fn set_hardware_volume(_device: &str, _level_db: f64) -> Result<(), super::MixerError> {
-        Err(super::MixerError::NotACard)
+    pub fn set_hardware_volume(
+        _device: &str,
+        _card: &CardFacts,
+        _change: MixerChange,
+        _allowed: impl Fn() -> bool,
+    ) -> Result<(), MixerError> {
+        Err(MixerError::NotACard)
     }
 }
 
@@ -189,5 +273,52 @@ mod wasapi {
                     .or_else(|| all.first())
                     .map(|d| d.id.clone())
             })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mixer_requires_the_configured_physical_card_and_its_pin() {
+        let card = CardFacts {
+            index: 1,
+            id: "USB".into(),
+            usb_id: Some("1234:5678".into()),
+            serial: None,
+            port: Some("port-1".into()),
+        };
+        let identity = card.identity().unwrap();
+        let moved = CardFacts {
+            port: Some("port-2".into()),
+            ..card.clone()
+        };
+        let model_pin = Pin::Is {
+            usb_id: identity.usb_id.clone(),
+            serial: None,
+            port: None,
+        };
+        assert!(mixer_card_allowed(&card, Some(&identity), Some(&model_pin)));
+        assert!(!mixer_card_allowed(
+            &moved,
+            Some(&identity),
+            Some(&model_pin)
+        ));
+        assert!(!mixer_card_allowed(
+            &card,
+            Some(&identity),
+            Some(&Pin::Hold)
+        ));
+        let wrong_pin = Pin::Is {
+            usb_id: identity.usb_id.clone(),
+            serial: None,
+            port: moved.port,
+        };
+        assert!(!mixer_card_allowed(
+            &card,
+            Some(&identity),
+            Some(&wrong_pin)
+        ));
     }
 }

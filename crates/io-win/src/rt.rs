@@ -33,6 +33,9 @@
 //! up to the next pull's bound and the stage pulls from the carry, so the
 //! active endpoint is consumed at the stage's speed on the DAC clock.
 
+mod event_stash;
+mod period;
+
 use crate::endpoint::{EP_DIRECT, EP_DSP, EndpointBackend, EpState, Exchange, ep_of};
 use crate::hold::dsp_held;
 use crate::shared::Shared;
@@ -41,13 +44,14 @@ use crate::tap::WireTap;
 use crate::vs::{self, VsFeed};
 use audivane_io_core::driver::{EngineAudioProcessor, VS_MAX_SRC_FRAMES, sink_to_u8};
 use audivane_io_core::lifecycle::{
-    DesiredDspConfig, NegotiatedKey, PlaybackSessions, decide_rt_reopen, rt_takes,
+    BypassLeg, DesiredDspConfig, NegotiatedKey, PlaybackSessions, ResumeChainStatus,
+    decide_rt_reopen, resume_chain_status, rt_takes,
 };
 use audivane_io_core::output_plan::RatioOpen;
-use audivane_io_core::varispeed_loop::{PeriodPlan, PeriodRun};
-use audivane_io_core::varispeed_sched::{MAX_SPEED, PullKind, pull_bound};
+use audivane_io_core::varispeed::sched::{MAX_SPEED, pull_bound};
 use audivane_protocol::RateRatio;
 use audivane_protocol::ipc::{EngineState, SinkChoice};
+use event_stash::RtEventStash;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -72,8 +76,13 @@ pub(crate) enum RtCmd {
     /// The desired DSP config moved on.
     Desired(DesiredDspConfig),
     /// Open the device (closing one that is open). Replies
-    /// [`RtEvent::Opened`] with the same `id`.
-    Open { id: u64, req: Box<OpenRequest> },
+    /// [`RtEvent::Opened`] with the same `id`. All attempts from one
+    /// hand-back carry the same `reopen`.
+    Open {
+        id: u64,
+        reopen: u64,
+        req: Box<OpenRequest>,
+    },
     /// Play the opened device as negotiated.
     Resume(Resume),
     /// Close the device; `released`: stay without it until a reopen
@@ -82,10 +91,23 @@ pub(crate) enum RtCmd {
     Close { id: u64, released: bool },
     /// The last open failed: run on the own clock and ask again when the
     /// route or the rate changes.
-    Aborted { rate: u32, sink: SinkChoice },
+    /// `unplayable`: the device cannot play `rate` for `sink` at all.
+    Aborted {
+        rate: u32,
+        sink: SinkChoice,
+        unplayable: bool,
+        native_only: bool,
+    },
     /// Hand the device back for a reopen ([`RtEvent::NeedReopen`]), now or
     /// once the current stream allows.
     Reopen,
+}
+
+/// In addition to a rate or sink change, what can make a failed open work.
+#[derive(Clone, Copy)]
+enum RetryOn {
+    NewStream(u64),
+    ConversionPolicy { native_only: bool },
 }
 
 /// What a negotiated open resumes with.
@@ -103,12 +125,19 @@ pub(crate) struct Resume {
     pub fade_in: bool,
 }
 
+pub(crate) struct OpenedOutput {
+    pub params: DacParams,
+    pub negotiation: RatioOpen,
+    pub endpoint_id: Arc<str>,
+}
+
 /// Audio thread to control thread.
 pub(crate) enum RtEvent<E> {
     /// The open no longer fits: reopen for `rate` (the endpoint's) and
     /// `sink`. `error`: the device failed. `fade_in`: the stream to play
     /// was already playing (or consumed) before, so it resumes mid-way.
     NeedReopen {
+        reopen: u64,
         rate: u32,
         sink: SinkChoice,
         error: Option<E>,
@@ -116,7 +145,7 @@ pub(crate) enum RtEvent<E> {
     },
     Opened {
         id: u64,
-        result: Result<(DacParams, RatioOpen), E>,
+        result: Result<OpenedOutput, E>,
     },
     Closed {
         id: u64,
@@ -237,8 +266,7 @@ pub(crate) struct Rt<S: DacSystem, P: EngineAudioProcessor> {
     cmds: rtrb::Consumer<RtCmd>,
     events: rtrb::Producer<RtEvent<S::Error>>,
     ctrl_event: Arc<S::Event>,
-    /// Events the ring had no room for, oldest first.
-    stash: [Option<RtEvent<S::Error>>; 4],
+    stash: RtEventStash<S::Error>,
     processor: P,
     eps: S::Endpoints,
     tap: Option<WireTap>,
@@ -252,8 +280,8 @@ pub(crate) struct Rt<S: DacSystem, P: EngineAudioProcessor> {
     suspended: bool,
     /// Released (`release_device`): no device until a reopen.
     released: bool,
-    /// The last open failed for (rate, sink): ask again on a change.
-    aborted: Option<(u32, SinkChoice)>,
+    /// The last failed open and what can make it work.
+    aborted: Option<(u32, SinkChoice, RetryOn)>,
     reopen_requested: bool,
 
     graph_rate: u32,
@@ -294,6 +322,9 @@ pub(crate) struct Rt<S: DacSystem, P: EngineAudioProcessor> {
     /// The stream the open plays (a live reopen's fade takes only its
     /// frames).
     play_seq: u64,
+    /// The stream the last reopen request was for (endpoint, rate, `seq`):
+    /// the one a refused open refuses.
+    reopen_for: Option<(usize, u32, u64)>,
     /// Free-run clock: when it last consumed, and the remainder.
     free_last_ns: u64,
     free_acc: [u64; 2],
@@ -324,7 +355,7 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
             cmds,
             events,
             ctrl_event,
-            stash: [None, None, None, None],
+            stash: RtEventStash::default(),
             processor,
             eps,
             tap,
@@ -361,6 +392,7 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
             drain: None,
             consumed_seq: [None; 2],
             play_seq: 0,
+            reopen_for: None,
             free_last_ns: 0,
             free_acc: [0; 2],
             stream_underruns: 0,
@@ -388,46 +420,7 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
     /// Queue an event for the control thread and wake it. Lock-free: the
     /// ring, else the stash (in order), and an event set.
     fn send(&mut self, ev: RtEvent<S::Error>) {
-        self.flush_stash();
-        let ev = if self.stash[0].is_none() {
-            match self.events.push(ev) {
-                Ok(()) => {
-                    self.ctrl_event.set();
-                    return;
-                }
-                Err(rtrb::PushError::Full(ev)) => ev,
-            }
-        } else {
-            ev
-        };
-        if let Some(slot) = self.stash.iter_mut().find(|s| s.is_none()) {
-            *slot = Some(ev);
-        }
-        self.ctrl_event.set();
-    }
-
-    /// Move stashed events to the ring, oldest first.
-    fn flush_stash(&mut self) {
-        if self.stash[0].is_none() {
-            return;
-        }
-        let mut moved = 0;
-        for i in 0..self.stash.len() {
-            let Some(ev) = self.stash[i].take() else {
-                break;
-            };
-            match self.events.push(ev) {
-                Ok(()) => moved += 1,
-                Err(rtrb::PushError::Full(ev)) => {
-                    self.stash[i] = Some(ev);
-                    break;
-                }
-            }
-        }
-        if moved > 0 {
-            self.stash.rotate_left(moved);
-            self.ctrl_event.set();
-        }
+        self.stash.send(ev, &mut self.events, &*self.ctrl_event);
     }
 
     // ---------------------------------------------------------- commands
@@ -440,7 +433,7 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
                         self.desired = cfg;
                     }
                 }
-                RtCmd::Open { id, req } => self.open(id, &req),
+                RtCmd::Open { id, reopen, req } => self.open(id, reopen, &req),
                 RtCmd::Resume(r) => self.resume(r),
                 RtCmd::Close { id, released } => {
                     self.close_device();
@@ -452,11 +445,27 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
                     self.aborted = None;
                     self.send(RtEvent::Closed { id });
                 }
-                RtCmd::Aborted { rate, sink } => {
+                RtCmd::Aborted {
+                    rate,
+                    sink,
+                    unplayable,
+                    native_only,
+                } => {
                     self.close_device();
                     self.eps.clock(None);
+                    if unplayable
+                        && let Some((ep, r, seq)) = self.reopen_for
+                        && (ep, r) == (ep_of(sink), rate)
+                    {
+                        self.eps.stream_refused(ep, seq);
+                    }
                     self.suspended = false;
-                    self.aborted = Some((rate, sink));
+                    let failed = if unplayable {
+                        RetryOn::ConversionPolicy { native_only }
+                    } else {
+                        RetryOn::NewStream(self.eps.state()[ep_of(sink)].format.seq)
+                    };
+                    self.aborted = Some((rate, sink, failed));
                 }
                 RtCmd::Reopen => {
                     if self.dac.is_some() {
@@ -476,9 +485,12 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
 
     /// Open on this thread (nothing plays: the control thread asks only
     /// after a hand-back or a close). Allocates the period buffers.
-    fn open(&mut self, id: u64, req: &OpenRequest) {
+    fn open(&mut self, id: u64, reopen: u64, req: &OpenRequest) {
         self.close_device();
-        match S::open(req) {
+        self.eps.begin_open(reopen);
+        let opened = S::open(req);
+        self.eps.end_open();
+        match opened {
             Ok((dac, ro)) => {
                 let p = dac.params();
                 let ch = self.channels;
@@ -496,14 +508,22 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
                 self.timer = S::fine_timer();
                 self.eps.clock(Some(p));
                 self.params = Some(p);
+                let endpoint_id = Arc::clone(dac.output_route().0);
                 self.dac = Some(dac);
                 self.stream_underruns = 0;
                 self.send(RtEvent::Opened {
                     id,
-                    result: Ok((p, ro)),
+                    result: Ok(OpenedOutput {
+                        params: p,
+                        negotiation: ro,
+                        endpoint_id,
+                    }),
                 });
             }
-            Err(e) => self.send(RtEvent::Opened { id, result: Err(e) }),
+            Err(e) => {
+                self.eps.clock(None);
+                self.send(RtEvent::Opened { id, result: Err(e) });
+            }
         }
     }
 
@@ -564,6 +584,7 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
         s.set_format(Some(p.format));
         s.resumes.fetch_add(1, Ordering::Relaxed);
         s.device_missing.store(false, Ordering::Release);
+        self.processor.set_device_period(p.period_frames);
         self.processor.device_reopened();
         self.processor
             .poll_updates(self.sink, self.graph_rate, self.ratio, false);
@@ -579,12 +600,13 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
 
     /// The chain a resume waits for: once it is in, the device may play.
     fn try_gate(&mut self) {
-        let Some(req) = self.awaiting_chain else {
-            return;
-        };
-        if !self.processor.is_chain_ready(self.sink, self.ratio, req) {
-            self.shared.set_state(EngineState::Switching);
-            return;
+        match resume_chain_status(&self.processor, self.sink, self.ratio, self.awaiting_chain) {
+            ResumeChainStatus::NoRequest => return,
+            ResumeChainStatus::Waiting => {
+                self.shared.set_state(EngineState::Switching);
+                return;
+            }
+            ResumeChainStatus::Ready => {}
         }
         self.awaiting_chain = None;
         self.shared.set_state(EngineState::Ready);
@@ -594,7 +616,7 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
     // -------------------------------------------------------------- loop
 
     fn turn(&mut self) {
-        self.flush_stash();
+        self.stash.flush(&mut self.events, &*self.ctrl_event);
         self.feed
             .vs
             .sync_hold(&self.shared.varispeed_cmd, &self.shared.varispeed);
@@ -603,7 +625,7 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
             return;
         }
         self.drain_cmds();
-        self.eps.maintain();
+        self.eps.maintain(self.heartbeat_allowed());
         let st = self.eps.state();
         let pick = self.observe(&st);
         self.poll_processor(false);
@@ -631,7 +653,9 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
             self.hand_back(rate, sink, None, &st);
             return;
         }
-        if (st[ep_of(sink)].active() && !self.eps.ready(ep_of(sink))) || self.vs_priming(sink, &st)
+        if self.eps.reopen_slot_pending()
+            || (st[ep_of(sink)].active() && !self.eps.ready(ep_of(sink)))
+            || self.vs_priming(sink, &st)
         {
             self.cmd_event.wait(2);
             return;
@@ -737,6 +761,11 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
         self.shared
             .direct_pcm32
             .store(direct && self.eps.direct_pcm32(), Ordering::Relaxed);
+        // Whose Direct plays decides whether it may convert (a player's
+        // Direct plays native rates only).
+        self.shared
+            .direct_native_only
+            .store(self.eps.direct_native_only(), Ordering::Release);
         let session = self.sessions.observe(dsp, direct);
         self.shared
             .playback_session
@@ -795,8 +824,14 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
         }
         let cur_rate = st[ep_of(sink)].format.rate;
         let live_key = self.key.map(|k| k.in_session(self.sessions.current()));
+        // The endpoints' Direct plays only native rates: it never takes
+        // over a converting DAC stream (the control thread opens it so).
+        let mut desired = self.desired;
+        if sink == SinkChoice::Direct && self.shared.direct_native_only.load(Ordering::Acquire) {
+            desired.bypass = BypassLeg::OFF;
+        }
         decide_rt_reopen(
-            self.desired,
+            desired,
             live_key,
             self.sink,
             sink,
@@ -825,7 +860,6 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
         st: &[EpState; 2],
     ) {
         let fade_in = self.continues(sink, st);
-        self.close_device();
         self.request_reopen(rate, sink, error, fade_in);
     }
 
@@ -836,12 +870,22 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
         error: Option<S::Error>,
         fade_in: bool,
     ) {
+        let reopen = self.shared.reopens.fetch_add(1, Ordering::Relaxed) + 1;
+        let ep = ep_of(sink);
+        let format = self.eps.state()[ep].format;
+        self.reopen_for = (format.rate == rate).then_some((ep, rate, format.seq));
+        if self.dac.is_some() {
+            if error.is_none() {
+                self.eps.prepare_reopen(reopen, &self.shared.reopen_inhibit);
+            }
+            self.close_device();
+        }
         self.suspended = true;
         self.aborted = None;
         self.awaiting_chain = None;
-        self.shared.reopens.fetch_add(1, Ordering::Relaxed);
         self.shared.set_state(EngineState::Switching);
         self.send(RtEvent::NeedReopen {
+            reopen,
             rate,
             sink,
             error,
@@ -854,11 +898,19 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
     fn without_device(&mut self, st: &[EpState; 2], pick: Option<SinkChoice>) {
         if !self.suspended
             && !self.released
-            && let Some((rate, sink)) = self.aborted
+            && let Some((rate, sink, failed)) = self.aborted
         {
             let want = pick.unwrap_or(sink);
             let cur = st[ep_of(want)].format.rate;
-            if want != sink || cur != rate {
+            // Windows Direct can convert a rate that player Direct had to refuse.
+            let fresh = pick.is_some()
+                && match failed {
+                    RetryOn::NewStream(seq) => st[ep_of(want)].format.seq != seq,
+                    RetryOn::ConversionPolicy { native_only } => {
+                        want == SinkChoice::Direct && self.eps.direct_native_only() != native_only
+                    }
+                };
+            if want != sink || cur != rate || fresh {
                 let fade_in = self.continues(want, st);
                 self.request_reopen(cur, want, None, fade_in);
             }
@@ -872,6 +924,17 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
             self.free_last_ns = 0;
         }
         self.cmd_event.wait(IDLE_WAIT_MS);
+    }
+
+    fn heartbeat_allowed(&self) -> bool {
+        self.shared.reopen_inhibit.load(Ordering::Acquire) == 0
+    }
+
+    fn exchange(&mut self, x: &Exchange) -> [usize; 2] {
+        if x.want == [0, 0] && !self.heartbeat_allowed() {
+            return [0, 0];
+        }
+        self.eps.exchange(x)
     }
 
     fn free_run(&mut self, st: &[EpState; 2]) {
@@ -896,7 +959,7 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
         if x.want == [0, 0] {
             return;
         }
-        let got = self.eps.exchange(&x);
+        let got = self.exchange(&x);
         self.note_consumed(&x, got);
         // The stream moved on without the carry.
         let carried = self.feed.clear();
@@ -949,6 +1012,7 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
             self.fail(e);
             return;
         }
+        self.eps.stream_started(ep_of(sink), self.play_seq);
         self.running = true;
         self.shared
             .active_sink
@@ -961,6 +1025,7 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
     fn fail(&mut self, e: S::Error) {
         if e.is_lost() {
             self.eps.clock(None);
+            self.eps.dac_lost();
             self.drop_carry();
         }
         let st = self.eps.state();
@@ -1084,6 +1149,12 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
         if let Err(e) = result {
             self.fail(e);
             return;
+        }
+        // The DAC plays the stream: a same-rate stream that took over
+        // without a reopen is acknowledged here (a fresh start right after
+        // `dac.start()`).
+        if self.feeding() {
+            self.eps.stream_started(ep_of(self.sink), self.play_seq);
         }
         self.account(p, t0);
     }
@@ -1250,410 +1321,6 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
 
     fn measurement_only(&self, ep: usize, endpoint: &EpState) -> bool {
         ep == EP_DSP && !endpoint.active() && self.feed.fill() == 0 && dsp_held()
-    }
-
-    /// Plan, exchange, process and write one period. `qpc_ns` 0: the
-    /// first period, before the device starts.
-    fn period(
-        &mut self,
-        st: &[EpState; 2],
-        qpc_ns: u64,
-        first: bool,
-        io_deadline: Option<std::time::Instant>,
-    ) -> Result<(), S::Error> {
-        let p = self.params.expect("open device has params");
-        let ch = self.channels;
-        let period = p.period_frames as usize;
-        let active = ep_of(self.sink);
-        let other = 1 - active;
-        self.reset_transport(active);
-        let feeding = self.feeding();
-        let reopening = self.drain.is_some_and(|d| d.reopen);
-        let stage = self.vs_handover(first);
-        if active != EP_DSP {
-            // Direct took over: the DSP stream's carried frames go unused.
-            self.drop_carry();
-        }
-        if stage.is_none() {
-            // A stage that starts again starts without earlier frames.
-            self.feed.forget();
-        }
-
-        let need = period.saturating_sub(self.staged);
-        let n_in = self.ratio.frames_in_for(self.pos, need);
-        let n_out = self.ratio.frames_out(self.pos, n_in);
-        let mut x = Exchange {
-            seq: [st[0].format.seq, st[1].format.seq],
-            keep: [false; 2],
-            qpc_ns: if first { S::now_ns() } else { qpc_ns },
-            io_deadline,
-            ..Exchange::default()
-        };
-        if reopening {
-            // Only the outgoing stream's frames (a new one waits).
-            x.seq[active] = self.play_seq;
-        } else {
-            self.play_seq = st[active].format.seq;
-        }
-        self.fade_in.keep_for((active, self.play_seq));
-        // Under a reopen's fade, only the input the fade plays.
-        let real = match self.drain {
-            Some(d) if d.feed => n_in.min(d.feed_left),
-            _ => n_in,
-        };
-        let fill = self.feed.fill();
-        // The carry, or the stage's look-ahead, holds an earlier stream's
-        // frames (a same-rate stream followed it with no fade between):
-        // the stage plays them out to their end and fades out (an `End`
-        // pull's padding), and takes the new stream's frames, ramping in,
-        // once it did.
-        let stale = stage.is_some()
-            && !reopening
-            && self.feed.last_seq().is_some_and(|q| q != x.seq[active]);
-        // The raw path takes what a stopped stage left in the carry first
-        // (at a stream's end too); a reopen's tail after its input, none.
-        let carried = if stage.is_some() {
-            0
-        } else if feeding {
-            real.min(fill)
-        } else if !reopening {
-            n_in.min(fill)
-        } else {
-            0
-        };
-        if feeding {
-            x.want[active] = match stage {
-                Some(_) if stale => 0,
-                // What this period's pulls can take: a reopen's last fade
-                // period asks only for what it plays.
-                Some(v) => self.feed.want(v.max_frames, real, v.peak),
-                None => real - carried,
-            };
-            x.keep[active] = true;
-        }
-        x.want[other] = if reopening {
-            0
-        } else {
-            self.idle_share(other, &st[other], &p)
-        };
-        // Consumed before this exchange and not heard yet: the DAC's queue
-        // and the chain's delay (nominal frames, each taking `s` source
-        // frames through a stage), and the carry. The backend adds what
-        // the exchange keeps.
-        let delay = self.shared.delay_frames.load(Ordering::Relaxed).max(0)
-            + self.processor.latency_out_frames(self.sink) as i64
-            + self.staged as i64;
-        let delay_in = delay * i64::from(self.graph_rate) / i64::from(p.rate.max(1));
-        let speed = stage.map_or(1.0, |v| v.speed);
-        x.in_flight[active] = (delay_in as f64 * speed).round() as i64 + fill as i64;
-        let got = self.eps.exchange(&x);
-        let gap = self.reset_transport(active);
-        self.note_consumed(&x, got);
-        let s = &self.shared;
-        if active == EP_DSP {
-            s.direct_drained_unused
-                .fetch_add(got[other] as u64, Ordering::Relaxed);
-        } else {
-            s.dsp_drained_unused
-                .fetch_add(got[other] as u64, Ordering::Relaxed);
-        }
-
-        if !self.measurement_only(active, &st[active])
-            && (gap
-                || (feeding && !reopening && got[active] == 0 && self.eps.input_pending(active)))
-        {
-            // Clock the DAC without reporting a driver transition as
-            // varispeed underfeed or advancing audio held by the stage.
-            self.dac.as_mut().expect("open device").write_silence()?;
-            self.trailing_silence = self.trailing_silence.saturating_add(period);
-            s.frames_out.fetch_add(period as u64, Ordering::Relaxed);
-            return Ok(());
-        }
-
-        let (taken, short) = if stage.is_some() {
-            // Once the client stopped (its last frames left), or for an
-            // earlier stream's frames, a short pull is the stream's end.
-            let ending = !st[active].running || stale || self.eps.ending(active);
-            self.stage_period(
-                x.seq[active],
-                got[active],
-                n_in,
-                real,
-                feeding,
-                reopening,
-                ending,
-            )
-        } else {
-            self.raw_period(n_in, real, carried, feeding)
-        };
-        if let Some(d) = self.drain.as_mut()
-            && d.feed
-        {
-            d.feed_left -= real;
-        }
-        let s = &self.shared;
-        if active == EP_DSP {
-            s.dsp_popped.fetch_add(taken as u64, Ordering::Relaxed);
-        } else {
-            s.direct_popped.fetch_add(taken as u64, Ordering::Relaxed);
-        }
-        if self.drain.is_none()
-            && short > 0
-            && st[active].running
-            && !first
-            && self.eps.underfed(active)
-        {
-            s.ring_underruns.fetch_add(1, Ordering::Relaxed);
-            let (periods, frames) = if active == EP_DSP {
-                (&s.dsp_zero_periods, &s.dsp_zero_frames)
-            } else {
-                (&s.direct_zero_periods, &s.direct_zero_frames)
-            };
-            periods.fetch_add(1, Ordering::Relaxed);
-            frames.fetch_add(short as u64, Ordering::Relaxed);
-        }
-        self.pos += n_in as u64;
-        self.staged += n_out;
-
-        self.trailing_silence = if let Some(d) = self.drain {
-            period.saturating_sub(d.tail_left)
-        } else if self.eps.ending(active) && stage.is_none() {
-            let last = self.staged.saturating_sub(n_out)
-                + self.ratio.frames_out(self.pos - n_in as u64, taken);
-            period.saturating_sub(last)
-        } else {
-            0
-        };
-        let period_samples = period * ch;
-        let block = &mut self.stage[..period_samples];
-        if let Some(d) = self.drain.as_mut() {
-            d.apply(block, ch);
-        }
-        self.fade_in.apply(block, ch);
-        let tap = &mut self.tap;
-        let dac = self.dac.as_mut().expect("open device");
-        dac.write(block, &mut |bytes| {
-            if let Some(t) = tap.as_mut() {
-                t.push(bytes);
-            }
-        })?;
-        self.stage.copy_within(period_samples..self.staged * ch, 0);
-        self.staged -= period;
-        self.shared
-            .frames_out
-            .fetch_add(period as u64, Ordering::Relaxed);
-        Ok(())
-    }
-
-    /// The period's `n_in` nominal frames without a stage: the carry's
-    /// `carried` frames, then the endpoint's (`real` in all), then zeros.
-    /// Returns the frames taken and the frames short of `n_in`.
-    fn raw_period(
-        &mut self,
-        n_in: usize,
-        real: usize,
-        carried: usize,
-        feeding: bool,
-    ) -> (usize, usize) {
-        let ch = self.channels;
-        let active = ep_of(self.sink);
-        let (buf, other_buf) = if active == EP_DSP {
-            (&mut self.in_dsp, &mut self.in_direct)
-        } else {
-            self.direct_dirty = true;
-            (&mut self.in_direct, &mut self.in_dsp)
-        };
-        let n = n_in * ch;
-        let mut taken = self.feed.pop(&mut buf[..carried * ch]);
-        if feeding {
-            taken += self.eps.take(active, &mut buf[taken * ch..real * ch]);
-        }
-        buf[taken * ch..n].fill(0.0);
-        other_buf[..n].fill(0.0);
-        let out = &mut self.stage
-            [self.staged * ch..(self.staged + self.ratio.frames_out(self.pos, n_in)) * ch];
-        self.processor.process_block(
-            self.sink,
-            &self.in_dsp[..n],
-            &self.in_direct[..n],
-            out,
-            ch,
-            self.ratio,
-            self.graph_rate,
-            self.pos,
-        );
-        (taken, n_in - taken)
-    }
-
-    /// The period's `n_in` nominal frames through the stage. The `got`
-    /// frames the exchange kept go into the carry first. While feeding,
-    /// the first `real` frames pull from the carry (a shortfall is
-    /// underfeed, or with `ending` the stream's end); the rest pull as
-    /// padding: at a stream's end from the carry (a shortfall is its end),
-    /// under a reopen's fade after its input from nothing, so the carry
-    /// waits for the stream to resume. At a stream's end the stage fades
-    /// its source out before the padding. Returns the frames taken from
-    /// the carry and the frames short of the played pulls.
-    #[allow(clippy::too_many_arguments)]
-    fn stage_period(
-        &mut self,
-        seq: u64,
-        got: usize,
-        n_in: usize,
-        real: usize,
-        feeding: bool,
-        reopening: bool,
-        ending: bool,
-    ) -> (usize, usize) {
-        let ch = self.channels;
-        if feeding {
-            self.feed.absorb(&mut self.eps, EP_DSP, got, seq);
-        }
-        if std::mem::take(&mut self.direct_dirty) {
-            self.in_direct.fill(0.0);
-        }
-        let (play, rest) = if feeding {
-            (real, n_in - real)
-        } else {
-            (0, n_in)
-        };
-        let now = S::now_ns();
-        let mut taken = 0;
-        let mut short = 0;
-        let mut pos = self.pos;
-        let mut off = self.staged;
-        let play_kind = if ending {
-            PullKind::End
-        } else {
-            PullKind::Play
-        };
-        let (rest_kind, rest_from_carry) = if reopening {
-            (PullKind::Drain, false)
-        } else {
-            (PullKind::End, true)
-        };
-        // The stage faded out at a stream's end (a short `End` pull).
-        let mut faded = false;
-        for (part, kind, from_carry) in
-            [(play, play_kind, true), (rest, rest_kind, rest_from_carry)]
-        {
-            if part == 0 {
-                continue;
-            }
-            let out_n = self.ratio.frames_out(pos, part);
-            let plan = PeriodPlan {
-                sink: self.sink,
-                ratio: self.ratio,
-                graph_rate: self.graph_rate,
-                channels: ch,
-                pos,
-                n_in: part,
-                n_out: out_n,
-                kind,
-                prime_wait_ns: None,
-                poll: false,
-                quantum: u64::from(self.feed.vs.timing().quantum),
-            };
-            let out = &mut self.stage[off * ch..(off + out_n) * ch];
-            let run = self.feed.run(
-                &mut self.processor,
-                now,
-                from_carry,
-                &mut self.in_dsp,
-                &self.in_direct,
-                out,
-                &self.shared.varispeed_cmd,
-                plan,
-            );
-            match run {
-                Some(PeriodRun {
-                    taken: t,
-                    pulled,
-                    underfeed,
-                    ..
-                }) => {
-                    taken += t;
-                    if underfeed {
-                        short += pulled - t;
-                    }
-                    faded |= kind == PullKind::End && pulled > t;
-                }
-                None => {
-                    // Not reached (the stage ran at the period's start):
-                    // the part plays silence.
-                    let n = part * ch;
-                    self.in_dsp[..n].fill(0.0);
-                    self.processor.process_block(
-                        self.sink,
-                        &self.in_dsp[..n],
-                        &self.in_direct[..n],
-                        out,
-                        ch,
-                        self.ratio,
-                        self.graph_rate,
-                        pos,
-                    );
-                }
-            }
-            pos += part as u64;
-            off += out_n;
-        }
-        if faded {
-            // The stream's last frames faded out: the next stream starts
-            // without a boundary (and ramps in after the fade).
-            self.feed.forget();
-        }
-        (taken, short)
-    }
-
-    /// A silent period while the device plays out the flushed tail (the
-    /// idle endpoint is still consumed).
-    fn silent_period(
-        &mut self,
-        st: &[EpState; 2],
-        qpc_ns: u64,
-        io_deadline: std::time::Instant,
-    ) -> Result<(), S::Error> {
-        let p = self.params.expect("open device has params");
-        let mut x = Exchange {
-            seq: [st[0].format.seq, st[1].format.seq],
-            qpc_ns,
-            io_deadline: Some(io_deadline),
-            ..Exchange::default()
-        };
-        // Before a reopen the streams wait instead.
-        if !self.drain.is_some_and(|d| d.reopen) {
-            for ep in 0..2 {
-                x.want[ep] = self.idle_share(ep, &st[ep], &p);
-            }
-        }
-        let active = ep_of(self.sink);
-        if self.play_seq == x.seq[active] {
-            x.want[active] = 0;
-            let lead = self.shared.delay_frames.load(Ordering::Relaxed).max(0) as usize;
-            let audible_lead = lead.saturating_sub(self.trailing_silence);
-            x.in_flight[active] =
-                audible_lead as i64 * i64::from(self.graph_rate) / i64::from(p.rate.max(1));
-        }
-        let got = self.eps.exchange(&x);
-        self.reset_transport(active);
-        self.note_consumed(&x, got);
-        if let Some(d) = self.drain.as_mut() {
-            // An EOS still in Run needs one update with zero source lag.
-            if !self.eps.ending(active)
-                || (x.in_flight[active] == 0 && !self.eps.input_pending(active))
-            {
-                d.silent_left = d.silent_left.saturating_sub(1);
-            }
-        }
-        self.shared
-            .drain_silence_periods
-            .fetch_add(1, Ordering::Relaxed);
-        self.dac.as_mut().expect("open device").write_silence()?;
-        self.trailing_silence = self
-            .trailing_silence
-            .saturating_add(p.period_frames as usize);
-        Ok(())
     }
 
     /// Remember whose frames an exchange consumed.

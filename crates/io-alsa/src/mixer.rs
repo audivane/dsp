@@ -137,8 +137,25 @@ fn with_playback_element<T>(
     device: &str,
     read: impl FnOnce(&Selem<'_>, &MixerElementCandidate) -> Result<Option<T>>,
 ) -> Result<Option<T>> {
-    let card = card_index_from_device(device)?;
+    with_playback_element_at(card_index_from_device(device)?, &|| true, read)
+}
+
+fn check_mixer_identity(allowed: &impl Fn() -> bool) -> Result<()> {
+    if allowed() {
+        Ok(())
+    } else {
+        Err(crate::AlsaError::MixerIdentityChanged)
+    }
+}
+
+fn with_playback_element_at<T>(
+    card: u32,
+    allowed: &impl Fn() -> bool,
+    read: impl FnOnce(&Selem<'_>, &MixerElementCandidate) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    check_mixer_identity(allowed)?;
     let mixer = Mixer::new(&format!("hw:{card}"), false)?;
+    check_mixer_identity(allowed)?;
     let mut ids = Vec::new();
     let mut candidates = Vec::new();
     for elem in mixer.iter() {
@@ -156,6 +173,7 @@ fn with_playback_element<T>(
     let Some(selem) = mixer.find_selem(&ids[chosen]) else {
         return Ok(None);
     };
+    check_mixer_identity(allowed)?;
     read(&selem, &candidates[chosen])
 }
 
@@ -183,18 +201,7 @@ pub fn playback_switch(device: &str) -> Result<Option<bool>> {
 ///
 /// Must NEVER be called on the real-time audio thread.
 pub fn playback_level(device: &str) -> Result<Option<f64>> {
-    with_playback_element(device, |selem, cand| {
-        let Some(range) = cand.db_range else {
-            return Ok(None);
-        };
-        let mut levels = Vec::new();
-        for ch in SelemChannelId::all() {
-            if selem.has_playback_channel(*ch) {
-                levels.push(selem.get_playback_vol_db(*ch)?.0 as f64 / 100.0);
-            }
-        }
-        Ok(quietest_level(&levels, range))
-    })
+    Ok(playback_volume(device)?.map(|v| v.level_db))
 }
 
 /// The volume element [`apply_playback_volume`] uses: its name, its
@@ -212,25 +219,34 @@ pub struct PlaybackVolume {
 ///
 /// Must NEVER be called on the real-time audio thread.
 pub fn playback_volume(device: &str) -> Result<Option<PlaybackVolume>> {
-    with_playback_element(device, |selem, cand| {
+    playback_volume_at(card_index_from_device(device)?, || true)
+}
+
+/// Read the volume of a resolved card, rechecking its identity on the
+/// opened mixer before reading.
+pub fn playback_volume_at(card: u32, allowed: impl Fn() -> bool) -> Result<Option<PlaybackVolume>> {
+    with_playback_element_at(card, &allowed, |selem, cand| {
         let Some(range) = cand.db_range else {
             return Ok(None);
         };
-        let mut levels = Vec::new();
-        for ch in SelemChannelId::all() {
-            if selem.has_playback_channel(*ch) {
-                levels.push(selem.get_playback_vol_db(*ch)?.0 as f64 / 100.0);
-            }
-        }
-        Ok(
-            quietest_level(&levels, range).map(|level_db| PlaybackVolume {
-                control: cand.name.clone(),
-                level_db,
-                min_db: range.0,
-                max_db: range.1,
-            }),
-        )
+        Ok(quietest_playback_mb(selem)?.map(|mb| PlaybackVolume {
+            control: cand.name.clone(),
+            level_db: (mb as f64 / 100.0).clamp(range.0, range.1),
+            min_db: range.0,
+            max_db: range.1,
+        }))
     })
+}
+
+fn quietest_playback_mb(selem: &Selem<'_>) -> Result<Option<i64>> {
+    let mut quietest = None;
+    for ch in SelemChannelId::all() {
+        if selem.has_playback_channel(*ch) {
+            let mb = selem.get_playback_vol_db(*ch)?.0;
+            quietest = Some(quietest.map_or(mb, |prev: i64| prev.min(mb)));
+        }
+    }
+    Ok(quietest)
 }
 
 /// One playback channel of the volume element [`apply_playback_volume`]
@@ -311,13 +327,31 @@ fn floor_step(target_mb: i64, vmin: i64, vmax: i64, db_of: impl Fn(i64) -> Optio
     lo
 }
 
-/// The quietest of a control's channel levels, clamped to its range.
-fn quietest_level(levels: &[f64], (min_db, max_db): (f64, f64)) -> Option<f64> {
-    levels
-        .iter()
-        .copied()
-        .reduce(f64::min)
-        .map(|l| l.clamp(min_db, max_db))
+/// The next distinct audible dB level in the requested direction.
+fn adjacent_step(
+    current_mb: i64,
+    up: bool,
+    vmin: i64,
+    vmax: i64,
+    db_of: impl Fn(i64) -> Option<i64>,
+) -> Option<i64> {
+    if up {
+        let ceiling = floor_step(current_mb, vmin, vmax, &db_of);
+        if db_of(ceiling)? > current_mb {
+            return Some(ceiling);
+        }
+        (ceiling < vmax).then_some(ceiling + 1)
+    } else if db_of(vmin)? < current_mb {
+        Some(floor_step(current_mb.saturating_sub(1), vmin, vmax, db_of))
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PlaybackVolumeChange {
+    Level(f64),
+    Step { up: bool },
 }
 
 /// Inspect the ALSA mixer on the card of `device` and, if a suitable playback
@@ -332,60 +366,74 @@ pub fn apply_playback_volume(
     volume_db: f64,
     muted: Option<bool>,
 ) -> Result<MixerApplyOutcome> {
-    let card = card_index_from_device(device)?;
-    let mixer = Mixer::new(&format!("hw:{card}"), false)?;
+    Ok(change_playback_volume_at(
+        card_index_from_device(device)?,
+        PlaybackVolumeChange::Level(volume_db),
+        muted,
+        || true,
+    )?
+    .unwrap_or_else(|| MixerApplyOutcome::digital(volume_db)))
+}
 
-    let mut ids = Vec::new();
-    let mut candidates = Vec::new();
-    for elem in mixer.iter() {
-        let Some(selem) = Selem::new(elem) else {
-            continue;
+/// Change the level on a resolved card, rechecking its identity on the
+/// opened mixer before touching the mixer controls.
+pub fn change_playback_volume_at(
+    card: u32,
+    change: PlaybackVolumeChange,
+    muted: Option<bool>,
+    allowed: impl Fn() -> bool,
+) -> Result<Option<MixerApplyOutcome>> {
+    with_playback_element_at(card, &allowed, |selem, cand| {
+        let (min_db, max_db) = cand.db_range.expect("eligible candidate has db_range");
+        let (vmin, vmax) = selem.get_playback_volume_range();
+        let db_of = |raw| selem.ask_playback_vol_db(raw).ok().map(|mb| mb.0);
+        // Never write a mute step: the range's floor is the lowest audible one.
+        let Some(vmin) = audible_vmin(vmin, vmax, db_of) else {
+            return Ok(None);
         };
-        if let Some((id, cand)) = inspect_selem(&selem) {
-            ids.push(id);
-            candidates.push(cand);
+        let (raw, target_db) = match change {
+            PlaybackVolumeChange::Level(db) => {
+                let target = db.clamp(min_db, max_db);
+                let target_mb = (target * 100.0).round() as i64;
+                (Some(floor_step(target_mb, vmin, vmax, db_of)), target)
+            }
+            PlaybackVolumeChange::Step { up } => {
+                let Some(current) = quietest_playback_mb(selem)? else {
+                    return Ok(None);
+                };
+                (
+                    adjacent_step(current, up, vmin, vmax, db_of),
+                    current as f64 / 100.0,
+                )
+            }
+        };
+        if let Some(raw) = raw {
+            check_mixer_identity(&allowed)?;
+            selem.set_playback_volume_all(raw)?;
         }
-    }
 
-    let Some(chosen_idx) = select_playback_element(&candidates) else {
-        return Ok(MixerApplyOutcome::digital(volume_db));
-    };
+        let ch = first_playback_channel(selem);
+        let applied_db = selem
+            .get_playback_vol_db(ch)
+            .map(|mb| ((mb.0 as f64) / 100.0).clamp(min_db, max_db))
+            .unwrap_or(target_db);
 
-    let cand = &candidates[chosen_idx];
-    let (min_db, max_db) = cand.db_range.expect("eligible candidate has db_range");
-    let Some(selem) = mixer.find_selem(&ids[chosen_idx]) else {
-        return Ok(MixerApplyOutcome::digital(volume_db));
-    };
+        let hardware_mute = match muted {
+            Some(muted) if cand.has_playback_switch => {
+                check_mixer_identity(&allowed)?;
+                selem.set_playback_switch_all(if muted { 0 } else { 1 })?;
+                true
+            }
+            _ => false,
+        };
 
-    let target_db = volume_db.clamp(min_db, max_db);
-    let target_mb = (target_db * 100.0).round() as i64;
-    let (vmin, vmax) = selem.get_playback_volume_range();
-    let db_of = |raw| selem.ask_playback_vol_db(raw).ok().map(|mb| mb.0);
-    // Never write a mute step: the range's floor is the lowest audible one.
-    let vmin = audible_vmin(vmin, vmax, db_of).unwrap_or(vmin);
-    let raw = floor_step(target_mb, vmin, vmax, db_of);
-    selem.set_playback_volume_all(raw)?;
-
-    let ch = first_playback_channel(&selem);
-    let applied_db = selem
-        .get_playback_vol_db(ch)
-        .map(|mb| ((mb.0 as f64) / 100.0).clamp(min_db, max_db))
-        .unwrap_or(target_db);
-
-    let hardware_mute = match muted {
-        Some(muted) if cand.has_playback_switch => {
-            selem.set_playback_switch_all(if muted { 0 } else { 1 })?;
-            true
-        }
-        _ => false,
-    };
-
-    Ok(MixerApplyOutcome {
-        hardware_volume: true,
-        hardware_mute,
-        volume_db: applied_db,
-        min_db,
-        max_db,
+        Ok(Some(MixerApplyOutcome {
+            hardware_volume: true,
+            hardware_mute,
+            volume_db: applied_db,
+            min_db,
+            max_db,
+        }))
     })
 }
 
@@ -393,19 +441,19 @@ pub fn apply_playback_volume(
 mod tests {
     use super::*;
 
-    /// Left -10 dB, right -45 dB on an unlinked control: the level a
-    /// never-raise check compares with is the right one's.
     #[test]
-    fn the_level_is_the_quietest_channel() {
-        assert_eq!(quietest_level(&[-10.0, -45.0], (-64.0, 0.0)), Some(-45.0));
-        assert_eq!(quietest_level(&[-45.0, -10.0], (-64.0, 0.0)), Some(-45.0));
-        assert_eq!(quietest_level(&[-80.0, -10.0], (-64.0, 0.0)), Some(-64.0));
-        assert_eq!(quietest_level(&[], (-64.0, 0.0)), None);
+    fn arrows_select_distinct_audible_steps_on_a_coarse_mixer() {
+        let steps = [MUTE_MB, -6000, -3000, -3000, -1200, -700, 0];
+        let db_of = |raw| steps.get(raw as usize).copied();
+        let vmin = audible_vmin(0, 6, db_of).unwrap();
+        assert_eq!(adjacent_step(-3000, true, vmin, 6, db_of), Some(4));
+        assert_eq!(adjacent_step(-3000, false, vmin, 6, db_of), Some(1));
+        assert_eq!(adjacent_step(-6000, false, vmin, 6, db_of), None);
+        assert_eq!(adjacent_step(0, true, vmin, 6, db_of), None);
+        assert_eq!(adjacent_step(MUTE_MB, true, vmin, 6, db_of), Some(1));
+        assert_eq!(adjacent_step(MUTE_MB, false, vmin, 6, db_of), None);
     }
 
-    /// A `-60..=0` dB control in 0.5 dB steps (raw 0..=120): every target
-    /// lands on the loudest step at or below it, never the nearest one
-    /// above (-0.2 dB stays below 0 dB).
     #[test]
     fn a_write_rounds_down_to_a_card_step() {
         let db_of = |raw: i64| Some(raw * 50 - 6000);

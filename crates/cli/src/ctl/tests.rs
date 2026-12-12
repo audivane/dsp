@@ -399,3 +399,169 @@ fn a_binaural_files_path_is_stored_absolute() {
     let missing = PathBuf::from("/nonexistent/audivane-test.sofa");
     assert_eq!(stored_path(missing.clone()), missing);
 }
+
+#[test]
+fn follower_limit_distinguishes_get_from_zero_and_accepts_the_wire_range() {
+    use clap::Parser;
+    let parse = |args: &[&str]| -> Result<Call, clap::Error> {
+        let cli = TestCli::try_parse_from(
+            ["avdsp", "follower", "limit"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )?;
+        let CtlCommand::Follower(FollowerArgs {
+            command: Some(FollowerCommand::Limit { max_followers }),
+            ..
+        }) = cli.command
+        else {
+            panic!("expected a follower limit command")
+        };
+        Ok(follower::follower_limit_call(max_followers))
+    };
+    assert!(matches!(parse(&[]), Ok(Call::GetFollowerLimit)));
+    assert!(matches!(
+        parse(&["0"]),
+        Ok(Call::SetMaxFollowers { max_followers: 0 })
+    ));
+    assert!(matches!(
+        parse(&["4294967295"]),
+        Ok(Call::SetMaxFollowers {
+            max_followers: u32::MAX
+        })
+    ));
+    assert!(parse(&["4294967296"]).is_err());
+    assert!(parse(&["-1"]).is_err());
+}
+
+#[test]
+fn follower_limit_shows_zero_advice_and_parked_devices() {
+    use audivane_protocol::ipc::{FollowerConfig, FollowerLimit, OutputsConfig};
+    let mut limit = FollowerLimit {
+        max_followers: 4,
+        suggested_max_followers: None,
+    };
+    assert_eq!(
+        follower::format_follower_limit(&limit),
+        "Maximum extra outputs: 4"
+    );
+    limit.suggested_max_followers = Some(0);
+    assert!(follower::format_follower_limit(&limit).contains("limit of 0"));
+
+    let mut cfg = OutputsConfig {
+        max_followers: 0,
+        followers: vec![FollowerConfig::new("hw:CARD=USB,DEV=0")],
+        ..Default::default()
+    };
+    cfg.park_excess();
+    let status = OutputsStatus::from_config(&cfg);
+    assert!(format_follower(&status.followers[0]).contains("parked, disabled"));
+}
+
+fn parse_follower_eq(args: &[&str]) -> Result<FollowerEqCommand, clap::Error> {
+    use clap::Parser;
+    let cli = TestCli::try_parse_from(
+        ["avdsp", "follower", "eq"]
+            .into_iter()
+            .chain(args.iter().copied()),
+    )?;
+    let CtlCommand::Follower(FollowerArgs {
+        command: Some(FollowerCommand::Eq { command }),
+        ..
+    }) = cli.command
+    else {
+        panic!("expected a follower EQ command")
+    };
+    Ok(command)
+}
+
+#[test]
+fn follower_eq_copies_only_the_selected_profile_and_never_retries_a_conflict() {
+    use audivane_protocol::ipc::{OutputEqMode, RpcError};
+    let state = serde_json::json!({"revision":"new", "followers":[
+        {"output_id":"one","device":"a","mode":"off","profile":null},
+        {"output_id":"two","device":"b","mode":"custom","profile":{"version":2,"preamp_db":-4.0}}
+    ]});
+    for (args, count) in [(&["list"][..], 2), (&["show", "two"][..], 1)] {
+        let Ok(result) = follower::run_follower_eq(parse_follower_eq(args).unwrap(), |call| {
+            assert!(matches!(call, Call::GetOutputEq));
+            Ok(state.clone())
+        }) else {
+            panic!("expected follower EQ state")
+        };
+        assert_eq!(result.followers.len(), count);
+        assert_eq!(result.revision, "new");
+    }
+    for id in ["one", "missing"] {
+        let command = parse_follower_eq(&["own", id, "--revision", "new"]).unwrap();
+        assert!(
+            follower::run_follower_eq(command, |call| {
+                assert!(matches!(call, Call::GetOutputEq));
+                Ok(state.clone())
+            })
+            .is_err()
+        );
+    }
+    let mut calls = 0;
+    let command = parse_follower_eq(&["own", "two", "--revision", "old"]).unwrap();
+    let result = follower::run_follower_eq(command, |call| {
+        calls += 1;
+        match (calls, call) {
+            (1, Call::GetOutputEq) => Ok(state.clone()),
+            (
+                2,
+                Call::SetOutputEq {
+                    output_id,
+                    revision,
+                    mode: OutputEqMode::Own,
+                    profile: Some(eq),
+                },
+            ) => {
+                assert_eq!(output_id, "two");
+                assert_eq!(revision, "old");
+                assert_eq!(eq.preamp_db, -4.0);
+                Err(CtlError::Rpc(RpcError {
+                    code: RpcError::STALE_REVISION,
+                    message: "stale".into(),
+                }))
+            }
+            _ => panic!("unexpected call"),
+        }
+    });
+    assert!(matches!(result, Err(CtlError::Rpc(_))));
+    assert_eq!(calls, 2);
+}
+
+#[test]
+fn follower_eq_explicit_edits_require_revision_and_only_own_takes_a_profile() {
+    assert!(parse_follower_eq(&["off", "one"]).is_err());
+    assert!(parse_follower_eq(&["custom", "one", "--revision", "rev"]).is_err());
+    assert!(
+        parse_follower_eq(&["inherit", "one", "--revision", "rev", "--profile", "{}"]).is_err()
+    );
+    for action in ["off", "inherit", "own"] {
+        let mut args = vec![action, "one", "--revision", "rev"];
+        if action == "own" {
+            args.extend(["--profile", r#"{"version":2,"preamp_db":-3}"#]);
+        }
+        let result = follower::run_follower_eq(parse_follower_eq(&args).unwrap(), |call| {
+            let Call::SetOutputEq {
+                output_id,
+                revision,
+                mode,
+                profile,
+            } = call
+            else {
+                panic!("expected a direct guarded edit")
+            };
+            assert_eq!(output_id, "one");
+            assert_eq!(revision, "rev");
+            assert_eq!(serde_json::to_value(mode).unwrap(), action);
+            assert_eq!(
+                profile.map(|eq| eq.preamp_db),
+                (action == "own").then_some(-3.0)
+            );
+            Ok(serde_json::json!({"revision":"next","followers":[]}))
+        });
+        assert!(matches!(result, Ok(state) if state.revision == "next"));
+    }
+}

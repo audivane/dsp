@@ -1,6 +1,8 @@
 //! The status snapshot, live streams and meters.
 
 use super::*;
+use crate::api::EngineSnapshot;
+use crate::control::graph::StreamFact;
 use audivane_protocol::ipc::{StageOverlapState, StageOverlapStatus};
 
 impl Service {
@@ -49,27 +51,7 @@ impl Service {
             snap.device.clone()
         };
 
-        let active_sink = snap.active_sink.or_else(|| {
-            [SinkChoice::Dsp, SinkChoice::Direct]
-                .into_iter()
-                .find(|choice| !facts.streams_on(*choice).is_empty())
-        });
-
-        let streams: Vec<StreamView> = match active_sink {
-            Some(choice) => facts
-                .streams_on(choice)
-                .into_iter()
-                .map(|stream| StreamView {
-                    node: stream.node,
-                    rate: stream.rate,
-                    channels: stream.channels,
-                    format: stream.format.clone(),
-                    volume: stream.volume,
-                    muted: stream.muted,
-                })
-                .collect(),
-            None => Vec::new(),
-        };
+        let (active_sink, streams) = Self::sink_streams(&snap, &facts);
         let sink_view = active_sink
             .and_then(|choice| facts.sink(choice))
             .map(|sink| SinkView {
@@ -78,16 +60,10 @@ impl Service {
                 muted: sink.muted,
                 channels: sink.channels,
             });
-        // MPRIS sometimes knows the real source precision; the negotiated
-        // PipeWire format only describes the container (S32LE/F32LE). Only a
-        // player that is actually playing describes what is on the sink: a
-        // paused "current player" may be a different app entirely.
-        let native_bits = self
-            .now_playing()
-            .filter(|now| now.status == "Playing")
-            .and_then(|now| now.native_bits);
+        let native_bits = self.playing_native_bits();
         let passthrough: Passthrough =
             passthrough::compute(&snap, &streams, sink_view.as_ref(), native_bits);
+        let (source_bits, _) = self.source_word(&snap, &facts);
 
         let overload_ab_off = cfg.ab.is_some() && self.lock_overload().plan(&cfg).ab.is_none();
         let ab = if overload_ab_off {
@@ -139,8 +115,20 @@ impl Service {
         // One lock: a second one in the literal below would deadlock (the
         // first guard lives to the end of the statement).
         let upsampler_rates = self.lock_rate_plan().rows.clone();
+        let windows_shared_format = if cfg!(windows) {
+            facts.windows_shared_format.clone().or_else(|| {
+                Some(audivane_protocol::ipc::WindowsSharedFormat {
+                    requested_rate: cfg.rate.default_rate,
+                    ..Default::default()
+                })
+            })
+        } else {
+            None
+        };
         Status {
             measure_run: Some(true),
+            measure_output_pairs: Some(true),
+            measure_output_device: self.engine.open_endpoint_id().map(|id| id.to_string()),
             version: env!("CARGO_PKG_VERSION").to_string(),
             state: snap.state,
             device,
@@ -164,6 +152,11 @@ impl Service {
             conv_latency_ms: snap.conv_latency_ms,
             xruns: snap.xruns,
             dsp_load: snap.dsp_load,
+            cpu_projection: (snap.state == EngineState::Playing
+                && snap.active_sink == Some(SinkChoice::Dsp)
+                && cfg.dsp_enabled)
+                .then(|| self.engine.cpu_projection(snap.chain_swap_seq))
+                .flatten(),
             dsp_enabled: cfg.dsp_enabled,
             eq_tilt: self.tilt_status(&cfg.chain, graph_rate),
             eq_tilt_b: cfg
@@ -172,6 +165,7 @@ impl Service {
                 .and_then(|ab| self.tilt_status(&ab.chain_b, graph_rate)),
             active_sink,
             passthrough,
+            source_bits,
             ab,
             load_calibration: if snap.load_calibration.iter().any(Option::is_some) {
                 snap.load_calibration
@@ -240,6 +234,7 @@ impl Service {
                 && cfg.volume.sink_volume == SinkVolumePolicy::Follow)
                 .then_some(true),
             windows_endpoints: self.engine.windows_endpoint_status(),
+            windows_shared_format,
             direct_note: self
                 .engine
                 .direct_precision_limited()
@@ -328,6 +323,67 @@ impl Service {
             .collect()
     }
 
+    /// The sink feeding the DAC (or, idle, the first with streams) and the
+    /// streams on it.
+    fn sink_streams(snap: &EngineSnapshot, facts: &Facts) -> (Option<SinkChoice>, Vec<StreamView>) {
+        let active_sink = snap.active_sink.or_else(|| {
+            [SinkChoice::Dsp, SinkChoice::Direct]
+                .into_iter()
+                .find(|choice| !facts.streams_on(*choice).is_empty())
+        });
+        let streams = match active_sink {
+            Some(choice) => facts
+                .streams_on(choice)
+                .into_iter()
+                .map(|stream| StreamView {
+                    node: stream.node,
+                    rate: stream.rate,
+                    channels: stream.channels,
+                    format: stream.format.clone(),
+                    volume: stream.volume,
+                    muted: stream.muted,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        (active_sink, streams)
+    }
+
+    /// MPRIS sometimes knows the real source precision; the negotiated
+    /// PipeWire format only describes the container (S32LE/F32LE). Only a
+    /// player that is actually playing describes what is on the sink: a
+    /// paused "current player" may be a different app entirely.
+    fn playing_native_bits(&self) -> Option<u32> {
+        self.now_playing()
+            .filter(|now| now.status == "Playing")
+            .and_then(|now| now.native_bits)
+    }
+
+    /// The playing source's known bit depth ([`Status::source_bits`]) and
+    /// rate: those of the one stream on the sink (several mix, so no one
+    /// source word sets the floor). The depth comes from the player's
+    /// metadata when the playing MPRIS player is that stream's app, else
+    /// from an integer format of at most 24 bits.
+    pub(super) fn source_word(
+        &self,
+        snap: &EngineSnapshot,
+        facts: &Facts,
+    ) -> (Option<u32>, Option<u32>) {
+        let (sink, _) = Self::sink_streams(snap, facts);
+        let streams = sink.map(|c| facts.streams_on(c)).unwrap_or_default();
+        let [one] = streams.as_slice() else {
+            return (None, None);
+        };
+        let hint = self
+            .now_playing()
+            .filter(|now| now.status == "Playing" && player_is(&now.player, one))
+            .and_then(|now| now.native_bits);
+        (
+            passthrough::source_bits_of(one.format.as_deref(), hint),
+            one.rate,
+        )
+    }
+
     pub fn now_playing(&self) -> Option<NowPlaying> {
         self.mpris.as_ref().and_then(|m| m.now_playing())
     }
@@ -348,5 +404,40 @@ impl Service {
     /// Ask the engine to copy spectrum taps (true while a client subscribes).
     pub fn set_spectrum_enabled(&self, enabled: bool) {
         self.engine.set_spectrum_enabled(enabled);
+    }
+}
+
+/// Whether MPRIS player `bus_name` is `stream`'s app: the bus name's player
+/// part (`org.mpris.MediaPlayer2.mpv.instance1` → `mpv`) is its binary or
+/// app name, case-insensitively.
+fn player_is(bus_name: &str, stream: &StreamFact) -> bool {
+    let key = bus_name
+        .strip_prefix("org.mpris.MediaPlayer2.")
+        .unwrap_or(bus_name)
+        .split('.')
+        .next()
+        .unwrap_or("");
+    !key.is_empty()
+        && [&stream.binary, &stream.app_name]
+            .into_iter()
+            .flatten()
+            .any(|n| n.eq_ignore_ascii_case(key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_player_is_the_stream_of_its_own_app() {
+        let stream = StreamFact {
+            binary: Some("mpv".into()),
+            app_name: Some("mpv Media Player".into()),
+            ..Default::default()
+        };
+        assert!(player_is("org.mpris.MediaPlayer2.mpv", &stream));
+        assert!(player_is("org.mpris.MediaPlayer2.MPV.instance42", &stream));
+        assert!(!player_is("org.mpris.MediaPlayer2.example", &stream));
+        assert!(!player_is("org.mpris.MediaPlayer2.", &stream));
     }
 }

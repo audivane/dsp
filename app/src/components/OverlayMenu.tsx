@@ -13,7 +13,7 @@ import {
   tiltTarget,
   type Overlay,
   type OverlayKind,
-} from "../lib/overlays";
+} from "../lib/plot/overlays";
 import { store, useApp } from "../store/store";
 import { NumberInput } from "./NumberInput";
 import { Download, Eye, EyeOff, Layers, Trash } from "./Icons";
@@ -76,6 +76,7 @@ function OverlayRow({ o }: { o: Overlay }) {
           min={-60}
           max={60}
           step={0.5}
+          fineStep={0.1}
           format={(v) => fmtDb(v, 1, false)}
           onCommit={(v) => {
             const db = Math.round(v * 10) / 10;
@@ -190,7 +191,7 @@ export function OverlayMenu() {
             </select>
             {builtin === "__tilt" && (
               <label className="ov-tilt" title="A straight line of this many dB per octave through 0 dB at 1 kHz">
-                <NumberInput value={tilt} min={-12} max={12} step={0.1} format={(v) => fmtDb(v, 1, false)} onCommit={(v) => setTilt(Math.round(v * 10) / 10)} aria-label="Tilt in dB per octave" />
+                <NumberInput value={tilt} min={-12} max={12} step={0.1} fineStep={0.1} format={(v) => fmtDb(v, 1, false)} onCommit={(v) => setTilt(Math.round(v * 10) / 10)} aria-label="Tilt in dB per octave" />
                 <span>dB/oct</span>
               </label>
             )}

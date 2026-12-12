@@ -1,6 +1,6 @@
 //! Bit casts and the frame unit the source positions count in.
 
-use audivane_dsp_core::drift::FRAME;
+use audivane_dsp_core::time::drift::FRAME;
 
 /// `x` source frames in 64.64.
 pub(super) fn fixed(x: f64) -> i128 {

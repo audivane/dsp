@@ -1,12 +1,19 @@
 //! Starting the engine: validate the config and IRs, reserve and open the
 //! device, build the builder, then start the driver and the reaper.
 use super::*;
+use crate::engine::waiting::StartFailure;
 
 impl RealEngine {
     /// Start the engine with `cfg`: validate config/IRs, reserve and open the
     /// ALSA device, register the PipeWire sinks, and start the RT threads.
     /// Returns once both PipeWire sinks are registered.
     pub fn start(cfg: &EngineConfig) -> Result<Arc<RealEngine>, EngineError> {
+        Self::start_with_recovery(cfg).map_err(|failure| failure.error)
+    }
+
+    /// Start the engine and retain any failed measured crossfeed file for
+    /// the daemon's waiting watcher.
+    pub fn start_with_recovery(cfg: &EngineConfig) -> Result<Arc<RealEngine>, StartFailure> {
         // Measure the CPU for the upsampler admission check meanwhile.
         crate::control::cpu_budget::warm();
         let mut startup = Startup::new(cfg)?;
@@ -30,8 +37,8 @@ struct Startup {
     cmd_tx: Option<rtrb::Producer<RtDspCmd>>,
     swap_tx: Option<rtrb::Producer<PendingSwap>>,
     recycle_rx: Option<rtrb::Consumer<ActiveChain>>,
-    vs_recycle_rx: Option<rtrb::Consumer<Box<audivane_dsp_core::varispeed::Varispeed>>>,
-    stretch_recycle_rx: Option<rtrb::Consumer<Box<audivane_dsp_core::tempo::TempoStretch>>>,
+    vs_recycle_rx: Option<rtrb::Consumer<Box<audivane_dsp_core::time::varispeed::Varispeed>>>,
+    stretch_recycle_rx: Option<rtrb::Consumer<Box<audivane_dsp_core::time::tempo::TempoStretch>>>,
     /// What the control plane reads, and the workers behind it.
     mirror: Arc<SharedMirror>,
     meters: Arc<MeterBank>,
@@ -47,6 +54,7 @@ struct Startup {
     swap_state: Option<Arc<AtomicU64>>,
     chain_generation: Arc<AtomicU64>,
     fractional_rungs: Arc<AtomicU32>,
+    #[cfg(test)]
     rt_drain_paused: Arc<AtomicBool>,
     has_pending_swap: Arc<AtomicBool>,
     vs_host: Option<varispeed::VarispeedHost>,
@@ -57,6 +65,7 @@ struct Startup {
     driver: Option<PlatformDriver>,
     sink_requests: Option<std::sync::mpsc::Receiver<SinkVolumeRequest>>,
     reaper_stop: Option<Arc<AtomicBool>>,
+    #[cfg(test)]
     reaper_paused: Option<Arc<AtomicBool>>,
     measure_retired: Option<Arc<Mutex<Vec<Arc<measure::MeasureJob>>>>>,
     reaper_thread: Option<JoinHandle<()>>,
@@ -65,10 +74,16 @@ struct Startup {
 impl Startup {
     /// Validate the config and IRs, then open the runtime: the ring
     /// buffers, the status mirror, the workers and the RT processor.
-    fn new(cfg: &EngineConfig) -> Result<Self, EngineError> {
+    fn new(cfg: &EngineConfig) -> Result<Self, StartFailure> {
         let mut ir_cache = IrCache::new();
         let init_rate = cfg.rate.default_rate.max(8_000);
-        let conv_warnings = validate_engine_config(cfg, &mut ir_cache, init_rate)?;
+        let conv_warnings =
+            validate_engine_config(cfg, &mut ir_cache, init_rate).map_err(|error| {
+                StartFailure {
+                    error,
+                    failed_brir: ir_cache.failed_brir.take(),
+                }
+            })?;
 
         let desired_ratio = desired_ratio_for(cfg, init_rate);
         let init_max_block = audivane_protocol::chain_max_block(cfg.quantum, init_rate);
@@ -78,9 +93,9 @@ impl Startup {
         let (recycle_tx, recycle_rx) = rtrb::RingBuffer::<ActiveChain>::new(64);
         let (vs_tx, vs_rx) = rtrb::RingBuffer::<varispeed::VarispeedRtCmd>::new(8);
         let (vs_recycle_tx, vs_recycle_rx) =
-            rtrb::RingBuffer::<Box<audivane_dsp_core::varispeed::Varispeed>>::new(8);
+            rtrb::RingBuffer::<Box<audivane_dsp_core::time::varispeed::Varispeed>>::new(8);
         let (stretch_recycle_tx, stretch_recycle_rx) =
-            rtrb::RingBuffer::<Box<audivane_dsp_core::tempo::TempoStretch>>::new(8);
+            rtrb::RingBuffer::<Box<audivane_dsp_core::time::tempo::TempoStretch>>::new(8);
 
         let mirror = Arc::new(SharedMirror::new(cfg));
         *mirror
@@ -126,6 +141,7 @@ impl Startup {
         .with_stretch_recycle(stretch_recycle_tx)
         .with_measure(Arc::clone(&measure_slot), DEFAULT_CHANNELS);
         let varispeed_applied = processor.varispeed_applied();
+        #[cfg(test)]
         if std::env::var_os("AUDIVANE_TEST_PAUSE_RT_DRAIN").is_some_and(|v| v == "1" || v == "true")
         {
             processor.set_swap_drain_paused(true);
@@ -135,6 +151,7 @@ impl Startup {
         let chain_generation = processor.active_generation_handle();
         let fractional_rungs = processor.fractional_rungs_handle();
         let swap_state = processor.swap_state_handle();
+        #[cfg(test)]
         let rt_drain_paused = processor.swap_drain_paused_handle();
         let has_pending_swap = Arc::new(AtomicBool::new(false));
 
@@ -169,6 +186,7 @@ impl Startup {
             swap_state: Some(swap_state),
             chain_generation,
             fractional_rungs,
+            #[cfg(test)]
             rt_drain_paused,
             has_pending_swap,
             vs_host: Some(vs_host),
@@ -179,6 +197,7 @@ impl Startup {
             driver: None,
             sink_requests: None,
             reaper_stop: None,
+            #[cfg(test)]
             reaper_paused: None,
             measure_retired: None,
             reaper_thread: None,
@@ -217,21 +236,24 @@ impl Startup {
             ir_cache: self.ir_cache.take().expect("engine start: IR cache"),
             built_convolution: None,
             ab_side: AbSide::A,
+            incoming_ab_side: Arc::clone(&self.ab_side_atomic),
+            ab_selects: self
+                .processor
+                .as_mut()
+                .expect("engine start: processor")
+                .bind_ab_selects(),
             ab_gains: None,
-            last_rate: self.init_rate,
-            last_ratio: self.desired_ratio,
-            last_dsp_ratio: self.desired_ratio,
-            last_built_resample: false,
+            landing: builder::NegotiatedLanding::new(self.init_rate, self.desired_ratio),
             out_format: None,
-            negotiated_key: None,
-            config_generation: 0,
-            built_generation: 0,
-            next_swap_seq: 0,
-            swap_state: self.swap_state.take().expect("engine start: swap state"),
-            in_flight_cfgs: Vec::new(),
+            output_request: 0,
+            awaiting_output: false,
+            publication: builder::Publication::new(
+                self.desired_ratio,
+                self.swap_tx.take().expect("engine start: swap ring"),
+                self.swap_state.take().expect("engine start: swap state"),
+                Arc::clone(&self.has_pending_swap),
+            ),
             varispeed_applied: Arc::clone(&self.varispeed_applied),
-            pending_publication: None,
-            has_pending_swap: Arc::clone(&self.has_pending_swap),
             shared_volume: self
                 .shared_volume
                 .take()
@@ -249,7 +271,6 @@ impl Startup {
             clock: Arc::new(Instant::now),
             sink_port: None,
             cmd_tx: self.cmd_tx.take().expect("engine start: command ring"),
-            swap_tx: self.swap_tx.take().expect("engine start: swap ring"),
             designer: bypass_design::BypassDesigner::new(bypass_chain_builder()),
             pending_resample: None,
             designing: None,
@@ -317,7 +338,7 @@ impl Startup {
         let ab_atomic_cb = Arc::clone(&ab_side_atomic);
         let waker_cb = Arc::clone(&waker_slot);
         let on_negotiated: RatioNegotiator = Arc::new(
-            move |device, graph_rate, actual_ratio, active_sink, format, key| {
+            move |output, graph_rate, actual_ratio, active_sink, format, key| {
                 let Ok(mut st) = builder_cb.lock() else {
                     return NegotiatedChain {
                         required_chain_seq: None,
@@ -331,8 +352,8 @@ impl Startup {
                     };
                 };
                 st.negotiated_on(
-                    device,
-                    Some(*key),
+                    output,
+                    *key,
                     graph_rate,
                     actual_ratio,
                     active_sink,
@@ -344,12 +365,33 @@ impl Startup {
             },
         );
 
+        let on_release: audivane_io_core::driver::ReleaseHook = Arc::new({
+            let builder = Arc::clone(&builder);
+            move |kind, _| {
+                use audivane_io_core::driver::ReleaseKind;
+                match kind {
+                    ReleaseKind::YieldGroup => {
+                        if let Ok(mut st) = builder.lock() {
+                            st.yield_follower_group();
+                        }
+                    }
+                    ReleaseKind::RearmGroup => {
+                        if let Ok(mut st) = builder.lock()
+                            && st.followers.rearm()
+                        {
+                            st.sync_followers(None);
+                        }
+                    }
+                    ReleaseKind::HandOver | ReleaseKind::Lost => {}
+                }
+            }
+        });
         let drv_cfg = to_driver_config(cfg);
         let driver = PlatformDriver::spawn(
             drv_cfg,
             self.processor.take().expect("engine start: processor"),
             Some(on_negotiated),
-            None,
+            Some(on_release),
         )
         .map_err(|e| EngineError::new(RpcError::IO, format!("driver start failed: {e}")))?;
         driver.set_varispeed_speed(cfg.varispeed.speed, cfg.varispeed.ramp_ms);
@@ -374,11 +416,15 @@ impl Startup {
     /// followers, and flushes a pending swap.
     fn spawn_reaper(&mut self) -> Result<(), EngineError> {
         let reaper_stop = Arc::new(AtomicBool::new(false));
-        let reaper_paused = Arc::new(AtomicBool::new(
-            std::env::var_os("AUDIVANE_TEST_PAUSE_REAPER").is_some_and(|v| v == "1" || v == "true"),
-        ));
+        #[cfg(test)]
+        let paused =
+            std::env::var_os("AUDIVANE_TEST_PAUSE_REAPER").is_some_and(|v| v == "1" || v == "true");
+        #[cfg(not(test))]
+        let paused = false;
+        let reaper_paused_flag = Arc::new(AtomicBool::new(paused));
+        #[cfg(test)]
+        let reaper_paused = Arc::clone(&reaper_paused_flag);
         let reaper_stop_flag = Arc::clone(&reaper_stop);
-        let reaper_paused_flag = Arc::clone(&reaper_paused);
         let driver = self.driver.as_ref().expect("engine start: driver");
         let reaper_waker = driver.waker();
         let builder_reaper = Arc::clone(self.builder.as_ref().expect("engine start: builder"));
@@ -423,11 +469,19 @@ impl Startup {
                             woke_rt = true;
                         }
                     }
+                    let mut clock_save = None;
                     if let Ok(mut st) = builder_reaper.try_lock() {
                         st.expire_load_hold(&mirror_reaper, &reaper_waker);
                         st.reconcile_varispeed(&mirror_reaper);
-                        st.tee.reap();
+                        let tee_reaped = st.tee.reap() != 0;
                         st.tick_followers();
+                        // The tick can queue a delay change. Recycling can
+                        // also unblock retirement after the last follower.
+                        if tee_reaped || st.tee.has_pending_commands() {
+                            reaper_waker.wake_rt();
+                            woke_rt = true;
+                        }
+                        clock_save = st.followers.take_clock_save(false);
                         if let Ok(mut r) = retired_reaper.try_lock()
                             && !r.is_empty()
                         {
@@ -446,6 +500,12 @@ impl Startup {
                         if !woke_rt {
                             reaper_waker.wake_rt();
                         }
+                    }
+                    if let Some(save) = clock_save
+                        && !save.write()
+                        && let Ok(mut st) = builder_reaper.lock()
+                    {
+                        st.followers.retry_clock_save();
                     }
                     thread::sleep(Duration::from_millis(if pending_now { 5 } else { 25 }));
                 }
@@ -467,7 +527,10 @@ impl Startup {
                 )
             })?;
         self.reaper_stop = Some(reaper_stop);
-        self.reaper_paused = Some(reaper_paused);
+        #[cfg(test)]
+        {
+            self.reaper_paused = Some(reaper_paused);
+        }
         self.measure_retired = Some(measure_retired);
         self.reaper_thread = Some(reaper_thread);
         Ok(())
@@ -487,7 +550,9 @@ impl Startup {
             driver: self.driver.expect("engine start: driver"),
             device_name: Mutex::new(cfg.device.clone()),
             reaper_stop: self.reaper_stop.expect("engine start: reaper stop"),
+            #[cfg(test)]
             reaper_paused: self.reaper_paused.expect("engine start: reaper pause"),
+            #[cfg(test)]
             rt_drain_paused: self.rt_drain_paused,
             varispeed_applied: self.varispeed_applied,
             reaper_thread: Mutex::new(self.reaper_thread),

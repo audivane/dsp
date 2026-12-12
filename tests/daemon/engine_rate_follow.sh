@@ -50,7 +50,7 @@ cat > "$TMPDIR/cfg.json" <<'EOF'
   "dsp_enabled": true,
   "chain": {
     "eq": { "name": "trim", "preamp_db": -1.0, "bands": [] },
-    "upsampler": { "target": { "max_rate": 192000 }, "taps": 8192, "phase": "linear", "kaiser_beta": 14.0, "cutoff": 1.0 }
+    "upsampler": { "target": { "max_rate": 192000 }, "preset": "lanczos8191" }
   },
   "rate": {
     "follow_source": true,

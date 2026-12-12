@@ -1,0 +1,1087 @@
+//! Transformer/tape core-saturation ("flux"): the core of a flux layer of the
+//! harmonics stage ([`crate::harmonics`]).
+//!
+//! Structure:
+//!
+//! ```text
+//! y = s · ( x + P⁻¹( ADAA₁(D)(P x) ) )
+//! ```
+//!
+//! where:
+//! - `P` is a first-order low shelf (leaky integrator) with high-frequency gain
+//!   `1`, DC gain `G = 10^(max_boost_db / 20)`, and upper corner `corner_hz`:
+//!   `P(s) = (s + ω_c) / (s + ω_c / G)`, discretized via the bilinear transform
+//!   with prewarping at `corner_hz`.
+//! - `P⁻¹` is the exact digital inverse of `P` (`P⁻¹(z) P(z) = 1`), minimum-phase
+//!   and strictly stable for all `0 < corner_hz < fs / 2` and `G >= 1`.
+//! - `D(u) = S(u) - u`, with odd saturator `S(u) = tanh(g u) / g`. Because `D`
+//!   has no linear term (`D(0) = D'(0) = 0`), small signals pass through with
+//!   flat frequency response (`y ≈ s · x`).
+//! - First-order antiderivative anti-aliasing (ADAA1) is applied to `D` itself
+//!   (antiderivative `F(u) = (ln cosh(g u) - (g u)²/2) / g²`), never to `S`
+//!   before subtracting `u`, so ADAA's half-sample delay leaves no linear
+//!   residual.
+//!
+//! Calibration: given a target 3rd harmonic level in dBc for a 0 dBFS sine at
+//! `calibration_hz`, the drive `g` is solved numerically at build time against
+//! the discrete-time ADAA1 periodic response at `output_rate`.
+//!
+//! Peak bound: `B` certifies the layer's output for any input within
+//! `[-1, 1]` (the harmonics stage's worst-case peak gain; nothing scales the
+//! output down). Samples beyond full scale (inter-sample overs) are clamped
+//! before `P` and the excess passes with unity slope, matching
+//! [`crate::harmonics::Harmonics`].
+
+use self::ChannelState as FluxState;
+use self::transformer::{XfCore, XfState};
+use super::{LayerKind, Split};
+use crate::harmonics::ToneSpectrum;
+use crate::{
+    Complex64,
+    math::db::{db_to_lin, lin_to_db},
+};
+use audivane_protocol::FluxLayer;
+use audivane_protocol::output_stage::OutputStage;
+pub use audivane_protocol::{
+    FLUX_MAX_BOOST_DB, FLUX_MAX_CALIBRATION_HZ, FLUX_MAX_CALIBRATION_LEVEL_DB, FLUX_MAX_CORNER_HZ,
+    FLUX_MAX_H3_DB, FLUX_MIN_CALIBRATION_HZ, FLUX_MIN_CALIBRATION_LEVEL_DB, FLUX_MIN_CORNER_HZ,
+    FLUX_MIN_H3_DB,
+};
+use std::f64::consts::{LN_2, PI};
+use std::fmt;
+
+pub(crate) mod transformer;
+
+/// Switch to Taylor polynomial evaluation of `d0` and `F0` below this `|t|`
+/// to avoid catastrophic cancellation of the linear / quadratic terms.
+const TAYLOR_THRESHOLD: f64 = 0.25;
+/// Above this `|t|`, compute ADAA via `(lncosh(t1) - lncosh(t0))/dt - t_avg`
+/// to avoid squaring large arguments in `F0(t) = lncosh(t) - t²/2`.
+const LARGE_T_THRESHOLD: f64 = 20.0;
+/// Relative step threshold for the ill-conditioned ADAA1 midpoint fallback.
+const ADAA_REL_TOL: f64 = 1e-5;
+/// Below this `|t0| + |t1|`, avoid subnormal underflow in `t^4` by using the
+/// midpoint evaluation directly.
+const ADAA_UNDERFLOW_TOL: f64 = 1e-70;
+
+/// Exact Taylor coefficients of `d0(t) = tanh(t) - t = sum_{k>=0} c_k t^(2k+3)`,
+/// derived from Bernoulli numbers. Accurate to machine precision for `|t| < 0.25`.
+const D0_TAYLOR: [f64; 9] = [
+    -1.0 / 3.0,
+    2.0 / 15.0,
+    -17.0 / 315.0,
+    62.0 / 2_835.0,
+    -1_382.0 / 155_925.0,
+    21_844.0 / 6_081_075.0,
+    -929_569.0 / 638_512_875.0,
+    6_404_582.0 / 10_854_718_875.0,
+    -443_861_162.0 / 1_856_156_927_625.0,
+];
+
+/// Exact Taylor coefficients of `F0(t) = ln(cosh(t)) - t²/2 = sum_{k>=0} c_k t^(2k+4)`.
+/// Term `k` is `D0_TAYLOR[k] / (2k + 4)`. Accurate to machine precision for `|t| < 0.25`.
+const F0_TAYLOR: [f64; 9] = [
+    D0_TAYLOR[0] / 4.0,
+    D0_TAYLOR[1] / 6.0,
+    D0_TAYLOR[2] / 8.0,
+    D0_TAYLOR[3] / 10.0,
+    D0_TAYLOR[4] / 12.0,
+    D0_TAYLOR[5] / 14.0,
+    D0_TAYLOR[6] / 16.0,
+    D0_TAYLOR[7] / 18.0,
+    D0_TAYLOR[8] / 20.0,
+];
+
+/// Half-cycle DFT points for calibration and steady-state harmonic prediction
+/// (full cycle = `2 * CAL_HALF_POINTS = 256` points using odd symmetry).
+const CAL_HALF_POINTS: usize = 128;
+
+/// Why a flux layer's core could not be built.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FluxError {
+    InvalidSampleRate,
+    InvalidParameter(String),
+    Uncalibratable(String),
+}
+
+impl fmt::Display for FluxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSampleRate => write!(f, "flux requires a positive finite sample rate"),
+            Self::InvalidParameter(msg) => write!(f, "flux: {msg}"),
+            Self::Uncalibratable(msg) => write!(f, "flux calibration failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for FluxError {}
+
+/// Configuration of a flux layer's core.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FluxConfig {
+    /// Whether the stage processes audio.
+    pub enabled: bool,
+    /// Pre-emphasis low-shelf corner frequency in Hz (boost begins below this).
+    pub corner_hz: f64,
+    /// Maximum low-frequency boost of `P` in dB (`0..=40`).
+    pub max_boost_db: f64,
+    /// Target 3rd harmonic level in dBc for a 0 dBFS sine at `calibration_hz`.
+    pub target_h3_db: f64,
+    /// Reference sine frequency in Hz for `target_h3_db`.
+    pub calibration_hz: f64,
+    /// Level of the calibration sine, dBFS.
+    pub calibration_level_db: f64,
+    /// The transformer form's core (`None`: record head).
+    pub transformer: Option<audivane_protocol::TransformerCore>,
+    /// Calibrate THD rather than H3 (transformer form).
+    pub calibration_thd: bool,
+}
+
+impl Default for FluxConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            corner_hz: 100.0,
+            max_boost_db: 24.0,
+            target_h3_db: -40.0,
+            calibration_hz: 40.0,
+            calibration_level_db: 0.0,
+            transformer: None,
+            calibration_thd: false,
+        }
+    }
+}
+
+impl FluxConfig {
+    pub fn is_active(&self) -> bool {
+        self.enabled
+    }
+}
+
+impl From<&FluxLayer> for FluxConfig {
+    fn from(l: &FluxLayer) -> Self {
+        Self {
+            enabled: l.enabled,
+            corner_hz: l.corner_hz,
+            max_boost_db: l.max_boost_db,
+            target_h3_db: l.target_h3_db,
+            calibration_hz: l.calibration_hz,
+            calibration_level_db: l.calibration_level_db,
+            transformer: l.transformer,
+            calibration_thd: l.calibration_thd,
+        }
+    }
+}
+
+/// First-order rational section `H(z) = (b0 + b1 z⁻¹) / (1 + a1 z⁻¹)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FirstOrder {
+    b0: f64,
+    b1: f64,
+    a1: f64,
+}
+
+impl FirstOrder {
+    const IDENTITY: Self = Self {
+        b0: 1.0,
+        b1: 0.0,
+        a1: 0.0,
+    };
+
+    /// Design the leaky-integrator low shelf `P(s) = (s + ω_c) / (s + ω_c / G)`
+    /// and its exact digital inverse `P⁻¹(z)` via prewarped bilinear transform.
+    fn leaky_integrator_pair(corner_hz: f64, max_boost_db: f64, sample_rate: f64) -> (Self, Self) {
+        if max_boost_db == 0.0 {
+            return (Self::IDENTITY, Self::IDENTITY);
+        }
+        let g = db_to_lin(max_boost_db);
+        let k = (PI * corner_hz / sample_rate).tan();
+        let kg = k / g;
+
+        let a0_p = 1.0 + kg;
+        let pre = Self {
+            b0: (1.0 + k) / a0_p,
+            b1: (k - 1.0) / a0_p,
+            a1: (kg - 1.0) / a0_p,
+        };
+
+        let a0_i = 1.0 + k;
+        let de = Self {
+            b0: (1.0 + kg) / a0_i,
+            b1: (kg - 1.0) / a0_i,
+            a1: (k - 1.0) / a0_i,
+        };
+        (pre, de)
+    }
+
+    /// Complex frequency response `H(e^{j 2π f / fs})`.
+    fn response(&self, freq_hz: f64, sample_rate: f64) -> Complex64 {
+        let w = 2.0 * PI * freq_hz / sample_rate;
+        let (sin_w, cos_w) = w.sin_cos();
+        let nr = self.b0 + self.b1 * cos_w;
+        let ni = -self.b1 * sin_w;
+        let dr = 1.0 + self.a1 * cos_w;
+        let di = -self.a1 * sin_w;
+        let den = dr * dr + di * di;
+        Complex64::new((nr * dr + ni * di) / den, (ni * dr - nr * di) / den)
+    }
+
+    /// Exact `ℓ₁` norm `∑_{n>=0} |h[n]|` of a stable causal first-order IIR:
+    /// `h[0] = b0`, `h[n] = (b1 - b0 a1) (-a1)^{n-1}` for `n >= 1`.
+    fn l1_norm(&self) -> f64 {
+        self.b0.abs() + (self.b1 - self.b0 * self.a1).abs() / (1.0 - self.a1.abs())
+    }
+}
+
+/// Dimensionless `d0(t) = tanh(t) - t`, cancellation-free near 0 and finite for
+/// all finite `t`.
+#[inline]
+fn d0_tanh_diff(t: f64) -> f64 {
+    if t.abs() < TAYLOR_THRESHOLD {
+        let t2 = t * t;
+        let mut s = D0_TAYLOR[D0_TAYLOR.len() - 1];
+        for &c in D0_TAYLOR[..D0_TAYLOR.len() - 1].iter().rev() {
+            s = s * t2 + c;
+        }
+        s * t * t2
+    } else {
+        t.tanh() - t
+    }
+}
+
+/// Dimensionless antiderivative `F0(t) = ln(cosh(t)) - t²/2` for `|t| < LARGE_T_THRESHOLD`,
+/// cancellation-free near 0.
+#[inline]
+fn f0_tanh_diff(t: f64) -> f64 {
+    if t.abs() < TAYLOR_THRESHOLD {
+        let t2 = t * t;
+        let mut s = F0_TAYLOR[F0_TAYLOR.len() - 1];
+        for &c in F0_TAYLOR[..F0_TAYLOR.len() - 1].iter().rev() {
+            s = s * t2 + c;
+        }
+        s * t2 * t2
+    } else {
+        lncosh(t) - 0.5 * t * t
+    }
+}
+
+/// Overflow-free `ln(cosh(t)) = |t| - ln(2) + ln(1 + exp(-2|t|))`.
+#[inline]
+fn lncosh(t: f64) -> f64 {
+    let at = t.abs();
+    at - LN_2 + (-2.0 * at).exp().ln_1p()
+}
+
+/// First-order ADAA of `d0(t) = tanh(t) - t` between `t_prev` and `t`.
+///
+/// Uses the midpoint fallback `d0((t + t_prev)/2)` when `|t - t_prev|` is small
+/// relative to `|t + t_prev|/2` (avoiding cancellation in `(F0(t) - F0(t_prev))/dt`)
+/// or when both arguments are near subnormal underflow. For large `|t|`, splits
+/// out the exact analytic linear part `-0.5*(t + t_prev)` so `t²` is never formed.
+#[inline]
+fn adaa1_d0_stateless(t_prev: f64, t: f64) -> f64 {
+    let dt = t - t_prev;
+    let t_avg = 0.5 * t + 0.5 * t_prev;
+    if dt.abs() <= ADAA_REL_TOL * t_avg.abs() || t.abs() + t_prev.abs() < ADAA_UNDERFLOW_TOL {
+        d0_tanh_diff(t_avg)
+    } else if t.abs() >= LARGE_T_THRESHOLD || t_prev.abs() >= LARGE_T_THRESHOLD {
+        (lncosh(t) - lncosh(t_prev)) / dt - t_avg
+    } else {
+        (f0_tanh_diff(t) - f0_tanh_diff(t_prev)) / dt
+    }
+}
+
+/// Per-channel processing state.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HeadState {
+    /// TDF-II state of `P`.
+    pre_z1: f64,
+    /// TDF-II state of `P⁻¹`.
+    de_z1: f64,
+    /// Previous scaled flux `t[n-1] = g * u[n-1]`.
+    t_prev: f64,
+    /// Cached `F0(t_prev)` whenever `|t_prev| < LARGE_T_THRESHOLD`.
+    f0_prev: f64,
+}
+
+/// Precomputed unit-circle tables for steady-state periodic H3 evaluation at a
+/// fixed `(freq_hz, sample_rate)`.
+struct PeriodicProbe {
+    pf: f64,
+    p3f: f64,
+    cos_cur: [f64; CAL_HALF_POINTS],
+    cos_prev: [f64; CAL_HALF_POINTS],
+    sin1: [f64; CAL_HALF_POINTS],
+    cos3: [f64; CAL_HALF_POINTS],
+    sin3: [f64; CAL_HALF_POINTS],
+}
+
+impl PeriodicProbe {
+    fn new(pre: &FirstOrder, freq_hz: f64, sample_rate: f64) -> Self {
+        let pf = pre.response(freq_hz, sample_rate).norm();
+        let p3f = pre.response(3.0 * freq_hz, sample_rate).norm();
+        let w = 2.0 * PI * freq_hz / sample_rate;
+        let m_full = (2 * CAL_HALF_POINTS) as f64;
+        let mut cos_cur = [0.0; CAL_HALF_POINTS];
+        let mut cos_prev = [0.0; CAL_HALF_POINTS];
+        let mut sin1 = [0.0; CAL_HALF_POINTS];
+        let mut cos3 = [0.0; CAL_HALF_POINTS];
+        let mut sin3 = [0.0; CAL_HALF_POINTS];
+        for i in 0..CAL_HALF_POINTS {
+            let th = 2.0 * PI * i as f64 / m_full;
+            let (s1, c1) = th.sin_cos();
+            let (s3, c3) = (3.0 * th).sin_cos();
+            cos_cur[i] = c1;
+            cos_prev[i] = (th - w).cos();
+            sin1[i] = s1;
+            cos3[i] = c3;
+            sin3[i] = s3;
+        }
+        Self {
+            pf,
+            p3f,
+            cos_cur,
+            cos_prev,
+            sin1,
+            cos3,
+            sin3,
+        }
+    }
+
+    /// Exact steady-state H3 in dBc of `y = x + P⁻¹(ADAA₁(D)(P x))` for an
+    /// input sine of linear peak amplitude `level` and saturator drive `drive`.
+    fn h3_dbc(&self, drive: f64, level: f64) -> f64 {
+        if drive <= 0.0 || level <= 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        let g_au = drive * level * self.pf;
+        let inv_g = 1.0 / drive;
+        let mut d1_re = 0.0;
+        let mut d1_im = 0.0;
+        let mut d3_re = 0.0;
+        let mut d3_im = 0.0;
+        for i in 0..CAL_HALF_POINTS {
+            let t1 = g_au * self.cos_cur[i];
+            let t0 = g_au * self.cos_prev[i];
+            let d = adaa1_d0_stateless(t0, t1) * inv_g;
+            d1_re += d * self.cos_cur[i];
+            d1_im -= d * self.sin1[i];
+            d3_re += d * self.cos3[i];
+            d3_im -= d * self.sin3[i];
+        }
+        // Full-cycle Fourier coefficient (using odd half-wave symmetry):
+        // D_k = (2 / (2N)) * 2 * sum_{0..N} = (2 / N) * sum_{0..N}.
+        let norm = 2.0 / CAL_HALF_POINTS as f64;
+        d1_re *= norm;
+        d1_im *= norm;
+        d3_re *= norm;
+        d3_im *= norm;
+
+        // Fundamental: Y_1 = level + D_1 / |P(f)| (phase cancels in P⁻¹(f) P(f) = 1).
+        let y1_re = level + d1_re / self.pf;
+        let y1_im = d1_im / self.pf;
+        let y1_mag = y1_re.hypot(y1_im);
+        // 3rd harmonic: |Y_3| = |D_3| / |P(3f)|.
+        let y3_mag = d3_re.hypot(d3_im) / self.p3f;
+        if y3_mag <= 0.0 || y1_mag <= 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        lin_to_db(y3_mag / y1_mag)
+    }
+}
+
+/// Solve saturator drive `g > 0` so a 0 dBFS sine at `calibration_hz` yields
+/// `target_h3_db` dBc of 3rd harmonic at `output_rate`.
+fn solve_drive(
+    pre: &FirstOrder,
+    calibration_hz: f64,
+    target_h3_db: f64,
+    level: f64,
+    output_rate: f64,
+) -> Result<f64, FluxError> {
+    let probe = PeriodicProbe::new(pre, calibration_hz, output_rate);
+    if !probe.pf.is_finite() || probe.pf <= 0.0 || !probe.p3f.is_finite() || probe.p3f <= 0.0 {
+        return Err(FluxError::Uncalibratable(
+            "non-finite pre-emphasis response at calibration frequency".into(),
+        ));
+    }
+
+    // Small-signal cubic approximation: H3 ≈ (g² / 12) * |P(f)|³ / |P(3f)|.
+    let target_lin = db_to_lin(target_h3_db);
+    let g0 = (12.0 * target_lin * probe.p3f / probe.pf.powi(3)).sqrt() / level;
+    if !g0.is_finite() || g0 <= 0.0 {
+        return Err(FluxError::Uncalibratable(
+            "invalid initial drive estimate".into(),
+        ));
+    }
+
+    // Bracket on the monotonically rising branch of H3(g).
+    let mut lo = g0 * 0.25;
+    let mut h_lo = probe.h3_dbc(lo, level);
+    for _ in 0..64 {
+        if h_lo <= target_h3_db {
+            break;
+        }
+        lo *= 0.25;
+        h_lo = probe.h3_dbc(lo, level);
+    }
+    if h_lo > target_h3_db {
+        return Err(FluxError::Uncalibratable(format!(
+            "could not bracket lower bound for {target_h3_db:.2} dBc"
+        )));
+    }
+
+    let mut hi = g0 * 1.5;
+    let mut prev_h = h_lo;
+    let mut reached = false;
+    for _ in 0..64 {
+        let h_hi = probe.h3_dbc(hi, level);
+        if h_hi >= target_h3_db {
+            reached = true;
+            break;
+        }
+        // ADAA's half-sample residual causes H3(g) to peak and turn over at
+        // extreme saturation; stop if we passed the peak.
+        if h_hi <= prev_h || hi * probe.pf * level > 1e4 {
+            return Err(FluxError::Uncalibratable(format!(
+                "target {target_h3_db:.2} dBc exceeds maximum achievable H3 (~{:.2} dBc)",
+                prev_h.max(h_hi)
+            )));
+        }
+        prev_h = h_hi;
+        hi *= 2.0;
+    }
+    if !reached {
+        return Err(FluxError::Uncalibratable(format!(
+            "target {target_h3_db:.2} dBc could not be bracketed"
+        )));
+    }
+
+    // Bisect in log(g) to well below 1e-6 dB.
+    let (mut l_lo, mut l_hi) = (lo.ln(), hi.ln());
+    for _ in 0..64 {
+        let l_mid = 0.5 * (l_lo + l_hi);
+        let h_mid = probe.h3_dbc(l_mid.exp(), level);
+        if h_mid < target_h3_db {
+            l_lo = l_mid;
+        } else {
+            l_hi = l_mid;
+        }
+    }
+    let drive = (0.5 * (l_lo + l_hi)).exp();
+    let achieved = probe.h3_dbc(drive, level);
+    if !drive.is_finite() || drive <= 0.0 || (achieved - target_h3_db).abs() > 1e-3 {
+        return Err(FluxError::Uncalibratable(format!(
+            "solver converged to {achieved:.4} dBc for target {target_h3_db:.4} dBc"
+        )));
+    }
+    Ok(drive)
+}
+
+/// Certified upper bound on `max_{|t| <= U} |S(t) - (1 - lambda) t|` where
+/// `S(t) = tanh(g t) / g`, for `lambda in [0, 1]`.
+fn residual_max(g: f64, u_max: f64, lambda: f64) -> f64 {
+    if g <= 0.0 || u_max <= 0.0 {
+        return 0.0;
+    }
+    let gu = g * u_max;
+    let th_u = gu.tanh();
+    let tanh2_u = th_u * th_u;
+    let inv_g = 1.0 / g;
+    if lambda <= 0.0 {
+        // S(t) - t = d0(g t)/g, monotone decreasing on [0, U].
+        return -d0_tanh_diff(gu) * inv_g;
+    }
+    let end = ((th_u * inv_g) - (1.0 - lambda) * u_max).abs();
+    if lambda >= tanh2_u {
+        // S'(t) >= sech²(g U) = 1 - tanh²(g U) >= 1 - lambda on [0, U],
+        // so S(t) - (1 - lambda) t is monotone increasing on [0, U].
+        return end;
+    }
+    // Interior maximum at tanh(g t*) = sqrt(lambda):
+    // f(t*) = (sqrt(lambda) - (1 - lambda) atanh(sqrt(lambda))) / g.
+    let s = lambda.sqrt();
+    let peak_dimless = if s < 1e-2 {
+        // Series: s - (1 - s²) atanh(s) = 2 * sum_{k>=1} s^(2k+1) / ((2k-1)(2k+1))
+        let s2 = s * s;
+        2.0 * s
+            * s2
+            * (1.0 / 3.0 + s2 * (1.0 / 15.0 + s2 * (1.0 / 35.0 + s2 * (1.0 / 63.0 + s2 / 99.0))))
+    } else {
+        s - (1.0 - lambda) * s.atanh()
+    };
+    end.max(peak_dimless * inv_g)
+}
+
+/// Certified peak output bound `B >= 1` for `y = x + P⁻¹(ADAA₁(D)(P x))` over
+/// all inputs `|x[n]| <= 1` starting from zero filter state.
+///
+/// Proof sketch:
+/// For any `λ ∈ [0, 1]`, split `D(t) = -λ t + R_λ(t)` where `R_λ(t) = S(t) - (1 - λ) t`.
+/// Both the ADAA1 integral branch and the midpoint fallback satisfy
+/// `d[n] = -λ (u[n] + u[n-1]) / 2 + r[n]`, where `|r[n]| <= M(λ) = max_{|t|<=U} |R_λ(t)|`
+/// and `U = ‖p‖₁`. Applying the exact inverse `P⁻¹` (which maps `u -> x` and
+/// `z⁻¹ u -> z⁻¹ x` from zero initial state) yields
+///
+/// ```text
+/// y[n] = (1 - λ/2) x[n] - (λ/2) x[n-1] + (P⁻¹ r)[n].
+/// ```
+///
+/// Since `(1 - λ/2) + (λ/2) = 1`, the linear part has magnitude `<= 1`, giving
+/// the universal bound `B₁(λ) = 1 + ‖p⁻¹‖₁ · M(λ)` for all `0 < K < ∞`.
+///
+/// When `K = tan(π f_c / fs) <= 1` (i.e. `f_c <= fs / 4`), `‖p‖₁ = G` and
+/// `P⁻¹` decomposes exactly as
+///
+/// ```text
+/// (P⁻¹ r)[n] = (1/G) r[n] + ((1 - 1/G) / (1 + K)) (1 - α) ∑_{k>=1} α^{k-1} (r[n] - r[n-k])
+/// ```
+///
+/// with `α = (1 - K) / (1 + K) ∈ [0, 1)`. Because `R_λ` has Lipschitz constant
+/// `L(λ) = max(λ, |tanh²(g G) - λ|)` on `[-G, G]` and every convex chord point
+/// `u_t = (1-t) u[n-1] + t u[n]` satisfies `|u_t[n] - u_t[n-k]| <= ‖(1 - z⁻ᵏ) P‖₁`,
+/// the α-weighted average of `‖(1 - z⁻ᵏ) P‖₁` evaluates in closed form to
+/// `4 G / (G + 1)` independently of `K`, giving the tighter uniform bound
+///
+/// ```text
+/// B₂(λ) = 1 + M(λ)/G + ((1 - 1/G) / (1 + K)) · min(2 M(λ), L(λ) · 4G/(G+1) + 2 δ_max),
+/// ```
+///
+/// where `δ_max` bounds the midpoint-rule discrepancy on the ADAA fallback
+/// branch. Optimizing over `λ ∈ [0, 1]` yields a tight certified bound that
+/// stays `<= 3.5` for arbitrary boost and drive, while approaching `1` as
+/// `g -> 0` or `g -> ∞`.
+///
+/// Returns the best split `(λ, B(λ))` before applying the rounding margin.
+/// `B(λ) − 1` bounds the residual path
+/// `|(P⁻¹ r)[n]|`, so the distortion path alone is `−(λ/2)(x[n] + x[n−1])`
+/// plus at most `B(λ) − 1`.
+fn certified_split(
+    pre: &FirstOrder,
+    de: &FirstOrder,
+    corner_hz: f64,
+    max_boost_db: f64,
+    output_rate: f64,
+    drive: f64,
+) -> (f64, f64) {
+    if drive <= 0.0 {
+        return (0.0, 1.0);
+    }
+    let u_max = pre.l1_norm();
+    let pinv_l1 = de.l1_norm();
+    let g_shelf = db_to_lin(max_boost_db);
+    let k = (PI * corner_hz / output_rate).tan();
+    let gu = drive * u_max;
+    let th_u = gu.tanh();
+    let tanh2_u = th_u * th_u;
+
+    // Upper bound on |d_midpoint - d_integral| when the fallback branch triggers:
+    // |dt| <= ADAA_REL_TOL * g * U => |du| <= ADAA_REL_TOL * U,
+    // |d0''(t)| = 2 |tanh(t)| sech²(t) <= min(2 g U, 4 / (3 sqrt(3))).
+    let d0_d2_max = (2.0 * gu).min(4.0 / (3.0 * 3.0_f64.sqrt()));
+    let delta_max = (drive * d0_d2_max / 24.0) * (ADAA_REL_TOL * u_max).powi(2);
+
+    let use_lipschitz = max_boost_db > 0.0 && k <= 1.0;
+    let factor = (1.0 - 1.0 / g_shelf) / (1.0 + k);
+    let e_du = 4.0 * g_shelf / (g_shelf + 1.0);
+
+    let eval_bound = |lambda: f64| -> f64 {
+        let lam = lambda.clamp(0.0, 1.0);
+        let m = residual_max(drive, u_max, lam);
+        let b_l1 = 1.0 + pinv_l1 * m;
+        if use_lipschitz {
+            let lip = lam.max((tanh2_u - lam).abs());
+            let diff_bound = (2.0 * m).min(lip * e_du + 2.0 * delta_max);
+            let b_lip = 1.0 + m / g_shelf + factor * diff_bound;
+            b_l1.min(b_lip)
+        } else {
+            b_l1
+        }
+    };
+
+    // Sample a fine grid plus the analytic Lipschitz midpoint, then refine with
+    // golden-section search around the best grid point. Every sample is a valid
+    // certified upper bound, so the minimum is strictly certified.
+    const GRID: usize = 256;
+    let mut best_lam = 0.0;
+    let mut best_b = eval_bound(0.0);
+    for lam in [1.0, 0.5 * tanh2_u] {
+        let b = eval_bound(lam);
+        if b < best_b {
+            best_b = b;
+            best_lam = lam;
+        }
+    }
+    for i in 1..GRID {
+        let lam = i as f64 / GRID as f64;
+        let b = eval_bound(lam);
+        if b < best_b {
+            best_b = b;
+            best_lam = lam;
+        }
+    }
+
+    let step = 1.0 / GRID as f64;
+    let mut a = (best_lam - step).max(0.0);
+    let mut c = (best_lam + step).min(1.0);
+    let inv_phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let mut lam_out = best_lam;
+    for _ in 0..32 {
+        let x1 = c - inv_phi * (c - a);
+        let x2 = a + inv_phi * (c - a);
+        let b1 = eval_bound(x1);
+        let b2 = eval_bound(x2);
+        if b1 < best_b {
+            best_b = b1;
+            lam_out = x1;
+        }
+        if b2 < best_b {
+            best_b = b2;
+            lam_out = x2;
+        }
+        if b1 < b2 {
+            c = x2;
+        } else {
+            a = x1;
+        }
+    }
+    (lam_out.clamp(0.0, 1.0), best_b)
+}
+
+/// The record-head form's distortion path, `P⁻¹(ADAA₁(D)(P x))`, without
+/// the direct path or output scale: what the harmonics stage sums per layer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HeadCore {
+    pre: FirstOrder,
+    de: FirstOrder,
+    drive: f64,
+    inv_drive: f64,
+    /// `(λ, B(λ))` of [`certified_split`]: the distortion path is
+    /// `−(λ/2)(x[n] + x[n−1])` plus a residual of at most `B(λ) − 1` for
+    /// inputs within full scale.
+    split: (f64, f64),
+    /// What [`Self::scaled`] certifies a new split from: the shelf's corner
+    /// and boost, and the rate.
+    corner_hz: f64,
+    max_boost_db: f64,
+    rate: f64,
+}
+
+impl HeadCore {
+    /// No distortion (a disabled layer).
+    #[cfg(test)]
+    pub(crate) const OFF: Self = Self {
+        pre: FirstOrder::IDENTITY,
+        de: FirstOrder::IDENTITY,
+        drive: 0.0,
+        inv_drive: 0.0,
+        split: (0.0, 1.0),
+        corner_hz: 100.0,
+        max_boost_db: 0.0,
+        rate: 48_000.0,
+    };
+
+    /// Calibrate a flux layer at `output_rate` (validated; off the audio
+    /// thread).
+    pub(crate) fn try_new(config: &FluxConfig, output_rate: f64) -> Result<Self, FluxError> {
+        if !output_rate.is_finite() || output_rate <= 0.0 {
+            return Err(FluxError::InvalidSampleRate);
+        }
+        validate_config(config, output_rate)?;
+        let (pre, de) =
+            FirstOrder::leaky_integrator_pair(config.corner_hz, config.max_boost_db, output_rate);
+        let drive = solve_drive(
+            &pre,
+            config.calibration_hz,
+            config.target_h3_db,
+            db_to_lin(config.calibration_level_db),
+            output_rate,
+        )?;
+        let split = certified_split(
+            &pre,
+            &de,
+            config.corner_hz,
+            config.max_boost_db,
+            output_rate,
+            drive,
+        );
+        Ok(Self {
+            pre,
+            de,
+            drive,
+            inv_drive: 1.0 / drive,
+            split,
+            corner_hz: config.corner_hz,
+            max_boost_db: config.max_boost_db,
+            rate: output_rate,
+        })
+    }
+
+    /// The same layer driven `scale` times harder (`tanh(g h u)/(g h)`):
+    /// what a gain `h` in front of the saturator and its inverse after give,
+    /// with its own certified split (off the audio thread). Used by the
+    /// harmonics stage's drive follow ([`crate::harmonics::follow`]).
+    pub(crate) fn scaled(&self, scale: f64) -> Self {
+        let drive = self.drive * scale;
+        let split = certified_split(
+            &self.pre,
+            &self.de,
+            self.corner_hz,
+            self.max_boost_db,
+            self.rate,
+            drive,
+        );
+        Self {
+            drive,
+            inv_drive: 1.0 / drive,
+            split,
+            ..*self
+        }
+    }
+
+    /// Certified peak bound `B >= 1` of `x + P⁻¹(ADAA₁(D)(P x))` alone
+    /// from [`certified_split`], with a rounding margin.
+    #[cfg(test)]
+    fn peak_bound(&self) -> f64 {
+        let b = self.split.1;
+        // Small safety margin for IEEE-754 rounding in the TDF-II recurrence.
+        if b > 1.0 { b * (1.0 + 1e-12) } else { 1.0 }
+    }
+
+    /// `(λ, R)`: the distortion path is `−(λ/2)(x[n] + x[n−1])` plus a
+    /// residual of at most `R` for inputs within full scale.
+    pub(crate) fn split(&self) -> (f64, f64) {
+        (self.split.0, (self.split.1 - 1.0).max(0.0))
+    }
+
+    /// One sample of the distortion path for the clamped input `xc`.
+    #[inline(always)]
+    pub(crate) fn tick(&self, st: &mut HeadState, xc: f64) -> f64 {
+        let (pre, de) = (&self.pre, &self.de);
+        let g = self.drive;
+        // Pre-emphasis low shelf P (TDF-II).
+        let u = pre.b0 * xc + st.pre_z1;
+        st.pre_z1 = pre.b1 * xc - pre.a1 * u;
+
+        // First-order ADAA applied directly to D(u) = S(u) - u.
+        let t = g * u;
+        let t_prev = st.t_prev;
+        let f0_prev = st.f0_prev;
+        let f0_cur = if t.abs() < LARGE_T_THRESHOLD {
+            f0_tanh_diff(t)
+        } else {
+            0.0
+        };
+        st.t_prev = t;
+        st.f0_prev = f0_cur;
+
+        let dt = t - t_prev;
+        let t_avg = 0.5 * t + 0.5 * t_prev;
+        let d0 = if dt.abs() <= ADAA_REL_TOL * t_avg.abs()
+            || t.abs() + t_prev.abs() < ADAA_UNDERFLOW_TOL
+        {
+            d0_tanh_diff(t_avg)
+        } else if t.abs() >= LARGE_T_THRESHOLD || t_prev.abs() >= LARGE_T_THRESHOLD {
+            (lncosh(t) - lncosh(t_prev)) / dt - t_avg
+        } else {
+            (f0_cur - f0_prev) / dt
+        };
+        let d = d0 * self.inv_drive;
+
+        // De-emphasis exact inverse shelf P⁻¹ (TDF-II).
+        let p_inv_d = de.b0 * d + st.de_z1;
+        st.de_z1 = de.b1 * d - de.a1 * p_inv_d;
+
+        // A decaying tail after silence never enters subnormals.
+        if st.pre_z1.abs() < FLUSH_BELOW {
+            st.pre_z1 = 0.0;
+        }
+        if st.de_z1.abs() < FLUSH_BELOW {
+            st.de_z1 = 0.0;
+        }
+        p_inv_d
+    }
+}
+
+impl HeadCore {
+    /// Steady-state complex amplitudes `[DC, H1, …, H15]` of the distortion
+    /// path alone for the input `level · cos(2π f n / fs)` (cosine phase, as
+    /// the harmonics readouts measure), evaluated over one period as the
+    /// calibration does ([`PeriodicProbe`]): the ADAA output `d` of the
+    /// pre-emphasised sine, its harmonics taken by the half-wave symmetry,
+    /// each through `P⁻¹` at its own frequency. Harmonics past Nyquist are
+    /// those of the alias. Off the audio thread.
+    pub(crate) fn tone_harmonics(
+        &self,
+        freq_hz: f64,
+        rate: f64,
+        level: f64,
+    ) -> crate::harmonics::ToneSpectrum {
+        let mut out = [Complex64::new(0.0, 0.0); crate::harmonics::READOUT_LEN];
+        if self.drive <= 0.0 || level <= 0.0 || !freq_hz.is_finite() || freq_hz <= 0.0 {
+            return out;
+        }
+        let p1 = self.pre.response(freq_hz, rate);
+        let pf = p1.norm();
+        // The pre-emphasised sine is `level |P| cos(θ + φ)`; d is a function
+        // of ψ = θ + φ, so harmonic k at θ picks up e^{j k φ}.
+        let phase = p1 / pf;
+        let w = 2.0 * PI * freq_hz / rate;
+        let g_au = self.drive * level * pf;
+        let m_full = (2 * CAL_HALF_POINTS) as f64;
+        let mut acc = [Complex64::new(0.0, 0.0); crate::harmonics::READOUT_LEN];
+        for i in 0..CAL_HALF_POINTS {
+            let th = 2.0 * PI * i as f64 / m_full;
+            let d = adaa1_d0_stateless(g_au * (th - w).cos(), g_au * th.cos()) * self.inv_drive;
+            // Odd half-wave symmetry: only odd harmonics.
+            for (k, a) in acc.iter_mut().enumerate().skip(1).step_by(2) {
+                *a += d * Complex64::from_polar(1.0, -(k as f64) * th);
+            }
+        }
+        let norm = 2.0 / CAL_HALF_POINTS as f64;
+        for (k, o) in out.iter_mut().enumerate().skip(1).step_by(2) {
+            let de = self.de.response(k as f64 * freq_hz, rate);
+            *o = acc[k] * norm * phase.powi(k as i32) * de;
+        }
+        out
+    }
+}
+
+/// Per-channel state of a flux layer (either form).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ChannelState {
+    head: HeadState,
+    xf: XfState,
+}
+
+/// A flux layer's core: the record-head form ([`HeadCore`]) or the
+/// voltage-driven transformer ([`crate::harmonics::layer::flux::transformer`]).
+#[derive(Clone, Debug)]
+pub(crate) enum FluxCore {
+    Head(HeadCore),
+    Transformer(XfCore),
+}
+
+impl FluxCore {
+    /// Calibrate a flux layer at `output_rate`, unlinked (validated; off the
+    /// audio thread).
+    pub(crate) fn try_new(config: &FluxConfig, output_rate: f64) -> Result<Self, FluxError> {
+        Self::try_new_linked(config, output_rate, None)
+    }
+
+    /// [`Self::try_new`] with the output stage a linked transformer core
+    /// drives (its load's flux path; `None`: unlinked, the core with its own
+    /// winding, [`crate::harmonics::layer::flux::transformer`]).
+    pub(crate) fn try_new_linked(
+        config: &FluxConfig,
+        output_rate: f64,
+        stage: Option<&OutputStage>,
+    ) -> Result<Self, FluxError> {
+        let Some(t) = &config.transformer else {
+            return HeadCore::try_new(config, output_rate).map(Self::Head);
+        };
+        if !output_rate.is_finite() || output_rate <= 0.0 {
+            return Err(FluxError::InvalidSampleRate);
+        }
+        validate_config(config, output_rate)?;
+        XfCore::try_new(
+            t,
+            config.corner_hz,
+            config.calibration_hz,
+            config.target_h3_db,
+            db_to_lin(config.calibration_level_db),
+            config.calibration_thd,
+            output_rate,
+            stage,
+        )
+        .map(Self::Transformer)
+        .map_err(FluxError::Uncalibratable)
+    }
+
+    /// Time constant in seconds of the slowest linear part of this core.
+    pub(crate) fn filter_decay_s(&self) -> f64 {
+        match self {
+            Self::Head(h) => -1.0 / (h.rate * h.pre.a1.abs().max(h.de.a1.abs()).ln()),
+            Self::Transformer(x) => x.filter_decay_s(),
+        }
+    }
+
+    /// The same layer driven `scale` times harder (as [`HeadCore::scaled`]).
+    pub(crate) fn scaled(&self, scale: f64) -> Self {
+        match self {
+            Self::Head(h) => Self::Head(h.scaled(scale)),
+            Self::Transformer(x) => Self::Transformer(x.scaled(scale)),
+        }
+    }
+
+    /// `(λ, R)`: the path is `−(λ/2)(x[n] + x[n−1])` plus at most `R`.
+    pub(crate) fn split(&self) -> (f64, f64) {
+        match self {
+            Self::Head(h) => h.split(),
+            Self::Transformer(x) => (0.0, x.residual()),
+        }
+    }
+
+    /// One sample of the distortion path for the clamped input `xc`.
+    #[inline(always)]
+    pub(crate) fn tick(&self, st: &mut ChannelState, xc: f64) -> f64 {
+        match self {
+            Self::Head(h) => h.tick(&mut st.head, xc),
+            Self::Transformer(x) => x.tick(&mut st.xf, xc),
+        }
+    }
+
+    /// [`Self::tick`] for the input `g` times the clamped one, the output
+    /// times `gout` (the drive follow's gains): a transformer core keeps its
+    /// limits at `g` (module docs of [`crate::harmonics::layer::flux::transformer`], "Bound").
+    #[inline(always)]
+    pub(crate) fn tick_gain(&self, st: &mut ChannelState, xc: f64, g: f64, gout: f64) -> f64 {
+        match self {
+            Self::Head(h) => h.tick(&mut st.head, g * xc) * gout,
+            Self::Transformer(x) => x.tick_gain(&mut st.xf, g * xc, g) * gout,
+        }
+    }
+
+    /// End of a block on one channel.
+    #[inline]
+    pub(crate) fn end_block(&self, st: &mut ChannelState) {
+        if let Self::Transformer(x) = self {
+            x.end_block(&mut st.xf);
+        }
+    }
+
+    /// Steady-state `[DC, H1, …, H15]` of the path (cosine phase).
+    pub(crate) fn tone_harmonics(
+        &self,
+        freq_hz: f64,
+        rate: f64,
+        level: f64,
+    ) -> crate::harmonics::ToneSpectrum {
+        match self {
+            Self::Head(h) => h.tone_harmonics(freq_hz, rate, level),
+            Self::Transformer(x) => x.tone_harmonics(freq_hz, rate, level),
+        }
+    }
+}
+
+impl LayerKind for FluxCore {
+    type State = FluxState;
+
+    #[inline(always)]
+    fn tick(&self, st: &mut FluxState, xc: f64) -> f64 {
+        FluxCore::tick(self, st, xc)
+    }
+
+    #[inline(always)]
+    fn tick_scaled(&self, st: &mut FluxState, xc: f64, gin: f64, gout: f64) -> f64 {
+        FluxCore::tick_gain(self, st, xc, gin, gout)
+    }
+
+    #[inline(always)]
+    fn tick_pair_scaled(
+        &self,
+        st0: &mut FluxState,
+        st1: &mut FluxState,
+        xc: [f64; 2],
+        gin: f64,
+        gout: f64,
+    ) -> (f64, f64) {
+        (
+            FluxCore::tick_gain(self, st0, xc[0], gin, gout),
+            FluxCore::tick_gain(self, st1, xc[1], gin, gout),
+        )
+    }
+
+    fn split(&self) -> Split {
+        // −(λ/2)(x[n] + x[n−1]) plus a residual within R.
+        let (lambda, residual) = FluxCore::split(self);
+        Split::Fixed {
+            linear: 0.5 * lambda,
+            delayed: 0.5 * lambda,
+            residual,
+        }
+    }
+
+    fn margin(&self) -> f64 {
+        // Rounding in the shelves (as the flux stage).
+        1e-12
+    }
+
+    fn reach_bound(&self) -> Option<f64> {
+        match self {
+            Self::Transformer(core) => core.series_growth(),
+            Self::Head(_) => None,
+        }
+    }
+
+    fn steady_tone(&self, rate: f64, freq: f64, amp: f64) -> Option<ToneSpectrum> {
+        Some(self.tone_harmonics(freq, rate, amp))
+    }
+
+    fn readout_cost(&self, _rate: f64) -> f64 {
+        0.0
+    }
+
+    #[inline]
+    fn end_block(&self, st: &mut FluxState) {
+        FluxCore::end_block(self, st);
+    }
+}
+
+fn validate_config(config: &FluxConfig, output_rate: f64) -> Result<(), FluxError> {
+    if !config.corner_hz.is_finite()
+        || !(FLUX_MIN_CORNER_HZ..=FLUX_MAX_CORNER_HZ).contains(&config.corner_hz)
+        || config.corner_hz >= 0.45 * output_rate
+    {
+        return Err(FluxError::InvalidParameter(format!(
+            "corner_hz must be in {FLUX_MIN_CORNER_HZ}..={FLUX_MAX_CORNER_HZ} Hz and below 0.45 * fs (got {})",
+            config.corner_hz
+        )));
+    }
+    if !config.max_boost_db.is_finite() || !(0.0..=FLUX_MAX_BOOST_DB).contains(&config.max_boost_db)
+    {
+        return Err(FluxError::InvalidParameter(format!(
+            "max_boost_db must be in 0..={FLUX_MAX_BOOST_DB} dB (got {})",
+            config.max_boost_db
+        )));
+    }
+    if !config.target_h3_db.is_finite()
+        || !(FLUX_MIN_H3_DB..=FLUX_MAX_H3_DB).contains(&config.target_h3_db)
+    {
+        return Err(FluxError::InvalidParameter(format!(
+            "target_h3_db must be in {FLUX_MIN_H3_DB}..={FLUX_MAX_H3_DB} dBc (got {})",
+            config.target_h3_db
+        )));
+    }
+    let lv = config.calibration_level_db;
+    if !lv.is_finite()
+        || !(FLUX_MIN_CALIBRATION_LEVEL_DB..=FLUX_MAX_CALIBRATION_LEVEL_DB).contains(&lv)
+    {
+        return Err(FluxError::InvalidParameter(format!(
+            "calibration_level_db must be in {FLUX_MIN_CALIBRATION_LEVEL_DB}..={FLUX_MAX_CALIBRATION_LEVEL_DB} dBFS (got {lv})"
+        )));
+    }
+    if let Some(t) = &config.transformer {
+        t.validate().map_err(FluxError::InvalidParameter)?;
+    }
+    if !config.calibration_hz.is_finite()
+        || !(FLUX_MIN_CALIBRATION_HZ..=FLUX_MAX_CALIBRATION_HZ).contains(&config.calibration_hz)
+        || 3.0 * config.calibration_hz >= 0.45 * output_rate
+    {
+        return Err(FluxError::InvalidParameter(format!(
+            "calibration_hz must be in {FLUX_MIN_CALIBRATION_HZ}..={FLUX_MAX_CALIBRATION_HZ} Hz with 3 * calibration_hz < 0.45 * fs (got {})",
+            config.calibration_hz
+        )));
+    }
+    Ok(())
+}
+
+/// Filter states below this (`2^-100`, about -602 dBFS, as in `dc_block`)
+/// are snapped to exact zero, so silence never leaves subnormal state.
+const FLUSH_BELOW: f64 = 7.888_609_052_210_118e-31;
+
+#[cfg(test)]
+mod link_tests;
+
+#[cfg(test)]
+mod tests;

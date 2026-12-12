@@ -238,6 +238,10 @@ pub struct HardwareVolume {
     /// The configured outputs on this card, the master first: they share
     /// one mixer, so one level.
     pub outputs: Vec<String>,
+    /// Opaque token for the current DAC. Echo it when writing this mixer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub card_token: Option<String>,
     /// The card has a volume element in dB that Audivane can set.
     pub available: bool,
     /// Why it is not available, one short line (`available: false`).
@@ -252,6 +256,10 @@ pub struct HardwareVolume {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub level_db: Option<f64>,
+    /// A newer, different change replaced this write in its coalesced batch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub superseded: bool,
     /// The element's audible range, dB (a mute step is not part of it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]

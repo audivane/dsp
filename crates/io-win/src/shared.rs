@@ -8,12 +8,14 @@ use audivane_io_core::driver::{
 };
 use audivane_io_core::lifecycle::NegotiatedKey;
 use audivane_io_core::rate_caps::RatePolicies;
-use audivane_io_core::varispeed_rt::{VarispeedCommandSlot, VarispeedDriverStatus};
+use audivane_io_core::varispeed::rt::{VarispeedCommandSlot, VarispeedDriverStatus};
 use audivane_protocol::RateRatio;
 use audivane_protocol::SampleFormat;
 use audivane_protocol::ipc::{DeviceCapabilities, EngineState, SinkChoice};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
+use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct ChainWarning {
@@ -27,6 +29,8 @@ pub(crate) struct Shared {
     pub format: AtomicU8,
     pub active_sink: AtomicU8,
     pub stop: AtomicBool,
+    /// Nonzero from release intent through close, or once stop was requested.
+    pub reopen_inhibit: Arc<AtomicUsize>,
     pub graph_rate: AtomicU32,
     pub output_rate: AtomicU32,
     pub ratio: AtomicU64,
@@ -79,7 +83,14 @@ pub(crate) struct Shared {
     chain_warning: Mutex<ChainWarning>,
     pub device_caps: Mutex<Option<DeviceCapabilities>>,
     pub open_key: Mutex<Option<NegotiatedKey>>,
+    pub open_endpoint_id: Mutex<Option<Arc<str>>>,
     pub policies: Mutex<Option<RatePolicies>>,
+    /// The rates an open accepts per endpoint (DSP, Direct) on the probed
+    /// device: what the player outputs offer.
+    pub endpoint_rates: Mutex<crate::endpoint::PublishedRates>,
+    /// The endpoints' Direct plays only rates the DAC takes natively
+    /// ([`crate::endpoint::EndpointBackend::direct_native_only`]).
+    pub direct_native_only: std::sync::atomic::AtomicBool,
     pub before_release: Mutex<Option<ReleaseHook>>,
 }
 

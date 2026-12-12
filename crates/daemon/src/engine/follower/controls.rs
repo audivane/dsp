@@ -4,7 +4,7 @@
 use super::num::{bits, unbits};
 use super::status::LevelWord;
 use crate::engine::measure::MeasureSlot;
-use audivane_dsp_core::drift::{BiasTracker, DriftLoop};
+use audivane_dsp_core::time::drift::{BiasTracker, DriftLoop};
 use audivane_protocol::ipc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,8 +30,11 @@ pub struct FollowerControls {
     level: AtomicU64,
     enabled: AtomicBool,
     stop: AtomicBool,
+    keep_dac_awake: AtomicBool,
+    /// Shared with the host so a removed and re-added follower stays yielded.
+    yielded: Arc<AtomicBool>,
     /// Its path is padded to the master's chain latency
-    /// ([`TeeShared::master_chain_graph`]); set by [`FollowerHost`].
+    /// ([`TeeShared::master_chain_graph`](crate::engine::tee::TeeShared::master_chain_graph)); set by [`FollowerHost`](super::FollowerHost).
     compensate: AtomicBool,
     /// Reopen the device (its config wants another ratio).
     reopen: AtomicBool,
@@ -44,7 +47,7 @@ pub struct FollowerControls {
     /// device rate family (48 and 44.1 kHz: a DAC may have a crystal for
     /// each): the last locked rate state (ε, `NaN` before any) and both
     /// devices' short-window reading bias (RMS, seconds). A (re)open starts
-    /// from it; [`FollowerHost`] keeps it per pair, on disk.
+    /// from it; [`FollowerHost`](super::FollowerHost) keeps it per pair, on disk.
     memory: [[AtomicU64; 3]; 2],
     /// Bumped when the memory is replaced (another master): the loop
     /// starts again from the new pair's.
@@ -93,6 +96,8 @@ impl FollowerControls {
             level: AtomicU64::new(LevelWord::new(volume_db, None).0),
             enabled: AtomicBool::new(true),
             stop: AtomicBool::new(false),
+            keep_dac_awake: AtomicBool::new(false),
+            yielded: Arc::new(AtomicBool::new(false)),
             compensate: AtomicBool::new(false),
             reopen: AtomicBool::new(false),
             period_ms: AtomicU64::new(bits(f64::NAN)),
@@ -270,6 +275,32 @@ impl FollowerControls {
 
     pub fn enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn with_yield_latch(mut self, yielded: Arc<AtomicBool>) -> Self {
+        self.yielded = yielded;
+        self
+    }
+
+    pub(super) fn set_keep_dac_awake(&self, enabled: bool) {
+        self.keep_dac_awake.store(enabled, Ordering::Release);
+    }
+
+    pub(super) fn keep_dac_awake(&self) -> bool {
+        self.keep_dac_awake.load(Ordering::Acquire)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn request_yield(&self) -> bool {
+        if !self.keep_dac_awake() {
+            return false;
+        }
+        self.yielded.store(true, Ordering::Release);
+        true
+    }
+
+    pub(super) fn yielded(&self) -> bool {
+        self.yielded.load(Ordering::Acquire)
     }
 
     pub fn stop(&self) {

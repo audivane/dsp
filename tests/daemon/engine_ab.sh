@@ -47,9 +47,9 @@ cat > "$TMPDIR/cfg.json" <<'EOF'
     "eq": { "name": "flat_a", "preamp_db": 0.0, "bands": [] }
   },
   "ab": {
-    "chain_b": {
+    "b": { "chain": {
       "eq": { "name": "flat_b", "preamp_db": 0.0, "bands": [] }
-    },
+    } },
     "level": { "mode": "manual", "offset_db": -6.0 }
   },
   "rate": {

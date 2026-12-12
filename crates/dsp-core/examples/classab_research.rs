@@ -12,21 +12,21 @@
 //! Run with `--help` for the commands and flags.
 
 #[allow(dead_code)]
-#[path = "support/callback_signal.rs"]
+#[path = "../../../test-support/callback_signal.rs"]
 mod callback_signal;
-#[allow(dead_code)]
-#[path = "../src/output_fit.rs"]
-mod output_fit;
 
-use audivane_dsp_core::harmonics_circuit::research::{
+use audivane_dsp_core::harmonics::circuit::research::{
     self, Admission, Budget, Cap, Charge, LaneCounts, Settings, Solver, WorkerOutcome,
 };
-use audivane_dsp_core::{Complex64, Stage, harmonics::Harmonics, output_stage::Load};
+use audivane_dsp_core::math::vector_fit::{OMEGA_REF, vector_fit};
+use audivane_dsp_core::{
+    Complex64, Stage,
+    harmonics::{Harmonics, output_stage::Load},
+};
 use audivane_protocol::{
     CircuitSolverRate, HarmonicsConfig, HarmonicsDeviceKind, ImpedanceCurve, ImpedancePoint,
     LoadRef, harmonics_system,
 };
-use output_fit::{OMEGA_REF, vector_fit};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
@@ -733,7 +733,7 @@ fn build(run: &Run) -> Result<(Harmonics, f64), String> {
 fn prepare(
     run: &Run,
     base: &Harmonics,
-    pool: Option<&Arc<audivane_dsp_core::workers::LanePool>>,
+    pool: Option<&Arc<audivane_dsp_core::chain::workers::LanePool>>,
 ) -> Result<Harmonics, String> {
     let mut stage = base.clone();
     research::apply_admission(&mut stage, run.admission)?;
@@ -744,7 +744,9 @@ fn prepare(
     Ok(stage)
 }
 
-fn worker_pool(run: &Run) -> Result<Option<Arc<audivane_dsp_core::workers::LanePool>>, String> {
+fn worker_pool(
+    run: &Run,
+) -> Result<Option<Arc<audivane_dsp_core::chain::workers::LanePool>>, String> {
     if run.threading == Threading::Inline {
         return Ok(None);
     }

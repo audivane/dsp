@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { BALANCE_MAX_DB, VOLUME_MAX_DB, VOLUME_MIN_DB, type VolumeStatus } from "../api/types";
 import { fmtDb, fmtLevelDb } from "../lib/format";
-import { dacHeadroomText } from "../lib/signalPath";
-import { balanceTaper, volumeSliderTaper } from "../lib/taper";
-import { abStoppedByOverload, topBarLabel } from "../lib/abCompare";
+import { dacHeadroomText } from "../lib/harmonics/signalPath";
+import { balanceTaper, volumeSliderTaper } from "../lib/volume/taper";
+import { abStoppedByOverload, topBarLabel } from "../lib/ab/abCompare";
 import { store, useApp, volumeWritable, type VolumeDraft, type VolumeGesture } from "../store/store";
 import { SKINS, setSkin, useSkin } from "../theme";
 import { FineSlider } from "./FineSlider";
@@ -11,10 +11,10 @@ import { useDacHeadroom, useHeadroomCovered } from "./useLimiterMeter";
 import { WHEEL_HINT } from "./sliderWheel";
 import { Arrow, Brand, Check, Device, Speaker, ThemeIcon } from "./Icons";
 import { PresetControl } from "./PresetMenu";
-import { deviceLabel } from "../lib/devices";
-import { clipMarks } from "../lib/volumeSettings";
+import { deviceLabel } from "../lib/device/devices";
+import { clipMarks } from "../lib/volume/volumeSettings";
 
-export { deviceLabel } from "../lib/devices";
+export { deviceLabel } from "../lib/device/devices";
 
 export function DevicePicker({ className = "chip", id = "device" }: { className?: string; id?: string }) {
   const st = store();

@@ -6,6 +6,7 @@ use audivane_protocol::ipc::SinkChoice;
 
 use super::desired::DesiredDspConfig;
 use super::rungs::{DeviceRates, Rungs};
+use crate::driver::EngineAudioProcessor;
 
 /// What the last ALSA open found: the device rates it planned with (as
 /// [`DeviceRates::playable`] gives them; `None` without a probe) and, for
@@ -25,6 +26,7 @@ use super::rungs::{DeviceRates, Rungs};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NegotiatedKey {
     pub graph_rate: u32,
+    pub period_out: Option<u32>,
     pub rates: Option<DeviceRates>,
     pub refused: Rungs,
     pub transient: Rungs,
@@ -33,6 +35,14 @@ pub struct NegotiatedKey {
 }
 
 impl NegotiatedKey {
+    /// The period the open actually negotiated, in DAC frames.
+    pub fn with_period(self, period_out: u32) -> Self {
+        Self {
+            period_out: Some(period_out),
+            ..self
+        }
+    }
+
     /// The key of an open made in playback session `session`.
     pub fn with_session(self, session: u64) -> Self {
         Self { session, ..self }
@@ -86,6 +96,7 @@ pub fn negotiated_key(
     };
     NegotiatedKey {
         graph_rate,
+        period_out: None,
         rates,
         refused: rungs(&open.refused),
         transient: rungs(&open.transient),
@@ -157,5 +168,31 @@ pub fn decide_rt_reopen(
         // Landing unavailable (not unchanged): bypass without the engine
         // leg cannot play away from x1, so hand the device to control.
         None => (!active_ratio.is_unity() || target_sink != active_sink).then_some(RateRatio::ONE),
+    }
+}
+
+/// Readiness of the chain requested by a resume. Each backend decides when
+/// to acknowledge the resume after the chain is ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeChainStatus {
+    NoRequest,
+    Waiting,
+    Ready,
+}
+
+/// Check the installed chain for the resumed sink and ratio. An outer
+/// `None` means there is no request; an inner `None` requests the chain
+/// without a minimum sequence.
+#[inline]
+pub fn resume_chain_status(
+    processor: &impl EngineAudioProcessor,
+    sink: SinkChoice,
+    ratio: RateRatio,
+    request: Option<Option<u64>>,
+) -> ResumeChainStatus {
+    match request {
+        None => ResumeChainStatus::NoRequest,
+        Some(seq) if processor.is_chain_ready(sink, ratio, seq) => ResumeChainStatus::Ready,
+        Some(_) => ResumeChainStatus::Waiting,
     }
 }

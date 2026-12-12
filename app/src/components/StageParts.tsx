@@ -11,7 +11,7 @@ import { STAGE_NAME, store, useApp, type ErrorSlot, type StageId } from "../stor
 import { Close, Power } from "./Icons";
 import { PresetControl } from "./PresetMenu";
 import type { PresetPart } from "../api/types";
-import { COMPARE_STAGE_NAME, comparing, stagePatch, type CompareStage } from "../lib/abCompare";
+import { COMPARE_STAGE_NAME, comparing, stagePatch, type CompareStage } from "../lib/ab/abCompare";
 
 export function StageHead({ id, title, on, onPower, powerTitle, part, children }: { id: string; title: string; on: boolean; onPower?: () => void; powerTitle?: string; part?: PresetPart; children?: ReactNode }) {
   return (

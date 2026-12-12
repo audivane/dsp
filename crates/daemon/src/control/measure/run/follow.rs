@@ -2,7 +2,7 @@
 //! and the continuity check.
 
 use super::*;
-use crate::engine::measure::{MeasureFault, MeasureJob};
+use crate::engine::measure::{MeasureFault, MeasureJob, OutputPairState};
 use audivane_protocol::ipc::{EngineState, MeasureContinuity, MeasureState};
 
 use super::super::continuity::{continuity, continuity_note};
@@ -182,6 +182,13 @@ impl Run {
                         let fault = job.any_fault();
                         return if let Some(e) = stall {
                             Err(RunFailure::new(MeasureErrorCode::DeviceLost, e))
+                        } else if fault == MeasureFault::OutputPair
+                            || (!armed && job.accepted_output_pairs() == OutputPairState::Mismatch)
+                        {
+                            Err(RunFailure::precondition(
+                                MeasureErrorReason::OutputPair,
+                                MeasureFault::OutputPair.text(),
+                            ))
                         } else if fault == MeasureFault::Precondition {
                             let message = job.expect_calibration.map_or(fault.text(), |expected| {
                                 self.engine.calibration_change_message(expected)

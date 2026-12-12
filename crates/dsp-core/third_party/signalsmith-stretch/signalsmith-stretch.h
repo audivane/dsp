@@ -254,7 +254,7 @@ struct SignalsmithStretch {
 					// sample the phase difference is measured over the wrong distance and the
 					// pitch follows the speed (up to 1/interval, 2.6 cents at a 15 ms hop),
 					// and hops that alternate between the two cases warble (see
-					// crates/dsp-core/src/tempo.rs). Upstream: `> 1`.
+					// crates/dsp-core/src/time/tempo.rs). Upstream: `> 1`.
 					blockProcess.reanalysePrev = didSeek || std::abs(inputInterval - int(stft.defaultInterval())) > 0;
 					if (blockProcess.reanalysePrev) blockProcess.steps += stft.analyseSteps() + 1;
 

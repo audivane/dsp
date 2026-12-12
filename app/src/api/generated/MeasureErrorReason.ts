@@ -3,4 +3,4 @@
 /**
  * A machine-readable explanation for a precondition failure or unknown ID.
  */
-export type MeasureErrorReason = "main_device" | "calibration" | "configuration" | "evicted" | "never_issued";
+export type MeasureErrorReason = "main_device" | "calibration" | "output_pair" | "configuration" | "evicted" | "never_issued";

@@ -10,6 +10,10 @@ export type CalibrationStatus = {
  */
 calibration_revision?: string, label: string, path: string, design_rate_hz: number, 
 /**
+ * Shared lead silence removed from the bundle's IRs, ms.
+ */
+removed_lead_ms: number, 
+/**
  * Whether the calibration plays (`bundle_enable`).
  */
 enabled: boolean, notes?: string, 

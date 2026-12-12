@@ -206,7 +206,7 @@ pub enum CutoffMode {
     /// the source to the output Nyquist stays at or below the Kaiser
     /// stopband target. Needs Kaiser beta 5..=24 and enough taps for the
     /// ratio (the daemon rejects other designs); see
-    /// `audivane_dsp_core::resample::nyquist_stop_cutoff`.
+    /// `audivane_dsp_core::upsampling::resample::nyquist_stop_cutoff`.
     NyquistStop,
     /// Design from a [`BandSpec`]: passband end, stopband start and
     /// attenuation. The engine chooses taps, beta and cutoff.

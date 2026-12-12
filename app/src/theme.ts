@@ -11,6 +11,10 @@ export const SKINS: { id: Skin; label: string }[] = [
 
 const KEY = "avdsp-skin";
 const listeners = new Set<() => void>();
+// Painters read colors every frame; a computed-style lookup each time costs
+// a style recalc. The cache empties when the skin changes.
+const varCache = new Map<string, string>();
+
 let current: Skin = read();
 
 function read(): Skin {
@@ -43,6 +47,7 @@ export function resolvedSkin(s: Skin = current): Exclude<Skin, "system"> {
 
 function apply() {
   document.documentElement.setAttribute("data-skin", resolvedSkin());
+  varCache.clear();
   for (const l of listeners) l();
 }
 
@@ -90,5 +95,11 @@ export function useSkin(): Skin {
 
 /** Read a CSS custom property from the root (for canvas painters). */
 export function cssVar(name: string): string {
-  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  let v = varCache.get(name);
+  if (v === undefined) {
+    v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    // An empty read may be a sheet not yet loaded: only cache real values.
+    if (v) varCache.set(name, v);
+  }
+  return v;
 }

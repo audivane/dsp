@@ -6,12 +6,12 @@ use super::chain::ActiveChain;
 use super::cmd::{PlayMode, RtDspCmd};
 use super::swap::{SwapPhase, Transition};
 use crate::engine::measure::BlockCtx;
-use audivane_dsp_core::bypass::f32_to_i32;
 use audivane_dsp_core::chain::Side;
+use audivane_dsp_core::output::bypass::f32_to_i32;
 use audivane_io_core::driver::EngineAudioProcessor;
-use audivane_io_core::varispeed_rt::VarispeedPort;
+use audivane_io_core::varispeed::rt::VarispeedPort;
 use audivane_protocol::RateRatio;
-use audivane_protocol::ipc::{AbSide, SinkChoice};
+use audivane_protocol::ipc::{AbSide, OutputChannels, SinkChoice};
 use std::sync::atomic::Ordering;
 
 impl DaemonProcessor {
@@ -60,6 +60,14 @@ impl DaemonProcessor {
 }
 
 impl EngineAudioProcessor for DaemonProcessor {
+    fn note_output_route(&mut self, device: &str, pair: OutputChannels) {
+        self.measure.note_output_route(device, pair);
+    }
+
+    fn set_device_period(&mut self, period_out: u32) {
+        self.device_period = (period_out != 0).then_some(period_out);
+    }
+
     fn note_processing_load(&mut self, load: f64) {
         if load.is_finite() && load >= 0.0 {
             self.last_processing_load = Some(load);
@@ -93,6 +101,16 @@ impl EngineAudioProcessor for DaemonProcessor {
         while let Ok(cmd) = self.cmd_rx.pop() {
             match cmd {
                 RtDspCmd::AbSelect { side, crossfade_ms } => {
+                    // With a builder, only it writes the incoming side. A
+                    // queued command can outlive the pair it addressed.
+                    if let Some(selects) = &mut self.ab_selects {
+                        if !selects.receive() {
+                            continue;
+                        }
+                    } else {
+                        self.ab_side
+                            .store(crate::engine::side_to_u8(side), Ordering::Release);
+                    }
                     let s = match side {
                         AbSide::A => Side::A,
                         AbSide::B => Side::B,
@@ -111,13 +129,6 @@ impl EngineAudioProcessor for DaemonProcessor {
                             pending_new.ab_select(s, frames)
                         }
                     }
-                    self.ab_side.store(
-                        match side {
-                            AbSide::A => 0,
-                            AbSide::B => 1,
-                        },
-                        Ordering::Release,
-                    );
                 }
                 RtDspCmd::AbLevel { offset_db } => {
                     // Every pair that may play: the audible one, any in a
@@ -143,6 +154,7 @@ impl EngineAudioProcessor for DaemonProcessor {
         // The tee: followers' rings, the alignment. Nothing streams (a
         // prime, a pause): the master's map restarts.
         if self.multi_device_hooks() {
+            self.tee.set_measuring(!self.measure.idle());
             self.tee.poll_cmds(self.active_rate);
             self.vs.set_command_lead(self.tee.command_lead_frames());
             self.vs.set_followed(self.tee.is_active());
@@ -362,6 +374,17 @@ impl EngineAudioProcessor for DaemonProcessor {
         }
         self.vs.publish();
         self.publish_stage_overlap_delay(active_sink, ratio);
+        let live = active_sink == SinkChoice::Dsp && self.plays_active(active_sink, ratio);
+        let recent = if matches!(self.swap_phase, SwapPhase::Idle) {
+            self.processing_load.unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        self.meters.cpu_projection.publish(
+            self.active_swap_seq,
+            live.then(|| self.active_chain.callback_projection(recent))
+                .flatten(),
+        );
     }
 
     fn run_selftest_direct(&mut self, in_samples: &[f32], out_samples: &mut [i32]) {
@@ -419,6 +442,12 @@ impl EngineAudioProcessor for DaemonProcessor {
     fn stream_prepared(&mut self) {
         self.restart_measurement_output();
         self.tee.new_stream();
+    }
+
+    fn output_queue_discarded(&mut self) {
+        // The driver has already reset DSP history.
+        self.measure.take_reset_on_restart();
+        self.measure.output_restarted();
     }
 
     fn device_reopened(&mut self) {

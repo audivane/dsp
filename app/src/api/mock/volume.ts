@@ -1,7 +1,7 @@
 // Volume: the digital volume, level changes and the guarded/legacy writes.
 
 import { clone } from "./fixtures";
-import { mockAmpClipDb } from "../mockHarmonics";
+import { mockAmpClipDb } from "./mockHarmonics";
 import type { EngineConfig, VolumeStatus } from "../types";
 import type { MockDaemon } from "./daemon";
 

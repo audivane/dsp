@@ -121,7 +121,7 @@ pub(crate) fn stored_path(path: PathBuf) -> PathBuf {
 /// other modes).
 pub(crate) fn load_crossfeed_brir(
     cf: Option<&CrossfeedConfig>,
-) -> Result<Option<audivane_dsp_core::binaural::BinauralSet>, String> {
+) -> Result<Option<audivane_dsp_core::stereo::binaural::BinauralSet>, String> {
     let Some(cf) = cf.filter(|c| c.wants_binaural()) else {
         return Ok(None);
     };
@@ -139,7 +139,7 @@ pub(crate) fn load_crossfeed_brir(
 pub(crate) fn summarize_crossfeed(
     cf: Option<&CrossfeedConfig>,
     rate: XfRate,
-    brir: Option<&audivane_dsp_core::binaural::BinauralSet>,
+    brir: Option<&audivane_dsp_core::stereo::binaural::BinauralSet>,
 ) -> String {
     let Some(cf) = cf else {
         return "off".to_string();
@@ -155,38 +155,43 @@ pub(crate) fn summarize_crossfeed(
         XfRate::Active(r) => (r, String::new()),
         XfRate::Assumed(r) => (r, format!(", assuming {r} Hz")),
     };
-    let level =
-        audivane_dsp_core::crossfeed::Crossfeed::try_new_with(cf, f64::from(hz), 2, 1024, brir)
-            .map(|stage| {
-                // A measured crossfeed's rows are what the convolution
-                // guards hold to the boost cap: name the loudest.
-                let sine = stage
-                    .binaural_conv_irs()
-                    .map(|irs| {
-                        audivane_dsp_core::conv_safety::row_gains(&irs, f64::from(hz), 2, 20.0)
-                    })
-                    .and_then(|g| {
-                        g.into_iter().max_by(|a, b| {
-                            a.peak_db
-                                .partial_cmp(&b.peak_db)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        })
-                    })
-                    .map(|g| {
-                        format!(
-                            ", sine peak {:+.2} dB on {}",
-                            g.peak_db,
-                            if g.output == 0 { "L" } else { "R" }
-                        )
-                    })
-                    .unwrap_or_default();
+    let level = audivane_dsp_core::stereo::crossfeed::Crossfeed::try_new_with(
+        cf,
+        f64::from(hz),
+        2,
+        1024,
+        brir,
+    )
+    .map(|stage| {
+        // A measured crossfeed's rows are what the convolution
+        // guards hold to the boost cap: name the loudest.
+        let sine = stage
+            .binaural_conv_irs()
+            .map(|irs| {
+                audivane_dsp_core::convolution::safety::row_gains(&irs, f64::from(hz), 2, 20.0)
+            })
+            .and_then(|g| {
+                g.into_iter().max_by(|a, b| {
+                    a.peak_db
+                        .partial_cmp(&b.peak_db)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            })
+            .map(|g| {
                 format!(
-                    ", level {:+.2} dB, worst case {:+.2} dB{sine}{assumed}",
-                    stage.level_db(),
-                    stage.peak_gain_db()
+                    ", sine peak {:+.2} dB on {}",
+                    g.peak_db,
+                    if g.output == 0 { "L" } else { "R" }
                 )
             })
             .unwrap_or_default();
+        format!(
+            ", level {:+.2} dB, worst case {:+.2} dB{sine}{assumed}",
+            stage.level_db(),
+            stage.peak_gain_db()
+        )
+    })
+    .unwrap_or_default();
     let width = if cf.width_active() {
         let side = if cf.width > 0.0 {
             format!("side {:+.1} dB", 20.0 * cf.width.log10())
@@ -224,7 +229,7 @@ pub(crate) fn summarize_crossfeed(
         CrossfeedMode::Binaural => {
             let (src, pos) = match brir {
                 Some(set) => {
-                    let p = |name: &str, who: &audivane_dsp_core::binaural::BinauralPosition| {
+                    let p = |name: &str, who: &audivane_dsp_core::stereo::binaural::BinauralPosition| {
                         format!(
                             "{name} {:+.1}°/{:+.1}° ({:.1}° off, {:.2} m)",
                             who.azimuth_deg, who.elevation_deg, who.distance_deg, who.distance_m

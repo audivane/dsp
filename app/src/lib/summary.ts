@@ -3,9 +3,9 @@
 import type { ConvolutionConfig, DesignPlan, EngineConfig, FilterPreset, FractionalBridge, RateRatio, RateTarget, UpsamplerConfig } from "../api/types";
 import type { IrInfo } from "../api/transport";
 import { convList, irPaths } from "./chain";
-import { presetSummary } from "./filterPresets";
-import { RECOMMENDED_PRESET, designSummary, planLatencyMs } from "./filterDesign";
-import { RECOMMENDED_LABEL, isRecommendedUpsampler } from "./upsamplerRecommended";
+import { presetSummary } from "./upsampling/filterPresets";
+import { RECOMMENDED_PRESET, designSummary, planLatencyMs } from "./upsampling/filterDesign";
+import { RECOMMENDED_LABEL, isRecommendedUpsampler } from "./upsampling/upsamplerRecommended";
 import { fmtRate, fmtSampleFormat, fmtTaps } from "./format";
 
 /** "×4" for integer ratios, "160/147" otherwise. */

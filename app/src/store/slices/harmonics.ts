@@ -3,7 +3,7 @@
 import type { HarmonicsFitStatus } from "../../api/generated";
 import type { AppStore } from "../store";
 import { isUnknownMethod } from "../../api/transport";
-import type { CircuitPreset, HarmonicsConfig, HarmonicsLive, HarmonicsPreset, HarmonicsReadout, HarmonicsSpectrum, HarmonicsSpectrumTrace, HarmonicsSystem } from "../../api/types";
+import type { CircuitPreset, HarmonicsConfig, HarmonicsLive, HarmonicsPreset, HarmonicsReadout, HarmonicsSpectrum, HarmonicsSpectrumBins, HarmonicsSpectrumTrace, HarmonicsSystem } from "../../api/types";
 
 export const harmonicsMethods = {
   /** The built-in harmonics presets (`harmonics_presets`), fetched once; [] from an engine without them. */
@@ -108,7 +108,19 @@ export const harmonicsMethods = {
     const p = this.spectrumQueue.then(run, run);
     this.spectrumQueue = p.catch(() => undefined);
     return p;
-  }
+  },
+
+  /**
+   * As `harmonicsSpectrum` with `range_hz`: each line's bins over `rangeHz`
+   * from the engine's cache (a line it no longer holds comes back `null`).
+   * In the same queue, so it never supersedes a full call.
+   */
+  harmonicsSpectrumBins(config: HarmonicsConfig, freqHz: number, levelDbfs: number, traces: HarmonicsSpectrumTrace[], rangeHz: [number, number], current: () => boolean = () => true): Promise<HarmonicsSpectrumBins> {
+    const run = () => (current() ? this.call<HarmonicsSpectrumBins>("harmonics_spectrum", { config, freq_hz: freqHz, level_dbfs: levelDbfs, traces, range_hz: rangeHz }) : Promise.reject(new Error("stale")));
+    const p = this.spectrumQueue.then(run, run);
+    this.spectrumQueue = p.catch(() => undefined);
+    return p;
+  },
 } satisfies ThisType<AppStore>;
 
 export type HarmonicsSlice = typeof harmonicsMethods;

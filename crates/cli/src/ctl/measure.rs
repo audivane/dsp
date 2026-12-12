@@ -5,6 +5,7 @@ use audivane_protocol::ipc::{
     MeasureChain, MeasureExpect, MeasurePlayRequest, MeasureResult, MeasureRunOutcome,
     MeasureRunReply, MeasureRunRequest, MeasureState, MeasureStatus, MeasureStopTarget, RpcError,
 };
+use std::collections::BTreeMap;
 
 #[derive(Subcommand, Debug)]
 pub enum MeasureCommand {
@@ -80,6 +81,45 @@ pub struct MeasurePlayArgs {
     /// The calibration revision that must be playing when the job arms.
     #[arg(long, requires_all = ["id", "active"])]
     pub expect_calibration_revision: Option<String>,
+    /// Confirmed zero-based physical left and right channels for each routed device.
+    #[arg(
+        long = "expect-output-pair",
+        requires = "id",
+        value_name = "DEVICE:LEFT:RIGHT"
+    )]
+    pub expect_output_pairs: Vec<String>,
+}
+
+fn parse_output_pairs(entries: &[String]) -> Result<BTreeMap<String, OutputChannels>, String> {
+    let mut pairs = BTreeMap::new();
+    for entry in entries {
+        let parse = || {
+            let (device_and_left, right) = entry.rsplit_once(':')?;
+            let (device, left) = device_and_left.rsplit_once(':')?;
+            let device = device.trim();
+            if device.is_empty() || device == "master" {
+                return None;
+            }
+            Some((
+                device,
+                OutputChannels([left.parse().ok()?, right.parse().ok()?]),
+            ))
+        };
+        let Some((device, pair)) = parse() else {
+            return Err(format!(
+                "--expect-output-pair {entry}: expected a resolved DEVICE:LEFT:RIGHT"
+            ));
+        };
+        if let Some(error) = pair.error() {
+            return Err(format!("--expect-output-pair {entry}: {error}"));
+        }
+        if pairs.insert(device.to_owned(), pair).is_some() {
+            return Err(format!(
+                "--expect-output-pair: device {device} is listed twice"
+            ));
+        }
+    }
+    Ok(pairs)
 }
 
 /// `DEV:CH`: the channel after the last colon (device names hold colons).
@@ -259,6 +299,24 @@ pub(crate) fn measure_dispatch(
                 Err(message) if scoped_play => return wire_error(json, "route_invalid", &message),
                 Err(message) => return Err(CtlError::Other(anyhow::anyhow!(message))),
             };
+            let output_pairs = match parse_output_pairs(&a.expect_output_pairs) {
+                Ok(pairs) if pairs.is_empty() => None,
+                Ok(pairs) => Some(pairs),
+                Err(message) => return wire_error(json, "invalid_params", &message),
+            };
+            if output_pairs.is_some() {
+                let status = match client.call(Call::Status) {
+                    Ok(status) => status,
+                    Err(error) => return print_outcome(Err(error), json),
+                };
+                if status["measure_output_pairs"].as_bool() != Some(true) {
+                    return wire_error(
+                        json,
+                        "unsupported",
+                        "update Audivane DSP to enforce confirmed measurement output pairs",
+                    );
+                }
+            }
             let file = std::fs::canonicalize(&a.file)
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or(a.file);
@@ -282,6 +340,7 @@ pub(crate) fn measure_dispatch(
                 let expect = MeasureExpect {
                     main_device: a.expect_main_device,
                     calibration_revision: a.expect_calibration_revision,
+                    output_pairs,
                 };
                 let reply = scoped(
                     client,
@@ -451,4 +510,95 @@ fn wire_error(json: bool, code: &str, message: &str) -> CtlResult<i32> {
         eprintln!("{message}");
     }
     Ok(1)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use serde_json::json;
+
+    #[derive(Parser)]
+    struct Args {
+        #[command(subcommand)]
+        command: MeasureCommand,
+    }
+
+    #[test]
+    fn output_pairs_require_daemon_support_before_play_is_sent() {
+        for supported in [false, true] {
+            let (socket, daemon) = UnixStream::pair().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut client = Client {
+                reader: BufReader::new(socket.try_clone().unwrap()),
+                stream: socket,
+                next_id: 1,
+            };
+            let server = std::thread::spawn(move || {
+                daemon
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut daemon = BufReader::new(daemon);
+                let mut line = String::new();
+                daemon.read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], "status");
+                let mut status = json!({"measure_run": true});
+                if supported {
+                    status["measure_output_pairs"] = json!(true);
+                }
+                writeln!(
+                    daemon.get_mut(),
+                    "{}",
+                    json!({"id": request["id"], "ok": status}),
+                )
+                .unwrap();
+                line.clear();
+                let n = daemon.read_line(&mut line).unwrap();
+                if supported {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(request["method"], "measure_run");
+                    assert_eq!(
+                        request["params"]["expect"]["output_pairs"],
+                        json!({"hw:CARD=USB,DEV=0": [2, 3], "hw:CARD=USB_1,DEV=0": [4, 5]})
+                    );
+                    writeln!(
+                        daemon.get_mut(),
+                        "{}",
+                        json!({"id": request["id"], "ok": {
+                            "instance": "test", "result": "error",
+                            "code": "precondition_failed", "reason": "output_pair",
+                            "message": "test refusal"
+                        }}),
+                    )
+                    .unwrap();
+                } else {
+                    assert_eq!(n, 0, "play was sent to an older daemon");
+                }
+            });
+            let args = Args::parse_from([
+                "measure",
+                "play",
+                "stim.wav",
+                "--id",
+                "opaque",
+                "--route",
+                "master:0",
+                "--route",
+                "hw:CARD=USB_1,DEV=0:0",
+                "--expect-output-pair",
+                "hw:CARD=USB,DEV=0:2:3",
+                "--expect-output-pair",
+                "hw:CARD=USB_1,DEV=0:4:5",
+            ]);
+            assert_eq!(
+                measure_dispatch(&mut client, args.command, true).ok(),
+                Some(1)
+            );
+            drop(client);
+            server.join().unwrap();
+        }
+    }
 }

@@ -15,6 +15,24 @@
 //! idle endpoint keep real time.
 
 use audivane_protocol::ipc::SinkChoice;
+use std::sync::Arc;
+
+/// The rates each endpoint plays now ([`PublishedRates`]).
+pub type RateSource = Arc<dyn Fn() -> PublishedRates + Send + Sync>;
+
+/// What an open lands on per endpoint (DSP, Direct) on the probed device
+/// (`None` until a device was probed), and the probe's generation: it
+/// moves whenever the probe is dropped (another device, route or
+/// format), so a player forgets what the DAC refused before.
+#[derive(Clone, Debug, Default)]
+pub struct PublishedRates {
+    pub generation: u32,
+    pub lists: Option<[Vec<u32>; 2]>,
+}
+use std::sync::atomic::{AtomicU32, AtomicUsize};
+
+/// The rate an idle endpoint reports (the Windows shared format).
+pub(crate) static IDLE_RATE: AtomicU32 = AtomicU32::new(48_000);
 
 /// Index of the DSP endpoint in the per-endpoint arrays.
 pub const EP_DSP: usize = 0;
@@ -108,8 +126,22 @@ pub trait EndpointBackend: Send + 'static {
     /// Take any snapshot the control worker has published.
     fn refresh_state(&mut self) {}
 
-    /// Exchange heartbeat while the DAC is stopped or the chain is preparing.
-    fn maintain(&mut self) {}
+    /// Record a planned reopen before closing the old DAC.
+    fn prepare_reopen(&mut self, _reopen: u64, _inhibit: &Arc<AtomicUsize>) {}
+
+    /// Lend the exchange slot to the endpoint worker during the DAC open.
+    fn begin_open(&mut self, _reopen: u64) {}
+
+    /// Revoke the loan before changing the clock or taking new frames.
+    fn end_open(&mut self) {}
+
+    /// Refresh metadata and send a heartbeat when allowed.
+    fn maintain(&mut self, _heartbeat: bool) {}
+
+    /// DAC startup is still waiting for the exchange slot after a planned open.
+    fn reopen_slot_pending(&self) -> bool {
+        false
+    }
 
     /// The backend is ready for the first kept frames of this stream.
     fn ready(&self, _ep: usize) -> bool {
@@ -141,6 +173,29 @@ pub trait EndpointBackend: Send + 'static {
         false
     }
 
+    /// The DAC was lost (unplugged, invalidated). Audio thread; must not
+    /// block.
+    fn dac_lost(&mut self) {}
+
+    /// The DAC cannot play `ep`'s stream `seq` at its rate (the device
+    /// refused the open). Audio thread; must not block.
+    fn stream_refused(&mut self, _ep: usize, _seq: u64) {}
+
+    /// The DAC plays `ep`'s stream `seq` at its rate (started for it, or
+    /// already running when it took over). Called every written period;
+    /// audio thread, must not block.
+    fn stream_started(&mut self, _ep: usize, _seq: u64) {}
+
+    /// Direct plays only rates the DAC takes natively (no conversion):
+    /// its players pick another rate themselves.
+    fn direct_native_only(&self) -> bool {
+        false
+    }
+
+    /// Where to read the rates each endpoint plays. Called before
+    /// [`Self::set_volume_port`].
+    fn set_rate_source(&mut self, _rates: RateSource) {}
+
     /// Start endpoint control before passing this backend to the audio thread.
     fn set_volume_port(&mut self, _port: crate::driver::SinkVolumePort) {}
 
@@ -167,8 +222,20 @@ impl EndpointBackend for Box<dyn EndpointBackend> {
     fn refresh_state(&mut self) {
         (**self).refresh_state();
     }
-    fn maintain(&mut self) {
-        (**self).maintain();
+    fn prepare_reopen(&mut self, reopen: u64, inhibit: &Arc<AtomicUsize>) {
+        (**self).prepare_reopen(reopen, inhibit);
+    }
+    fn begin_open(&mut self, reopen: u64) {
+        (**self).begin_open(reopen);
+    }
+    fn end_open(&mut self) {
+        (**self).end_open();
+    }
+    fn maintain(&mut self, heartbeat: bool) {
+        (**self).maintain(heartbeat);
+    }
+    fn reopen_slot_pending(&self) -> bool {
+        (**self).reopen_slot_pending()
     }
     fn ready(&self, ep: usize) -> bool {
         (**self).ready(ep)
@@ -187,6 +254,21 @@ impl EndpointBackend for Box<dyn EndpointBackend> {
     }
     fn direct_pcm32(&self) -> bool {
         (**self).direct_pcm32()
+    }
+    fn dac_lost(&mut self) {
+        (**self).dac_lost();
+    }
+    fn stream_refused(&mut self, ep: usize, seq: u64) {
+        (**self).stream_refused(ep, seq);
+    }
+    fn stream_started(&mut self, ep: usize, seq: u64) {
+        (**self).stream_started(ep, seq);
+    }
+    fn direct_native_only(&self) -> bool {
+        (**self).direct_native_only()
+    }
+    fn set_rate_source(&mut self, rates: RateSource) {
+        (**self).set_rate_source(rates);
     }
     fn set_volume_port(&mut self, port: crate::driver::SinkVolumePort) {
         (**self).set_volume_port(port);

@@ -74,9 +74,10 @@
 //! levels of the law with and without it agree within 0.01 dB here) and by
 //! its minimum phase in the engine.
 
-use super::{
-    ORDERS, Pentode, Triode, dct, json_escape, model_output, normalized_orders, num, solve_plate,
-};
+use super::ORDERS;
+use super::devices::{Pentode, SharedPpMosfet, Triode, solve_plate};
+use super::json::{json_escape, num};
+use super::projection::{cheb_deriv_at_zero, dct, model_output, normalized_orders};
 use audivane_dsp_core::Complex64;
 use std::f64::consts::PI;
 use std::fmt::Write as _;
@@ -115,7 +116,7 @@ const FIT_FLOOR_DB: f64 = -100.0;
 /// Samples per period of the DFT over the curve.
 const DFT_POINTS: usize = 512;
 /// Transition width between `exponent` (`|z| >= 1`) and `low_exponent`
-/// (`|z| < 1`), matching `harmonics_load.rs`.
+/// (`|z| < 1`), matching `harmonics/layer/load.rs`.
 const LOW_KNEE: f64 = 0.25;
 
 /// The device on the output stage.
@@ -133,7 +134,7 @@ pub(crate) enum Device {
         swing: f64,
     },
     /// Shared-node complementary class-A MOSFET source-follower pair.
-    SharedPpMosfet(super::SharedPpMosfet),
+    SharedPpMosfet(SharedPpMosfet),
 }
 
 impl Device {
@@ -295,7 +296,7 @@ impl PowerStage {
 
 /// The power stages of the sweep (archetypes of the presets they stand for).
 pub(crate) fn power_stages() -> Vec<PowerStage> {
-    use super::{OTL_TRIODE, POWER_PENTODE, POWER_TRIODE};
+    use super::devices::{OTL_TRIODE, POWER_PENTODE, POWER_TRIODE};
     let pentode = Device::Pentode(POWER_PENTODE, 250.0);
     let triode = Device::Triode(POWER_TRIODE);
     let otl_cf = Device::CathodeFollower(OTL_TRIODE);
@@ -303,7 +304,7 @@ pub(crate) fn power_stages() -> Vec<PowerStage> {
         degeneration: 30.0,
         swing: 0.8,
     };
-    let pp_mosfet = Device::SharedPpMosfet(super::SharedPpMosfet::new(
+    let pp_mosfet = Device::SharedPpMosfet(SharedPpMosfet::new(
         1.0, 0.1, 20.0, 0.27, 0.002, 0.5, 8.0, 12.8,
     ));
     let stage =
@@ -463,11 +464,11 @@ fn distortion(h: &[f64; ORDERS + 1], v: f64) -> f64 {
 fn linear_slope(h: &[f64; ORDERS + 1]) -> f64 {
     1.0 + (3..=ORDERS)
         .step_by(2)
-        .map(|k| h[k] * super::cheb_deriv_at_zero(k))
+        .map(|k| h[k] * cheb_deriv_at_zero(k))
         .sum::<f64>()
 }
 
-/// Smooth overdrive matching `harmonics_load::overdrive`.
+/// Smooth overdrive matching `harmonics::layer::load::overdrive`.
 fn overdrive(v: f64) -> (f64, f64) {
     let v2 = v * v;
     let g = (1.0 + v2 * v2).sqrt().sqrt();
@@ -476,7 +477,7 @@ fn overdrive(v: f64) -> (f64, f64) {
 
 /// The engine's layer for a tone of amplitude `a` with the emphasis `g`
 /// at its frequency: complex amplitudes of `L a cos θ + scale * D(w)` under
-/// smooth overdrive (matching `harmonics_load.rs`).
+/// smooth overdrive (matching `harmonics/layer/load.rs`).
 pub(crate) fn layer_tone(h: &[f64; ORDERS + 1], a: f64, g: Complex64) -> [Complex64; ORDERS + 1] {
     let l = linear_slope(h);
     let (m, ph) = (g.norm(), g.arg());
@@ -492,7 +493,7 @@ pub(crate) enum Law {
     /// Symmetric: `g = z^(−β)`.
     Power(f64),
     /// Asymmetric (`exponent` above `|z| = 1`, `low_exponent` below), with
-    /// smooth transition `LOW_KNEE` matching `harmonics_load::emphasis_db`.
+    /// smooth transition `LOW_KNEE` matching `harmonics::layer::load::emphasis_db`.
     Asymmetric(f64, f64),
     /// The first-order triode theory, `g = (r + 1) / (r + z)`, `r = r_p / R_0`.
     Triode(f64),
@@ -1188,7 +1189,7 @@ mod tests {
     /// of the Koren cascade (~2.1 % H2) at 32 ohm.
     #[test]
     fn otl_cascade_matches_koren_down_to_32_ohm() {
-        use super::super::{HIGH_MU_TRIODE, OTL_TRIODE};
+        use super::super::devices::{HIGH_MU_TRIODE, OTL_TRIODE};
         use audivane_dsp_core::harmonics::wiring_spectrum;
         use audivane_protocol::DitherKind;
         use audivane_protocol::ipc::{HarmonicsSpectrumTrace, HarmonicsSpectrumWord};
@@ -1232,6 +1233,8 @@ mod tests {
         let word = HarmonicsSpectrumWord {
             bits: 32,
             dither: DitherKind::None,
+            source_bits: None,
+            source_rate_hz: None,
         };
         let s = wiring_spectrum(
             &cfg,

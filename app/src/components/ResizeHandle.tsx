@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { clampPlotHeight } from "../lib/plotHeight";
+import { clampPlotHeight } from "../lib/plot/plotHeight";
 
 export interface ResizeHandleProps {
   label: string;

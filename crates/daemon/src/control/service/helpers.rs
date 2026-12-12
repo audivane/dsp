@@ -3,22 +3,18 @@
 use super::*;
 
 impl Service {
-    /// A mutation's reply: `null`, or `{"notes": [..]}` with the
-    /// convolution guards' warnings of the config it applied.
     pub(super) fn conv_notes_reply(&self) -> Result<Value, RpcError> {
-        let notes: Vec<Value> = self
-            .engine
-            .conv_warnings()
-            .into_iter()
-            .map(|w| Value::String(w.message))
-            .collect();
-        if notes.is_empty() {
-            return Ok(Value::Null);
-        }
-        let mut object = serde_json::Map::new();
-        object.insert("notes".into(), Value::Array(notes));
-        Ok(Value::Object(object))
+        Ok(conv_notes(self.engine.conv_warnings()))
     }
+}
+
+/// A mutation's reply with the convolution warnings of the config it applied.
+pub(super) fn conv_notes(warnings: Vec<audivane_protocol::ipc::ConvWarning>) -> Value {
+    if warnings.is_empty() {
+        return Value::Null;
+    }
+    let notes: Vec<_> = warnings.into_iter().map(|w| w.message).collect();
+    serde_json::json!({ "notes": notes })
 }
 
 pub(super) fn with_notes(mut value: Value, notes: Vec<String>) -> Result<Value, RpcError> {

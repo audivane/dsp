@@ -1,18 +1,23 @@
 import { useEffect, useRef, useState } from "react";
+import type { LimiterStatus } from "../api/types";
 import { fmtDb } from "../lib/format";
 import { meterChainGainDb, meterStore, metersSettled, quietMeters } from "../store/meters";
 import { useApp } from "../store/store";
 import { cssVar } from "../theme";
+import { canvasScale, onCanvasScaleChange } from "../lib/plot/canvasScale";
+import { liveFrameDue } from "../lib/plot/frameCap";
 
 const FLOOR = -60;
 const HOLD_MS = 1500;
 const FALL_DB_PER_S = 24;
 const CLIP_YELLOW_DB = -6;
 const CLIP_RED_DB = -0.1;
-/** Readouts are fixed-width (see `.meters .readout` in app.css) so a changing
+/** Readouts are fixed-width (see `.meters .readout` in styles/statusbar.css) so a changing
  *  number never shifts the bars; values are clamped to fit, e.g.
  *  "chain −99.9 dB" / "peak +99.9 dBFS". */
 const READOUT_MAX_DB = 99.9;
+/** The numbers change at most this often: faster is unreadable and costs a layout each time. */
+const TEXT_MS = 100;
 
 const pct = (db: number) => Math.max(0, Math.min(1, (db - FLOOR) / -FLOOR));
 const YELLOW_AT = pct(CLIP_YELLOW_DB);
@@ -60,15 +65,20 @@ export function Meters() {
     // with signal, a clip reset, a resize or a theme change.
     let sleeping = false;
     let paintedLimiter = false;
+    let paintedAt = -Infinity;
+    let textAt = -Infinity;
+    // Clip counts only move with a report or a reset.
+    let clipsDirty = true;
     const wake = () => {
       if (!sleeping) return;
       sleeping = false;
       last = performance.now();
+      paintedAt = -Infinity;
       raf = requestAnimationFrame(frame);
     };
     const resize = () => {
       const r = cv.getBoundingClientRect();
-      const d = window.devicePixelRatio || 1;
+      const d = canvasScale();
       w = r.width;
       h = r.height;
       cv.width = Math.round(w * d);
@@ -79,6 +89,7 @@ export function Meters() {
     };
     const ro = new ResizeObserver(resize);
     ro.observe(cv);
+    const offScale = onCanvasScaleChange(resize);
     const mo = new MutationObserver(() => {
       readColors();
       wake();
@@ -90,6 +101,11 @@ export function Meters() {
     let lastHrWarn = false;
     let lastClipKey = "0:0";
     const frame = (now: number) => {
+      if (!liveFrameDue(now, paintedAt)) {
+        raf = requestAnimationFrame(frame);
+        return;
+      }
+      paintedAt = now;
       const dt = Math.min(0.1, (now - last) / 1000);
       last = now;
       const m = meterStore.latest;
@@ -106,6 +122,39 @@ export function Meters() {
         }
       }
       paint();
+      const rawHr = fresh ? meterChainGainDb(m.meters) : null;
+      if (rawHr !== null) {
+        hrSmooth = hrSmooth === null ? rawHr : hrSmooth + (rawHr - hrSmooth) * Math.min(1, dt * 8);
+      } else {
+        // Silent, stale, or the chain is not in the path (Direct / Bypass).
+        hrSmooth = null;
+      }
+      const lim = fresh ? m.meters.limiter : undefined;
+      const settle = (!fresh || quietMeters(m.meters, FLOOR)) && metersSettled(ch, FLOOR) && hrSmooth === null;
+      // The last frame before sleeping always writes, so the numbers rest on the final values.
+      if (settle || now - textAt >= TEXT_MS) {
+        textAt = now;
+        writeText(hrSmooth, lim);
+      }
+
+      if (clipsDirty) {
+        clipsDirty = false;
+        const [cL, cR] = meterStore.clipsPerChannel(2);
+        const clipKey = `${cL}:${cR}`;
+        if (clipKey !== lastClipKey) {
+          lastClipKey = clipKey;
+          setClips([cL, cR]);
+        }
+      }
+
+      paintedLimiter = limiterOnRef.current && !!lim?.active;
+      if (settle) {
+        sleeping = true;
+        return;
+      }
+      raf = requestAnimationFrame(frame);
+    };
+    const writeText = (hrSmooth: number | null, lim: LimiterStatus | undefined) => {
       const pk = Math.max(ch[0].hold, ch[1].hold);
       // Clamped so the text never outgrows its fixed-width box (15ch).
       const text = pk <= FLOOR + 0.5 ? "peak −∞" : `peak ${fmtDb(Math.min(pk, READOUT_MAX_DB), 1, pk > 0)} dBFS`;
@@ -114,13 +163,6 @@ export function Meters() {
         lastText = text;
       }
 
-      const rawHr = fresh ? meterChainGainDb(m.meters) : null;
-      if (rawHr !== null) {
-        hrSmooth = hrSmooth === null ? rawHr : hrSmooth + (rawHr - hrSmooth) * Math.min(1, dt * 8);
-      } else {
-        // Silent, stale, or the chain is not in the path (Direct / Bypass).
-        hrSmooth = null;
-      }
       const hrText =
         hrSmooth === null ? "chain -" : `chain ${fmtDb(Math.max(-READOUT_MAX_DB, Math.min(READOUT_MAX_DB, hrSmooth)), 1)} dB`;
       const hrWarn = hrSmooth !== null && hrSmooth > 0.05;
@@ -132,7 +174,6 @@ export function Meters() {
       }
 
       // Limiter gain reduction, only while the limiter is in the path.
-      const lim = fresh ? m.meters.limiter : undefined;
       const grEl = gr.current;
       if (grEl) {
         const show = limiterOnRef.current && !!lim?.active;
@@ -145,22 +186,9 @@ export function Meters() {
           if (grEl.classList.contains("idle") !== idle) grEl.classList.toggle("idle", idle);
         }
       }
-
-      const [cL, cR] = meterStore.clipsPerChannel(2);
-      const clipKey = `${cL}:${cR}`;
-      if (clipKey !== lastClipKey) {
-        lastClipKey = clipKey;
-        setClips([cL, cR]);
-      }
-
-      paintedLimiter = limiterOnRef.current && !!lim?.active;
-      if ((!fresh || quietMeters(m.meters, FLOOR)) && metersSettled(ch, FLOOR) && hrSmooth === null) {
-        sleeping = true;
-        return;
-      }
-      raf = requestAnimationFrame(frame);
     };
     const offChange = meterStore.onChange(() => {
+      clipsDirty = true;
       const m = meterStore.latest;
       // A quiet report while asleep changes nothing on screen, unless the
       // limiter came or went.
@@ -232,6 +260,7 @@ export function Meters() {
       cancelAnimationFrame(raf);
       offChange();
       ro.disconnect();
+      offScale();
       mo.disconnect();
     };
   }, []);

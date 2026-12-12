@@ -1,9 +1,14 @@
-//! The engine handle: the control-plane trait, varispeed status, the followers
-//! and shutdown (start-up is in `start`).
+//! The engine handle owns the driver, workers and shared control state.
+//! Startup and status assembly are in `start` and `status`.
 
 mod start;
+mod status;
 
+pub use status::VarispeedStatus;
+
+use super::builder::ChainBuild;
 use super::*;
+use crate::api::{RatePlan, StagedChainEdit};
 
 /// Seed the initial per-rate plan before the first chain is built at start-up.
 /// Skips the CPU benchmark when DSP or the upsampler is off.
@@ -39,7 +44,9 @@ pub struct RealEngine {
     driver: PlatformDriver,
     device_name: Mutex<String>,
     reaper_stop: Arc<AtomicBool>,
+    #[cfg(test)]
     reaper_paused: Arc<AtomicBool>,
+    #[cfg(test)]
     rt_drain_paused: Arc<AtomicBool>,
     reaper_thread: Mutex<Option<JoinHandle<()>>>,
     /// What the varispeed stage applies (the RT thread publishes it).
@@ -50,92 +57,6 @@ pub struct RealEngine {
     /// Old measurement jobs an audio thread had not handed back when their
     /// run ended: the reaper drops each once it has.
     measure_retired: Arc<Mutex<Vec<Arc<measure::MeasureJob>>>>,
-}
-
-/// Varispeed status for the control plane: the applied state, the driver's
-/// scheduling, `rt_load_max`, and why the last stage build was refused.
-#[derive(Clone, Debug, PartialEq)]
-pub struct VarispeedStatus {
-    pub applied: varispeed::VarispeedAppliedSnapshot,
-    pub driver: audivane_io_core::varispeed_rt::VarispeedDriverSnapshot,
-    pub rt_load_max: f64,
-    pub error: Option<String>,
-}
-
-/// Turn the RT applied state, the driver's scheduler snapshot and the
-/// host-accepted request into the protocol's
-/// [`audivane_protocol::ipc::VarispeedStatus`].
-///
-/// `requested` and `enabled` come from the host-accepted request, so idle,
-/// Direct, DSP-off and underfeed/overload holds never overwrite what the caller
-/// asked for; `active`, `speed` and `target` come strictly from the RT-applied
-/// state (`1.0` while inactive).
-fn build_varispeed_status(
-    applied: varispeed::VarispeedAppliedSnapshot,
-    driver: audivane_io_core::varispeed_rt::VarispeedDriverSnapshot,
-    host_enabled: bool,
-    host_requested: f64,
-    error: Option<String>,
-) -> audivane_protocol::ipc::VarispeedStatus {
-    use audivane_io_core::varispeed_rt::VarispeedHold;
-    use audivane_io_core::varispeed_sched::{CapReason, HeldReason};
-    use audivane_protocol::ipc::{
-        VARISPEED_MAX_SPEED, VarispeedCapReason, VarispeedHeldReason, VarispeedOverloadHold,
-        VarispeedStatus as WireVarispeedStatus,
-    };
-
-    let active = applied.active;
-    let speed = if active { applied.speed } else { 1.0 };
-    let target = if active { applied.target } else { 1.0 };
-    let requested = if host_requested.is_finite() && host_requested > 0.0 {
-        host_requested
-    } else {
-        1.0
-    };
-    let speed_limit = if active && applied.speed_limit > 0.0 {
-        applied.speed_limit
-    } else if driver.cap > 0.0 {
-        driver.cap
-    } else if applied.speed_limit > 0.0 {
-        applied.speed_limit
-    } else {
-        VARISPEED_MAX_SPEED
-    };
-    let cap_reason = driver.cap_reason.map(|r| match r {
-        CapReason::PeriodQuantum => VarispeedCapReason::PeriodQuantum,
-        CapReason::QuantumTooSmall => VarispeedCapReason::QuantumTooSmall,
-        CapReason::RingSize => VarispeedCapReason::RingSize,
-    });
-    let held = driver.held.map(|r| match r {
-        HeldReason::Underfeed => VarispeedHeldReason::Underfeed,
-    });
-    let overload_hold = match driver.overload_hold {
-        VarispeedHold::None => VarispeedOverloadHold::None,
-        VarispeedHold::Budget => VarispeedOverloadHold::Budget,
-        VarispeedHold::Unity => VarispeedOverloadHold::Unity,
-        VarispeedHold::Off => VarispeedOverloadHold::Off,
-    };
-    WireVarispeedStatus {
-        enabled: host_enabled,
-        keep_pitch: false,
-        active,
-        speed,
-        target,
-        requested,
-        speed_limit,
-        cap_reason,
-        ramping: active && applied.ramping,
-        fading: active && applied.fading,
-        latency_frames: if active { applied.latency_frames } else { 0.0 },
-        latency_exact: !active || applied.latency_exact,
-        held,
-        overload_hold,
-        underfeed_events: driver.underfeed_events,
-        underfeed_frames: driver.underfeed_frames,
-        short_cycles: driver.short_cycles,
-        gap_fades: applied.gap_fades,
-        error,
-    }
 }
 
 impl RealEngine {
@@ -169,25 +90,8 @@ impl RealEngine {
         Ok(())
     }
 
-    /// Varispeed's status ([`VarispeedStatus`]).
-    #[doc(hidden)]
-    pub fn varispeed_status(&self) -> VarispeedStatus {
-        let snap = self.driver.snapshot();
-        VarispeedStatus {
-            applied: self.varispeed_applied.snapshot(),
-            driver: snap.varispeed,
-            rt_load_max: snap.rt_load_max,
-            error: self
-                .builder
-                .lock()
-                .ok()
-                .and_then(|st| st.varispeed.last_error.clone()),
-        }
-    }
-
-    /// Multi-device (internal; not in the protocol yet): play the master's
-    /// source on `device` too, in sync, with its own chain built from the
-    /// master's config. At most three, never the master's device.
+    /// Attach a follower within the configured limit. A device without
+    /// saved controls remains muted until explicitly enabled.
     #[doc(hidden)]
     pub fn add_follower(
         &self,
@@ -200,9 +104,13 @@ impl RealEngine {
             .map_err(|_| EngineError::new(RpcError::INTERNAL, "engine builder lock poisoned"))?;
         let st = &mut *st;
         let master = st.cfg.device.clone();
-        st.followers
-            .add(&mut st.tee, device, &master, &st.cfg, opts)
-            .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e))
+        // Publish only after the thread starts or the attachment rolls back.
+        st.tee.begin_batch();
+        let added = st
+            .followers
+            .add(&mut st.tee, device, &master, &st.cfg, opts);
+        st.tee.end_batch();
+        added.map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e))
     }
 
     /// Stop the follower on `device` (and the master's alignment with the
@@ -214,12 +122,8 @@ impl RealEngine {
             .lock()
             .map_err(|_| EngineError::new(RpcError::INTERNAL, "engine builder lock poisoned"))?;
         let st = &mut *st;
-        st.followers
-            .remove(&mut st.tee, device)
+        st.remove_follower(device)
             .map_err(|e| EngineError::new(RpcError::INTERNAL, e))?;
-        if st.followers.is_empty() {
-            st.align.reset();
-        }
         Ok(())
     }
 
@@ -260,15 +164,6 @@ impl RealEngine {
         Ok(())
     }
 
-    /// Every follower's status, by device, and the master's alignment (ms).
-    #[doc(hidden)]
-    pub fn follower_status(&self) -> (Vec<(String, follower::FollowerSnapshot)>, f64) {
-        match self.builder.lock() {
-            Ok(st) => (st.followers.status(), st.align.ms),
-            Err(_) => (Vec::new(), 0.0),
-        }
-    }
-
     fn apply_inner(
         &self,
         cfg: &EngineConfig,
@@ -279,7 +174,62 @@ impl RealEngine {
             .builder
             .lock()
             .map_err(|_| EngineError::new(RpcError::INTERNAL, "engine builder lock poisoned"))?;
+        if kind == ApplyKind::Edit && st.apply_unused_follower_limit(cfg, &self.mirror) {
+            return Ok(());
+        }
+        if st.cfg.device != cfg.device
+            && st
+                .followers
+                .output_yielded(&cfg.device, cfg.device_identity.as_ref())
+        {
+            return Err(EngineError::new(
+                RpcError::BAD_STATE,
+                "Acquire the released output before selecting it as the main DAC",
+            ));
+        }
         let drv_snap = self.driver.snapshot();
+        self.apply_with_measurement_guards(&mut st, cfg, kind, |st| {
+            let applied = st.apply_config_at_landing(
+                cfg,
+                &self.mirror,
+                drv_snap.state,
+                drv_snap.graph_rate,
+                drv_snap.active_sink,
+                Some(&self.driver),
+                landing,
+                kind,
+            )?;
+            log::debug!(
+                "engine apply: gen={} built_gen={} force_reopen={} rate={} dsp_enabled={} target={:?}",
+                st.publication.config_generation(),
+                st.publication.built_generation(),
+                applied.force_reopen,
+                drv_snap.graph_rate,
+                cfg.dsp_enabled,
+                cfg.chain.upsampler.target
+            );
+            if let Ok(mut dev) = self.device_name.lock() {
+                *dev = cfg.device.clone();
+            }
+            let mut drv_cfg = to_driver_config(cfg);
+            drv_cfg.output_request = st.output_request;
+            self.driver.update_config(drv_cfg, applied.force_reopen);
+            if kind == ApplyKind::CalibrationReload
+                && let Some(generation) = applied.master_generation
+            {
+                self.measure_revision.require_main_generation(generation);
+            }
+            Ok(())
+        })
+    }
+
+    fn apply_with_measurement_guards(
+        &self,
+        st: &mut BuilderState,
+        cfg: &EngineConfig,
+        kind: ApplyKind,
+        apply: impl FnOnce(&mut BuilderState) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
         let ab_changed = st.cfg.ab != cfg.ab;
         let change = if kind == ApplyKind::CalibrationReload {
             Some(measure::RevisionChange::Bundle)
@@ -287,68 +237,83 @@ impl RealEngine {
             measure::RevisionChange::between(&st.cfg, cfg)
         };
         let previous = change.map(|_| self.measure_revision.begin());
-        let applied = st.apply_config_at_landing(
-            cfg,
-            &self.mirror,
-            drv_snap.state,
-            drv_snap.graph_rate,
-            drv_snap.active_sink,
-            Some(&self.driver),
-            landing,
-            kind,
-        );
-        if let Some(previous) = previous
-            && applied.is_err()
-        {
-            self.measure_revision.end(previous, None);
-        }
-        let applied = applied?;
-        let force_reopen = applied.force_reopen;
-
-        log::debug!(
-            "engine apply: gen={} built_gen={} force_reopen={force_reopen} rate={} dsp_enabled={} target={:?}",
-            st.config_generation,
-            st.built_generation,
-            drv_snap.graph_rate,
-            cfg.dsp_enabled,
-            cfg.chain.upsampler.target
-        );
-
-        if ab_changed {
-            // A new comparison counts its overs from zero.
-            self.meters.reset_ab_overs();
-        }
-        if let Ok(mut dev) = self.device_name.lock() {
-            *dev = cfg.device.clone();
-        }
-        let drv_cfg = to_driver_config(cfg);
-        self.driver.update_config(drv_cfg, force_reopen);
-        // A reload that reuses the master leaves any earlier requirement in place.
-        if kind == ApplyKind::CalibrationReload
-            && let Some(generation) = applied.master_generation
-        {
-            self.measure_revision.require_main_generation(generation);
-        }
+        let routing_edit = self.measure_revision.begin_output_pair_edit(cfg);
+        let result = apply(st);
         if let Some(previous) = previous {
-            self.measure_revision.end(previous, change);
+            self.measure_revision
+                .end(previous, change.filter(|_| result.is_ok()));
         }
-        drop(st);
-        Ok(())
+        if result.is_ok() {
+            if ab_changed {
+                self.meters.reset_ab_overs();
+            }
+            if let Some(edit) = routing_edit {
+                edit.accept();
+            }
+        }
+        result
     }
 
     /// Test hook: pause or resume dropping recycled chains off-RT.
+    #[cfg(test)]
     #[doc(hidden)]
     pub fn set_reaper_paused(&self, paused: bool) {
         self.reaper_paused.store(paused, Ordering::Release);
     }
 
     /// Test hook: pause or resume draining `swap_rx` on the ALSA RT thread.
+    #[cfg(test)]
     #[doc(hidden)]
     pub fn set_rt_drain_paused(&self, paused: bool) {
         self.rt_drain_paused.store(paused, Ordering::Release);
         if !paused {
             self.driver.wake_rt();
         }
+    }
+}
+
+struct EngineChainEdit<'a> {
+    engine: &'a RealEngine,
+    build: ChainBuild,
+    driver_config: Option<EngineDriverConfig>,
+}
+
+impl StagedChainEdit for EngineChainEdit<'_> {
+    fn build(&mut self, rate_plan: &RatePlan) -> Result<bool, EngineError> {
+        let built = self.build.build(rate_plan)?;
+        if built {
+            self.driver_config = Some(self.build.driver_config());
+        }
+        Ok(built)
+    }
+
+    fn check_fallback(&self) -> Result<(), EngineError> {
+        let st =
+            self.engine.builder.lock().map_err(|_| {
+                EngineError::new(RpcError::INTERNAL, "engine builder lock poisoned")
+            })?;
+        self.build
+            .check_snapshot(&st, &self.engine.driver.snapshot())
+    }
+
+    fn commit(&mut self, cfg: &EngineConfig, rate_plan: &RatePlan) -> Result<(), EngineError> {
+        let engine = self.engine;
+        let mut st = engine
+            .builder
+            .lock()
+            .map_err(|_| EngineError::new(RpcError::INTERNAL, "engine builder lock poisoned"))?;
+        self.build
+            .check_commit(&mut st, cfg, &engine.driver.snapshot())?;
+        engine.apply_with_measurement_guards(&mut st, cfg, ApplyKind::Edit, |st| {
+            self.build
+                .publish(st, cfg, rate_plan, &engine.mirror, Some(&engine.driver));
+            let mut driver_config = self.driver_config.take().expect("built DSP driver config");
+            driver_config.output_request = st.output_request;
+            driver_config.sink_volume = (cfg.volume.sink_volume == SinkVolumePolicy::Follow)
+                .then(|| sink_view(&cfg.volume, volume::target_db(&cfg.volume)));
+            engine.driver.update_config(driver_config, false);
+            Ok(())
+        })
     }
 }
 
@@ -389,7 +354,7 @@ impl Engine for RealEngine {
         &self,
         convs: &[audivane_protocol::ConvolutionConfig],
         rate: u32,
-    ) -> Result<Vec<audivane_dsp_core::matrix::LoadedConv>, EngineError> {
+    ) -> Result<Vec<audivane_dsp_core::convolution::matrix::LoadedConv>, EngineError> {
         let mut st = self
             .builder
             .lock()
@@ -440,6 +405,40 @@ impl Engine for RealEngine {
         }
     }
 
+    fn apply_levels(&self, cfg: &EngineConfig) -> Result<(), EngineError> {
+        let mut st = self
+            .builder
+            .lock()
+            .map_err(|_| EngineError::new(RpcError::INTERNAL, "engine builder lock poisoned"))?;
+        st.apply_levels(cfg, &self.mirror, Some(&self.driver.waker()));
+        Ok(())
+    }
+
+    fn can_ramp_ab_offset(&self, cfg: &EngineConfig) -> bool {
+        self.builder
+            .lock()
+            .is_ok_and(|st| st.can_ramp_ab_offset(cfg))
+    }
+
+    fn stage_chain_edit(
+        &self,
+        cfg: &EngineConfig,
+    ) -> Result<Option<Box<dyn StagedChainEdit + '_>>, EngineError> {
+        let st = self
+            .builder
+            .lock()
+            .map_err(|_| EngineError::new(RpcError::INTERNAL, "engine builder lock poisoned"))?;
+        Ok(
+            ChainBuild::capture(&st, cfg, &self.driver.snapshot()).map(|build| {
+                Box::new(EngineChainEdit {
+                    engine: self,
+                    build,
+                    driver_config: None,
+                }) as Box<dyn StagedChainEdit>
+            }),
+        )
+    }
+
     fn apply(&self, cfg: &EngineConfig) -> Result<(), EngineError> {
         self.apply_inner(cfg, None, ApplyKind::Edit)
     }
@@ -474,7 +473,7 @@ impl Engine for RealEngine {
         self.meters.set_ab_measure_epoch(epoch);
     }
 
-    fn take_ab_hops(&self, out: &mut Vec<(u64, audivane_dsp_core::ab_measure::AbHop)>) {
+    fn take_ab_hops(&self, out: &mut Vec<(u64, audivane_dsp_core::level::ab_measure::AbHop)>) {
         self.meters.take_ab_hops(out);
     }
 
@@ -497,7 +496,20 @@ impl Engine for RealEngine {
             ));
         }
         let previous = (st.ab_side != side).then(|| self.measure_revision.begin());
-        st.ab_side = side;
+        let result = st.push_cmd_with(
+            RtDspCmd::AbSelect { side, crossfade_ms },
+            Some(&self.driver),
+            // The pair restarts its counts on select. Reset the meter
+            // before the processor can report the first block's overs.
+            || self.meters.reset_ab_overs(),
+        );
+        if let Some(previous) = previous {
+            self.measure_revision.end(
+                previous,
+                result.is_ok().then_some(measure::RevisionChange::Selection),
+            );
+        }
+        result?;
         // The offset as the pair applies it (with the sides' calibrations).
         let gains = if self
             .mirror
@@ -518,18 +530,6 @@ impl Engine for RealEngine {
             self.mirror.set_ab(true, side, gains);
             gains
         };
-        // The pair restarts its own counts on the select.
-        self.meters.reset_ab_overs();
-        let result = st.push_cmd(
-            RtDspCmd::AbSelect { side, crossfade_ms },
-            Some(&self.driver),
-        );
-        if let Some(previous) = previous {
-            self.measure_revision
-                .end(previous, Some(measure::RevisionChange::Selection));
-        }
-        result?;
-
         Ok(ab_status(side, gains.unwrap_or_default()))
     }
 
@@ -537,140 +537,20 @@ impl Engine for RealEngine {
         self.driver.windows_endpoint_status()
     }
 
+    fn play_windows_input(
+        &self,
+        sink: audivane_protocol::ipc::SinkChoice,
+        source: audivane_protocol::ipc::WindowsInputSource,
+    ) {
+        self.driver.play_windows_input(sink, source);
+    }
+
     fn direct_precision_limited(&self) -> bool {
         self.driver.direct_precision_limited()
     }
 
     fn snapshot(&self) -> EngineSnapshot {
-        let drv = self.driver.snapshot();
-        let device = self
-            .device_name
-            .lock()
-            .map(|d| d.clone())
-            .unwrap_or_default();
-
-        // The convolution runs at the graph rate: its delay counts there.
-        let conv_latency_ms = if drv.state != EngineState::Idle && drv.graph_rate > 0 {
-            drv.dsp_conv_graph_frames as f64 * 1000.0 / f64::from(drv.graph_rate)
-        } else {
-            0.0
-        };
-        let (latency_ms, filter_latency_ms) =
-            if drv.state != EngineState::Idle && drv.output_rate > 0 {
-                let ms_per_frame = 1000.0 / (drv.output_rate as f64);
-                // The multi-device alignment is in the total, not filter
-                // delay.
-                let dsp = drv.dsp_latency_out_frames as f64;
-                let filter = drv
-                    .dsp_latency_out_frames
-                    .saturating_sub(drv.dsp_align_out_frames) as f64;
-                let total_out_frames = (drv.alsa_delay_frames.max(0) as f64) + dsp;
-                (total_out_frames * ms_per_frame, filter * ms_per_frame)
-            } else {
-                (0.0, 0.0)
-            };
-
-        // The digital volume part changes samples on every path (Direct and
-        // bypass included), so it breaks bit-perfect output everywhere.
-        let digital = self.mirror.digital_gain.load(Ordering::Acquire);
-        let bypass_resampler = self.mirror.bypass_status(
-            drv.state,
-            drv.format.is_some(),
-            drv.active_sink,
-            drv.ratio,
-            self.meters.bypass_muted(),
-        );
-        let vs_applied = self.varispeed_applied.snapshot();
-        let dsp_active = dsp_active(
-            drv.state,
-            digital,
-            bypass_resampler.as_ref().is_some_and(|b| b.active),
-            drv.active_sink,
-            self.mirror.dsp_has_effect.load(Ordering::Acquire) || vs_applied.active,
-        );
-        let (vs_enabled, vs_requested) = self.mirror.varispeed_request();
-        let mut varispeed = build_varispeed_status(
-            vs_applied,
-            drv.varispeed,
-            vs_enabled,
-            vs_requested,
-            self.mirror.varispeed_error(),
-        );
-        varispeed.keep_pitch = self.mirror.varispeed_keep_pitch.load(Ordering::Acquire);
-        let varispeed = Some(varispeed);
-        let held_generation = self
-            .mirror
-            .load_calibration_held_generation
-            .load(Ordering::Acquire);
-        let fractional_rungs = self.fractional_rungs.load(Ordering::Acquire);
-        let fractional_bridges = if dsp_active && drv.active_sink == Some(SinkChoice::Dsp) {
-            [fractional_rungs & 0xff, fractional_rungs >> 8].map(|rung| {
-                audivane_dsp_core::design::fractional::Bridge::new(drv.graph_rate, drv.ratio, rung)
-                    .map(|bridge| bridge.wire())
-            })
-        } else {
-            [None; 2]
-        };
-        EngineSnapshot {
-            fractional_bridges,
-            state: drv.state,
-            device,
-            error: drv
-                .error
-                .clone()
-                .or_else(|| self.mirror.chain_error())
-                .or_else(|| bypass_muted_error(&self.meters, &drv)),
-            format: drv.format,
-            graph_rate: drv.graph_rate,
-            output_rate: drv.output_rate,
-            ratio: drv.ratio,
-            quantum: drv.quantum,
-            latency_ms,
-            filter_latency_ms,
-            conv_latency_ms,
-            xruns: drv.xruns,
-            dsp_load: drv.dsp_load,
-            dsp_active,
-            active_sink: drv.active_sink,
-            ab: self.mirror.ab_status().map(|mut ab| {
-                let [a, b] = self.meters.ab_overs();
-                ab.overs = audivane_protocol::ipc::AbOvers { a, b };
-                // The pair's live headroom (`auto` learns it as it plays).
-                if let Some(db) = self.meters.ab_headroom_db() {
-                    ab.headroom_db = db;
-                }
-                ab
-            }),
-            load_calibration: *self
-                .mirror
-                .load_calibration
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-            load_calibration_held_generation: (held_generation != 0).then_some(held_generation),
-            volume: Some(self.mirror.volume_status()),
-            dsp_node: drv.dsp_node,
-            direct_node: drv.direct_node,
-            frames_out: drv.frames_out,
-            chain_swap_seq: self.meters.chain_swap_seq.load(Ordering::Acquire),
-            chain_generation: self.chain_generation.load(Ordering::Acquire),
-            gaps: drv.gaps,
-            dither_bits: drv.format.map(|f| {
-                effective_dither_bits(self.mirror.output_bits.load(Ordering::Acquire), Some(f))
-            }),
-            effective_rates: drv
-                .effective_policy
-                .as_ref()
-                .map(|p| p.allowed_rates.clone())
-                .unwrap_or_default(),
-            effective_default_rate: drv.effective_policy.as_ref().map(|p| p.default_rate),
-            direct_rates: drv.direct_rates,
-            playable_rates: drv.playable_rates,
-            device_caps: drv.device_caps,
-            bypass_resampler,
-            rt_load_max: drv.rt_load_max,
-            varispeed,
-            waiting_for_device: drv.waiting_for_device,
-        }
+        self.status_snapshot()
     }
 
     fn meters(&self) -> Meters {
@@ -684,6 +564,10 @@ impl Engine for RealEngine {
 
     fn stage_overlap_delay_out_frames(&self) -> u32 {
         self.meters.stage_overlap_delay()
+    }
+
+    fn cpu_projection(&self, swap_seq: u64) -> Option<audivane_protocol::ipc::CpuProjection> {
+        self.meters.cpu_projection.read(swap_seq)
     }
 
     fn spectrum(&self) -> Option<Spectrum> {
@@ -828,7 +712,7 @@ impl Engine for RealEngine {
         self.builder.lock().ok()?.followers.device_caps(device)
     }
 
-    fn cpu_rates(&self) -> Option<&'static audivane_dsp_core::cpu_bench::KernelRates> {
+    fn cpu_rates(&self) -> Option<&'static audivane_dsp_core::upsampling::cpu_bench::KernelRates> {
         Some(crate::control::cpu_budget::machine())
     }
 
@@ -838,12 +722,7 @@ impl Engine for RealEngine {
 
     fn set_rate_plan(&self, plan: crate::api::RatePlan) {
         if let Ok(mut st) = self.builder.lock() {
-            let old = {
-                let mut guard = st.rate_plan.lock().unwrap_or_else(|e| e.into_inner());
-                std::mem::replace(&mut *guard, plan.clone())
-            };
-            let cfg = st.cfg.clone();
-            st.followers.rebuild_for_rate_plan(&cfg, &old, &plan);
+            st.install_rate_plan(&plan);
         }
     }
 
@@ -860,7 +739,7 @@ impl Engine for RealEngine {
         }
         st.varispeed_hold = hold;
         st.varispeed_hold_seq = self.driver.set_varispeed_hold(hold);
-        let (rate, ratio) = (st.last_rate, st.last_ratio);
+        let (rate, ratio) = (st.landing.graph_rate, st.landing.ratio);
         let cfg_now = st.cfg.clone();
         let budget = st.check_varispeed_budget_in_flight(&cfg_now, None, rate, ratio);
         let off = hold == crate::api::VarispeedHold::Off;
@@ -915,6 +794,10 @@ impl Engine for RealEngine {
         self.builder.lock().ok().map(|st| st.outputs_status())
     }
 
+    fn open_endpoint_id(&self) -> Option<Arc<str>> {
+        self.driver.open_endpoint_id()
+    }
+
     fn calibration_revision(&self) -> u64 {
         let _builder = self.builder.lock().unwrap_or_else(|e| e.into_inner());
         self.measure_revision.epoch()
@@ -939,6 +822,12 @@ impl Engine for RealEngine {
             .map_err(|_| EngineError::new(RpcError::INTERNAL, "engine builder lock poisoned"))?;
         match job {
             Some(job) => {
+                if let Some(pairs) = &job.output_pairs
+                    && let Err(message) = pairs.check_config(&st.cfg, job.master_device.as_deref())
+                {
+                    job.set_fault(measure::MeasureFault::OutputPair);
+                    return Err(EngineError::new(RpcError::STALE_REVISION, message));
+                }
                 if let Some(want) = job.expect_main.as_ref().or(job.master_device.as_ref()) {
                     let now = self
                         .device_name
@@ -973,13 +862,14 @@ impl Engine for RealEngine {
                     let _ = job.arm_guard.set(measure::ArmGuard {
                         epoch,
                         revision: Arc::clone(&self.measure_revision),
-                        pending_main_swap: Arc::clone(&st.has_pending_swap),
+                        pending_main_swap: st.publication.pending_swap_handle(),
                         calibration: job.expect_calibration.is_some(),
                     });
                 }
                 st.followers
                     .post_measurement(&job)
                     .map_err(|e| EngineError::new(RpcError::IO, e))?;
+                self.measure_revision.track_output_pairs(Some(&job));
                 let master = job
                     .devices
                     .iter()
@@ -990,6 +880,7 @@ impl Engine for RealEngine {
                 self.measure_slot.post(Some((job, master)));
             }
             None => {
+                self.measure_revision.track_output_pairs(None);
                 self.measure_slot.post(None);
                 for (device, _) in st.followers.status() {
                     if let Some(c) = st.followers.controls(&device) {
@@ -1021,6 +912,7 @@ impl Engine for RealEngine {
         let mut load_cal = None;
         if let Ok(mut st) = self.builder.lock() {
             let st = &mut *st;
+            st.reconcile_alignment_shrink(st.alignment_time(), true);
             st.followers.stop_all(&mut st.tee);
             // Stopped here, joined below without the builder lock its
             // landing callback takes.
@@ -1035,6 +927,18 @@ impl Engine for RealEngine {
             && let Some(h) = slot.take()
         {
             let _ = h.join();
+        }
+        // The reaper is joined, so an older snapshot cannot race this one.
+        let clock_save = self
+            .builder
+            .lock()
+            .ok()
+            .and_then(|mut st| st.followers.take_clock_save(true));
+        if let Some(save) = clock_save
+            && !save.write()
+            && let Ok(mut st) = self.builder.lock()
+        {
+            st.followers.retry_clock_save();
         }
         if let Ok(mut slot) = self.spectrum.lock()
             && let Some(mut spectrum) = slot.take()

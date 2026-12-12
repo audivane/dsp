@@ -2,15 +2,11 @@
 
 use super::helpers::*;
 use super::*;
+use crate::control::hardware_volume::{MixerChange, MixerError};
 
 impl Service {
-    /// The outputs whose cards get a hardware slider: the master, then
-    /// the followers.
     fn hardware_outputs(&self) -> Vec<String> {
-        let cfg = self.config();
-        std::iter::once(cfg.device.clone())
-            .chain(cfg.outputs.followers.iter().map(|f| f.device.clone()))
-            .collect()
+        crate::control::hardware_volume::hardware_outputs(&self.lock_config())
     }
 
     /// `get_hardware_volume`: each DAC's level, read now.
@@ -19,11 +15,11 @@ impl Service {
     }
 
     /// `set_hardware_volume`: write one DAC's level (coalesced with the
-    /// calls around it) and read it back. Takes no config or mutation
-    /// lock: nothing is stored.
+    /// calls around it) and read it back.
     pub(super) fn set_hardware_volume(
         &self,
         device: &str,
+        card_token: &str,
         level_db: f64,
     ) -> Result<Value, RpcError> {
         if !level_db.is_finite() {
@@ -32,13 +28,22 @@ impl Service {
                 message: "level_db must be a number of dB".into(),
             });
         }
+        self.change_hardware_volume(device, card_token, MixerChange::Level(level_db))
+    }
+
+    pub(super) fn change_hardware_volume(
+        &self,
+        device: &str,
+        card_token: &str,
+        change: MixerChange,
+    ) -> Result<Value, RpcError> {
         match self
             .hw_volume
-            .set(&self.hardware_outputs(), device, level_db)
+            .set(&self.hardware_outputs(), device, card_token, change)
         {
             Ok(v) => to_value(&v),
             Err(e) => Err(RpcError {
-                code: if e == crate::control::hardware_volume::MixerError::NotAnOutput {
+                code: if e == MixerError::NotAnOutput {
                     RpcError::INVALID_PARAMS
                 } else {
                     RpcError::BAD_STATE
@@ -110,19 +115,36 @@ impl Service {
                 volume_db
             }
         });
-        let cfg = self.edit_locked(
-            |cfg| {
-                cfg.volume = VolumeConfig {
-                    volume_db: volume_db.unwrap_or(cfg.volume.volume_db),
-                    balance_db: balance_db.unwrap_or(cfg.volume.balance_db),
-                    muted: muted.unwrap_or(cfg.volume.muted),
-                    ..cfg.volume
-                };
-            },
-            None,
-        )?;
+        let cfg = self.edit_levels_locked(|cfg| {
+            cfg.volume = VolumeConfig {
+                volume_db: volume_db.unwrap_or(cfg.volume.volume_db),
+                balance_db: balance_db.unwrap_or(cfg.volume.balance_db),
+                muted: muted.unwrap_or(cfg.volume.muted),
+                ..cfg.volume
+            };
+        })?;
         let (applied, revision) = self.level_state();
         to_value(&self.volume_status(&cfg, applied, revision))
+    }
+
+    /// This path only changes the controls the playing master and followers
+    /// already read. It does not validate IRs or reconsider a rate plan.
+    pub(super) fn edit_levels_locked(
+        &self,
+        edit: impl FnOnce(&mut EngineConfig),
+    ) -> Result<EngineConfig, RpcError> {
+        let mut next = self.config();
+        edit(&mut next);
+        if let Some(note) = config::normalize_volume(&mut next.volume) {
+            log::info!("{note}");
+        }
+        config::validate_levels(&next.volume).map_err(invalid_params)?;
+        let effective = self.lock_overload().plan(&next);
+        self.engine.apply_levels(&effective).map_err(engine_error)?;
+        self.remember_edit(&next, None);
+        self.note_level_change();
+        self.persist(&next)?;
+        Ok(next)
     }
 
     /// `applied`: the engine's volume, read together with `revision` (see

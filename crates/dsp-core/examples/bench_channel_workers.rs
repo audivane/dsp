@@ -15,9 +15,9 @@
 //! chains block by block instead of running one after the other. Prints mean, 99th percentile and
 //! max time per block and the load (time over the block's duration).
 
+use audivane_dsp_core::chain::workers::LanePool;
 use audivane_dsp_core::chain::{AbChain, Chain, ChainSpec};
-use audivane_dsp_core::gain::StereoGainRamp;
-use audivane_dsp_core::workers::LanePool;
+use audivane_dsp_core::level::gain::StereoGainRamp;
 use audivane_protocol::{
     Band, ChainConfig, ConvolutionConfig, DitherKind, EqProfile, FilterType, OutputConfig,
     RateTarget,
@@ -105,12 +105,13 @@ fn main() {
                 gain_db: 0.0,
                 matrix: None,
                 calibration: false,
+                ir_lead: None,
             }]
         } else {
             Vec::new()
         },
         upsampler: {
-            let mut u = audivane_dsp_core::resample::ManualConfig {
+            let mut u = audivane_dsp_core::upsampling::resample::ManualConfig {
                 target: if target == RateTarget::Off {
                     RateTarget::Ratio(2)
                 } else {
@@ -149,7 +150,7 @@ fn main() {
     };
     let build = || {
         if ab {
-            let level = audivane_dsp_core::ab_level::AbLevel::from_config(
+            let level = audivane_dsp_core::level::ab_level::AbLevel::from_config(
                 &audivane_protocol::ipc::LevelMatch::default(),
                 audivane_protocol::ipc::AbHeadroom::Auto,
             );

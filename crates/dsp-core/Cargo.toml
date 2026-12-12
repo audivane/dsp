@@ -26,6 +26,8 @@ windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
 # Long playback qualification (clipping sweeps, optional music corpus): test
 # code only, outside the routine suite. See DEV.md.
 qualification = []
+# Synchronize worker hand-backs in dependent crates' render tests.
+test-worker-sync = []
 # The Class AB research tool (`examples/classab_research.rs`,
 # docs/classab-research.md): admission arms, the stereo exchange length and
 # callback timing, with the solver itself unchanged. Never part of a shipped
@@ -50,3 +52,11 @@ required-features = ["qualification"]
 [[example]]
 name = "classab_research"
 required-features = ["classab-research"]
+
+[[example]]
+name = "harmonics_presetgen"
+test = true
+
+[[example]]
+name = "harmonics_loadgen"
+test = true

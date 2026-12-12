@@ -56,6 +56,7 @@ impl Graph {
         streams.sort_by_key(|s| s.node);
 
         Facts {
+            windows_shared_format: None,
             streams,
             sinks,
             default_sink: self.default_sink.clone(),

@@ -24,14 +24,25 @@ struct World {
     endpoints: Vec<EndpointInfo>,
     sessions: Vec<SessionInfo>,
     defaults: Defaults,
-    /// Persisted app endpoints by pid (as Windows would by executable).
-    app_endpoints: HashMap<u32, Option<String>>,
+    /// Persisted app endpoints by pid and role (Windows uses the executable).
+    app_endpoints: HashMap<(u32, Role), Option<String>>,
+    app_write_error: Option<(Role, bool)>,
     app_routing: Option<String>,
     default_routing: Option<String>,
     set_defaults: Vec<(Role, String)>,
-    set_apps: Vec<(u32, Option<String>)>,
+    set_apps: Vec<(u32, Role, Option<String>)>,
+    shared_writes: Vec<(String, u32)>,
+    shared_write_failure: Option<String>,
     set_volumes: Vec<(String, Option<f32>, Option<bool>)>,
     wake: Option<Wake>,
+}
+
+impl World {
+    fn app_endpoint(&self, pid: u32, role: Role) -> Option<&str> {
+        self.app_endpoints
+            .get(&(pid, role))
+            .and_then(Option::as_deref)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -53,6 +64,20 @@ impl SessionBackend for Fake {
     fn endpoints(&mut self) -> Vec<EndpointInfo> {
         self.with(|w| w.endpoints.clone())
     }
+    fn set_shared_format(&mut self, id: &str, rate: u32) -> Result<MixFormat, String> {
+        self.with(|w| {
+            w.shared_writes.push((id.to_owned(), rate));
+            if w.shared_write_failure.as_deref() == Some(id) {
+                return Err("format rejected".into());
+            }
+            let ep = w.endpoints.iter_mut().find(|ep| ep.id == id).unwrap();
+            ep.rate = Some(rate);
+            ep.channels = Some(2);
+            ep.format = Some("F32LE".into());
+            Ok(MixFormat::from(&*ep))
+        })
+    }
+
     fn sessions(&mut self) -> Vec<SessionInfo> {
         self.with(|w| w.sessions.clone())
     }
@@ -72,15 +97,26 @@ impl SessionBackend for Fake {
     fn app_routing(&self) -> Result<(), String> {
         self.with(|w| w.app_routing.clone().map_or(Ok(()), Err))
     }
-    fn app_endpoint(&mut self, pid: u32) -> Result<Option<String>, String> {
-        Ok(self.with(|w| w.app_endpoints.get(&pid).cloned().flatten()))
+    fn app_endpoint(&mut self, pid: u32, role: Role) -> Result<Option<String>, String> {
+        Ok(self.with(|w| w.app_endpoint(pid, role).map(str::to_owned)))
     }
-    fn set_app_endpoint(&mut self, pid: u32, endpoint: Option<&str>) -> Result<(), String> {
+    fn set_app_endpoint(
+        &mut self,
+        pid: u32,
+        role: Role,
+        endpoint: Option<&str>,
+    ) -> Result<(), String> {
         self.with(|w| {
-            w.app_endpoints.insert(pid, endpoint.map(str::to_string));
-            w.set_apps.push((pid, endpoint.map(str::to_string)));
-        });
-        Ok(())
+            let fail = w
+                .app_write_error
+                .filter(|(failed_role, _)| *failed_role == role);
+            if fail.is_none_or(|(_, applied)| applied) {
+                w.app_endpoints
+                    .insert((pid, role), endpoint.map(str::to_string));
+                w.set_apps.push((pid, role, endpoint.map(str::to_string)));
+            }
+            fail.map_or(Ok(()), |_| Err("setter failed".into()))
+        })
     }
     fn set_session_volume(
         &mut self,
@@ -184,6 +220,8 @@ fn opts(dir: &Dir, system: bool, rules: Vec<AppRule>) -> SessionOptions {
         system_default: system,
         restore_path: Some(dir.defaults()),
         apps_path: Some(dir.apps()),
+        shared_rate: None,
+        shared_format_path: None,
         resync: Duration::from_secs(60),
     }
 }
@@ -424,6 +462,120 @@ fn the_default_goes_back_while_audivane_dsp_is_away() {
 }
 
 #[test]
+fn shared_rate_applies_to_both_and_preserves_a_windows_override() {
+    let fake = world();
+    let dir = Dir::new("shared-format");
+    let mut options = opts(&dir, false, Vec::new());
+    options.dsp = EndpointMatch::Audivane(SinkChoice::Dsp);
+    options.direct = EndpointMatch::Audivane(SinkChoice::Direct);
+    options.shared_rate = Some(48_000);
+    options.shared_format_path = Some(dir.0.join("shared-format.json"));
+    let mut dsp = endpoint(DSP, "Audivane DSP");
+    dsp.audivane = Some(SinkChoice::Dsp);
+    dsp.rate = Some(44_100);
+    let mut direct = endpoint(DIRECT, "Audivane Direct");
+    direct.audivane = Some(SinkChoice::Direct);
+    direct.rate = Some(44_100);
+    fake.with(|w| w.endpoints = vec![dsp.clone(), direct]);
+    let watcher = start(&fake, options.clone());
+    let initial = watcher.facts().windows_shared_format.unwrap();
+    assert_eq!(initial.dsp.rate, Some(48_000));
+    assert_eq!(initial.direct.rate, Some(48_000));
+    assert_eq!(fake.with(|w| w.shared_writes.len()), 2);
+
+    dsp.rate = Some(96_000);
+    fake.with(|w| w.endpoints[0] = dsp.clone());
+    fake.notify();
+    settle(&watcher);
+    assert!(
+        watcher
+            .facts()
+            .windows_shared_format
+            .unwrap()
+            .dsp
+            .overridden
+    );
+
+    fake.with(|w| w.endpoints.remove(0));
+    fake.notify();
+    settle(&watcher);
+    assert_eq!(
+        watcher.facts().windows_shared_format.unwrap().dsp.rate,
+        None
+    );
+    fake.with(|w| w.endpoints.push(dsp));
+    fake.notify();
+    settle(&watcher);
+    assert!(
+        watcher
+            .facts()
+            .windows_shared_format
+            .unwrap()
+            .dsp
+            .overridden
+    );
+    assert_eq!(fake.with(|w| w.shared_writes.len()), 2);
+
+    watcher.shutdown();
+    let watcher = start(&fake, options);
+    assert!(
+        watcher
+            .facts()
+            .windows_shared_format
+            .unwrap()
+            .dsp
+            .overridden
+    );
+    watcher.set_shared_rate(44_100);
+    settle(&watcher);
+    let updated = watcher.facts().windows_shared_format.unwrap();
+    assert_eq!(updated.requested_rate, 44_100);
+    assert_eq!(updated.dsp.rate, Some(44_100));
+    assert!(!updated.dsp.overridden);
+    assert_eq!(updated.direct.rate, Some(44_100));
+    assert_eq!(fake.with(|w| w.shared_writes.len()), 4);
+}
+
+#[test]
+fn shared_format_reports_a_failed_endpoint_and_retries_it_on_reappearance() {
+    let fake = world();
+    let dir = Dir::new("shared-appearance");
+    let mut options = opts(&dir, false, Vec::new());
+    options.dsp = EndpointMatch::Audivane(SinkChoice::Dsp);
+    options.direct = EndpointMatch::Audivane(SinkChoice::Direct);
+    options.shared_rate = Some(44_100);
+    let mut dsp = endpoint(DSP, "Audivane DSP");
+    dsp.audivane = Some(SinkChoice::Dsp);
+    let mut direct = endpoint(DIRECT, "Audivane Direct");
+    direct.audivane = Some(SinkChoice::Direct);
+    fake.with(|w| {
+        w.endpoints = vec![dsp.clone(), direct];
+        w.shared_write_failure = Some(DSP.into());
+    });
+    let watcher = start(&fake, options);
+    let failed = watcher.facts().windows_shared_format.unwrap();
+    assert_eq!(failed.dsp.error.as_deref(), Some("format rejected"));
+    assert_eq!(failed.direct.rate, Some(44_100));
+    fake.notify();
+    settle(&watcher);
+    assert_eq!(fake.with(|w| w.shared_writes.len()), 2);
+
+    fake.with(|w| w.endpoints.remove(0));
+    fake.notify();
+    settle(&watcher);
+    fake.with(|w| {
+        w.shared_write_failure = None;
+        w.endpoints.push(dsp);
+    });
+    fake.notify();
+    settle(&watcher);
+    let recovered = watcher.facts().windows_shared_format.unwrap();
+    assert_eq!(recovered.dsp.rate, Some(44_100));
+    assert_eq!(recovered.dsp.error, None);
+    assert_eq!(fake.with(|w| w.shared_writes.len()), 3);
+}
+
+#[test]
 fn app_rules_route_apps_and_give_them_back() {
     let fake = world();
     fake.with(|w| {
@@ -432,7 +584,10 @@ fn app_rules_route_apps_and_give_them_back() {
             session("g", SPK, 30, r"C:\Games\game.exe", true),
         ];
         // The game was already set to the DAC by the user.
-        w.app_endpoints.insert(30, Some(DAC.into()));
+        w.app_endpoints
+            .insert((30, Role::Multimedia), Some(DAC.into()));
+        w.app_endpoints
+            .insert((30, Role::Console), Some(SPK.into()));
     });
     let dir = Dir::new("apps");
     let rules = vec![
@@ -441,12 +596,12 @@ fn app_rules_route_apps_and_give_them_back() {
     ];
     let watcher = start(&fake, opts(&dir, false, rules));
     assert_eq!(
-        fake.with(|w| w.app_endpoints.get(&10).cloned().flatten())
+        fake.with(|w| w.app_endpoint(10, Role::Multimedia).map(str::to_owned))
             .as_deref(),
         Some(DIRECT)
     );
     assert_eq!(
-        fake.with(|w| w.app_endpoints.get(&30).cloned().flatten())
+        fake.with(|w| w.app_endpoint(30, Role::Multimedia).map(str::to_owned))
             .as_deref(),
         Some(DSP)
     );
@@ -454,8 +609,16 @@ fn app_rules_route_apps_and_give_them_back() {
         serde_json::from_str(&std::fs::read_to_string(dir.apps()).unwrap()).unwrap();
     assert_eq!(journal.apps.len(), 2);
     assert_eq!(
-        journal.apps[r"c:\games\game.exe"].previous.as_deref(),
+        journal.apps[r"c:\games\game.exe"].roles[&Role::Multimedia]
+            .previous
+            .as_deref(),
         Some(DAC)
+    );
+    assert_eq!(
+        journal.apps[r"c:\games\game.exe"].roles[&Role::Console]
+            .previous
+            .as_deref(),
+        Some(SPK)
     );
     // Untouched defaults in per-app mode.
     assert!(fake.with(|w| w.set_defaults.is_empty()));
@@ -464,14 +627,19 @@ fn app_rules_route_apps_and_give_them_back() {
     watcher.set_rules(vec![rule("player", SinkChoice::Direct)]);
     settle(&watcher);
     assert_eq!(
-        fake.with(|w| w.app_endpoints.get(&30).cloned().flatten())
+        fake.with(|w| w.app_endpoint(30, Role::Multimedia).map(str::to_owned))
             .as_deref(),
         Some(DAC)
     );
     assert_eq!(
-        fake.with(|w| w.app_endpoints.get(&10).cloned().flatten())
+        fake.with(|w| w.app_endpoint(10, Role::Multimedia).map(str::to_owned))
             .as_deref(),
         Some(DIRECT)
+    );
+    assert_eq!(
+        fake.with(|w| w.app_endpoint(30, Role::Console).map(str::to_owned))
+            .as_deref(),
+        Some(SPK)
     );
     // The same rules again change nothing.
     let writes = fake.with(|w| w.set_apps.len());
@@ -481,10 +649,7 @@ fn app_rules_route_apps_and_give_them_back() {
 
     // Shutdown gives the player back to the default (it had none).
     watcher.shutdown();
-    assert_eq!(
-        fake.with(|w| w.app_endpoints.get(&10).cloned().flatten()),
-        None
-    );
+    assert!(fake.with(|w| w.app_endpoint(10, Role::Multimedia).is_none()));
     assert!(!dir.apps().exists());
 }
 
@@ -499,15 +664,17 @@ fn an_app_changed_by_the_user_is_left_alone() {
     );
     // The user moves it to the DAC in Windows' settings.
     fake.with(|w| {
-        w.app_endpoints.insert(10, Some(DAC.into()));
+        w.app_endpoints
+            .insert((10, Role::Multimedia), Some(DAC.into()));
     });
     watcher.set_rules(Vec::new());
     settle(&watcher);
     assert_eq!(
-        fake.with(|w| w.app_endpoints.get(&10).cloned().flatten())
+        fake.with(|w| w.app_endpoint(10, Role::Multimedia).map(str::to_owned))
             .as_deref(),
         Some(DAC)
     );
+    assert!(fake.with(|w| w.app_endpoint(10, Role::Console).is_none()));
     assert!(!dir.apps().exists());
 }
 
@@ -529,15 +696,61 @@ fn app_routes_left_by_a_crash_are_given_back_when_the_app_plays_again() {
     fake.with(|w| w.sessions = vec![session("p2", DSP, 11, r"C:\Apps\Player.exe", true)]);
     // Windows keeps the route per executable: the new process has it too.
     fake.with(|w| {
-        w.app_endpoints.insert(11, Some(DSP.into()));
+        for role in ROLES {
+            w.app_endpoints.insert((11, role), Some(DSP.into()));
+        }
     });
     fake.notify();
     eventually("the route given back", || !dir.apps().exists());
-    assert_eq!(
-        fake.with(|w| w.app_endpoints.get(&11).cloned().flatten()),
-        None
-    );
+    assert!(fake.with(|w| w.app_endpoint(11, Role::Multimedia).is_none()));
     drop(watcher);
+}
+
+#[test]
+fn a_failed_retarget_keeps_both_roles_recoverable_after_a_crash() {
+    for applied in [false, true] {
+        let fake = world();
+        fake.with(|w| {
+            w.sessions = vec![session("p", SPK, 10, r"C:\Apps\Player.exe", true)];
+            w.app_endpoints
+                .insert((10, Role::Console), Some(SPK.into()));
+            w.app_endpoints
+                .insert((10, Role::Multimedia), Some(DAC.into()));
+        });
+        let dir = Dir::new("app-partial");
+        let watcher = start(
+            &fake,
+            opts(&dir, false, vec![rule("player", SinkChoice::Dsp)]),
+        );
+        fake.with(|w| w.app_write_error = Some((Role::Multimedia, applied)));
+        watcher.set_rules(vec![rule("player", SinkChoice::Direct)]);
+        settle(&watcher);
+        watcher.stop_without_restore();
+        assert!(dir.apps().exists());
+        let (console, multimedia) = fake.with(|w| {
+            w.app_write_error = None;
+            (
+                w.app_endpoints[&(10, Role::Console)].clone(),
+                w.app_endpoints[&(10, Role::Multimedia)].clone(),
+            )
+        });
+        assert_eq!(console.as_deref(), Some(DIRECT));
+        assert_eq!(
+            multimedia.as_deref(),
+            Some(if applied { DIRECT } else { DSP })
+        );
+
+        let watcher = start(&fake, opts(&dir, false, Vec::new()));
+        assert!(!dir.apps().exists());
+        fake.with(|w| {
+            assert_eq!(w.app_endpoints[&(10, Role::Console)].as_deref(), Some(SPK));
+            assert_eq!(
+                w.app_endpoints[&(10, Role::Multimedia)].as_deref(),
+                Some(DAC)
+            );
+        });
+        drop(watcher);
+    }
 }
 
 #[test]
@@ -553,7 +766,7 @@ fn routing_by_hand_wins_over_rules_until_the_rules_change() {
     watcher.route_node(node, SinkChoice::Direct);
     settle(&watcher);
     assert_eq!(
-        fake.with(|w| w.app_endpoints.get(&10).cloned().flatten())
+        fake.with(|w| w.app_endpoint(10, Role::Multimedia).map(str::to_owned))
             .as_deref(),
         Some(DIRECT)
     );
@@ -561,7 +774,7 @@ fn routing_by_hand_wins_over_rules_until_the_rules_change() {
     watcher.route_node(node, SinkChoice::Default);
     settle(&watcher);
     assert_eq!(
-        fake.with(|w| w.app_endpoints.get(&10).cloned().flatten())
+        fake.with(|w| w.app_endpoint(10, Role::Multimedia).map(str::to_owned))
             .as_deref(),
         Some(DSP)
     );

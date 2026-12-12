@@ -445,6 +445,15 @@ fn auto_master_keeps_follower_chains_and_device_landings() {
     assert!(circuit_wire(&wire).get("solver_rate").is_none());
     let requested_wire = serde_json::to_value(&cfg).unwrap();
     assert_eq!(circuit_wire(&requested_wire)["solver_rate"], "auto");
+
+    cfg.outputs.max_followers = u32::MAX;
+    assert!(
+        !rig.edit(&cfg).unwrap(),
+        "unused capacity must keep the fallback"
+    );
+    cfg.outputs.max_followers = 1;
+    cfg.outputs.park_excess();
+    assert!(rig.edit(&cfg).unwrap(), "playing membership changed");
 }
 
 #[test]
@@ -464,6 +473,13 @@ fn a_fixed_main_overload_does_not_override_an_auto_follower() {
         chain_patch: Some(patch),
         ..FollowerConfig::new("hw:CARD=USB,DEV=0")
     });
+    cfg.outputs.max_followers = 0;
+    cfg.outputs.park_excess();
+    assert!(
+        !rig.edit(&cfg).unwrap(),
+        "parked Auto must not end fallback"
+    );
+    cfg.outputs.max_followers = 1;
     assert!(rig.edit(&cfg).unwrap());
     assert_eq!(rig.running.as_ref(), Some(&cfg));
     rig.feed(&cfg, SETTLE + 2 * LOADED_SAMPLES, 1.1, 0, everything_plays);
@@ -472,7 +488,7 @@ fn a_fixed_main_overload_does_not_override_an_auto_follower() {
 }
 
 fn manual_up(target: RateTarget, taps: usize) -> UpsamplerConfig {
-    audivane_dsp_core::resample::ManualConfig {
+    audivane_dsp_core::upsampling::resample::ManualConfig {
         target,
         taps,
         ..Default::default()
@@ -903,6 +919,32 @@ fn short_bursts_and_idle_are_not_overloads() {
             Step::Nothing
         );
     }
+}
+
+#[test]
+fn reactive_rational_fallback_uses_a_buildable_lighter_form() {
+    use audivane_dsp_core::upsampling::cpu_bench::KernelRates;
+    let mut cfg = heavy();
+    cfg.chain.upsampler.target = RateTarget::Rate(48_000);
+    let mut slow = KernelRates::floor();
+    // Put both direct and FFT paths over budget.
+    for (_, rate) in slow.dot.iter_mut().chain(&mut slow.spectral) {
+        *rate = 1.0e6;
+    }
+    for (_, seconds) in &mut slow.fft {
+        *seconds = 1.0e-5;
+    }
+    let up = landing::reactive_upsampler(&cfg, 44_100, 48_000, Some(&slow)).unwrap();
+    assert_eq!(up.target, cfg.chain.upsampler.target);
+    let running = ladder::Level::LightUpsampler(Box::new(up)).apply(&cfg);
+    assert!(running.chain.upsampler.design.is_some());
+    assert_ne!(running.chain.upsampler, cfg.chain.upsampler);
+    crate::control::config::chain_builds_at(
+        &running,
+        44_100,
+        RateRatio::from_rates(44_100, 48_000),
+    )
+    .unwrap();
 }
 
 #[test]

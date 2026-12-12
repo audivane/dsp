@@ -7,7 +7,7 @@
 use audivane_protocol::ipc::DeviceIdentity;
 
 /// One sound card as `/proc/asound` and sysfs see it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CardFacts {
     pub index: u32,
     /// ALSA card id (`USB_1`).

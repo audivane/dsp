@@ -59,6 +59,11 @@ function message(e: unknown): string {
   return m ? m.charAt(0).toUpperCase() + m.slice(1) : "The app could not save that.";
 }
 
+/** The last view the app sent (null before the first). */
+export function currentShellView(): ShellView | null {
+  return state.view;
+}
+
 /** Change some of the app's settings. */
 export async function setUiSettings(patch: Partial<UiSettings>): Promise<void> {
   if (!transport || !state.view) return;

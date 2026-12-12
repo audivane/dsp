@@ -3,9 +3,9 @@
 //! ([`VarispeedHost`]), and the applied state the RT thread publishes
 //! ([`VarispeedApplied`]).
 //!
-//! The stage (`dsp_core::varispeed::Varispeed`) runs once, in the
+//! The stage (`dsp_core::time::varispeed::Varispeed`) runs once, in the
 //! processor, before the chains. The driver's scheduler reaches it through
-//! [`audivane_io_core::varispeed_rt::VarispeedPort`]; the processor asks the
+//! [`audivane_io_core::varispeed::rt::VarispeedPort`]; the processor asks the
 //! slot whether a stage runs for a block, and runs it on the block's
 //! source frames before handing the chains its output.
 //!
@@ -23,7 +23,7 @@
 //! | Keep pitch toggled (an install of the other kind) | the playing stage fades out over 5 ms (`StopKind::Switch`), then the new one starts at the driver's speed from silence with its source faded in: one gap, the new stage's delay (fade, prime, fade). Into the stretch it starts where varispeed's fade ended (the source that stage had taken but not played is carried over); toggled back before the fade starts, nothing changes | replace now |
 //! | Any stop of the stretch with a follower's alignment delay (which follows the stretch) | after its fade, silence for the delay's length before the stop applies, so the delay has played the fade out when its history restarts | - |
 //!
-//! **Keep pitch** puts the key-locked stretch (`dsp_core::tempo`) in the slot
+//! **Keep pitch** puts the key-locked stretch (`dsp_core::time::tempo`) in the slot
 //! instead of varispeed's resampler ([`Stage`]): the same pull contract,
 //! envelope and cap, so the driver and every row above treat both alike, except
 //! that a (re)start from the raw block fades it out at once (a cross-fade after
@@ -52,9 +52,4 @@ pub use rt::{FOLLOWED_MAX_SPEED, StageBuffers, StopKind, VarispeedRt, VarispeedR
 pub use stage::{STAGE_FADE_MS, Stage};
 
 #[cfg(test)]
-#[path = "varispeed_tests.rs"]
-mod processor_tests;
-
-#[cfg(test)]
-#[path = "varispeed_driver_tests.rs"]
-mod driver_tests;
+mod tests;

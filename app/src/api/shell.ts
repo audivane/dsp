@@ -19,6 +19,8 @@ export interface UiSettings {
   osd: OsdMode;
   /** Turn the wheel over the tray icon the other way round. */
   reverse_wheel: boolean;
+  /** The main window's zoom, one of `ZOOM_LEVELS` (lib/appZoom.ts). */
+  zoom: number;
 }
 
 /** The volume-key steps the setting offers (dB); the app snaps to them. */
@@ -103,4 +105,4 @@ export interface ShellTransport {
   mainCloseReady(m: MainViewMemory | null): void;
 }
 
-export const DEFAULT_UI_SETTINGS: UiSettings = { tray_click: "popup", volume_keys: false, volume_step_db: 1, osd: "keys", reverse_wheel: false };
+export const DEFAULT_UI_SETTINGS: UiSettings = { tray_click: "popup", volume_keys: false, volume_step_db: 1, osd: "keys", reverse_wheel: false, zoom: 1 };

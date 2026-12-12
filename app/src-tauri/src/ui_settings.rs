@@ -1,5 +1,6 @@
 //! The desktop app's own settings (not the engine's): what a left click on
-//! the tray icon does, the volume keys and the on-screen display. Kept in
+//! the tray icon does, the volume keys, the on-screen display and the main
+//! window's zoom. Kept in
 //! `$XDG_CONFIG_HOME/audivane-dsp/app-settings.json`. Start-at-login is not
 //! stored here: it is whether the autostart entry exists (`autostart.rs`).
 
@@ -9,6 +10,9 @@ use std::path::{Path, PathBuf};
 /// The volume-key steps the setting offers (dB), and the default.
 pub const STEPS_DB: [f64; 7] = [0.1, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
 pub const STEP_DEFAULT_DB: f64 = 1.0;
+
+/// The main window's zoom levels the setting offers (1.0 is 100 %).
+pub const ZOOMS: [f64; 6] = [0.8, 0.9, 1.0, 1.1, 1.25, 1.5];
 
 /// What a left click on the tray icon does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +51,8 @@ pub struct UiSettings {
     /// Turn the wheel over the tray icon the other way round (for a tray
     /// host whose direction the app guesses wrong).
     pub reverse_wheel: bool,
+    /// The main window's zoom, one of `ZOOMS` (Ctrl+= / Ctrl+- / Ctrl+0).
+    pub zoom: f64,
 }
 
 impl Default for UiSettings {
@@ -57,6 +63,7 @@ impl Default for UiSettings {
             volume_step_db: STEP_DEFAULT_DB,
             osd: OsdMode::default(),
             reverse_wheel: false,
+            zoom: 1.0,
         }
     }
 }
@@ -65,17 +72,22 @@ impl UiSettings {
     /// Bring every field into range (a hand-edited file, an old one).
     pub fn normalized(mut self) -> Self {
         let s = self.volume_step_db;
-        self.volume_step_db = if s.is_finite() {
-            // The nearest step the setting offers.
-            STEPS_DB
-                .into_iter()
-                .min_by(|a, b| (a - s).abs().total_cmp(&(b - s).abs()))
-                .unwrap_or(STEP_DEFAULT_DB)
-        } else {
-            STEP_DEFAULT_DB
-        };
+        self.volume_step_db = nearest(&STEPS_DB, s, STEP_DEFAULT_DB);
+        self.zoom = nearest(&ZOOMS, self.zoom, 1.0);
         self
     }
+}
+
+/// The nearest of `offered` to `v`, or `default` when `v` is not a number.
+fn nearest(offered: &[f64], v: f64, default: f64) -> f64 {
+    if !v.is_finite() {
+        return default;
+    }
+    offered
+        .iter()
+        .copied()
+        .min_by(|a, b| (a - v).abs().total_cmp(&(b - v).abs()))
+        .unwrap_or(default)
 }
 
 /// `<config home>/audivane-dsp/app-settings.json`.
@@ -124,5 +136,23 @@ mod tests {
             serde_json::from_str(r#"{"tray_click": "menu", "osd": "any"}"#).unwrap();
         assert_eq!(s.tray_click, TrayClick::Menu);
         assert_eq!(s.osd, OsdMode::Any);
+        assert_eq!(s.zoom, 1.0);
+    }
+
+    #[test]
+    fn zoom_snaps_to_an_offered_level() {
+        let z = |v: f64| {
+            UiSettings {
+                zoom: v,
+                ..UiSettings::default()
+            }
+            .normalized()
+            .zoom
+        };
+        assert_eq!(z(1.25), 1.25);
+        assert_eq!(z(1.3), 1.25);
+        assert_eq!(z(3.0), 1.5);
+        assert_eq!(z(0.1), 0.8);
+        assert_eq!(z(f64::NAN), 1.0);
     }
 }

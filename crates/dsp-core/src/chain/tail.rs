@@ -3,13 +3,13 @@
 use super::overlap::WorkTiming;
 use super::upstream::{FadeAt, mix_fade};
 use crate::Stage;
-use crate::biquad::Eq;
-use crate::conv::Convolver;
+use crate::chain::workers::{Lane, LanePool, LaneWork};
+use crate::convolution::conv::Convolver;
+use crate::eq::biquad::Eq;
 use crate::harmonics::Harmonics;
-use crate::harmonics::process::CircuitTiming;
-use crate::harmonics_circuit::FeedbackWork;
-use crate::presets::UpsamplerRuntime;
-use crate::workers::{Lane, LanePool, LaneWork};
+use crate::harmonics::circuit::FeedbackWork;
+use crate::harmonics::process::{CircuitTiming, InputHighPassSnapshot};
+use crate::upsampling::presets::UpsamplerRuntime;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -189,6 +189,11 @@ pub(super) struct SplitTail {
     pub(super) follower: Option<FollowerRender>,
     /// Consecutive channel groups, in channel order.
     pub(super) lanes: Vec<Lane<TailLane>>,
+    /// The lanes have no stages: the split exists only for the joint
+    /// Harmonics stage's chassis worker, and they run on this thread.
+    pub(super) bare: bool,
+    /// Per-channel history held by the callback even while a lane is out.
+    pub(super) input_hp: Vec<InputHighPassSnapshot>,
     /// Lanes handed to a worker in this block, as a bit mask.
     pub(super) submitted: u64,
     /// Until when [`super::pipeline::Pipeline::finish`] waits for them.
@@ -204,6 +209,20 @@ pub(super) struct SplitTail {
 }
 
 impl SplitTail {
+    /// No lane holds an EQ or a room convolver (they stay whole in the
+    /// pipeline, as with a filter matrix or a bare split): the filters
+    /// before the lanes hand over as from an unsplit pipeline.
+    pub(super) fn input_filters_whole(&mut self) -> bool {
+        !self.stalled
+            && self.lanes.iter_mut().all(|lane| {
+                lane.get_mut().is_some_and(|work| {
+                    work.tails
+                        .iter()
+                        .all(|tail| tail.eq.is_none() && tail.conv.is_none())
+                })
+            })
+    }
+
     pub(super) fn note_late(&mut self) {
         self.pool.note_late();
         self.late += 1;

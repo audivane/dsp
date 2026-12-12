@@ -1,0 +1,230 @@
+/* Harmonics: distortion spectrum and the layer explainers. */
+.harm-spectrum { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 8px; min-width: 0; }
+.harm-spectrum-controls { display: flex; flex-wrap: wrap; gap: 6px 20px; }
+.harm-spectrum-controls .row { gap: 8px; flex-wrap: wrap; }
+/* Room for the widest "plays 10.002 kHz". */
+.harm-spectrum-controls .harm-plays { display: inline-block; min-width: 16ch; }
+.harm-spectrum-plot { height: 380px; }
+.harm-swatch { display: inline-block; width: 10px; height: 3px; border-radius: 2px; margin-right: 6px; vertical-align: middle; }
+.harm-explain { display: flex; flex-direction: column; gap: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
+.harm-explain > summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
+.harm-explain-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px 16px; align-items: start; }
+.harm-explain-grid > div { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.harm-explain .stage-note { margin: 0; }
+.harm-explain .mp-line { fill: none; stroke-width: 1.8; stroke-linejoin: round; }
+.zoom-limit-input {
+  position: absolute; z-index: 2; height: 22px; padding: 0 5px; font: 500 11.5px var(--mono);
+  color: var(--fg); background: var(--graph-bg); border: 1px solid var(--accent); border-radius: 4px; text-align: right;
+}
+/* The graph on top of the page: a picker, then the graph at the slot's height. */
+.harm-primary { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
+.harm-primary-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.harm-primary .harm-spectrum { margin: 0; }
+/* On top, the slot's tab already names the graph. */
+.harm-primary .harm-graph-title { display: none; }
+.harm-moved { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0; }
+.harm-spectrum-body { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.harm-spectrum-body.beside { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 12px; }
+.harm-spectrum-main { display: flex; flex-direction: column; min-width: 0; }
+.harm-level-plot { height: 340px; }
+/* The frequency plot drawn in the level plot's framed box, at its tick size. */
+.harm-freq-plot svg { position: absolute; inset: 0; display: block; }
+.harm-freq-plot .mp-text { font-size: 11px; }
+/* "Now" on its own legend line in both sweeps, so their captions match. */
+.mp-legend > .harm-legend-now { flex-basis: 100%; }
+/* Plot captions: one legend row of keys, then the mouse help, quieter. */
+.legend i.harm-key-floor, .legend i.harm-key-line { width: 16px; height: 2px; color: var(--muted); }
+.legend i.harm-key-line:not(.dash) { background: var(--muted); }
+.harm-key-alias { font: 600 10.5px var(--mono); color: var(--warn); }
+.harm-plot-help { margin: 2px 0 0; color: var(--faint); font-size: 11px; }
+/* The spectrum's stats inset, as analysers print one in the plot's corner. */
+.harm-stats {
+  padding: 6px 9px; font: 11px/1.45 var(--mono); color: var(--fg);
+  background: color-mix(in srgb, var(--graph-bg) 88%, transparent); border: 1px solid var(--line); border-radius: 6px;
+}
+.harm-stats.beside { margin-top: 24px; }
+.harm-stats.under .harm-stats-grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+.harm-stats-title { color: var(--muted); margin-bottom: 3px; }
+.harm-stats-grid { display: grid; grid-template-columns: repeat(2, auto); gap: 0 16px; }
+.harm-stats-cell { display: flex; justify-content: space-between; gap: 10px; }
+.harm-stats-cell .k { color: var(--muted); }
+.harm-stats-cell .v { font-variant-numeric: tabular-nums; }
+.harm-stats-lines { margin-top: 4px; border-top: 1px solid var(--line); padding-top: 3px; }
+.harm-stats-word { margin-top: 3px; color: var(--muted); }
+.harm-system-from > .k { cursor: help; text-decoration: underline dotted var(--line-strong); text-underline-offset: 3px; }
+.harm-system-name { font-weight: 500; }
+/* The top of the editor: which system, what runs, and the path it runs. */
+.harm-source { display: flex; flex-direction: column; gap: 10px; }
+.harm-source > .row > .k[title] { cursor: help; text-decoration: underline dotted var(--line-strong); text-underline-offset: 3px; }
+.harm-source .hint { color: var(--muted); font-size: 12px; }
+.harm-path-row { align-items: flex-start; }
+.harm-path { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 0; margin: 0; padding: 0; list-style: none; min-width: 0; }
+.harm-path > li { display: inline-flex; align-items: center; font-size: 12.5px; }
+.harm-path-step, .harm-path > li.harm-path-end { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-2); cursor: help; }
+.harm-path > li.harm-path-end { border-style: dashed; color: var(--muted); background: transparent; cursor: default; }
+.harm-path-arrow { color: var(--faint); padding: 0 8px; }
+.harm-layer-title { display: inline-flex; align-items: center; gap: 8px; padding: 4px 6px; font-weight: 500; }
+.harm-circuit-group { border-top: 1px solid var(--line); padding-top: 6px; }
+.harm-circuit-group > summary { display: flex; align-items: baseline; gap: 10px; color: var(--fg); font-size: 12.5px; font-weight: 500; }
+.harm-circuit-group > summary::before { content: "▸"; color: var(--faint); font-size: 10px; }
+.harm-circuit-group[open] > summary::before { content: "▾"; }
+.harm-circuit-group > summary::-webkit-details-marker { display: none; }
+.harm-circuit-group > summary { list-style: none; }
+.harm-circuit-group > summary .hint { color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
+.harm-points-more > summary { cursor: pointer; font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; padding: 2px 0; }
+.harm-points-more[open] > summary { margin-bottom: 4px; }
+/* Legend entries that hide or show their curve. */
+.legend-toggle { display: inline-flex; align-items: center; gap: 6px; padding: 0 2px; border: 0; background: none; color: inherit; font: inherit; border-radius: 4px; }
+.legend-toggle:hover { color: var(--fg); }
+.legend-toggle[aria-pressed="false"] { opacity: 0.45; text-decoration: line-through; }
+
+/* Harmonics: the "Now playing" panel and its marks on the sweeps. */
+.harm-below > .panel + .panel { margin-top: 12px; }
+.harm-below { min-width: 0; container: harmside / inline-size; }
+/* The Analysis panel: one header, two groups of cards, the graphs in cards under two subheadings. */
+.harm-panel-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.harm-panel-head .hint { color: var(--faint); font-size: 12px; font-family: var(--mono); }
+.harm-stat-groups { display: flex; flex-wrap: wrap; gap: 12px 20px; }
+.harm-stat-group { flex: 1 1 100%; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+@container harmside (min-width: 1100px) {
+  .harm-stat-group { flex-basis: 0; }
+  .harm-stat-group + .harm-stat-group { border-left: 1px solid var(--line); padding-left: 20px; }
+}
+.harm-group-k { display: flex; align-items: center; gap: 7px; font-size: 11.5px; font-weight: 500; color: var(--muted); cursor: help; width: max-content; }
+.harm-live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.harm-sine-glyph { color: var(--muted); font-size: 14px; line-height: 1; }
+.harm-stat-cards { display: flex; flex-wrap: wrap; gap: 8px; }
+.harm-stat-cards > .harm-stat { flex: 1 1 150px; }
+.harm-stat .sub { font-size: 11px; color: var(--faint); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.harm-stat .v { font-size: 15px; }
+.harm-stat.accent .v { color: var(--accent); font-weight: 600; }
+.harm-stat[title] { cursor: help; }
+.harm-stat-group .harm-points-more { margin-top: 2px; }
+.harm-subhead { margin: 6px 0 -4px; font-size: 11.5px; font-weight: 500; color: var(--muted); display: flex; align-items: center; gap: 10px; }
+.harm-subhead::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
+.harm-output-response .harm-panel-head { margin-bottom: 8px; }
+.harm-output-response .harm-subhead { margin: 0; }
+.harm-card { border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); padding: 10px 12px 12px; min-width: 0; }
+.harm-card > .harm-spectrum { margin: 0; }
+.harm-graph-head { gap: 8px; min-height: 30px; }
+.harm-graph-head > .k:not(.harm-graph-title) { width: auto; }
+.harm-graph-head > .harm-graph-title { width: auto; min-width: 140px; color: var(--fg); font-weight: 500; }
+/* The two sweep heads stay on one line (the slider track gives way first), so
+   "Against level" and "Against frequency" start their plots at one height. */
+.harm-plot-section > .harm-graph-head { flex-wrap: nowrap; }
+.harm-plot-section > .harm-graph-head > .harm-graph-title { flex: none; }
+.harm-plot-section > .harm-graph-head > label.k { flex: none; min-width: 36px; }
+.harm-plot-section > .harm-graph-head > .harm-follow-slider { flex: 0 1 auto; min-width: 0; }
+.harm-plot-section > .harm-graph-head .vslider { min-width: 0; }
+.harm-plot-section > .harm-graph-head .vslider-track { flex: 0 1 200px; min-width: 64px; }
+.harm-plot-section > .harm-graph-head .vslider input[type="range"] { width: 100%; }
+.harm-plot-section > .harm-graph-head > .btn { flex: none; white-space: nowrap; }
+/* A slider the music sets ("Follow music"): accent-tinted; dragging it takes it back. */
+.harm-follow-slider { display: inline-flex; }
+.harm-follow-slider.on input[type="range"] { accent-color: var(--accent); opacity: 0.7; }
+.harm-follow-slider.on output { color: var(--accent); }
+.harm-follow-status { font-size: 12px; }
+.harm-follow-status.following { color: var(--accent); }
+.harm-follow-status.frozen, .harm-follow-status.paused { color: var(--muted); }
+.harm-graph-controls { gap: 8px; }
+.range-presets { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.harm-live-state { margin: 0; }
+.harm-live-spectrum, .harm-live-history { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.harm-live-plot { height: 380px; }
+.harm-live-chart { position: relative; }
+.harm-live-chart svg { display: block; }
+.harm-live-chart .mp-bg { fill: var(--graph-bg); stroke: var(--line); }
+.harm-live-chart .mp-grid { stroke: var(--grid); stroke-width: 1; }
+.harm-live-chart .mp-grid.minor { stroke-opacity: .45; }
+.harm-live-chart .mp-text { fill: var(--muted); font: 10.5px var(--mono); }
+.harm-live-peak { opacity: .16; stroke: none; }
+.harm-live-music { stroke: var(--muted); stroke-width: 1.25; opacity: .85; }
+.harm-live-music-fill { fill: var(--muted); opacity: .14; stroke: none; }
+.harm-live-sag { stroke: var(--bad); stroke-width: 1.75; stroke-linejoin: round; }
+.harm-live-sag-fill { fill: var(--bad); opacity: .14; }
+.harm-live-cursor { stroke: var(--fg); stroke-opacity: .35; stroke-width: 1; }
+.harm-live-tip {
+  position: absolute; top: 8px; pointer-events: none; z-index: 2;
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px;
+  font: 11.5px var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; box-shadow: 0 4px 14px rgba(0, 0, 0, .2);
+}
+.harm-live-val { color: var(--fg); font-variant-numeric: tabular-nums; }
+.miniplot .harm-now-shade { fill: var(--accent); }
+.miniplot .harm-now-centre { stroke: var(--accent); stroke-opacity: .6; stroke-dasharray: 2 3; }
+.harm-now-key { background: var(--accent-soft) !important; height: 10px !important; }
+/* A custom design that does not build at some rates: what plays there, why, the fixes. */
+.ups-advice { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: var(--fg); }
+.ups-advice-head { font-weight: 500; }
+.ups-advice-fixes { display: flex; flex-wrap: wrap; gap: 6px; }
+.ups-advice-details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+.ups-advice-details ul { margin: 4px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; color: var(--muted); font-size: 12px; }
+.ups-advice-at { font-family: var(--mono); font-size: 11.5px; color: var(--fg); }
+.ups-plan-table tr.fallback td { color: var(--faint); }
+.ups-plan-table tr.ups-plan-fallback td { text-align: left; font-family: inherit; font-size: 11.5px; color: var(--warn); padding-bottom: 4px; white-space: normal; }
+
+/* Upsampling: the engine is designing the filter it was sent. */
+.ups-building { display: flex; align-items: center; gap: 10px; border-color: var(--accent); background: var(--accent-soft); color: var(--fg); }
+.ups-building-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: ups-building-pulse 1.2s ease-in-out infinite; }
+@keyframes ups-building-pulse { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .ups-building-dot { animation: none; } }
+
+.harm-circuit-assembly {
+  display: flex; flex-direction: column; gap: 10px; min-width: 0;
+  border: 1px solid var(--line); border-radius: 8px; padding: 10px;
+}
+.harm-circuit-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.harm-circuit-toolbar .btn { display: inline-flex; align-items: center; gap: 4px; }
+.harm-circuit-board { background: var(--graph-bg); border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; }
+.harm-circuit-board-inner { position: relative; min-width: 310px; }
+.harm-circuit-board-inner > svg { position: absolute; inset: 0; width: 100%; height: 100%; fill: none; }
+.harm-circuit-board-inner path { stroke-width: 1.5px; }
+.harm-circuit-board-inner path.signal { stroke: var(--accent); }
+.harm-circuit-board-inner path.supply { stroke: var(--warn); stroke-dasharray: 4 3; }
+.harm-circuit-node, .harm-circuit-terminal {
+  position: absolute; transform: translate(-50%, -50%); text-align: center; display: grid; place-items: center;
+  padding: 5px 7px; border-radius: 5px; border: 1px solid var(--line-strong); background: var(--panel);
+  color: var(--fg); min-height: 30px; width: max-content; max-width: 31%; font-size: 12px; line-height: 1.2;
+}
+button.harm-circuit-node:hover, button.harm-circuit-node[aria-pressed="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, var(--panel)); }
+.harm-circuit-node.vacant { border-style: dashed; color: var(--muted); background: var(--graph-bg); }
+.harm-circuit-terminal { min-height: 24px; color: var(--muted); }
+.harm-circuit-component, .harm-circuit-conventional { display: grid; gap: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.harm-circuit-conventional [aria-label="Signal path inside this circuit"] { display: none; }
+.harm-circuit-number { width: min(100%, 20ch); font-variant-numeric: tabular-nums; }
+
+.harm-part { border-top: 1px solid var(--line); }
+.harm-part > summary { padding: 8px 0; cursor: pointer; }
+.harm-part > summary > strong { font-weight: 600; }
+.harm-part > summary > span { color: var(--muted); margin-inline-start: 8px; font-variant-numeric: tabular-nums; }
+.harm-part-settings { display: grid; gap: 8px; padding: 0 0 8px 14px; }
+.harm-part-settings > .btn { justify-self: start; }
+/* One label column per part; a control beside it (a choice wraps inside that
+   column), numbers right-aligned before a fixed unit column. */
+.harm-part-settings .row, .harm-part-field .row { flex-wrap: nowrap; min-height: 28px; }
+.harm-part-settings .row > .k, .harm-part-field .row > .k { width: 140px; }
+.harm-part-settings .row > .seg { flex: 0 1 auto; min-width: 0; }
+.harm-part-settings .seg { flex-wrap: wrap; }
+.harm-part-settings > .check { min-height: 28px; }
+.harm-part-field .vslider { flex: 1; min-width: min(100%, 120px); }
+.harm-part-field .vslider-track { flex: 1 1 auto; min-width: 0; max-width: 420px; }
+.harm-part-field .vslider input[type="range"] { width: 100%; }
+.harm-part-field .vslider output { min-width: 48px; text-align: right; }
+.harm-part-field .row > .unit-col { flex: none; width: 42px; margin-left: -6px; color: var(--faint); font-size: 12px; }
+.harm-part-error { color: var(--warn); margin: 4px 0; font-size: 12px; }
+
+/* Bordered dropdowns draw their own box and arrow: the native WebKitGTK
+   widget paints a square background behind the rounded border, so its
+   corners showed in another shade. */
+select.plain, select.chip, .chip select, .spec-smooth select, .ov-line select, table.streams select, .tilt-panel select {
+  -webkit-appearance: none; appearance: none;
+  background-image:
+    linear-gradient(45deg, transparent 50%, currentColor 50%),
+    linear-gradient(135deg, currentColor 50%, transparent 50%);
+  background-position: right 13px center, right 8px center;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+  padding-right: 24px;
+}
+/* A select inside a chip sits on the chip's own box: only the arrow, no box of its own. */
+.chip select { background-color: transparent; background-position: right 7px center, right 2px center; padding-right: 16px; }
+select.chip { padding-right: 24px; }

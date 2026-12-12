@@ -1,11 +1,11 @@
 //! Compare the fitted device chain and original circuits on each stock load.
 //! Run under `heavy`, or `heavy --solo` with `--timing`.
 
-#[path = "support/callback_signal.rs"]
+#[path = "../../../test-support/callback_signal.rs"]
 mod callback_signal;
 
 use audivane_dsp_core::harmonics::Harmonics;
-use audivane_dsp_core::{Stage, lin_to_db};
+use audivane_dsp_core::{Stage, math::db::lin_to_db};
 use audivane_protocol::{
     AmpGain, AmpProtection, HarmonicsConfig, HarmonicsDeviceKind, HarmonicsModelKind,
     harmonics_systems,

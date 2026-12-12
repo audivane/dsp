@@ -1,10 +1,11 @@
 //! Same-DAC overload actions for an opted-in Circuit chain.
 
+use audivane_dsp_core::harmonics::circuit::policy::{self, CircuitPolicy};
 use audivane_protocol::ipc::EngineConfig;
-use audivane_protocol::{CircuitSolverRate, RateRatio, circuit_preset};
+use audivane_protocol::{CircuitSolverRate, RateRatio};
 
 use super::ladder::Level;
-use super::landing::cheapest_upsampler;
+use super::landing::reactive_upsampler;
 use super::sample::Sample;
 use super::step::Trip;
 
@@ -30,11 +31,8 @@ pub(crate) fn circuit_at_floor(
     h.active_circuits()
         .map(|(_, c)| c)
         .find(|c| {
-            audivane_dsp_core::harmonics_circuit::at_solver_floor(
-                &c.model,
-                c.solver_rate,
-                f64::from(output_rate),
-            )
+            CircuitPolicy::of(&c.model, c.solver_rate, f64::from(output_rate))
+                .is_ok_and(|policy| policy.at_floor)
         })
         .map(|c| c.model.clone())
 }
@@ -42,9 +40,9 @@ pub(crate) fn circuit_at_floor(
 /// An Auto output needs a fallback that leaves the other chains alone.
 pub(super) fn independent_auto_outputs(cfg: &EngineConfig) -> bool {
     cfg.dsp_enabled
-        && !cfg.outputs.followers.is_empty()
+        && !cfg.outputs.playing().is_empty()
         && (auto_requested(cfg)
-            || cfg.outputs.followers.iter().enumerate().any(|(i, f)| {
+            || cfg.outputs.playing().iter().enumerate().any(|(i, f)| {
                 crate::control::follower_chain::chain(cfg, f, i)
                     .ok()
                     .and_then(|c| c.harmonics)
@@ -55,36 +53,11 @@ pub(super) fn independent_auto_outputs(cfg: &EngineConfig) -> bool {
             }))
 }
 
-/// The standalone regulated and tube-rectified line stages passed the
-/// playback probes. Compare the measured parameters, including the
-/// resistor load, since editing a preset keeps its id.
+/// The solver rate the circuit's policy lets Auto reduce to at the same DAC
+/// rate ([`policy::same_dac_reduced_rate`]).
 pub(crate) fn reduced_rate(cfg: &EngineConfig, source: u32, output: u32) -> Option<u32> {
     let h = cfg.chain.harmonics.as_ref()?;
-    let circuit = h.active_circuit()?;
-    if h.devices.len() != 3
-        || h.edges
-            .iter()
-            .any(|edge| edge.series_ohm.is_some_and(|ohm| ohm > 0.0))
-    {
-        return None;
-    }
-    let load = h
-        .devices
-        .iter()
-        .find(|d| matches!(d.kind, audivane_protocol::HarmonicsDeviceKind::Load { .. }))?;
-    let audivane_protocol::CircuitModel::LineStage(line) = &circuit.model else {
-        return None;
-    };
-    if !matches!((line.load, load.inputs.first().map(|jack| &jack.impedance)),
-        (audivane_protocol::LineLoad::Resistor { ohm }, Some(audivane_protocol::LoadRef::Resistor { ohm: live })) if ohm == *live)
-    {
-        return None;
-    }
-    let rate = crate::engine::reduced_solver_rate(source, output)?;
-    let qualified_model = ["line_stage", "line_stage_tube_clc"]
-        .into_iter()
-        .any(|id| circuit_preset(id).is_some_and(|p| p.circuit.model == circuit.model));
-    qualified_model.then_some(rate)
+    policy::same_dac_reduced_rate(h, source, output)
 }
 
 pub(super) fn same_rate_steps(
@@ -103,27 +76,36 @@ pub(super) fn same_rate_steps(
             solver_hz,
             lighter_up,
             landing: previous,
-        }) if !from_failed && *previous == landing => (*solver_hz, *lighter_up),
-        _ => (None, false),
+        }) if !from_failed && *previous == landing => (*solver_hz, lighter_up.clone()),
+        _ => (None, None),
     };
     let lower_solver = (solver_hz.is_none() && stage.circuit >= MIN_STAGE_LOAD)
         .then(|| reduced_rate(requested, sample.source_rate, sample.output_rate))
         .flatten();
-    let lower_up = !lighter_up
+    let lower_up = lighter_up.is_none()
         && !sample.substituted
         && sample.ratio != RateRatio::ONE
-        && stage.upsampler >= MIN_STAGE_LOAD
-        && cheapest_upsampler(&requested.chain.upsampler) != requested.chain.upsampler;
+        && stage.upsampler >= MIN_STAGE_LOAD;
     let solver = lower_solver.map(|hz| Level::SameRate {
         solver_hz: Some(hz),
         lighter_up,
         landing,
     });
-    let up = lower_up.then_some(Level::SameRate {
-        solver_hz,
-        lighter_up: true,
-        landing,
-    });
+    let up = lower_up
+        .then(|| {
+            reactive_upsampler(
+                requested,
+                landing.0,
+                landing.1,
+                crate::control::cpu_budget::measured(),
+            )
+        })
+        .flatten()
+        .map(|up| Level::SameRate {
+            solver_hz,
+            lighter_up: Some(Box::new(up)),
+            landing,
+        });
     if stage.upsampler > stage.circuit {
         [up, solver]
     } else {

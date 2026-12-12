@@ -3,11 +3,11 @@
 // the EQ tilt, against the mock daemon.
 
 import { afterEach, describe, expect, it } from "vitest";
-import { MockDaemon, MockTransport } from "../api/mock";
-import { MOCK_CIRCUIT_PRESETS } from "../api/mockHarmonics";
+import { MockDaemon, MockTransport } from "../api/mock/mock";
+import { MOCK_CIRCUIT_PRESETS } from "../api/mock/mockHarmonics";
 import { DaemonError, ErrorCode } from "../api/transport";
 import type { CircuitSolverRate } from "../api/types";
-import { blankPath, configFromPath, newAmplifier, terminalLoad } from "../lib/harmonicsDevices";
+import { blankPath, configFromPath, newAmplifier, terminalLoad } from "../lib/harmonics/harmonicsDevices";
 import type { HarmonicsConfig } from "../api/types";
 import { AppStore, clearStash } from "./store";
 
@@ -53,6 +53,15 @@ afterEach(() => {
   for (const s of stores) s.disconnect();
   stores = [];
   clearStash();
+});
+
+it("toggles idle DAC silence through its own RPC", async () => {
+  const { s, t } = await setup();
+  expect(s.getState().config?.outputs?.keep_dac_awake).toBe(false);
+  await s.setKeepDacAwake(true);
+  await until(() => s.getState().config?.outputs?.keep_dac_awake === true);
+  expect(t.last("set_keep_dac_awake")).toEqual({ enabled: true });
+  expect(t.count("set_config")).toBe(0);
 });
 
 describe("circuit solver rate", () => {

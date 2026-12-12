@@ -1,10 +1,11 @@
 //! The owned driver handle: start-up, snapshots and shutdown.
 
+use super::pw::r#loop::run_pw_loop;
 use super::*;
 use crate::clock::EventFd;
 use crate::error::{PwError, Result};
 use crate::sink_volume::SinkVolumeRequest;
-use crate::varispeed_sched::RING_ALLOC_FRAMES;
+use audivane_io_core::varispeed::sched::RING_ALLOC_FRAMES;
 use audivane_protocol::RateRatio;
 use audivane_protocol::ipc::{EngineState, SinkChoice};
 use pipewire as pw;
@@ -42,7 +43,13 @@ impl EngineDriverHandle {
         let channels = config.channels.max(1);
         let init_desired = config.desired_dsp(0);
 
-        let shared = Arc::new(SharedEngineState::new(&config));
+        let shared = SharedEngineState::new(&config);
+        #[cfg(feature = "pipewire-test-faults")]
+        let shared = SharedEngineState {
+            test_faults: super::test_faults::TestFaults::from_env(),
+            ..shared
+        };
+        let shared = Arc::new(shared);
         *shared
             .before_release
             .lock()
@@ -59,7 +66,7 @@ impl EngineDriverHandle {
         // same way and is retried: at boot a card shows in `/proc/asound`
         // before its control device can be opened (ENODEV), and a manual
         // restart must not be the only way out.
-        let started = if device_present(&config.device) {
+        let started = if shared.output_device_present(&config.device) {
             match startup_open(
                 &config,
                 init_desired,
@@ -100,10 +107,6 @@ impl EngineDriverHandle {
             negotiated: init_negotiated,
         } = started;
         let missing = alsa_init.is_none();
-        let test_stall = TestStallConfig::from_env(
-            init_rate,
-            init_desired.resolve_ratio_for(SinkChoice::Dsp, init_rate),
-        );
         if let Some(key) = init_key {
             shared.set_open_key(key);
         }
@@ -274,7 +277,6 @@ impl EngineDriverHandle {
                     ctrl_to_rt_rx,
                     rt_to_ctrl_tx,
                     processor,
-                    test_stall,
                 );
             })
             .map_err(|e| PwError::Init(format!("spawn audivane-alsa-rt failed: {e}")))?;
@@ -403,10 +405,10 @@ impl EngineDriverHandle {
     /// The overload fallback's hold on varispeed (its budget and speed
     /// cap; `Off` is the control side's: it retires the stage). The RT
     /// thread applies it at the stage's next plan. Returns its sequence
-    /// ([`crate::varispeed_rt::VarispeedCommandSlot::set_hold`]), which the
+    /// ([`audivane_io_core::varispeed::rt::VarispeedCommandSlot::set_hold`]), which the
     /// audio thread acknowledges once it applies it
-    /// ([`crate::varispeed_rt::VarispeedDriverSnapshot::hold_ack`]).
-    pub fn set_varispeed_hold(&self, hold: crate::varispeed_rt::VarispeedHold) -> u64 {
+    /// ([`audivane_io_core::varispeed::rt::VarispeedDriverSnapshot::hold_ack`]).
+    pub fn set_varispeed_hold(&self, hold: audivane_io_core::varispeed::rt::VarispeedHold) -> u64 {
         let seq = self.shared.varispeed_cmd.set_hold(hold);
         self.cmd_efd.signal();
         seq
@@ -662,7 +664,7 @@ impl audivane_io_core::driver::DriverHandle for EngineDriverHandle {
     fn set_varispeed_speed(&self, speed: f64, ramp_ms: f64) {
         EngineDriverHandle::set_varispeed_speed(self, speed, ramp_ms)
     }
-    fn set_varispeed_hold(&self, hold: crate::varispeed_rt::VarispeedHold) -> u64 {
+    fn set_varispeed_hold(&self, hold: audivane_io_core::varispeed::rt::VarispeedHold) -> u64 {
         EngineDriverHandle::set_varispeed_hold(self, hold)
     }
     fn sink_volume_requests(&self) -> mpsc::Receiver<SinkVolumeRequest> {

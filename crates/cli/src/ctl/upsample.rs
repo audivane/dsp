@@ -392,11 +392,12 @@ pub(crate) fn passband_text(band: &audivane_protocol::BandSpec) -> String {
 /// end in Hz kept, not converted).
 pub(crate) fn editable_config(
     k: &audivane_protocol::design::KernelDesign,
-) -> Option<audivane_dsp_core::design::paths::standard::ManualConfig> {
-    let mut m = audivane_dsp_core::design::paths::standard::legacy_config(k, 44_100).ok()?;
-    if let Some(b) =
-        audivane_dsp_core::design::band_of(&audivane_protocol::FilterDesign::Kernel(k.clone()))
-    {
+) -> Option<audivane_dsp_core::upsampling::design::paths::standard::ManualConfig> {
+    let mut m =
+        audivane_dsp_core::upsampling::design::paths::standard::legacy_config(k, 44_100).ok()?;
+    if let Some(b) = audivane_dsp_core::upsampling::design::band_of(
+        &audivane_protocol::FilterDesign::Kernel(k.clone()),
+    ) {
         m.band = *b;
     }
     Some(m)

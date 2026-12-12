@@ -4,7 +4,7 @@ use crate::LevelMatchArgs;
 use crate::wavio;
 use anyhow::Result;
 use audivane_dsp_core::chain::{AbChain, Chain, ChainSpec};
-use audivane_dsp_core::loudness::{AWeightedMeter, LufsMeter, Weighting};
+use audivane_dsp_core::level::loudness::{AWeightedMeter, LufsMeter, Weighting};
 use audivane_protocol::{ChainConfig, DitherKind, OutputConfig};
 use std::path::Path;
 

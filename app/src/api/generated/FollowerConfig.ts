@@ -7,6 +7,11 @@ import type { OutputChannels } from "./OutputChannels";
  */
 export type FollowerConfig = { 
 /**
+ * Opaque, daemon-issued identity of this slot. Stable through device
+ * renames and restarts, retired on removal. Omit for a new slot.
+ */
+output_id?: string, 
+/**
  * ALSA device, e.g. `hw:CARD=USB,DEV=0`.
  */
 device: string, 
@@ -16,8 +21,8 @@ device: string,
  */
 identity?: DeviceIdentity, 
 /**
- * Heard. Disabled, it keeps playing in sync, muted (it holds its
- * device).
+ * Heard. Disabled slots within the limit keep playing in sync, muted.
+ * Parked slots are disabled and hold no device.
  */
 enabled: boolean, 
 /**
@@ -41,9 +46,9 @@ output_channels?: OutputChannels,
  * Master volume changes move it by as much (and the master's mute and
  * balance reach it): it plays at `volume_db` plus the master's change
  * since `follow_ref_db`, so its offset to the master stays what the
- * user set. Off (the default for a follower added by hand), it plays
- * at `volume_db` alone. A calibration bundle turns it on for the
- * followers it calibrates.
+ * user set. Off, it plays at `volume_db` alone. Defaults off in a
+ * config file. New manual additions through [`Call::SetFollower`]
+ * and followers installed by a calibration bundle start following.
  */
 follow_volume: boolean, 
 /**
@@ -59,6 +64,11 @@ follow_ref_db?: number,
  * as is). A machine setting: presets leave it alone.
  */
 chain_patch?: Record<string, unknown>, 
+/**
+ * The EQ object in `chain_patch` is a complete profile. Omitted
+ * fields stay absent instead of inheriting future edits to chain A.
+ */
+replace_eq?: boolean, 
 /**
  * Its device period, ms, as the power of two of device frames nearest
  * it (`None`: [`FOLLOWER_DEFAULT_PERIOD_MS`]), within

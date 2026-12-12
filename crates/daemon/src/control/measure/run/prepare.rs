@@ -17,7 +17,7 @@ use super::super::ready::{ReadyGate, readiness};
 
 impl Run {
     /// Wait for the engine and the followers, then build the job.
-    pub(super) fn prepare(&self) -> Result<Arc<MeasureJob>, RunFailure> {
+    pub(super) fn prepare(&mut self) -> Result<Arc<MeasureJob>, RunFailure> {
         let mut gate = ReadyGate::new(Instant::now());
         let plan = loop {
             if self.stopped() {
@@ -25,8 +25,17 @@ impl Run {
             }
             let snap = self.engine.snapshot();
             if snap.device != self.master && !snap.device.is_empty() {
+                let reason = if self
+                    .output_pairs
+                    .as_ref()
+                    .is_some_and(|pairs| pairs.has_master())
+                {
+                    MeasureErrorReason::OutputPair
+                } else {
+                    MeasureErrorReason::MainDevice
+                };
                 return Err(RunFailure::precondition(
-                    MeasureErrorReason::MainDevice,
+                    reason,
                     format!(
                         "the main device changed ({} to {})",
                         self.master, snap.device
@@ -116,7 +125,11 @@ impl Run {
             for &(channel, src) in chans {
                 let x = &self.wav.channels[src];
                 let samples = if resampled {
-                    audivane_dsp_core::resample::resample_offline(x, self.wav.rate, rate)
+                    audivane_dsp_core::upsampling::resample::resample_offline(
+                        x,
+                        self.wav.rate,
+                        rate,
+                    )
                 } else {
                     x.clone()
                 };
@@ -183,6 +196,7 @@ impl Run {
         job.master_device = Some(plan.master);
         job.expect_main = self.expect_main.clone();
         job.expect_calibration = self.expect_calibration;
+        job.output_pairs = self.output_pairs.take();
         job.cancel = Arc::clone(&self.state.stop);
         if let Some(db) = self.ceiling_dbfs {
             job = job.with_ceiling_dbfs(db);

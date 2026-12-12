@@ -20,14 +20,14 @@
   --handle-ink: #0b1020;
   --font: "Geist", system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: "Audivane Mono Latin", ui-monospace, "SFMono-Regular", Menlo, monospace;
-  /* Page tints (app.css): the warm right-channel tint stays faint in light. */
+  /* Page tints (surfaces.css): the warm right-channel tint stays faint in light. */
   --tint-l: 5%; --tint-r: 1.5%; --tint-b: 4.5%;
   color-scheme: light;
 }
 :root[data-skin="dark"] {
   /* audivane.app dark: the site's obsidian ground and surfaces under its dot
      grid and channel tints, paper text, cobalt accent with dark ink on accent
-     fills. Surfaces and the backdrop are in app.css ("Site surfaces"). */
+     fills. Surfaces and the backdrop are in surfaces.css. */
   --bg: #101011; --panel: #171719; --panel-2: rgba(210, 220, 240, .05); --raised: #202024;
   --line: #28282b; --line-strong: #3b3b40;
   --fg: #f2efe8; --muted: #bab6ad; --faint: #848077;

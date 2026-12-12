@@ -1,5 +1,132 @@
 # Changelog
 
+## 0.14.0
+
+Includes 378 commits in the private development repository since 0.13.0.
+
+### Highlights
+
+- **Experimental Windows 11 x64 build:** one installer sets up the engine,
+  desktop app and `avdsp`. The engine plays to your DAC in WASAPI exclusive
+  mode, and compatible 64-bit players can choose `Audivane DSP` or
+  `Audivane Direct` as their output even without the virtual audio driver.
+  Optional system-wide virtual outputs and per-app routing require Windows
+  Test Mode in this build.
+- **Harmonics Listen** lets you audition a Harmonics setup with temporary
+  control offsets, visual markers, and non-blocking placement warnings.
+- **Per-output EQ editing** in the desktop app, with clearer separation between
+  following Main EQ and editing Main directly, a labeled Main EQ power toggle,
+  and separate EQ curves shown against the Main spectrum.
+- **Inspect Main and A/B EQ without switching playback**, with no layout jump
+  when switching which side you view.
+- **Preset load preview** shows which stages, page edits, and inherited EQ
+  settings a global preset will change before you apply it.
+- **Controls stay responsive during rebuilds:** preset loads, resets, A/B
+  rebuilds, upsampling filter edits, and full configuration changes run in the
+  background so volume, balance, mute, and A/B switching stay live. Changes to
+  levels carry over, and each extra DAC keeps its own controls.
+- **Harmonics distortion noise floor:** draws an analyzer-style noise floor
+  band, including the playing track's dithered floor when its bit depth is
+  known. Readouts and sweeps keep showing the previous result while updating
+  instead of going blank.
+- **App zoom and fine wheel controls:** zoom with `Ctrl+=`, `Ctrl+-`, `Ctrl+0`,
+  or `Ctrl+wheel` (80 to 150%, saved across restarts and under Device >
+  Window). `Shift+wheel` makes fine adjustments on sliders and number fields,
+  Linux moves one step per wheel notch, and the Harmonics signal path, top bar,
+  and harmonic sign controls now fit small windows.
+- **Maximum extra outputs (Linux):** set how many extra DACs can run alongside
+  your main DAC in Device > Advanced or with `avdsp ctl follower limit N`
+  (default 3). Lowering the limit parks extra DACs with their settings saved,
+  discards pending level edits, and returns them muted when space opens up. The UI also shows which devices
+  follow Main mute, explains why an output is silent, and updates CPU advice
+  as settings change.
+- **Keep DACs awake (Linux):** sends digital silence to the main DAC and extra
+  DACs between tracks so they do not sleep or click on start.
+
+### Performance
+
+- **Harmonics uses 30 to 50% less CPU**, especially at high sample rates and in
+  presets with a shared power supply. Sound is unchanged.
+- **Multi-core circuit simulation:** cathode-bias single-ended and push-pull
+  tube amps now run the right channel on a second CPU core, finishing each
+  audio block up to ~40% faster (sound unchanged). These amps and the Class AB
+  amp use the second core even when EQ, room correction, and upsampling are
+  off.
+- **AVX2 circuit speedup:** the Class AB amp and the tube preamp with
+  solid-state power amp use about a third less CPU on AVX2 processors. Sound is
+  unchanged.
+- **Lower convolution CPU:** measured crossfeed and room correction with
+  cross-channel filters spend about half as much CPU on convolution in stereo,
+  and about a third as much with four channels.
+- **Faster upsampling filter builds:** long filters and minimum- or
+  intermediate-phase filters build and plot faster, a filter you just previewed
+  applies without rebuilding, and overlapping filter builds share work.
+- **Lower-latency room calibration:** strips shared leading silence from
+  impulse responses on load and uses a fixed 128-frame convolution block.
+  Playback admission keeps 5% CPU headroom and budgets peak convolution and
+  state-transfer work together.
+- **Lighter UI rendering:** live plots and meters draw at 30 fps with cached EQ
+  grids and curves, and Harmonics analysis reuses unchanged sweep grids between
+  slider edits.
+
+### Playback, Harmonics & Room Calibration
+
+- Harmonics warns when your setup is likely to exceed your CPU budget (naming
+  the heaviest stage) and crossfades settings one at a time if running both
+  would overload the CPU. Inactive Match circuits no longer block approximation
+  playback.
+- Under CPU overload, A/B tries every lighter fallback pair before giving up
+  level matching and headroom, keeps fallback levels steady while showing which
+  side was reduced, and keeps limiter measurements accurate during A/B matching.
+- Room calibration durability: reconnecting a calibrated extra DAC restores its
+  identity, following, filters and Follow main volume setting. Reloading a
+  bundle works even if two identical DACs swap ALSA names. Replacing a 0.13.0
+  bundle keeps each DAC's filters on the right device, and if recovery fails
+  it leaves the installed bundle in place and gives a reason. Calibration
+  loads between tracks or during DAC switches check the DAC's actual callback
+  size, and reloading retries a chain rejected during playback even when the
+  file is unchanged.
+- Equalizer APO import now accepts per-ear and tone-only files and selects the
+  populated EQ section automatically.
+- Extra DAC alignment keeps its lower delay after shrinking during silence and
+  holds sync across setting edits, device switches, and reconnects.
+- Hardware volume checks that the target DAC still matches before changing its
+  mixer, marks unassigned outputs unavailable, shows your requested level while
+  the mixer catches up, and steps cleanly with arrow keys on coarse mixers.
+- **Windows port:** added the player output DLL (`Audivane DSP` and
+  `Audivane Direct`) for both the limited and full tiers, virtual outputs that
+  hold timing across planned reopens for up to 10 seconds, installer driver
+  management that keeps Windows routing and output roles intact across updates
+  and reinstalls, local per-machine driver signing, and tier selection in
+  setup.
+
+### Fixes & Miscellaneous
+
+- If playback failed to start because a measured crossfeed file was missing, it
+  now starts as soon as you turn crossfeed off, pick another file, or restore
+  the missing file.
+- Linux PipeWire and ALSA fixes: releasing a DAC during reconnect restores its
+  original clock settings; stopping playback during a reopen no longer sends
+  duplicate resume notices; PipeWire restarts clear stale rate changes cleanly;
+  extra DACs retry alternate buffer layouts if ALSA rejects the first one; and
+  crossfades finish cleanly even if the old chain stops rendering.
+- Harmonics fixes: changing settings after a missed CPU deadline avoids a
+  thump; stock systems keep their calibration link across restarts; upgrading
+  keeps each extra DAC's own Harmonics setup; picking a stock curve sets input
+  gain automatically and cancels cleanly if closed; and added load-dependent
+  distortion support for the fixed-bias single-ended triode approximation (not
+  yet enabled on the stock preset).
+- UI fixes: dropdown menus use opaque theme backgrounds, EQ overlay offsets
+  stay legible and save `Shift+wheel` edits in 0.1 dB steps, and Varispeed's
+  Reset to 1× button stays steady while the applied speed catches up.
+- CLI and diagnostics: `avdsp` measurement playback adds `--expect-output-pair`
+  to verify physical outputs before starting, exits cleanly when piped to
+  commands like `head`, ignores empty socket environment overrides, and checks
+  later filter sidelobes accurately when locating stopband start.
+- Pre-0.12 Harmonics settings and presets are skipped with a warning instead of
+  converted (preset files stay untouched on disk), and retired crossfeed level
+  settings are dropped with a warning.
+
 ## 0.13.0
 
 Includes 122 commits in the private development repository since 0.12.0.

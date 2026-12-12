@@ -10,7 +10,7 @@ use crate::soft::{SoftCore, SoftWriter};
 use crate::system::DacSystem;
 use crate::tests::{FakeError, FakeSystem, reset_world, serial, world};
 use audivane_io_core::lifecycle::Rungs;
-use audivane_io_core::varispeed_rt::{VarispeedHold, VarispeedPort};
+use audivane_io_core::varispeed::rt::{VarispeedHold, VarispeedPort};
 use audivane_protocol::SampleFormat;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -63,7 +63,7 @@ unsafe impl GlobalAlloc for Counting {
 static ALLOCATOR: Counting = Counting;
 
 /// Allocations on this thread while `f` runs.
-fn allocations(f: impl FnOnce()) -> usize {
+pub(super) fn allocations(f: impl FnOnce()) -> usize {
     ALLOCS.with(|c| c.set(0));
     ARMED.with(|a| a.set(true));
     f();
@@ -441,6 +441,7 @@ fn resume(fade_in: bool) -> Resume {
         desired: DesiredDspConfig::default(),
         key: NegotiatedKey {
             graph_rate: RATE,
+            period_out: Some(PERIOD as u32),
             rates: None,
             refused: Rungs::EMPTY,
             transient: Rungs::EMPTY,
@@ -475,7 +476,7 @@ impl H {
             DesiredDspConfig::default(),
             RATE,
         );
-        rt.open(1, &open_request());
+        rt.open(1, 0, &open_request());
         rt.resume(resume(false));
         shared.varispeed_cmd.send(speed, 0.0);
         let mut w = core.writer(EP_DSP).unwrap();
@@ -874,7 +875,7 @@ fn a_reopen_keeps_the_carry_for_the_stream_it_resumes() {
     h.rt.hand_back(RATE, SinkChoice::Dsp, None, &st);
     assert_eq!(h.rt.feed.fill(), carried, "the carry survives the reopen");
     // The control thread reopens and resumes the same stream.
-    h.rt.open(2, &open_request());
+    h.rt.open(2, 0, &open_request());
     h.rt.resume(resume(true));
     h.feed();
     let st = h.rt.eps.state();
@@ -895,7 +896,7 @@ fn a_stream_that_ends_during_a_reopen_plays_out_on_the_new_device() {
     // period that falls. The fade plays 25 ms (1440 source frames), so
     // the stream ends before it, during it, or after it with frames left
     // in the endpoint, or with frames left only in the carry.
-    let mut carry_only = 0;
+    let mut carry_only_cases = 0;
     for (left, k) in [1000, 2000]
         .into_iter()
         .flat_map(|l| (0..90).map(move |k| (l, k)))
@@ -929,8 +930,9 @@ fn a_stream_that_ends_during_a_reopen_plays_out_on_the_new_device() {
         );
         let st = h.rt.eps.state();
         let rest = st[EP_DSP].readable + h.rt.feed.fill();
-        if st[EP_DSP].readable == 0 && rest > 0 {
-            carry_only += 1;
+        let carry_only = !st[EP_DSP].active() && rest > 0;
+        if carry_only {
+            carry_only_cases += 1;
         }
         h.rt.hand_back(RATE, SinkChoice::Dsp, None, &st);
         if rest > 0 {
@@ -940,9 +942,21 @@ fn a_stream_that_ends_during_a_reopen_plays_out_on_the_new_device() {
                 Some(SinkChoice::Dsp),
                 "left {left}, total {total}"
             );
-            h.rt.open(2, &open_request());
+            h.rt.open(2, 0, &open_request());
             h.rt.resume(resume(true));
-            h.rt.start_stream(SinkChoice::Dsp, &st);
+            if carry_only {
+                h.rt.eps.reopen_slot_pending = true;
+                h.rt.turn();
+                assert!(
+                    !h.rt.running,
+                    "the DAC started before the exchange slot returned"
+                );
+                h.rt.eps.reopen_slot_pending = false;
+                h.rt.turn();
+                assert!(h.rt.running, "the DAC did not start with the carry");
+            } else {
+                h.rt.start_stream(SinkChoice::Dsp, &st);
+            }
             play_to_the_end(&mut h, total);
         }
         assert_eq!(h.rt.feed.fill(), 0, "left {left}, total {total}");
@@ -954,7 +968,10 @@ fn a_stream_that_ends_during_a_reopen_plays_out_on_the_new_device() {
         assert_eq!(pr.errors, 0);
         assert_eq!(h.rt.shared.ring_underruns.load(Ordering::Relaxed), 0);
     }
-    assert!(carry_only > 0, "no reopen left frames only in the carry");
+    assert!(
+        carry_only_cases > 0,
+        "no reopen left frames only in the carry"
+    );
 }
 
 #[test]

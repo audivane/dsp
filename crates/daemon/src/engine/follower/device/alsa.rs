@@ -1,6 +1,7 @@
 //! The follower's ALSA device (Linux).
 
 use super::*;
+use std::sync::atomic::AtomicBool;
 
 /// The follower's ALSA device.
 pub struct AlsaFollowerPcm {
@@ -9,6 +10,7 @@ pub struct AlsaFollowerPcm {
     /// `ReserveDevice1`, so a session server lets the device go (dropped
     /// after the device).
     _reservation: Option<audivane_io_alsa::DeviceReservation>,
+    release_pcm: Arc<AtomicBool>,
 }
 
 fn lost(e: audivane_io_alsa::AlsaError) -> PcmFault {
@@ -29,23 +31,42 @@ impl AlsaFollowerPcm {
     }
 
     /// Refresh a closed follower's capabilities without configuring its PCM.
-    pub(in crate::engine::follower) fn probe(device: &str) -> Option<Arc<DeviceCapabilities>> {
-        let _reservation = Self::reserve(device);
+    pub(in crate::engine::follower) fn probe(
+        device: &str,
+        controls: &Arc<FollowerControls>,
+    ) -> Option<Arc<DeviceCapabilities>> {
+        let (_reservation, release_pcm) = Self::reserve(device, controls);
+        if controls.yielded() || release_pcm.load(Ordering::Acquire) {
+            return None;
+        }
         let open = audivane_io_alsa::OpenPcm::open(device, true).ok()?;
         Self::probe_open(&open).ok().map(Arc::new)
     }
 
-    fn reserve(device: &str) -> Option<audivane_io_alsa::DeviceReservation> {
-        match audivane_io_alsa::DeviceReservation::acquire_for_device(
+    fn reserve(
+        device: &str,
+        controls: &Arc<FollowerControls>,
+    ) -> (Option<audivane_io_alsa::DeviceReservation>, Arc<AtomicBool>) {
+        let controls = Arc::clone(controls);
+        let release_pcm = Arc::new(AtomicBool::new(false));
+        let release = Arc::clone(&release_pcm);
+        let reservation = match audivane_io_alsa::DeviceReservation::acquire_for_device_with_wakeup(
             device,
             audivane_io_alsa::DEFAULT_RESERVE_PRIORITY,
+            Arc::new(move || {
+                if controls.request_yield() {
+                    // An acquire can clear the host latch. This PCM still owes its close.
+                    release.store(true, Ordering::Release);
+                }
+            }),
         ) {
             Ok(r) => Some(r),
             Err(e) => {
                 log::warn!("follower {device}: no reservation ({e}); opening anyway");
                 None
             }
-        }
+        };
+        (reservation, release_pcm)
     }
 
     /// Open `device` at `graph_rate × ratio` (the ratio's ladder from
@@ -59,6 +80,7 @@ impl AlsaFollowerPcm {
     /// probe there even when the configure below fails: the rates it plays
     /// are what greys the master's, and a rate the device cannot play is
     /// one reason the open fails.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         device: &str,
         graph_rate: u32,
@@ -67,6 +89,7 @@ impl AlsaFollowerPcm {
         buffer_periods: u32,
         output_channels: Option<audivane_protocol::ipc::OutputChannels>,
         caps: &mut Option<Arc<DeviceCapabilities>>,
+        controls: &Arc<FollowerControls>,
     ) -> Result<FollowerPcmOpen, String> {
         let channel_map = output_channels.map(|p| p.0.to_vec()).unwrap_or_default();
         let mut cfg = audivane_io_alsa::AlsaConfig {
@@ -80,7 +103,10 @@ impl AlsaFollowerPcm {
             strict_format: false,
             nonblock: true,
         };
-        let reservation = Self::reserve(device);
+        let (reservation, release_pcm) = Self::reserve(device, controls);
+        if controls.yielded() || release_pcm.load(Ordering::Acquire) {
+            return Err(format!("{device}: released on request"));
+        }
         let open =
             audivane_io_alsa::OpenPcm::open(device, true).map_err(|e| format!("{device}: {e}"))?;
         // Probe the handle it is about to configure (no second open, so a
@@ -123,12 +149,15 @@ impl AlsaFollowerPcm {
         // loop): alsa-lib's own resume waits in 1 s steps.
         out.set_suspend_recovery(false);
         let p = out.params();
+        let (_, output_pair) = out.output_route();
         Ok(FollowerPcmOpen {
             pcm: Self {
                 out,
                 guard: audivane_io_alsa::RunGuard::new(audivane_io_alsa::rt::MAX_RUN_WITHOUT_SLEEP),
                 _reservation: reservation,
+                release_pcm,
             },
+            output_pair,
             ratio,
             format: p.format,
             period: p.period_frames,
@@ -168,6 +197,10 @@ impl FollowerPcm for AlsaFollowerPcm {
     fn discard(&mut self) -> Result<(), PcmFault> {
         self.out.drop_frames().map_err(lost)?;
         self.out.prepare().map_err(lost)
+    }
+
+    fn release_requested(&self) -> bool {
+        self.release_pcm.load(Ordering::Acquire)
     }
 
     fn checkpoint(&mut self) {

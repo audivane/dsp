@@ -59,6 +59,33 @@ fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
+#[cfg(unix)]
+#[test]
+fn closed_stdout_reader_exits_successfully() {
+    let mut child = Command::new(avdsp())
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start avdsp");
+
+    // Closing the read end before consuming output gives the child a closed
+    // stdout pipe while --help is writing its multi-line output.
+    drop(child.stdout.take());
+    let output = child.wait_with_output().expect("wait for avdsp");
+    assert!(
+        output.status.success(),
+        "unexpected exit: {:?}",
+        output.status
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// The payload of the RIFF `data` chunk.
 fn data_chunk(bytes: &[u8]) -> &[u8] {
     assert_eq!(&bytes[..4], b"RIFF");

@@ -17,15 +17,16 @@ mod device;
 mod handle;
 mod messages;
 mod pcm;
-mod pw_loop;
-mod pw_registry;
+mod pw;
 mod rt;
-mod rt_graph;
 mod state;
+#[cfg(feature = "pipewire-test-faults")]
+mod test_faults;
 
 #[cfg(test)]
 mod tests;
 
+pub use audivane_io_alsa::device_present;
 pub use audivane_io_core::driver::*;
 pub use audivane_protocol::scaled_quantum;
 pub use config::*;
@@ -34,8 +35,6 @@ pub(crate) use device::*;
 pub use handle::*;
 pub(crate) use messages::*;
 pub(crate) use pcm::*;
-pub(crate) use pw_loop::*;
-pub use pw_registry::*;
+pub use pw::registry::MEASURE_CARRIER_NODE;
 pub(crate) use rt::*;
-pub(crate) use rt_graph::*;
 pub use state::*;

@@ -3,7 +3,7 @@
 
 use super::command::VsCommand;
 use super::limits::READ_TRIES;
-use audivane_dsp_core::drift::FRAME;
+use audivane_dsp_core::time::drift::FRAME;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 /// `x` source frames in 64.64.

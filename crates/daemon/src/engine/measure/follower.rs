@@ -1,12 +1,13 @@
 //! A follower's measurement state: the injector, the bypass tap and its
 //! crossfade at the device output.
 
+use super::OutputPairState;
 use super::inject::{Injector, PostKeepalive};
 use super::job::{MeasureDevice, MeasureFault, MeasureJob};
 use super::params::{CEILING, XFADE_MS, rc};
 use super::slot::MeasureSlot;
 use audivane_protocol::RateRatio;
-use audivane_protocol::ipc::MeasureChain;
+use audivane_protocol::ipc::{MeasureChain, OutputChannels};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -19,6 +20,7 @@ pub struct FollowerMeasure {
     /// (`bypass`), planar.
     pub tap: Vec<Vec<f64>>,
     pub tapped: usize,
+    pub(crate) output_pair: OutputChannels,
     /// The tap's weight at the output (raised-cosine phase, 0..1) at the
     /// call's start, and its direction this call.
     xo: f64,
@@ -37,6 +39,7 @@ impl FollowerMeasure {
             inj: Injector::new(slot, 0x666f_6c6c_6f77_6572),
             tap: vec![vec![0.0; max_frames]; channels.max(1)],
             tapped: 0,
+            output_pair: OutputChannels::DEFAULT,
             xo: 0.0,
             xo_dir: 0.0,
             xo_step: 0.0,
@@ -77,15 +80,33 @@ impl FollowerMeasure {
     pub fn check_guard(&self, ready: bool, rejected: bool) {
         if let Some((job, i)) = self.inj.posted()
             && let Some(d) = job.devices.get(i)
-            && let Some(guard) = job.arm_guard.get()
         {
-            let current = guard.current() == guard.epoch;
-            d.chain_ready.store(ready && current, Ordering::Release);
-            if (guard.calibration && rejected)
-                || (job.s0().is_some() && (!current || (guard.calibration && !ready)))
+            if let Some(pairs) = &job.output_pairs
+                && let Some(name) = &d.follower
             {
-                d.set_fault(MeasureFault::Precondition);
+                let matches = pairs.followers.get(name) == Some(&self.output_pair);
+                let state = if matches {
+                    OutputPairState::Matching
+                } else {
+                    OutputPairState::Mismatch
+                };
+                state.store(&d.output_pair_state);
             }
+            if let Some(guard) = job.arm_guard.get() {
+                let current = guard.current() == guard.epoch;
+                d.chain_ready.store(ready && current, Ordering::Release);
+                if (guard.calibration && rejected)
+                    || (job.s0().is_some() && (!current || (guard.calibration && !ready)))
+                {
+                    d.set_fault(MeasureFault::Precondition);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn output_closed(&self) {
+        if let Some(d) = self.inj.device() {
+            OutputPairState::Waiting.store(&d.output_pair_state);
         }
     }
 

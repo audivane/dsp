@@ -2,10 +2,10 @@
 
 import type { AppStore } from "../store";
 import type { Status } from "../../api/types";
-import { type BlindButton, type BlindChoice, type BlindExport, type BlindPlan, clampTrials, EXPORT_FORMAT, MODE_TEXT, scoreRun, scoreTrial, sideFor, type TrialRecord } from "../../lib/abBlind";
-import { abStoppedByOverload } from "../../lib/abCompare";
-import { commitSecret, createSecret, secretToHex, xSequence } from "../../lib/abx/commitment";
-import { liveHistory } from "../../lib/harmonicsLive";
+import { type BlindButton, type BlindChoice, type BlindExport, type BlindPlan, clampTrials, EXPORT_FORMAT, MODE_TEXT, scoreRun, scoreTrial, sideFor, type TrialRecord } from "../../lib/ab/abBlind";
+import { abStoppedByOverload } from "../../lib/ab/abCompare";
+import { commitSecret, createSecret, secretToHex, xSequence } from "../../lib/ab/abx/commitment";
+import { liveHistory } from "../../lib/harmonics/harmonicsLive";
 import { blindFingerprint, errorText } from "../shared";
 import type { BlindRun } from "../types";
 
@@ -69,7 +69,8 @@ export const blindMethods = {
     if (!(run.plan.mode === "abx" ? ["a", "b", "x"] : ["1", "2"]).includes(button)) return;
     const side = sideFor(run.plan.mode, run.truths[run.trial], button);
     this.setBlind({ playing: button, switches: run.switches + (run.playing === button ? 0 : 1) });
-    await this.queue.run(async () => {
+    await this.controlsQueue.run(async () => {
+      if (this.state.blindRun?.phase !== "running") return;
       try {
         // The crossfade every A/B switch uses.
         await this.call("ab_select", { side, crossfade_ms: 10 });
@@ -111,7 +112,7 @@ export const blindMethods = {
 
   async blindClearMask() {
     if (this.state.conn !== "up") return;
-    await this.queue.run(async () => {
+    await this.controlsQueue.run(async () => {
       await this.call("ab_blind", { enabled: false }).catch(() => undefined);
       liveHistory.clear();
       await this.refreshStatusNow();

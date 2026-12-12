@@ -3,7 +3,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { fmtFreq, minus } from "../lib/format";
-import { logSpace } from "../lib/eqmath";
+import { logSpace } from "../lib/eq/eqmath";
 
 export interface Curve {
   label: string;

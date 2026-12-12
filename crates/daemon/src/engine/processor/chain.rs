@@ -5,13 +5,14 @@ use super::meters::{MAX_METER_CHANNELS, MeterBank};
 use crate::control::cpu_budget::RT_BUDGET;
 use crate::engine::harmonics_live::HarmonicsLiveRt;
 use audivane_dsp_core::chain::{AbChain, Chain, Side};
-use audivane_dsp_core::dac_headroom::DacHeadroom;
-use audivane_dsp_core::dither::ClipStats;
-use audivane_dsp_core::gain::StereoGainRamp;
-use audivane_dsp_core::harmonics_volume::LoadCalibration;
+use audivane_dsp_core::harmonics::volume::load_gain::LoadCalibration;
+use audivane_dsp_core::level::gain::StereoGainRamp;
+use audivane_dsp_core::output::dac_headroom::DacHeadroom;
+use audivane_dsp_core::output::dither::ClipStats;
 use audivane_protocol::RateRatio;
 use audivane_protocol::ipc::AbSide;
 use std::sync::Arc;
+use std::time::Instant;
 
 /// The most of a new convolution's ring a swap warms up for, ms: past it
 /// a room or reverb tail is far down, and the edit has waited long enough.
@@ -29,13 +30,14 @@ const HANDOVER_SHARE: f64 = 0.25;
 const HANDOVER_BYTES_PER_S: f64 = 2e9;
 
 /// The most convolution state a swap copies in one callback of `frames`
-/// at `rate` ([`HANDOVER_SHARE`] of it): a larger state is not handed
-/// over, its chain warms up for its ring instead. 0 without a period.
-pub(crate) fn handover_budget(frames: usize, rate: u32) -> usize {
+/// at `rate`, with up to [`HANDOVER_SHARE`] of the callback left after
+/// rendering. Larger histories warm up from silence. 0 without a period.
+pub(crate) fn handover_budget(frames: usize, rate: u32, render_load: f64) -> usize {
     if rate == 0 {
         return 0;
     }
-    (frames as f64 / f64::from(rate) * HANDOVER_SHARE * HANDOVER_BYTES_PER_S) as usize
+    let share = (RT_BUDGET - render_load).clamp(0.0, HANDOVER_SHARE);
+    (frames as f64 / f64::from(rate) * share * HANDOVER_BYTES_PER_S) as usize
 }
 
 /// [`WARMUP_RING_CAP_MS`] in output frames at `rate` x `ratio`.
@@ -64,12 +66,38 @@ pub(crate) struct FollowerBlock {
     pub late: bool,
 }
 
+pub(crate) struct FollowerSwapWindow {
+    pub deadline: Option<Instant>,
+    pub worker_window: Option<Instant>,
+    pub master_volume: f64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwapRender {
+    Ready,
+    Late,
+    Unavailable,
+}
+
+pub(crate) struct SwapBlock {
+    pub render: SwapRender,
+    /// A complete block can still have missed the period or worker deadline.
+    pub missed_deadline: bool,
+}
+
+pub(crate) struct SerialHandover<'a> {
+    pub outgoing: &'a mut ActiveChain,
+    pub copy_budget: usize,
+    pub ring_cap: usize,
+    pub out_rate: u32,
+}
+
 impl ActiveChain {
     /// The chain's circuit clip and fallback totals since its build
     /// (`None`: no circuit). Real-time safe.
     pub(crate) fn circuit_totals(
         &self,
-    ) -> Option<audivane_dsp_core::harmonics_circuit::CircuitTotals> {
+    ) -> Option<audivane_dsp_core::harmonics::circuit::channel::CircuitTotals> {
         match self {
             Self::Single(c) => c.circuit_totals(),
             Self::Ab(ab) => ab.circuit_totals(),
@@ -82,8 +110,10 @@ impl ActiveChain {
         matches!(self, Self::Resample(_))
     }
 
-    pub(crate) fn upsampler_callbacks(&self) -> [audivane_dsp_core::design::budget::Callback; 2] {
-        use audivane_dsp_core::design::budget::Callback;
+    pub(crate) fn upsampler_callbacks(
+        &self,
+    ) -> [audivane_dsp_core::upsampling::design::budget::Callback; 2] {
+        use audivane_dsp_core::upsampling::design::budget::Callback;
         match self {
             Self::Single(chain) | Self::Resample(chain) => {
                 [chain.upsampler_callback(), Callback::None]
@@ -93,6 +123,7 @@ impl ActiveChain {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn set_swap_load(&mut self, load: f64) {
         match self {
             Self::Single(chain) | Self::Resample(chain) => chain.set_swap_load(load),
@@ -101,7 +132,7 @@ impl ActiveChain {
         }
     }
 
-    fn swap_load(&self) -> f64 {
+    pub(crate) fn swap_load(&self) -> f64 {
         match self {
             Self::Single(chain) | Self::Resample(chain) => chain.swap_load(),
             Self::Ab(chain) => chain.swap_load(),
@@ -109,40 +140,24 @@ impl ActiveChain {
         }
     }
 
-    pub(crate) fn swap_exceeds_budget(&self, next: &Self) -> bool {
-        self.swap_load() + next.swap_load() > RT_BUDGET
+    pub(crate) fn callback_projection(
+        &self,
+        recent_load: f64,
+    ) -> Option<audivane_protocol::ipc::CpuProjection> {
+        let (load, dominant_stage, high_solver_pinned) = match self {
+            Self::Single(chain) => chain.callback_projection(),
+            Self::Ab(chain) => chain.callback_projection(),
+            Self::Resample(_) | Self::Bypass => return None,
+        };
+        dominant_stage.map(|dominant_stage| audivane_protocol::ipc::CpuProjection {
+            load,
+            dominant_stage,
+            pinned_solver_overload: high_solver_pinned && recent_load > RT_BUDGET,
+        })
     }
 
-    /// Serial handover is needed when a staged fractional filter changes
-    /// and there is too little headroom to warm both chains together.
-    pub(crate) fn staged_swap_exceeds_budget(&self, next: &Self) -> bool {
-        if self.ratio().is_integer()
-            || self.ratio() != next.ratio()
-            || !self.swap_exceeds_budget(next)
-        {
-            return false;
-        }
-        match (self, next) {
-            (Self::Single(a), Self::Single(b)) => {
-                (a.fractional_rung().is_some() || b.fractional_rung().is_some())
-                    && a.upsampler_hash() != b.upsampler_hash()
-            }
-            (Self::Single(a), Self::Ab(b)) | (Self::Ab(b), Self::Single(a)) => {
-                (a.fractional_rung().is_some() || b.fractional_rungs()[0].is_some())
-                    && a.upsampler_hash() != b.upsampler_hashes()[0]
-            }
-            (Self::Ab(a), Self::Ab(b)) => {
-                let a_staged = a.fractional_rungs();
-                let b_staged = b.fractional_rungs();
-                let a_hash = a.upsampler_hashes();
-                let b_hash = b.upsampler_hashes();
-                (0..2).any(|side| {
-                    (a_staged[side].is_some() || b_staged[side].is_some())
-                        && a_hash[side] != b_hash[side]
-                })
-            }
-            _ => false,
-        }
+    pub(crate) fn combined_swap_load(&self, next: &Self, recent_load: f64) -> f64 {
+        self.swap_load().max(recent_load) + next.swap_load()
     }
 
     /// Connected or ordered circuits, push-pull tube circuits, raised
@@ -206,12 +221,17 @@ impl ActiveChain {
         if ratio.is_integer() || self.input_pos() == pos % u64::from(ratio.down) {
             return false;
         }
+        self.reset_to(pos);
+        true
+    }
+
+    /// Clear filter history while retaining the stream's rational frame grid.
+    pub(crate) fn reset_to(&mut self, pos: u64) {
         match self {
             Self::Bypass => {}
             Self::Single(c) | Self::Resample(c) => c.reset_to(pos),
             Self::Ab(ab) => ab.reset_to(pos),
         }
-        true
     }
 
     /// The warm-up a chain that starts from cleared state needs, output
@@ -242,16 +262,22 @@ impl ActiveChain {
         self.warm_frames(warm, force_margin)
     }
 
-    /// At silence the outgoing chain can give up compatible input history
-    /// outright. An edited upstream filter still needs the usual warm-up.
-    pub(crate) fn serial_handover_warm_frames(
+    /// Align the incoming chain for the next block, then obtain the copy
+    /// budget and take compatible input history from the silent outgoing
+    /// chain. An edited upstream filter still needs the usual warm-up.
+    pub(crate) fn prepare_serial_handover<'a>(
         &mut self,
-        from: &mut Self,
-        budget: usize,
-        ring_cap: usize,
-        out_rate: u32,
+        next_pos: u64,
+        handover: impl FnOnce(&Self) -> SerialHandover<'a>,
     ) -> usize {
-        if let (Self::Single(dst), Self::Single(src)) = (&mut *self, &mut *from) {
+        self.align_to(next_pos);
+        let SerialHandover {
+            outgoing,
+            copy_budget,
+            ring_cap,
+            out_rate,
+        } = handover(self);
+        if let (Self::Single(dst), Self::Single(src)) = (&mut *self, &mut *outgoing) {
             if dst.uses_stage_overlap() || src.uses_stage_overlap() {
                 if let Some(delay) = dst.take_stage_overlap_input_state(src) {
                     // Solver operating points may need to settle after
@@ -267,7 +293,7 @@ impl ActiveChain {
                 return self.warm_frames(0, true);
             }
         }
-        self.handover_warm_frames(from, budget, ring_cap, out_rate, true)
+        self.handover_warm_frames(outgoing, copy_budget, ring_cap, out_rate, true)
     }
 
     fn warm_frames(&self, ring: usize, force_margin: bool) -> usize {
@@ -317,7 +343,7 @@ impl ActiveChain {
     }
 
     /// Read and learn the output's virtual DAC headroom `store` from the
-    /// next block on ([`audivane_dsp_core::dac_headroom`]): the output
+    /// next block on ([`audivane_dsp_core::output::dac_headroom`]): the output
     /// attaches it to every chain it plays, so a swap keeps the need
     /// without copying it. Real-time safe.
     pub(crate) fn attach_headroom(&mut self, store: &Arc<DacHeadroom>) {
@@ -652,7 +678,7 @@ impl ActiveChain {
         }
     }
 
-    /// [`Self::process_f32_with_gain`] for either block form: the source's
+    /// Process either block form: the source's
     /// interleaved `f32`, or the varispeed stage's planar `f64` output (the
     /// same block for every chain).
     pub(crate) fn process_in_with_gain(
@@ -667,6 +693,59 @@ impl ActiveChain {
         self.process_in_with_gain_live(input, out, channels, max_chunk, gain, tap, None)
     }
 
+    /// Render one swap chunk. The main processor renders synchronously.
+    /// The follower checks its PCM deadline before preparing the buffers.
+    #[inline]
+    pub(crate) fn render_swap_block<'input, 'output>(
+        &mut self,
+        buffers: impl FnOnce() -> (DspIn<'input>, &'output mut [i32]),
+        channels: usize,
+        max_chunk: usize,
+        gain: &mut StereoGainRamp,
+        follower: Option<FollowerSwapWindow>,
+    ) -> SwapBlock {
+        if let Some(window) = &follower {
+            if window.deadline.is_some_and(|limit| Instant::now() >= limit) {
+                return SwapBlock {
+                    render: SwapRender::Late,
+                    missed_deadline: true,
+                };
+            }
+            self.set_harmonics_master_volume(window.master_volume);
+        }
+        let (input, out) = buffers();
+        let follower_render = follower.map(|window| {
+            (
+                window.deadline,
+                self.begin_follower_render(window.worker_window),
+            )
+        });
+
+        self.process_in_with_gain(input, out, channels, max_chunk, gain, None);
+
+        if let Some((deadline, late_before)) = follower_render {
+            let block = self.finish_follower_render(late_before);
+            let missed_deadline =
+                block.late || deadline.is_some_and(|limit| Instant::now() >= limit);
+            let render = if block.complete {
+                SwapRender::Ready
+            } else if self.follower_worker_poisoned() {
+                SwapRender::Unavailable
+            } else {
+                SwapRender::Late
+            };
+            SwapBlock {
+                render,
+                missed_deadline,
+            }
+        } else {
+            SwapBlock {
+                render: SwapRender::Ready,
+                missed_deadline: false,
+            }
+        }
+    }
+
     /// Render a follower's chunk and report output availability and pressure.
     pub(crate) fn process_follower(
         &mut self,
@@ -675,16 +754,25 @@ impl ActiveChain {
         channels: usize,
         max_chunk: usize,
         gain: &mut StereoGainRamp,
-        worker_window: Option<std::time::Instant>,
+        worker_window: Option<Instant>,
     ) -> FollowerBlock {
-        let before = self.worker_late_blocks();
+        let before = self.begin_follower_render(worker_window);
+        self.process_in_with_gain(input, out, channels, max_chunk, gain, None);
+        self.finish_follower_render(before)
+    }
+
+    fn begin_follower_render(&mut self, worker_window: Option<Instant>) -> u64 {
+        let late_before = self.worker_late_blocks();
         if let Self::Single(chain) = self {
             chain.set_follower_worker_window(worker_window);
         }
-        self.process_in_with_gain(input, out, channels, max_chunk, gain, None);
+        late_before
+    }
+
+    fn finish_follower_render(&self, late_before: u64) -> FollowerBlock {
         FollowerBlock {
             complete: !matches!(self, Self::Single(c) if !c.follower_render_complete()),
-            late: self.worker_late_blocks() != before,
+            late: self.worker_late_blocks() != late_before,
         }
     }
 
@@ -732,7 +820,8 @@ impl ActiveChain {
     ) -> ClipStats {
         let in_frames = input.frames(channels);
         #[cfg(test)]
-        crate::engine::pp_swap_tests::RENDERED_FRAMES.update(|n| n.map(|n| n + in_frames));
+        crate::engine::processor::tests::pp_swap::RENDERED_FRAMES
+            .update(|n| n.map(|n| n + in_frames));
         if let Some((l, rate)) = live.as_mut()
             && matches!(self, Self::Bypass)
         {

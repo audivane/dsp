@@ -102,7 +102,7 @@ impl Supervisor {
                 format!(
                     "Auto Circuit selected a {:.1} kHz solver{} at the same DAC rate. The chain {why}.",
                     f64::from(*hz) / 1_000.0,
-                    if *lighter_up {
+                    if lighter_up.is_some() {
                         " and a lighter upsampler"
                     } else {
                         ""
@@ -110,7 +110,17 @@ impl Supervisor {
                 ),
                 "reduced the Circuit solver rate at the same DAC rate",
             ),
-            Level::SameRate { .. } => (
+            Level::LightUpsampler(up) if up.preset.is_some() => (
+                OverloadAction::LightUpsampler,
+                format!(
+                    "The engine switched to its bypass resampler's filter at the same output \
+                     rate: this one {why}, and the DAC plays nothing lighter. Your setting is \
+                     kept; lower the taps or the output rate."
+                ),
+                "switched to the bypass resampler's filter at the same output rate (nothing \
+                 lighter plays on this device)",
+            ),
+            Level::SameRate { .. } | Level::LightUpsampler(_) => (
                 OverloadAction::LightUpsampler,
                 format!(
                     "The engine selected a lighter upsampler at the same DAC rate. The chain {why}."
@@ -165,16 +175,6 @@ impl Supervisor {
                     },
                 )
             }
-            Level::LightUpsampler => (
-                OverloadAction::LightUpsampler,
-                format!(
-                    "The engine switched to its bypass resampler's filter at the same output \
-                     rate: this one {why}, and the DAC plays nothing lighter. Your setting is \
-                     kept; lower the taps or the output rate."
-                ),
-                "switched to the bypass resampler's filter at the same output rate (nothing \
-                 lighter plays on this device)",
-            ),
         };
         if vs.wanted && !level.is_varispeed() {
             message.push_str(" Varispeed stays off while this runs.");

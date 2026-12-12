@@ -175,7 +175,7 @@ pub const BLOCKING_MAX_CURVES: usize = 16;
 pub const BLOCKING_MAX_POINTS: usize = 1025;
 
 /// A blocked stage's transfer curves (from its device equations,
-/// `examples/harmonics_presetgen.rs`): the coupling capacitor's charge moves
+/// `examples/harmonics_presetgen/main.rs`): the coupling capacitor's charge moves
 /// the grid bias toward cutoff and the rest point along the DC load line (a
 /// transformer's: nearly vertical, so a power triode cuts off), and the
 /// stage plays around that rest point on its AC load line. `deltas[i][j]`

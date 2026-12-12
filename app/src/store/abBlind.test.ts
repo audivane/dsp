@@ -3,7 +3,7 @@
 // run is abandoned.
 
 import { afterEach, describe, expect, it } from "vitest";
-import { MockDaemon, MockTransport } from "../api/mock";
+import { MockDaemon, MockTransport } from "../api/mock/mock";
 import { AppStore, clearStash } from "./store";
 
 const until = async (pred: () => boolean, ms = 3000) => {

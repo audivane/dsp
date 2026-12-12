@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, expect, it, vi } from "vitest";
-import { MockDaemon } from "../api/mock";
+import { MockDaemon } from "../api/mock/mock";
 import type { AppState, VolumeDraft } from "../store/store";
 import { VolumeControls } from "./TopBar";
 

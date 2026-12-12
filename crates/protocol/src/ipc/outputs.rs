@@ -4,33 +4,81 @@ use super::*;
 
 // ---------------------------------------------------------------- outputs
 
-/// Most followers (multi-device).
-pub const MAX_FOLLOWERS: usize = 3;
 /// A follower's trim range, ms (±).
 pub const FOLLOWER_MAX_TRIM_MS: f64 = 50.0;
-/// The master's speed cap while followers are configured: a follower plays
+/// The master's speed cap while followers run: a follower plays
 /// at `speed · (1 + ε)` with `|ε|` up to 0.2 %, within the stage's 2.0.
 pub const FOLLOWED_MAX_SPEED: f64 = 1.996;
 /// The most the master is delayed to align its followers, ms. A follower
 /// that needs more plays late by the rest (`unaligned`).
 pub const MAX_ALIGNMENT_MS: f64 = 120.0;
 
+/// Current extra-output limit and an optional, advisory CPU estimate.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct FollowerLimit {
+    pub max_followers: u32,
+    /// A smaller prefix estimated to fit the available CPU, including zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub suggested_max_followers: Option<u32>,
+}
+
 /// Multi-device output: the engine's device (the master) plays as always;
 /// each follower plays the same source on another DAC, in sync, with its
 /// own instance of the master's chain. Off by default (no followers).
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(default)]
 pub struct OutputsConfig {
-    /// At most [`MAX_FOLLOWERS`], each on its own device, never the
-    /// master's.
-    #[serde(default)]
+    /// Feed PCM zeros to the owned DACs after playback stops (Linux).
+    pub keep_dac_awake: bool,
+    /// How many saved followers may run, including muted slots.
+    /// Zero keeps only the main output.
+    pub max_followers: u32,
+    /// All saved slots in priority order, including parked ones.
     pub followers: Vec<FollowerConfig>,
+}
+
+impl Default for OutputsConfig {
+    fn default() -> Self {
+        Self {
+            keep_dac_awake: false,
+            max_followers: 3,
+            followers: Vec::new(),
+        }
+    }
+}
+
+impl OutputsConfig {
+    /// Slots that can hold devices. An offline slot still takes its place.
+    pub fn playing(&self) -> &[FollowerConfig] {
+        &self.followers[..self.followers.len().min(self.max_followers as usize)]
+    }
+
+    pub fn playing_mut(&mut self) -> &mut [FollowerConfig] {
+        let end = self.playing().len();
+        &mut self.followers[..end]
+    }
+
+    /// Preserve every setting except audibility when a slot leaves the playing group.
+    pub fn park_excess(&mut self) {
+        let end = self.playing().len();
+        for f in &mut self.followers[end..] {
+            f.enabled = false;
+        }
+    }
 }
 
 /// One follower (`outputs.followers[]`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct FollowerConfig {
+    /// Opaque, daemon-issued identity of this slot. Stable through device
+    /// renames and restarts, retired on removal. Omit for a new slot.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<String>", optional))]
+    pub output_id: String,
     /// ALSA device, e.g. `hw:CARD=USB,DEV=0`.
     pub device: String,
     /// The USB device `device` was when it was chosen, kept by the daemon
@@ -38,8 +86,8 @@ pub struct FollowerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub identity: Option<DeviceIdentity>,
-    /// Heard. Disabled, it keeps playing in sync, muted (it holds its
-    /// device).
+    /// Heard. Disabled slots within the limit keep playing in sync, muted.
+    /// Parked slots are disabled and hold no device.
     #[serde(default = "yes")]
     pub enabled: bool,
     /// Its delay behind the master, ms (±[`FOLLOWER_MAX_TRIM_MS`]; negative
@@ -60,9 +108,9 @@ pub struct FollowerConfig {
     /// Master volume changes move it by as much (and the master's mute and
     /// balance reach it): it plays at `volume_db` plus the master's change
     /// since `follow_ref_db`, so its offset to the master stays what the
-    /// user set. Off (the default for a follower added by hand), it plays
-    /// at `volume_db` alone. A calibration bundle turns it on for the
-    /// followers it calibrates.
+    /// user set. Off, it plays at `volume_db` alone. Defaults off in a
+    /// config file. New manual additions through [`Call::SetFollower`]
+    /// and followers installed by a calibration bundle start following.
     #[serde(default)]
     pub follow_volume: bool,
     /// With `follow_volume`: the master's volume (dB) when `volume_db` was
@@ -78,6 +126,11 @@ pub struct FollowerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional, type = "Record<string, unknown>"))]
     pub chain_patch: Option<serde_json::Value>,
+    /// The EQ object in `chain_patch` is a complete profile. Omitted
+    /// fields stay absent instead of inheriting future edits to chain A.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub replace_eq: bool,
     /// Its device period, ms, as the power of two of device frames nearest
     /// it (`None`: [`FOLLOWER_DEFAULT_PERIOD_MS`]), within
     /// [`FOLLOWER_PERIOD_MS_RANGE`] and what the device offers. A shorter
@@ -98,6 +151,7 @@ pub const FOLLOWER_PERIOD_MS_RANGE: std::ops::RangeInclusive<f64> = 5.0..=50.0;
 impl FollowerConfig {
     pub fn new(device: impl Into<String>) -> Self {
         Self {
+            output_id: String::new(),
             device: device.into(),
             identity: None,
             enabled: true,
@@ -107,9 +161,50 @@ impl FollowerConfig {
             follow_volume: false,
             follow_ref_db: None,
             chain_patch: None,
+            replace_eq: false,
             period_ms: None,
         }
     }
+
+    pub fn eq_mode(&self) -> OutputEqMode {
+        match self.chain_patch.as_ref().and_then(|p| p.get("eq")) {
+            None => OutputEqMode::Inherit,
+            Some(serde_json::Value::Null) => OutputEqMode::Off,
+            Some(_) if self.replace_eq => OutputEqMode::Own,
+            Some(_) => OutputEqMode::Custom,
+        }
+    }
+}
+
+/// How a follower takes its EQ from chain A, independent of whether
+/// their settings currently sound the same.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "lowercase")]
+pub enum OutputEqMode {
+    Inherit,
+    Off,
+    Own,
+    /// Existing merge patch. Read only until explicitly converted or reset.
+    Custom,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct OutputEqEntry {
+    pub output_id: String,
+    pub device: String,
+    pub mode: OutputEqMode,
+    /// Resolved profile, including any settings inherited from chain A.
+    pub profile: Option<EqProfile>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct OutputEqState {
+    /// Opaque structural revision scoped to this daemon instance.
+    pub revision: String,
+    pub followers: Vec<OutputEqEntry>,
 }
 
 /// The most device channels an output pair may name (channels `0..64`).
@@ -241,6 +336,8 @@ pub enum FollowerState {
     /// `error`).
     #[default]
     Off,
+    /// Saved beyond the configured limit. Its device stays closed.
+    Parked,
     /// Opening its device or building its chain.
     Opening,
     /// Playing, not in sync yet: muted.
@@ -300,11 +397,15 @@ pub struct FollowerStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub auto_solver_rate_hz: Option<u32>,
+    /// Advisory CPU price for this output's active DSP landing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub cpu_projection: Option<CpuProjection>,
     /// Applied Class AB solver work cap on this output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub class_ab_work_cap: Option<super::ClassAbWorkCap>,
-    /// Every engine rate ([`audivane_protocol::ALLOWED_RATES`]) its device
+    /// Every engine rate ([`crate::ALLOWED_RATES`]) its device
     /// plays with its chain's ratio ladder, from the probe it made when it
     /// opened (a probe made by an open that then failed counts too), and
     /// recomputed on every edit of its chain, not only on an open. Empty
@@ -390,6 +491,7 @@ pub struct OutputsStatus {
 impl OutputsStatus {
     /// What `cfg` reports before the engine runs its followers.
     pub fn from_config(cfg: &OutputsConfig) -> Self {
+        let playing = cfg.playing().len();
         Self {
             alignment_ms: 0.0,
             alignment_need_ms: None,
@@ -398,14 +500,19 @@ impl OutputsStatus {
             followers: cfg
                 .followers
                 .iter()
-                .map(|f| FollowerStatus {
+                .enumerate()
+                .map(|(i, f)| FollowerStatus {
                     device: f.device.clone(),
-                    enabled: f.enabled,
+                    enabled: i < playing && f.enabled,
                     trim_ms: f.trim_ms,
                     volume_db: f.volume_db,
                     follow_volume: f.follow_volume,
                     level_db: None,
-                    state: FollowerState::Off,
+                    state: if i < playing {
+                        FollowerState::Off
+                    } else {
+                        FollowerState::Parked
+                    },
                     offset_ms: 0.0,
                     ppm: 0.0,
                     phase_error_frames: 0.0,
@@ -416,6 +523,7 @@ impl OutputsStatus {
                     device_rate: 0,
                     period: 0,
                     auto_solver_rate_hz: None,
+                    cpu_projection: None,
                     class_ab_work_cap: None,
                     playable_rates: Vec::new(),
                     period_ms: f.period_ms,

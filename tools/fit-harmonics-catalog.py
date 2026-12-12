@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 
-CATALOG = Path("crates/protocol/src/harmonics_systems.json")
+CATALOG = Path("crates/protocol/catalog/harmonics_systems.json")
 SYSTEM = re.compile(r'^  \{\n    "id": "([^"]+)"', re.MULTILINE)
 DEVICE = re.compile(r'^        \{\n          "id": "([^"]+)"', re.MULTILINE)
 APPROXIMATION = re.compile(r'^          "approximation": \{', re.MULTILINE)

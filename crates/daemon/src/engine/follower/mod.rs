@@ -21,13 +21,13 @@
 //!   clock, so it is never bit-perfect).
 //! - **The chain** is the follower's own instance, built for its device from
 //!   its config slot (v1: the master's config, chain A only). A config edit
-//!   builds a new one on the control side ([`FollowerHost::config_changed`]);
+//!   builds a new one on the control side (`FollowerHost::config_changed`);
 //!   it warms beside the playing one and takes over under a crossfade (or a
 //!   fade through silence when the latency changes), as the master's; the
 //!   old one goes back to the control side to be dropped.
 //! - **The drift loop** runs once per period on the follower's own wakeup:
-//!   the follower's reading through its [`PositionMap`](audivane_dsp_core::drift::PositionMap), the master's
-//!   published position, the [`PhaseDetector`](audivane_dsp_core::drift::PhaseDetector) and the [`DriftLoop`](audivane_dsp_core::drift::DriftLoop) (with
+//!   the follower's reading through its [`PositionMap`](audivane_dsp_core::time::drift::PositionMap), the master's
+//!   published position, the [`PhaseDetector`](audivane_dsp_core::time::drift::PhaseDetector) and the [`DriftLoop`](audivane_dsp_core::time::drift::DriftLoop) (with
 //!   the outlier gate). Large errors skip whole source frames while muted.
 //! - **Audible** only while locked, with the master playing the DSP path,
 //!   source to play and no skip or restart pending: otherwise the source
@@ -36,7 +36,7 @@
 //!   unplug or another device error closes the device, marks the follower
 //!   lost and reopens it once the device is back.
 //! - **Placement.** Once a follower has locked, its loop's rate state is
-//!   remembered ([`FollowerControls::remembered_rate`], per rate family) and
+//!   remembered ([`FollowerControls::memory_at`], per rate family) and
 //!   kept through a pause: a new master stream (a new position epoch), a
 //!   reopen (seeded from the memory) or a phase jump from lock places it
 //!   from its first readings (`DriftLoop::realign`), heard within the
@@ -61,8 +61,9 @@ mod align;
 mod controls;
 mod device;
 mod governor;
-mod host;
+pub(super) mod host;
 mod num;
+mod opening;
 mod pad;
 mod rt;
 mod status;
@@ -81,11 +82,12 @@ pub use device::{
     FollowerPcm, FollowerPcmOpen, PcmFault, PlatformFollowerPcm, RunExit, fault_text, prime_device,
     run_device, step_device,
 };
-pub(crate) use host::{BuiltFollowerChain, ChainBuilder};
 pub use host::{
-    ChainBuildError, FOLLOWER_RT_PRIORITY, FollowerHost, FollowerOptions, RatioFn,
-    follow_offset_db, followed_level_db, muted_by_calibration, period_graph_for,
+    FollowerHost, FollowerOptions, RatioFn, follow_offset_db, followed_level_db,
+    muted_by_calibration,
 };
+pub(crate) use opening::{BuiltFollowerChain, ChainBuilder};
+pub use opening::{ChainBuildError, FOLLOWER_RT_PRIORITY, period_graph_for};
 pub use pad::{OutPad, PadPlan, pad_plan};
 pub use rt::{BuildError, FADE_MS, FollowerParams, FollowerRt, STAGE_FRAMES};
 pub(crate) use status::heard_level;

@@ -3,7 +3,7 @@
 //! normal or real-time priority (`classab-research` feature, the
 //! `classab-measure` example, docs/classab-research.md).
 
-#[path = "../../../../dsp-core/examples/support/callback_signal.rs"]
+#[path = "../../../../../test-support/callback_signal.rs"]
 mod callback_signal;
 mod device;
 mod priority;
@@ -13,9 +13,9 @@ use super::{ActiveChain, DaemonProcessor, MeterBank};
 use crate::control::overload::class_ab::CapLanding;
 use crate::control::overload::{Landing, Sample, Step, Supervisor, TICK};
 use anyhow::{Context, Result, bail};
+use audivane_dsp_core::chain::workers::LanePool;
 use audivane_dsp_core::chain::{Chain, ChainSpec};
-use audivane_dsp_core::harmonics_circuit::CircuitTotals;
-use audivane_dsp_core::workers::LanePool;
+use audivane_dsp_core::harmonics::circuit::channel::CircuitTotals;
 use audivane_io_core::driver::EngineAudioProcessor;
 use audivane_protocol::ipc::{ClassAbWorkCap, EngineConfig, SinkChoice};
 use audivane_protocol::{

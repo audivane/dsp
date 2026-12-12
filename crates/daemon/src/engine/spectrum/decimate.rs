@@ -75,7 +75,7 @@ impl HalfBandStage {
     fn with_k(channels: usize, k: usize) -> Self {
         let n_taps = 4 * k - 1;
         let center_idx = 2 * k - 1;
-        let win = audivane_dsp_core::window::kaiser(n_taps, 10.5);
+        let win = audivane_dsp_core::math::window::kaiser(n_taps, 10.5);
         let mut odd = Vec::with_capacity(k);
         for j in 0..k {
             let d = (2 * j + 1) as f64;

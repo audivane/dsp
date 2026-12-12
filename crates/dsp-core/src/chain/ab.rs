@@ -1,29 +1,28 @@
 //! A/B comparison: the two chains, their aligned mix, level match and
 //! shared headroom.
 
+mod build;
+
 use super::block::{BlockIn, planar_peaks, silence};
 use super::pipeline::{Pipeline, Readiness};
-use super::{
-    Chain, ChainError, ChainSpec, DEFAULT_SEED, HarmonicsTap, MAX_CHANNELS, build_limiter,
+use super::{Chain, HarmonicsTap, MAX_CHANNELS};
+use crate::chain::workers::LanePool;
+use crate::eq::dc_block::DcBlock;
+use crate::harmonics::volume::MatchTrim;
+use crate::harmonics::volume::load_gain::{
+    CalibrationRamp, LOAD_GAIN_FALL_S, LOAD_GAIN_RISE_S, LoadCalibration,
 };
-use crate::ab_level::{AbGains, AbLevel, AbOffset, ConvTerm, SideTerms};
-use crate::ab_measure::{AbHop, AbHopMeter};
-use crate::binaural::BinauralSet;
-use crate::biquad::Eq;
-use crate::crossfeed::Crossfeed;
-use crate::dac_headroom::{DacHeadroom, NeedRamp, SwitchFall};
-use crate::dc_block::DcBlock;
-use crate::dither::{ClipStats, Quantizer};
-use crate::gain::StereoGainRamp;
-use crate::harmonics::Harmonics;
-use crate::harmonics_volume::{
-    CalibrationRamp, LOAD_GAIN_FALL_S, LOAD_GAIN_RISE_S, LoadCalibration, MatchTrim,
+use crate::level::ab_level::AbGains;
+use crate::level::ab_measure::{AbHop, AbHopMeter};
+use crate::level::gain::StereoGainRamp;
+use crate::output::dac_headroom::{DacHeadroom, NeedRamp, SwitchFall};
+use crate::output::dither::{ClipStats, Quantizer};
+use crate::output::limiter::{Limiter, PeakNeed};
+use crate::{
+    Stage,
+    math::db::{db_to_lin, lin_to_db},
 };
-use crate::limiter::{Limiter, PeakNeed};
-use crate::loudness::Weighting;
-use crate::workers::LanePool;
-use crate::{Stage, db_to_lin, lin_to_db};
-use audivane_protocol::{ChainConfig, RateRatio, resolve_rate_ratio};
+use audivane_protocol::{ChainConfig, RateRatio};
 use std::f64::consts::PI;
 use std::fmt;
 use std::sync::Arc;
@@ -166,7 +165,7 @@ impl Fade {
 }
 
 /// `auto`'s shared headroom: the pair's one need, the output's
-/// ([`crate::dac_headroom`]). The plain sides (no Harmonics Source point:
+/// ([`crate::output::dac_headroom`]). The plain sides (no Harmonics Source point:
 /// their virtual DAC is their chain's end) learn it on their output after
 /// their level gain, a Harmonics side at its Source point; every side
 /// applies the same cut: a plain side at the mix, a Harmonics side at its
@@ -223,7 +222,7 @@ impl MusicCut {
         let rise = if limiter.mode == LimiterMode::Off {
             (BARE_RISE_SECONDS * f64::from(output_rate)).round() as usize
         } else {
-            crate::gain::ramp_frames_for_rate(output_rate)
+            crate::level::gain::ramp_frames_for_rate(output_rate)
         };
         Self {
             needs: [need(), need()],
@@ -279,19 +278,19 @@ impl MusicCut {
     /// The need the Harmonics sides apply at their Source points, dB
     /// before the master volume: the largest need under each channel's
     /// balance, not capped (the Source point caps it with the master in,
-    /// [`crate::dac_headroom::applied_cut_db`], as the plain sides do).
+    /// [`crate::output::dac_headroom::applied_cut_db`], as the plain sides do).
     fn source_need_db(&self, volume_db: &[f64; 3]) -> f64 {
-        crate::dac_headroom::need_under(self.need.applied(), |c| balance_db(volume_db, c))
+        crate::output::dac_headroom::need_under(self.need.applied(), |c| balance_db(volume_db, c))
     }
 
     /// The cut its rule decides at the volume `volume_db`, dB, without a
     /// switch's fall.
     fn target_db(&self, volume_db: &[f64; 3]) -> f64 {
         if self.gives_back {
-            crate::dac_headroom::cut_db(self.need.applied(), |c| volume_db[c.min(2)])
+            crate::output::dac_headroom::cut_db(self.need.applied(), |c| volume_db[c.min(2)])
         } else {
             // The balance still counts, the master does not.
-            crate::dac_headroom::applied_cut_db(self.source_need_db(volume_db))
+            crate::output::dac_headroom::applied_cut_db(self.source_need_db(volume_db))
         }
     }
 
@@ -364,7 +363,7 @@ impl fmt::Display for Side {
 ///
 /// Both f64 paths run on every block; the side with the lower latency is
 /// delayed so the two stay time-aligned, each side is scaled by its
-/// never-boost gain and the shared headroom ([`crate::ab_level`]), and the
+/// never-boost gain and the shared headroom ([`crate::level::ab_level`]), and the
 /// selected mix is quantized once.
 ///
 /// # Output compare
@@ -391,7 +390,7 @@ pub struct AbChain {
     ratio: RateRatio,
     sample_rate: u32,
     pub(super) a: Pipeline,
-    b: Pipeline,
+    pub(super) b: Pipeline,
     live_configs: [Arc<ChainConfig>; 2],
     delay_a: DelayLine,
     delay_b: DelayLine,
@@ -436,7 +435,7 @@ pub struct AbChain {
     weight_pos: usize,
     overs: [f64; 2],
     /// Per-side K-weighted hop energies for a measured level match
-    /// ([`crate::ab_measure`]); idle unless a measurement runs.
+    /// ([`crate::level::ab_measure`]); idle unless a measurement runs.
     meter: AbHopMeter,
     fade: Fade,
     current: Side,
@@ -483,296 +482,11 @@ struct VolumeSides {
 
 struct SideEnd {
     mix: Vec<Vec<f64>>,
-    end: crate::gain::StereoGainRamp,
+    end: crate::level::gain::StereoGainRamp,
     primed: bool,
 }
 
 impl AbChain {
-    /// Build both sides. The two specs must agree on sample rate, channels,
-    /// resolved upsampling ratio, limiter and output headroom. B's bits and
-    /// dither may differ from A's: B then gets its own quantizer.
-    /// `level` gives B's offset (analytic offsets are computed here, from
-    /// the built stages and the IRs) and the shared headroom.
-    pub fn new(a: ChainSpec, b: ChainSpec, level: AbLevel) -> Result<Self, ChainError> {
-        Self::new_with_binaural(a, b, level, None, None)
-    }
-
-    /// [`Self::new`] with each side's measured binaural responses (a
-    /// `binaural` crossfeed on that side; loaded off the audio thread).
-    pub fn new_with_binaural(
-        a: ChainSpec,
-        b: ChainSpec,
-        level: AbLevel,
-        binaural_a: Option<&BinauralSet>,
-        binaural_b: Option<&BinauralSet>,
-    ) -> Result<Self, ChainError> {
-        Chain::validate(&a)?;
-        Chain::validate(&b)?;
-        if a.sample_rate != b.sample_rate {
-            return Err(ChainError::RateMismatch {
-                a: a.sample_rate,
-                b: b.sample_rate,
-            });
-        }
-        if a.channels != b.channels {
-            return Err(ChainError::ChannelMismatch {
-                a: a.channels,
-                b: b.channels,
-            });
-        }
-        if a.config.limiter != b.config.limiter {
-            return Err(ChainError::Limiter("A/B limiter configs must match".into()));
-        }
-        let ratio_a = resolve_rate_ratio(a.config.upsampler.target, a.sample_rate);
-        let ratio_b = resolve_rate_ratio(b.config.upsampler.target, b.sample_rate);
-        if ratio_a.output_rate(a.sample_rate).is_none() {
-            return Err(ChainError::Upsampler(format!(
-                "{} Hz x {ratio_a} is not a whole output rate",
-                a.sample_rate
-            )));
-        }
-        if ratio_a != ratio_b {
-            return Err(ChainError::RatioMismatch {
-                a: ratio_a,
-                b: ratio_b,
-            });
-        }
-
-        let channels = a.channels;
-        let max_block = a.max_block.min(b.max_block);
-        let sr = f64::from(a.sample_rate);
-        let analytic = matches!(level.offset, AbOffset::Analytic(_));
-        let wants_terms =
-            analytic || matches!(level.headroom, audivane_protocol::ipc::AbHeadroom::Auto);
-        let conv_term = |spec: &ChainSpec| match &spec.irs {
-            Some(irs) if wants_terms && spec.config.convolution.iter().any(|c| c.enabled) => {
-                ConvTerm::of_conv(irs, sr)
-            }
-            _ => ConvTerm::Gain(1.0),
-        };
-        let conv_a = conv_term(&a);
-        let conv_b = conv_term(&b);
-        let mut pipeline_a = Pipeline::new(
-            &a.config,
-            a.sample_rate,
-            channels,
-            a.max_block,
-            a.irs,
-            ratio_a,
-            binaural_a,
-            2 * crate::design::budget::RATIONAL_SWAP_PIPELINES,
-        )?;
-        // B's stages are built with A's bits and dither: an automatic
-        // (`match_output`) filter budget then resolves the same on both
-        // sides, so a bits or dither compare changes the quantizer only.
-        let b_design = ChainConfig {
-            output: audivane_protocol::OutputConfig {
-                bits: a.config.output.bits,
-                dither: a.config.output.dither,
-            },
-            ..b.config.clone()
-        };
-        let mut pipeline_b = Pipeline::new(
-            &b_design,
-            b.sample_rate,
-            channels,
-            b.max_block,
-            b.irs,
-            ratio_b,
-            binaural_b,
-            2 * crate::design::budget::RATIONAL_SWAP_PIPELINES,
-        )?;
-
-        let latency_out = pipeline_a.latency_out.max(pipeline_b.latency_out);
-        let delay_a = DelayLine::new(channels, latency_out - pipeline_a.latency_out);
-        let delay_b = DelayLine::new(channels, latency_out - pipeline_b.latency_out);
-        let max_out = ratio_a.max_frames_out(max_block);
-        let mix = vec![vec![0.0; max_out]; channels];
-        // `auto` learns the Harmonics sides' needs at their Source points
-        // whatever the limiter's mode: one shared need for the pair.
-        if matches!(level.headroom, audivane_protocol::ipc::AbHeadroom::Auto) {
-            for p in [&mut pipeline_a, &mut pipeline_b] {
-                if let Some(s) = &mut p.source {
-                    s.auto = true;
-                }
-            }
-        }
-        let vol_in = [pipeline_a.knob_in_stage(), pipeline_b.knob_in_stage()];
-        let level_delays = [&pipeline_a, &pipeline_b].map(|p| {
-            if p.knob_in_stage() {
-                let tail = p
-                    .harmonics
-                    .as_ref()
-                    .and_then(Harmonics::knob_to_output_frames)
-                    .unwrap_or(0);
-                MatchDelay::new(tail + latency_out - p.latency_out)
-            } else {
-                MatchDelay::new(0)
-            }
-        });
-        let dac_src = [pipeline_a.source.is_some(), pipeline_b.source.is_some()];
-        // One rule for the pair: the knob covers the shared need only when
-        // every Harmonics side has it at its Source point; otherwise both
-        // sides take the whole need, whatever the volume.
-        let gives_back = [&pipeline_a, &pipeline_b]
-            .iter()
-            .all(|p| p.source.is_none_or(|s| s.gives_back));
-        for p in [&mut pipeline_a, &mut pipeline_b] {
-            if let Some(s) = &mut p.source {
-                s.gives_back = gives_back;
-            }
-        }
-        // The output limiter runs last on the whole mix, on every side. A
-        // Harmonics side's Source point holds its virtual DAC headroom, so
-        // with one in the pair the limiter only limits.
-        let limiter = build_limiter(&a.config, a.sample_rate, channels, ratio_a)?;
-        // One virtual DAC headroom for the pair: B reads A's store (the
-        // output attaches its own to both, [`Self::attach_headroom`]).
-        pipeline_b.attach_headroom(&pipeline_a.dac);
-        let latency_out = latency_out + limiter.as_ref().map_or(0, Stage::latency_frames);
-        // Until told otherwise, the knob is where the sides were built.
-        let built_knob_db = if vol_in[0] {
-            pipeline_a.harm_volume
-        } else if vol_in[1] {
-            pipeline_b.harm_volume
-        } else {
-            0.0
-        };
-        let output_rate = ratio_a.output_rate(a.sample_rate).unwrap_or(a.sample_rate);
-        let vol = (dac_src[0] || dac_src[1]).then(|| VolumeSides {
-            side: [&pipeline_a, &pipeline_b].map(|p| {
-                p.source.is_some().then(|| SideEnd {
-                    mix: vec![vec![0.0; max_out]; channels],
-                    end: crate::gain::StereoGainRamp::unity(output_rate),
-                    primed: false,
-                })
-            }),
-        });
-        // Each side's tail behind the shared alignment delay.
-        let tail_out = (pipeline_a.tail_out + (latency_out - pipeline_a.latency_out))
-            .max(pipeline_b.tail_out + (latency_out - pipeline_b.latency_out));
-
-        // The upsampler enters the level terms only where the two designs
-        // differ; the same design on both sides cancels.
-        let (up_a, up_b) = if wants_terms && a.config.upsampler != b.config.upsampler {
-            let measure = |p: &mut Pipeline, block: usize| {
-                p.up.as_mut().map(|up| {
-                    crate::ab_level::upsampler_spectrum(up.as_mut(), channels, block, sr, 1.0)
-                })
-            };
-            (
-                measure(&mut pipeline_a, a.max_block),
-                measure(&mut pipeline_b, b.max_block),
-            )
-        } else {
-            (None, None)
-        };
-        let (offset_db, peak_db) = if wants_terms {
-            let analytic = matches!(level.offset, AbOffset::Analytic(_));
-            let rate = f64::from(output_rate);
-            let ta = pipeline_a.level_terms(&a.config, rate, conv_a, up_a, analytic)?;
-            let tb = pipeline_b.level_terms(&b.config, rate, conv_b, up_b, analytic)?;
-            let offset_db = match level.offset {
-                AbOffset::Analytic(w) => crate::ab_level::analytic_offset_db(&ta, &tb, w),
-                AbOffset::Fixed(db) => db,
-            };
-            (offset_db, Some([ta.peak_gain_db(), tb.peak_gain_db()]))
-        } else {
-            let AbOffset::Fixed(db) = level.offset else {
-                unreachable!("analytic offsets always want the terms")
-            };
-            // A fixed offset and headroom need no terms: the readout says
-            // it was not computed rather than report a bound of 0.
-            (db, None)
-        };
-        let gains = AbGains::new(offset_db, level.headroom, peak_db);
-        let level_rate = f64::from(output_rate);
-        let mut levels = CalibrationRamp::default();
-        levels.set_levels_db(
-            [gains.gain_a_db, gains.gain_b_db, 0.0, 0.0],
-            level_rate,
-            2,
-            None,
-        );
-        let limiter_delay = limiter.as_ref().map_or(0, Stage::latency_frames);
-        let cut = matches!(level.headroom, audivane_protocol::ipc::AbHeadroom::Auto).then(|| {
-            MusicCut::new(
-                &a.config.limiter,
-                output_rate,
-                channels,
-                [!dac_src[0], !dac_src[1]],
-                gives_back,
-            )
-        });
-        let fixed_cut = if cut.is_some() {
-            1.0
-        } else {
-            db_to_lin(-gains.headroom_db)
-        };
-        let quantizer =
-            |output| Quantizer::with_sample_rate(output, channels, DEFAULT_SEED, output_rate);
-        let out_b = &b.config.output;
-        let quantizer_b = (out_b.bits != a.config.output.bits
-            || out_b.dither != a.config.output.dither)
-            .then(|| quantizer(out_b));
-        let discard = if quantizer_b.is_some() {
-            vec![0; max_out * channels]
-        } else {
-            Vec::new()
-        };
-
-        Ok(Self {
-            channels,
-            max_block,
-            ratio: ratio_a,
-            sample_rate: a.sample_rate,
-            a: pipeline_a,
-            b: pipeline_b,
-            live_configs: [Arc::new(a.config.clone()), Arc::new(b_design)],
-            delay_a,
-            delay_b,
-            mix,
-            weights: vec![0.0; max_out],
-            quantizer: quantizer(&a.config.output),
-            quantizer_b,
-            discard,
-            limiter,
-            headroom: level.headroom,
-            cut,
-            fall: SwitchFall::new(output_rate),
-            volume_db: [0.0; 3],
-            gains,
-            fixed_cut,
-            coef_a: vec![0.0; max_out],
-            coef_b: vec![0.0; max_out],
-            lvl_a: vec![0.0; max_out],
-            lvl_b: vec![0.0; max_out],
-            meter_gain: [vec![1.0; max_out], vec![1.0; max_out]],
-            weights_out: vec![0.0; max_out],
-            weight_delay: vec![0.0; limiter_delay],
-            weight_pos: 0,
-            overs: [0.0; 2],
-            meter: AbHopMeter::new(f64::from(output_rate), channels),
-            fade: Fade::new(0.0),
-            current: Side::A,
-            tap_on: false,
-            latency_out,
-            tail_out,
-            knob_db: built_knob_db,
-            vol_in,
-            dac_src,
-            vol,
-            analytic_offset: analytic.then_some(offset_db),
-            load_cal: [LoadCalibration::default(); 2],
-            load_held: [false; 2],
-            levels,
-            level_delays,
-            trim_in_flight: false,
-            queued_levels: None,
-            level_rate,
-        })
-    }
-
     /// [`Chain::attach_workers`] for both sides (one block hands out both
     /// sides' lanes, then waits). Returns whether either side uses them.
     pub fn attach_workers(&mut self, pool: &Arc<LanePool>) -> bool {
@@ -864,14 +578,14 @@ impl AbChain {
     }
 
     /// [`Chain::has_harmonics`] of the side the live view taps
-    /// ([`Self::tap_side`]).
+    /// (`Self::tap_side`).
     pub fn has_harmonics(&self) -> bool {
         self.side_has_harmonics(self.tap_side())
     }
 
     /// [`Chain::set_harmonics_tap`]: the live view follows the side
     /// playing, or the other side when only it has a harmonics stage
-    /// ([`Self::tap_side`]); each block taps one side, chosen when it
+    /// (`Self::tap_side`); each block taps one side, chosen when it
     /// starts, so a switch never mixes them.
     pub fn set_harmonics_tap(&mut self, on: bool) {
         self.tap_on = on;
@@ -1120,7 +834,7 @@ impl AbChain {
     }
 
     /// Meter both sides for the measurement `epoch` (0 stops; see
-    /// [`crate::ab_measure`]). A new epoch restarts the meter.
+    /// [`crate::level::ab_measure`]). A new epoch restarts the meter.
     /// Allocation-free.
     pub fn set_measure_epoch(&mut self, epoch: u32) {
         self.meter.set_epoch(epoch);
@@ -1149,10 +863,10 @@ impl AbChain {
 
     /// Both sides' circuit clip and fallback totals together (`None`: no
     /// circuit on either side). Real-time safe.
-    pub fn circuit_totals(&self) -> Option<crate::harmonics_circuit::CircuitTotals> {
+    pub fn circuit_totals(&self) -> Option<crate::harmonics::circuit::channel::CircuitTotals> {
         let [a, b] = [&self.a, &self.b].map(|p| p.circuit_counts.as_ref().map(|c| c.totals()));
         match (a, b) {
-            (Some(a), Some(b)) => Some(crate::harmonics_circuit::CircuitTotals {
+            (Some(a), Some(b)) => Some(crate::harmonics::circuit::channel::CircuitTotals {
                 clipped: a.clipped + b.clipped,
                 fallback: a.fallback + b.fallback,
                 cap_denials: a.cap_denials + b.cap_denials,
@@ -1195,7 +909,7 @@ impl AbChain {
         self.b.dc_block.as_mut()
     }
 
-    pub fn upsampler_callbacks(&self) -> [crate::design::budget::Callback; 2] {
+    pub fn upsampler_callbacks(&self) -> [crate::upsampling::design::budget::Callback; 2] {
         [self.a.upsampler_callback, self.b.upsampler_callback]
     }
 
@@ -1205,11 +919,28 @@ impl AbChain {
     }
 
     pub fn swap_load(&self) -> f64 {
-        self.a.swap_load
+        self.a
+            .swap_load
+            .share([self.a.split.is_some(), self.b.split.is_some()])
+    }
+
+    pub fn set_callback_load(&mut self, load: super::SwapLoad) {
+        self.a.swap_load = load;
+    }
+
+    pub fn callback_projection(
+        &self,
+    ) -> (Option<f64>, Option<audivane_protocol::ipc::CpuStage>, bool) {
+        self.a
+            .swap_load
+            .projection([self.a.split.is_some(), self.b.split.is_some()])
     }
 
     pub fn set_swap_load(&mut self, load: f64) {
-        self.a.swap_load = load;
+        self.a.swap_load = super::SwapLoad {
+            base: load,
+            ..Default::default()
+        };
     }
 
     pub fn fractional_rungs(&self) -> [Option<u32>; 2] {
@@ -1471,12 +1202,21 @@ impl AbChain {
         input.load(&mut a.planar, frames, channels);
         input.load(&mut b.planar, frames, channels);
         // Both sides' lanes go out before either side's own lane runs; the
-        // workers are checked once, before A's take them.
+        // workers are checked once, before A's take them. A split stereo
+        // chassis on A solves on the worker in A's finish, so B's lanes
+        // then go out after it: each side gets the worker as it would alone
+        // (the price of the pair adds the sides' worker prices).
         let idle = a.idle_lanes() | b.idle_lanes();
+        let a_chassis = a.has_chassis_worker();
         a.start(frames, idle);
-        b.start(frames, idle);
+        if !a_chassis {
+            b.start(frames, idle);
+        }
         let sources = [a.source, b.source];
         let a_out = a.finish(frames, out_frames);
+        if a_chassis {
+            b.start(frames, idle);
+        }
         let b_out = b.finish(frames, out_frames);
         let (Some((a_buf, _)), Some((b_buf, _))) = (a_out, b_out) else {
             a.complete_feedback_block(frames);
@@ -1763,7 +1503,7 @@ impl AbChain {
                 .iter()
                 .any(|&p| lin_to_db(p) - ceiling > LIMITED_DB)
         {
-            meter.note_limited();
+            meter.note_block_limited(out_frames);
         }
         // The pair's virtual DAC headroom: the cut at the mix and the
         // output's need.
@@ -1828,132 +1568,6 @@ impl AbChain {
         reset_level_delays(&mut self.level_delays, self.levels.gains());
         self.weight_delay.fill(self.current.weight_b());
         self.weight_pos = 0;
-    }
-
-    /// Analytic offset (dB to apply to B) from two configs alone, via
-    /// [`crate::ab_level::analytic_offset_db`]: DC block, EQ, crossfeed at
-    /// [`crate::crossfeed::MATCHED_CORRELATION`], the harmonics stage's
-    /// simulated loudness change, and each enabled convolution's `gain_db` only (the IR samples are not known here). The
-    /// built pair ([`Self::new`]) uses the IRs' and upsamplers' magnitudes
-    /// as well.
-    pub fn analytic_offset_db(
-        a: &ChainConfig,
-        b: &ChainConfig,
-        sample_rate: u32,
-        weighting: Weighting,
-    ) -> Result<f64, String> {
-        let level = AbLevel {
-            offset: AbOffset::Analytic(weighting),
-            headroom: audivane_protocol::ipc::AbHeadroom::Fixed { db: 0.0 },
-        };
-        Ok(Self::estimate_gains(a, b, sample_rate, level)?.offset_db)
-    }
-
-    /// The gains [`Self::new`] would apply, from the configs alone (the
-    /// estimate of [`Self::analytic_offset_db`]; convolution enters by its
-    /// `gain_db`). For status before a pair is built.
-    pub fn estimate_gains(
-        a: &ChainConfig,
-        b: &ChainConfig,
-        sample_rate: u32,
-        level: AbLevel,
-    ) -> Result<AbGains, String> {
-        Self::estimate_gains_with(a, b, sample_rate, level, None, None)
-    }
-
-    /// [`Self::estimate_gains`] with each side's measured binaural responses
-    /// (a `binaural` crossfeed on that side; loaded off the audio thread).
-    pub fn estimate_gains_with(
-        a: &ChainConfig,
-        b: &ChainConfig,
-        sample_rate: u32,
-        level: AbLevel,
-        binaural_a: Option<&BinauralSet>,
-        binaural_b: Option<&BinauralSet>,
-    ) -> Result<AbGains, String> {
-        let sr = f64::from(sample_rate);
-        let dc = |c: &ChainConfig| {
-            c.dc_block
-                .as_ref()
-                .filter(|d| d.is_active())
-                .map(|d| DcBlock::try_new(d, sr, 2))
-                .transpose()
-                .map_err(|e| e.to_string())
-        };
-        let crossfeed = |c: &ChainConfig, binaural: Option<&BinauralSet>| {
-            c.crossfeed
-                .as_ref()
-                .filter(|x| x.is_active())
-                .map(|x| Crossfeed::try_new_with(x, sr, 2, 1024, binaural))
-                .transpose()
-                .map_err(|e| e.to_string())
-        };
-        let eq = |c: &ChainConfig| c.eq.as_ref().map(|p| Eq::new(p, sr, 2)).transpose();
-        let conv_gain = |c: &ChainConfig| -> f64 {
-            c.convolution
-                .iter()
-                .filter(|conv| conv.enabled)
-                .map(crate::ab_level::config_conv_gain)
-                .product()
-        };
-        let harmonics_terms = |c: &ChainConfig| -> Result<_, String> {
-            let Some(config) = c.harmonics.as_ref().filter(|h| h.is_active()) else {
-                return Ok((1.0, Vec::new(), 1.0));
-            };
-            let ratio = resolve_rate_ratio(c.upsampler.target, sample_rate);
-            let rate = ratio
-                .output_rate(sample_rate)
-                .ok_or_else(|| format!("{sample_rate} Hz x {ratio} is not a whole output rate"))?;
-            let rate = f64::from(rate);
-            let stage = Harmonics::try_new(config, rate, 1).map_err(|e| e.to_string())?;
-            let gain = if matches!(level.offset, AbOffset::Analytic(_)) {
-                db_to_lin(
-                    Harmonics::small_signal_loudness_db_at(config, rate)
-                        .map_err(|e| e.to_string())?,
-                )
-            } else {
-                1.0
-            };
-            Ok((gain, stage.peak_bounds(), stage.output_l1()))
-        };
-        let (dc_a, dc_b) = (dc(a)?, dc(b)?);
-        let (xf_a, xf_b) = (crossfeed(a, binaural_a)?, crossfeed(b, binaural_b)?);
-        let (eq_a, eq_b) = (eq(a)?, eq(b)?);
-        let (gain_a, peaks_a, l1_a) = harmonics_terms(a)?;
-        let (gain_b, peaks_b, l1_b) = harmonics_terms(b)?;
-        let ta = SideTerms {
-            sample_rate: sr,
-            dc: dc_a.as_ref(),
-            crossfeed: xf_a.as_ref(),
-            eq: eq_a.as_ref(),
-            eq_profile: a.eq.as_ref(),
-            conv: ConvTerm::Gain(conv_gain(a)),
-            upsampler: None,
-            harmonics_gain: gain_a,
-            harmonics_peaks: &peaks_a,
-            harmonics_l1: l1_a,
-        };
-        let tb = SideTerms {
-            sample_rate: sr,
-            dc: dc_b.as_ref(),
-            crossfeed: xf_b.as_ref(),
-            eq: eq_b.as_ref(),
-            eq_profile: b.eq.as_ref(),
-            conv: ConvTerm::Gain(conv_gain(b)),
-            upsampler: None,
-            harmonics_gain: gain_b,
-            harmonics_peaks: &peaks_b,
-            harmonics_l1: l1_b,
-        };
-        let offset_db = match level.offset {
-            AbOffset::Analytic(w) => crate::ab_level::analytic_offset_db(&ta, &tb, w),
-            AbOffset::Fixed(db) => db,
-        };
-        Ok(AbGains::new(
-            offset_db,
-            level.headroom,
-            Some([ta.peak_gain_db(), tb.peak_gain_db()]),
-        ))
     }
 }
 

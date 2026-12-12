@@ -38,7 +38,7 @@ impl HarmonicsPreset {
 pub fn harmonics_presets() -> &'static [HarmonicsPreset] {
     static PRESETS: std::sync::OnceLock<Vec<HarmonicsPreset>> = std::sync::OnceLock::new();
     PRESETS.get_or_init(|| {
-        serde_json::from_str(include_str!("../harmonics_presets.json"))
+        serde_json::from_str(include_str!("../../catalog/harmonics_presets.json"))
             .expect("harmonics_presets.json parses")
     })
 }
@@ -120,7 +120,7 @@ impl HarmonicsSystem {
 pub fn harmonics_systems() -> &'static [HarmonicsSystem] {
     static SYSTEMS: std::sync::OnceLock<Vec<HarmonicsSystem>> = std::sync::OnceLock::new();
     SYSTEMS.get_or_init(|| {
-        serde_json::from_str(include_str!("../harmonics_systems.json"))
+        serde_json::from_str(include_str!("../../catalog/harmonics_systems.json"))
             .expect("stock Harmonics wirings parse")
     })
 }
@@ -133,7 +133,7 @@ pub fn harmonics_system(id: &str) -> Option<&'static HarmonicsSystem> {
 #[test]
 fn stock_wirings_round_trip_through_the_configuration_type() {
     let source: Vec<HarmonicsSystem> =
-        serde_json::from_str(include_str!("../harmonics_systems.json")).unwrap();
+        serde_json::from_str(include_str!("../../catalog/harmonics_systems.json")).unwrap();
     assert_eq!(source, harmonics_systems());
     for system in source {
         let config = system.to_config();

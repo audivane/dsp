@@ -1,15 +1,14 @@
-//! The tee's limits: followers, alignment, compensation and ring sizes.
+//! The tee's limits: alignment, compensation and ring sizes.
 
-/// Most followers.
-pub const MAX_FOLLOWERS: usize = 3;
 /// The most the master is delayed for alignment, ms: what a follower at
 /// the default quantum needs (up to about 60 ms, three periods queued on
 /// both sides) and the whole negative trim range on top.
 pub const MAX_ALIGN_MS: f64 = 120.0;
 /// The most chain latency the devices' compensation evens out, ms: the
-/// master's in its alignment delay ([`TeeCmd::SetComp`](super::rt::TeeCmd::SetComp)), a follower's
-/// after its chain. A linear-phase room-correction filter of 64 k taps at
-/// 48 kHz is about 680 ms.
+/// master's in its alignment delay
+/// ([`TeeHost::set_comp_frames`](super::TeeHost::set_comp_frames)), a
+/// follower's after its chain. A linear-phase room-correction filter of
+/// 64 k taps at 48 kHz is about 680 ms.
 pub const MAX_COMP_MS: f64 = 1000.0;
 /// The longest a speed command waits for the followers, ms.
 pub const MAX_LEAD_MS: f64 = 200.0;

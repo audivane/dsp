@@ -64,7 +64,7 @@ CFG_4X='{
   "dsp_enabled": true,
   "chain": {
     "eq": { "name": "g", "preamp_db": -2.0, "bands": [] },
-    "upsampler": { "target": { "ratio": 4 }, "taps": 8192, "phase": "linear", "kaiser_beta": 14.0, "cutoff": 1.0 }
+    "upsampler": { "target": { "ratio": 4 }, "preset": "lanczos8191" }
   },
   "rate": { "follow_source": false, "allowed_rates": [48000], "default_rate": 48000 },
   "quantum": 1024

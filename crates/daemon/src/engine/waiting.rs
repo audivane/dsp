@@ -1,18 +1,35 @@
-//! Stand-in engine while the configured output device cannot be opened at
-//! start-up (unplugged DAC, card renumbered after a reboot, ...).
+//! Stand-in engine after startup fails. The daemon still answers on its
+//! socket, so clients can show why nothing plays and let the user fix it.
 //!
-//! The daemon still answers on its socket, so the app and `avdsp ctl` can
-//! show why nothing plays and let the user pick another device. The binary
-//! watches for the device to appear (or the configured device to change) and
-//! then restarts itself with the real engine.
+//! The binary watches for an available device or a repaired startup file
+//! and then restarts itself with the real engine.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use audivane_protocol::ipc::{
     AbSide, AbStatus, EngineConfig, EngineState, Meters, RpcError, SelfTestResult,
 };
 
 use crate::api::{Engine, EngineError, EngineSnapshot};
+
+use super::ir::BrirFile;
+
+/// A startup error, with the failed measured crossfeed file when applicable.
+#[derive(Debug)]
+pub struct StartFailure {
+    pub error: EngineError,
+    pub(super) failed_brir: Option<BrirFile>,
+}
+
+impl From<EngineError> for StartFailure {
+    fn from(error: EngineError) -> Self {
+        Self {
+            error,
+            failed_brir: None,
+        }
+    }
+}
 
 pub struct WaitingEngine {
     config: Mutex<EngineConfig>,
@@ -25,6 +42,8 @@ pub struct WaitingEngine {
     /// Device the engine failed on, and why.
     start_device: String,
     reason: String,
+    failed_brir: Option<BrirFile>,
+    config_validated: AtomicBool,
 }
 
 impl WaitingEngine {
@@ -36,7 +55,24 @@ impl WaitingEngine {
             ir_cache: Mutex::new(super::ir::IrCache::new()),
             conv_warnings: Mutex::new(Vec::new()),
             reason,
+            failed_brir: None,
+            config_validated: AtomicBool::new(false),
         }
+    }
+
+    pub fn after_start_failure(config: EngineConfig, present: bool, failure: StartFailure) -> Self {
+        let reason = start_error_text(&config.device, present, &failure.error.message);
+        Self {
+            failed_brir: failure.failed_brir,
+            ..Self::new(config, reason)
+        }
+    }
+
+    /// A validated edit or a change to the file can clear the startup failure.
+    pub fn retry_crossfeed(&self) -> bool {
+        self.failed_brir
+            .as_ref()
+            .is_some_and(|file| self.config_validated.load(Ordering::Acquire) || file.changed())
     }
 
     /// The device of the latest applied config.
@@ -64,13 +100,13 @@ impl WaitingEngine {
     }
 }
 
-/// User-facing text for an engine that could not start on `device`.
 /// The waiting engine's reason where the OS has no output driver yet
 /// ([`super::HAS_OUTPUT_DRIVER`]).
 pub const NO_ENGINE_TEXT: &str = "No audio engine on this platform yet. Settings, presets and \
      filters can be edited; nothing plays.";
 
-pub fn start_error_text(device: &str, present: bool, err: &str) -> String {
+/// User-facing text for an engine that could not start on `device`.
+fn start_error_text(device: &str, present: bool, err: &str) -> String {
     if present {
         format!("Cannot open output device {device}: {err}")
     } else {
@@ -86,7 +122,7 @@ impl Engine for WaitingEngine {
         &self,
         convs: &[audivane_protocol::ConvolutionConfig],
         rate: u32,
-    ) -> Result<Vec<audivane_dsp_core::matrix::LoadedConv>, EngineError> {
+    ) -> Result<Vec<audivane_dsp_core::convolution::matrix::LoadedConv>, EngineError> {
         let mut cache = self.ir_cache.lock().unwrap_or_else(|e| e.into_inner());
         super::load_conv_items(convs, &mut cache, rate)
     }
@@ -98,6 +134,7 @@ impl Engine for WaitingEngine {
         };
         *self.conv_warnings.lock().unwrap_or_else(|e| e.into_inner()) = warnings;
         *self.lock() = cfg.clone();
+        self.config_validated.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -196,6 +233,83 @@ impl Engine for WaitingEngine {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_failed_crossfeed_load_retries_after_a_repair() {
+        use audivane_protocol::{CrossfeedConfig, CrossfeedMode};
+        use std::path::Path;
+
+        fn write_brir(path: &Path) {
+            let spec = hound::WavSpec {
+                channels: 14,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut wav = hound::WavWriter::create(path, spec).unwrap();
+            // HeSuVi front-left to left ear and front-right to right ear.
+            for channel in 0..14 {
+                wav.write_sample(if matches!(channel, 0 | 7) {
+                    1_000_i16
+                } else {
+                    0
+                })
+                .unwrap();
+            }
+            wav.finalize().unwrap();
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("audivane-waiting-brir-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let missing = dir.join("missing.wav");
+        let mut cfg = EngineConfig {
+            device: "hw:CARD=USB,DEV=0".into(),
+            ..EngineConfig::default()
+        };
+        cfg.chain.crossfeed = Some(CrossfeedConfig {
+            mode: CrossfeedMode::Binaural,
+            binaural_path: missing.clone(),
+            ..CrossfeedConfig::default()
+        });
+        let start_waiting = |cfg: &EngineConfig| {
+            let failure = super::super::RealEngine::start_with_recovery(cfg)
+                .err()
+                .expect("missing measured crossfeed must stop startup");
+            assert!(failure.error.message.contains("could not open the file"));
+            let reason = start_error_text(&cfg.device, true, &failure.error.message);
+            let waiting = WaitingEngine::after_start_failure(cfg.clone(), true, failure);
+            assert_eq!(waiting.snapshot().error, Some(reason));
+            waiting
+        };
+
+        let restored = start_waiting(&cfg);
+        assert!(!restored.retry_crossfeed());
+        assert!(restored.apply(&cfg).is_err());
+        assert!(!restored.retry_crossfeed());
+
+        let disabled = start_waiting(&cfg);
+        let mut edited = cfg.clone();
+        edited.chain.crossfeed.as_mut().unwrap().enabled = false;
+        disabled.apply(&edited).unwrap();
+        assert!(disabled.retry_crossfeed());
+
+        let replaced = start_waiting(&cfg);
+        let replacement = dir.join("replacement.wav");
+        write_brir(&replacement);
+        edited.chain.crossfeed = Some(CrossfeedConfig {
+            binaural_path: replacement,
+            ..cfg.chain.crossfeed.clone().unwrap()
+        });
+        replaced.apply(&edited).unwrap();
+        assert!(replaced.retry_crossfeed());
+        assert!(!restored.retry_crossfeed());
+
+        write_brir(&missing);
+        assert!(restored.retry_crossfeed());
+        restored.apply(&cfg).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A side B over the boost cap is refused while the engine waits for its
     /// device, as when it runs; and the master's own build (a rate change)
     /// holds both sides' exact IRs at that rate to the cap.
@@ -226,6 +340,7 @@ mod tests {
             gain_db: 0.0,
             matrix: None,
             calibration: false,
+            ir_lead: None,
         };
         let mut cfg = EngineConfig {
             device: "hw:CARD=PCH,DEV=0".into(),

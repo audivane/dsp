@@ -5,7 +5,7 @@ use std::f64::consts::PI;
 /// How long a follower's compensation target holds still before its pad
 /// follows it, seconds: a chain edit that reaches both sides swaps them a
 /// little apart, and the target comes back by itself. Longer than the
-/// master's ([`COMP_SETTLE_S`]), so a change the master's compensation
+/// master's ([`COMP_SETTLE_S`](super::COMP_SETTLE_S)), so a change the master's compensation
 /// takes up never moves the pad.
 pub(super) const PAD_SETTLE_S: f64 = 0.5;
 
@@ -110,6 +110,11 @@ impl OutPad {
     pub fn jump(&mut self, len: usize) {
         self.len = len.min(self.max());
         self.target = self.len;
+    }
+
+    /// Discard samples from the previous stream without changing the delay.
+    pub(super) fn clear_history(&mut self) {
+        self.buf.fill(0);
     }
 
     /// Fully open (no fade running, not muted).

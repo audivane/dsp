@@ -14,13 +14,28 @@ impl BuilderState {
             return;
         }
         log::info!("followers: {device} becomes the master; its follower stops");
-        if let Err(e) = self.followers.remove(&mut self.tee, device) {
+        if let Err(e) = self.remove_follower(device) {
             log::warn!("followers: {device} not removed: {e}");
         }
+    }
+
+    pub(crate) fn remove_follower(&mut self, device: &str) -> Result<(), String> {
+        let last = self.followers.len() == 1 && self.followers.contains(device);
+        self.reconcile_alignment_shrink(self.alignment_time(), last);
+        let removed = self.followers.remove(&mut self.tee, device);
         if self.followers.is_empty() {
             self.align.reset();
             self.comp.reset();
         }
+        removed
+    }
+
+    /// Yield the PCMs while retaining the configured follower list.
+    pub(crate) fn yield_follower_group(&mut self) {
+        self.reconcile_alignment_shrink(self.alignment_time(), true);
+        self.followers.yield_group(&mut self.tee);
+        self.align.reset();
+        self.comp.reset();
     }
 
     /// The followers the config lists run, with its controls.
@@ -28,28 +43,71 @@ impl BuilderState {
         let reservation = self.follower_master_reservation(outgoing);
         let master = self.cfg.device.clone();
         let before = self.followers.devices();
+        let changing_master = outgoing.is_some_and(|cfg| cfg.device != master);
+        let configured = self.cfg.outputs.playing();
+        let changing_followers = configured.len() != before.len()
+            || configured.iter().any(|f| !before.contains(&f.device));
+        let now_s = self.alignment_time();
+        self.reconcile_alignment_shrink(now_s, changing_master || changing_followers);
+        self.tee.begin_batch();
+        let delay_reset = self.tee.delay_reset();
         self.followers
             .sync(&mut self.tee, &master, &self.cfg, reservation);
-        if self.followers.devices() != before {
-            // Another set of followers: what the last one needed is not
-            // what this one needs.
-            self.align.forget_need();
-        }
-        // (Before a new follower opens: it is placed with what it needs.)
-        let now = (self.clock)().saturating_duration_since(self.align_t0);
-        self.floor_alignment(now.as_secs_f64());
-        if self.followers.is_empty() {
+        if self.tee.delay_reset() != delay_reset || self.followers.is_empty() {
             self.align.reset();
             self.comp.reset();
+        } else if changing_master {
+            self.align.restart_restore();
+        } else if self.followers.devices() != before {
+            // Another set of followers has a different need.
+            self.align.forget_need();
         }
+        // Place a new follower with the source it needs before it opens.
+        self.floor_alignment(now_s);
+        self.tee.end_batch();
+    }
+
+    pub(crate) fn alignment_time(&self) -> f64 {
+        (self.clock)()
+            .saturating_duration_since(self.align_t0)
+            .as_secs_f64()
+    }
+
+    pub(crate) fn invalidate_follower_need(&mut self) {
+        self.reconcile_alignment_shrink(self.alignment_time(), true);
+        self.align.forget_need();
+    }
+
+    /// Reconcile before changing the master key, resetting the tee, or
+    /// using the follower slack to make another alignment decision.
+    pub(crate) fn reconcile_alignment_shrink(&mut self, now_s: f64, cancel: bool) -> bool {
+        let landed = self
+            .tee
+            .take_shrink(cancel)
+            .is_some_and(|ms| self.align.landed(now_s, ms));
+        if landed {
+            // A device loss can race the tee's claim. Track the applied
+            // delay and keep the cached value available for the reopen.
+            if !self.followers.any_opening_or_lost() {
+                self.followers.note_alignment(self.align.ms);
+            }
+            log::info!(
+                "followers: alignment down to {} ms (in silence)",
+                self.align.ms
+            );
+        }
+        if cancel {
+            self.align.pending = None;
+        }
+        landed
     }
 
     fn follower_master_reservation(&mut self, outgoing: Option<&EngineConfig>) -> usize {
-        self.prune_in_flight();
+        self.publication.prune_in_flight();
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         std::iter::once(&self.cfg)
             .chain(outgoing)
-            .chain(self.in_flight_cfgs.iter().map(|(_, cfg)| cfg))
+            .chain(self.publication.in_flight_configs())
             .map(|cfg| workers::master_worker_reservation(cfg, cores))
             .max()
             .unwrap_or(0)
@@ -81,63 +139,65 @@ impl BuilderState {
     /// followers need (when one ran out of source, capped at 120 ms); at
     /// the cap, a follower that needs more plays late by the rest.
     pub(crate) fn tick_followers(&mut self) {
+        if !self.followers.is_empty() {
+            let reservation = self.follower_master_reservation(None);
+            self.followers
+                .reconcile_master_workers(&self.cfg, reservation);
+        }
+        // Retire in-flight lanes even after the last device was parked.
+        self.followers.reap();
         if self.followers.is_empty() {
             return;
         }
-        let reservation = self.follower_master_reservation(None);
-        self.followers
-            .reconcile_master_workers(&self.cfg, reservation);
-        self.followers.reap();
         self.tee
             .set_command_lead_ms(self.followers.command_lead_ms());
-        let now = (self.clock)().saturating_duration_since(self.align_t0);
-        self.floor_alignment(now.as_secs_f64());
+        let now_s = self.alignment_time();
+        let shrink_held = self.followers.any_opening_or_lost();
+        let rejoined = self.followers.take_device_rejoins();
+        self.reconcile_alignment_shrink(now_s, rejoined || shrink_held);
+        if rejoined {
+            self.align.restart_restore();
+        }
+        self.floor_alignment(now_s);
         let least = self.followers.least_slack_ms();
-        // A master that played with these followers before starts at the
-        // alignment it had (no second of starved followers after a
-        // restart); then it grows as usual.
         let restored = self
-            .followers
-            .remembered_alignment()
-            .and_then(|ms| self.align.start_at(now.as_secs_f64(), ms));
-        if let Some(ms) = restored.or_else(|| self.align.tick(now.as_secs_f64(), least)) {
+            .align
+            .restore(now_s, || self.followers.remembered_alignment());
+        if let Some(ms) = restored.or_else(|| self.align.tick(now_s, least)) {
             if let Err(e) = self.tee.set_alignment_ms(ms) {
                 log::warn!("followers: alignment {ms} ms not applied: {e}");
             }
             self.followers.note_alignment(ms);
         }
-        // A shrink that waited for silence landed; what the followers need
-        // now; a shrink to it (applied by the RT side at the next silence,
-        // a pause or a new stream: never heard).
-        let now_s = now.as_secs_f64();
-        if self.align.landed(now_s, self.tee.applied_alignment_ms()) {
-            log::info!(
-                "followers: alignment down to {} ms (in silence)",
-                self.align.ms
-            );
-        }
-        self.align
-            .note_need(now_s, self.followers.alignment_need_ms(self.align.ms));
-        match self.align.shrink(now_s, !self.followers.any_late()) {
-            Some((ms, true)) => {
+        let need = if shrink_held {
+            None
+        } else {
+            self.followers.alignment_need_ms(self.align.ms)
+        };
+        self.align.note_need(now_s, need);
+        let pending = self.align.pending;
+        if let Some((ms, quiet)) = self
+            .align
+            .shrink(now_s, !shrink_held && !self.followers.any_late())
+        {
+            // A request can land while its replacement is being calculated.
+            // Keep the old target for the acknowledgement until we claim it.
+            self.align.pending = pending;
+            let landed = self.reconcile_alignment_shrink(now_s, true);
+            if quiet && !landed {
                 log::info!(
                     "followers: need {:.1} ms; the alignment shrinks from {} to {ms} ms at the next silence",
                     self.align.need_ms,
                     self.align.ms
                 );
-                if let Err(e) = self.tee.shrink_alignment_ms(ms) {
-                    log::warn!("followers: alignment shrink to {ms} ms not sent: {e}");
+                match self.tee.shrink_alignment_ms(ms) {
+                    Ok(()) => self.align.pending = Some(ms),
+                    Err(e) => log::warn!("followers: alignment shrink to {ms} ms not sent: {e}"),
                 }
             }
-            Some((ms, false)) => {
-                if let Err(e) = self.tee.set_alignment_ms(ms) {
-                    log::warn!("followers: alignment {ms} ms not applied: {e}");
-                }
-            }
-            None => {}
         }
-        let at_cap = self.align.settled_at_cap(now.as_secs_f64());
-        self.followers.tick_lag(now.as_secs_f64(), at_cap);
+        let at_cap = self.align.settled_at_cap(now_s);
+        self.followers.tick_lag(now_s, at_cap);
         self.followers.tick_clocks();
         // The chain compensation: the master waits for the longest
         // follower's chain (the followers pad to the master's).
@@ -145,10 +205,7 @@ impl BuilderState {
         let master = shared.master_chain_graph.get();
         let rate = shared.graph_rate.load(Ordering::Relaxed).max(8_000);
         let need = self.followers.comp_need(master);
-        if let Some(frames) = self
-            .comp
-            .tick(now.as_secs_f64(), need, tee::max_comp_frames(rate))
-        {
+        if let Some(frames) = self.comp.tick(now_s, need, tee::max_comp_frames(rate)) {
             log::info!("followers: chain compensation {frames} frames at {rate} Hz");
             if let Err(e) = self.tee.set_comp_frames(frames) {
                 log::warn!("followers: compensation {frames} frames not applied: {e}");
@@ -158,31 +215,39 @@ impl BuilderState {
 
     /// The multi-device status, in config order.
     pub(crate) fn outputs_status(&self) -> OutputsStatus {
-        let running = self.followers.status();
+        let playing = self.cfg.outputs.playing().len();
         let followers = self
             .cfg
             .outputs
             .followers
             .iter()
-            .map(|f| {
-                let lag = self.followers.controls(&f.device).map(|c| c.lag_ms());
-                let snap = running.iter().find(|(d, _)| *d == f.device).map(|(_, s)| s);
-                let own = f.chain_patch.as_ref().map(|_| {
-                    let own = crate::control::follower_chain::config(&self.cfg, f);
-                    (
-                        crate::control::ab_side::differing_fields(&self.cfg.chain, &own.chain),
-                        own.chain,
-                    )
+            .enumerate()
+            .map(|(index, f)| {
+                let own = f.chain_patch.as_ref().and_then(|_| {
+                    let chain = crate::control::follower_chain::chain(&self.cfg, f, index).ok()?;
+                    let fields = crate::control::ab_side::differing_fields(&self.cfg.chain, &chain);
+                    Some((fields, chain))
                 });
+                if index >= playing {
+                    // Keep the saved path but never expose a previous session's readings.
+                    let mut parked = follower::view(f, None, 0.0, None, own, true);
+                    parked.state = audivane_protocol::ipc::FollowerState::Parked;
+                    parked.enabled = false;
+                    parked.level_db = None;
+                    return parked;
+                }
+                let lag = self.followers.controls(&f.device).map(|c| c.lag_ms());
+                let snap = self.followers.snapshot(&f.device);
                 let mut v = follower::view(
                     f,
-                    snap,
+                    snap.as_ref(),
                     lag.unwrap_or(0.0),
                     self.followers.failure(&f.device),
                     own,
                     follower::muted_by_calibration(&self.cfg, &f.device),
                 );
                 v.need_ms = snap
+                    .as_ref()
                     .and_then(|s| follower::need_ms_of(s, self.align.ms))
                     .filter(|n| n.is_finite())
                     .map(|n| (n * 10.0).round() / 10.0);
@@ -235,7 +300,7 @@ impl BuilderState {
             return audivane_protocol::ipc::PathLatency::default();
         }
         let graph = shared.graph_rate.load(Ordering::Relaxed);
-        let ratio = self.last_dsp_ratio;
+        let ratio = self.publication.built_ratio();
         let out = |g: f64| g * ratio.as_f64();
         let comp = shared.comp_frames.load(Ordering::Relaxed) as f64;
         let align = (self.align.ms * 1e-3 * f64::from(graph)).round();
@@ -250,14 +315,16 @@ impl BuilderState {
 
 /// Build at the follower's landing. Price the candidate first, then price
 /// the realized chain again. Both prices assume inline playback.
-fn follower_chain(
+#[allow(clippy::too_many_arguments)]
+pub(in crate::engine) fn follower_chain(
     rate_plan: &Mutex<crate::api::RatePlan>,
     requested: &EngineConfig,
     graph_rate: u32,
     ratio: RateRatio,
     format: SampleFormat,
+    period: u32,
     worker: Option<&workers::FollowerWorker>,
-    measured: Option<&audivane_dsp_core::cpu_bench::KernelRates>,
+    measured: Option<&audivane_dsp_core::upsampling::cpu_bench::KernelRates>,
 ) -> Result<follower::BuiltFollowerChain, follower::ChainBuildError> {
     use crate::control::cpu_budget as cpu;
     use follower::ChainBuildError;
@@ -269,7 +336,7 @@ fn follower_chain(
     let rates = if let Some(rates) = measured {
         rates
     } else {
-        floor = audivane_dsp_core::cpu_bench::KernelRates::floor();
+        floor = audivane_dsp_core::upsampling::cpu_bench::KernelRates::floor();
         &floor
     };
     let planned = rate_plan
@@ -305,7 +372,8 @@ fn follower_chain(
         // before we build it. Fractional routes keep their realized check.
         if own.dsp_enabled
             && (measured.is_some() || ratio.is_integer())
-            && let Ok(worst) = cpu::follower_landing_cost(rates, &own, graph_rate, ratio, None)
+            && let Ok(worst) =
+                cpu::follower_landing_cost(rates, &own, graph_rate, ratio, None, Some(period))
             && worst.load > cpu::RT_BUDGET
         {
             refusal = Some(cpu::refusal(rates, &worst));
@@ -332,6 +400,7 @@ fn follower_chain(
                 graph_rate,
                 ratio,
                 Some(&callbacks),
+                Some(period),
             ) {
                 Ok(worst) => worst,
                 Err(reason) => {
@@ -343,7 +412,15 @@ fn follower_chain(
                 refusal = Some(cpu::refusal(rates, &worst));
                 continue;
             }
-            chain.set_swap_load(worst.load);
+            chain_build::set_callback_estimate(
+                &mut chain,
+                &own,
+                graph_rate,
+                ratio,
+                Some(period),
+                &worst,
+                true,
+            );
             if let (Some(worker), ActiveChain::Single(c)) = (worker, &mut chain) {
                 worker.attach(c);
             }
@@ -361,13 +438,14 @@ fn follower_chain(
 pub(crate) fn follower_paths_differ(a: &EngineConfig, b: &EngineConfig) -> bool {
     let own = |c: &EngineConfig| {
         c.outputs
-            .followers
+            .playing()
             .iter()
             .map(|f| {
                 (
                     f.device.clone(),
                     f.period_ms.map(f64::to_bits),
                     f.chain_patch.clone(),
+                    f.replace_eq,
                     f.output_channels,
                 )
             })
@@ -380,10 +458,13 @@ pub(crate) fn follower_paths_differ(a: &EngineConfig, b: &EngineConfig) -> bool 
 /// follower's device (its ratio and format), chain A only, respecting the
 /// shared per-rate `RatePlan`.
 pub(crate) fn follower_host(rate_plan: Arc<Mutex<crate::api::RatePlan>>) -> follower::FollowerHost {
-    let build: follower::ChainBuilder =
-        Arc::new(move |cfg, graph_rate, ratio, format, worker, measured| {
-            follower_chain(&rate_plan, cfg, graph_rate, ratio, format, worker, measured)
-        });
+    let build: follower::ChainBuilder = Arc::new(
+        move |cfg, graph_rate, ratio, format, period, worker, measured| {
+            follower_chain(
+                &rate_plan, cfg, graph_rate, ratio, format, period, worker, measured,
+            )
+        },
+    );
     let host = follower::FollowerHost::with_ladder(
         build,
         Arc::new(follower_ratio_for),
@@ -402,7 +483,7 @@ pub(crate) fn follower_host(rate_plan: Arc<Mutex<crate::api::RatePlan>>) -> foll
 #[cfg(test)]
 #[test]
 fn preparing_follower_lanes_does_not_wait_for_the_worker() {
-    use audivane_dsp_core::workers::LanePool;
+    use audivane_dsp_core::chain::workers::LanePool;
     use std::sync::Condvar;
 
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
@@ -435,6 +516,7 @@ fn preparing_follower_lanes_does_not_wait_for_the_worker() {
             48_000,
             RateRatio::ONE,
             SampleFormat::S32,
+            256,
             Some(&worker),
             None,
         )
@@ -456,7 +538,7 @@ fn preparing_follower_lanes_does_not_wait_for_the_worker() {
 #[test]
 fn a_measured_follower_prefers_its_local_substitute_over_the_shared_plan() {
     use crate::control::{config, cpu_budget as cpu};
-    use audivane_dsp_core::cpu_bench::KernelRates;
+    use audivane_dsp_core::upsampling::cpu_bench::KernelRates;
     use audivane_protocol::RateTarget;
 
     let mut cfg = EngineConfig {
@@ -476,7 +558,7 @@ fn a_measured_follower_prefers_its_local_substitute_over_the_shared_plan() {
         .1;
     let mut with_candidate = cfg.clone();
     let price = |cfg: &EngineConfig| {
-        cpu::follower_landing_cost(&rates, cfg, graph, ratio, None)
+        cpu::follower_landing_cost(&rates, cfg, graph, ratio, None, None)
             .unwrap()
             .load
     };
@@ -492,6 +574,7 @@ fn a_measured_follower_prefers_its_local_substitute_over_the_shared_plan() {
             graph,
             ratio,
             SampleFormat::S32,
+            ratio.scale_to_output(256),
             None,
             Some(&rates),
         )
@@ -518,8 +601,8 @@ fn a_measured_follower_prefers_its_local_substitute_over_the_shared_plan() {
 #[test]
 fn cold_follower_inline_uses_the_floor_for_integer_landings() {
     use crate::control::cpu_budget as cpu;
-    use audivane_dsp_core::cpu_bench::KernelRates;
-    use audivane_dsp_core::resample::ManualConfig;
+    use audivane_dsp_core::upsampling::cpu_bench::KernelRates;
+    use audivane_dsp_core::upsampling::resample::ManualConfig;
     use audivane_protocol::RateTarget;
 
     let mut cfg = EngineConfig {
@@ -535,18 +618,27 @@ fn cold_follower_inline_uses_the_floor_for_integer_landings() {
     .unwrap();
     let floor = KernelRates::floor();
     let ratio = RateRatio::integer(64);
-    let requested = cpu::follower_landing_cost(&floor, &cfg, 44_100, ratio, None).unwrap();
+    let requested = cpu::follower_landing_cost(&floor, &cfg, 44_100, ratio, None, None).unwrap();
     assert!(requested.load > cpu::RT_BUDGET);
     let plan = Mutex::new(crate::api::RatePlan::default());
-    let built = follower_chain(&plan, &cfg, 44_100, ratio, SampleFormat::S32, None, None)
-        .expect("an admissible lighter filter");
+    let built = follower_chain(
+        &plan,
+        &cfg,
+        44_100,
+        ratio,
+        SampleFormat::S32,
+        ratio.scale_to_output(256),
+        None,
+        None,
+    )
+    .expect("an admissible lighter filter");
     let ActiveChain::Single(chain) = &built.chain else {
         panic!("expected DSP chain");
     };
     assert_ne!(chain.config().upsampler, cfg.chain.upsampler);
     assert!(chain.swap_load() <= cpu::RT_BUDGET);
 
-    let pool = audivane_dsp_core::workers::LanePool::spawn(1, |_| ()).unwrap();
+    let pool = audivane_dsp_core::chain::workers::LanePool::spawn(1, |_| ()).unwrap();
     assert!(pool.wait_started(std::time::Duration::from_secs(2)));
     let worker = workers::FollowerWorker::with_test_pool(pool);
     for ready in [true, false, true] {
@@ -557,6 +649,7 @@ fn cold_follower_inline_uses_the_floor_for_integer_landings() {
             44_100,
             ratio,
             SampleFormat::S32,
+            ratio.scale_to_output(256),
             Some(&worker),
             None,
         )

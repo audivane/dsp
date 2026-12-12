@@ -3,8 +3,8 @@
 `classab_research` reproduces the engine-side measurements of the Class AB
 power amplifier study (bounded solver work in real-time simulation of the
 stock `class_ab_ss_amp` system): offline renders for accuracy and paced
-callback timing. It is an example of `audivane-dsp-core` that builds only
-with one of two features:
+callback timing. The [`audivane-dsp-core` example](../crates/dsp-core/examples/classab_research.rs)
+builds with either research feature.
 
 - `classab-research`: the tool, the admission arms, the stereo exchange
   length and timing. The solver's code is unchanged, so timing measures
@@ -38,7 +38,7 @@ cp target/release/examples/classab_research classab_research_time
 Both builds write the same example path, so copy each binary out after
 building it. Use the release profile for timing. For long offline matrices
 the `fastrel` profile (`--profile fastrel`) builds faster and renders the
-same samples. Below, `$tool` is the render build.
+same samples.
 
 ## Commands
 
@@ -49,9 +49,10 @@ same samples. Below, `$tool` is the render build.
 | `load` | Prints the load's admittance fit at the solver rate as JSON, for the SPICE decks. |
 | `music` | Writes the deterministic program-like signal used by the timing fixtures. |
 
-Every command takes the circuit flags (`--system`, `--load`, `--rate`,
-`--solver-rate`). `render` and `time` take `INPUT OUTPUT` pairs and process
-each input on a fresh copy of one built stage.
+`render` and `time` take the circuit flags (`--system`, `--load`, `--rate`,
+`--solver-rate`) and one or more `INPUT OUTPUT` pairs. Each input runs on a
+fresh copy of the built stage. `load` resolves the chosen load at the
+solver rate. `music` uses the audio rate to generate its fixture.
 
 ### Files
 
@@ -63,7 +64,10 @@ each input on a fresh copy of one built stage.
 - **Render output:** f64 speaker volts in the input's layout, aligned by the
   reported latency (the input is padded with that many zeros and the leading
   latency is dropped).
-- **Sidecars** replace the output's extension (`out/clip.f64` writes `out/clip.json`, `out/clip.trace` and, for `time`, `out/clip.callbacks.csv`). The tool refuses a run where an output and a sidecar, or two outputs, would land on the same file.
+- **Sidecars** replace the output's extension. For `out/clip.f64`, both
+  commands write `out/clip.json`. Render's `--trace` adds `out/clip.trace`,
+  and time's `--per-callback` adds `out/clip.callbacks.csv`. The tool checks
+  for path collisions before rendering or timing.
 - **Render JSON (`OUTPUT.json`):** `evals`, `max_evals`, `weighted_work`
   (work units charged to the cap), `full`, `halves`, `quarters`, `supers`,
   `failed`, `skipped`, `resets`, `clipped`, `seconds`, `rate`, `solver_rate`,
@@ -138,7 +142,8 @@ that playback does not offer.
 - **Stereo supply exchange:** `--classab-exchange 1|2|4|8|16` sets how many
   solver samples each stereo lane runs before the shared reservoir is
   reconciled. Playback always uses 16. With 1 the lanes exchange every
-  sample, which reproduces scalar lockstep coupling.
+  sample, which reproduces scalar lockstep coupling. It applies to Class AB
+  chassis only; other shared-supply circuits keep their own coupling.
 
 Renders are deterministic: worker, inline and stalled-worker renders give the
 same samples. Output can depend on `--frames` where the per-callback
@@ -146,24 +151,29 @@ near-rail borrowing allowance binds.
 
 ## Examples
 
+These commands assume the named input fixtures are in the current directory.
+
 ```sh
+tool=./classab_research_render
+mkdir -p out/{base,extended,gate-lift,fine,fine-check,l1,l16,time}
 # Clip-point tone on the 4 ohm load at both caps and the gate lift (mono,
 # Standard, 192 kHz audio, 128-frame callbacks).
 for arm in base extended gate-lift; do
-  $tool render --load r4 --arm $arm tone-1000-+0.f64 out/$arm/tone-1000-+0.f64
+  "$tool" render --load r4 --arm "$arm" tone-1000-+0.f64 "out/$arm/tone-1000-+0.f64"
 done
 
 # Fine electrical reference and its check grid, with the solver trace.
-$tool render --load stock --arm electrical --trace ccif-+3.f64 out/fine/ccif-+3.f64
-$tool render --load stock --arm electrical --highest-factor 8 ccif-+3.f64 out/fine-check/ccif-+3.f64
+"$tool" render --load stock --arm electrical --trace ccif-+3.f64 out/fine/ccif-+3.f64
+"$tool" render --load stock --arm electrical --highest-factor 8 ccif-+3.f64 out/fine-check/ccif-+3.f64
 
 # Stereo shared-supply fixture, exchange every sample against playback's 16.
-$tool render --channels 2 --load r4 --classab-exchange 1 hot-left.f64 out/l1/hot-left.f64
-$tool render --channels 2 --load r4 hot-left.f64 out/l16/hot-left.f64
+"$tool" render --channels 2 --load r4 --classab-exchange 1 hot-left.f64 out/l1/hot-left.f64
+"$tool" render --channels 2 --load r4 hot-left.f64 out/l16/hot-left.f64
 
 # Paced timing at 48 kHz / 128 frames, right lane on a worker thread
 # (timing build).
-./classab_research_time time --rate 48000 --frames 128 --cap base clip.f64 out/time/clip
+./classab_research_time time --channels 2 --thread worker --rate 48000 --frames 128 \
+    --cap base clip-stereo.f64 out/time/clip
 ./classab_research_time time --rate 44100 --frames 1024 --thread inline program.f64 out/time/program
 ```
 
@@ -183,14 +193,15 @@ $tool render --channels 2 --load r4 hot-left.f64 out/l16/hot-left.f64
 | Laptop solver-rate headroom | `time --solver-rate standard|high|highest`; report `circuit` (the whole stage, including its rate conversion). |
 | Table 3 timing columns | Archived: measured on the lockstep engine (revisions `3c907778` and `4d0a88aa`) with the deadline harness in the reproduction archive. For the current engine, `time` reports the same quantities (`overruns`, `misses`, `--per-callback` for distributions), labelled as current-engine measurements. |
 | Table 6, Section 8 | The adaptive cap controller: the daemon's `classab-measure` example, `--matrix table6`, [below](#adaptive-controller-measurement-section-8). |
-| Table 7, Section 8.3 live device | The same example on a spare DAC, `--matrix live-release --device hw:CARD=<id>,DEV=0`, at real-time and normal priority, [below](#live-device-and-real-time-priority). |
+| Table 7, Section 8.3 live device | The same example on a spare DAC, `--matrix live-release --device hw:CARD=USB,DEV=0`, at real-time and normal priority, [below](#live-device-and-real-time-priority). |
 | Table 4 | Not covered: the per-tick profile ran in a research build of the player, not in this tool. |
 
 ## Adaptive controller measurement (Section 8)
 
 The adaptive work cap is chosen by the daemon's overload supervisor, so its
-measurement is a daemon example, `classab-measure`, rather than a mode of
-this tool. It builds only with the daemon feature `classab-research`, which
+measurement uses the
+[daemon’s `classab-measure` example](../crates/daemon/examples/classab-measure.rs).
+It builds with the daemon feature `classab-research`, which
 also turns on the same feature in `audivane-io-alsa` and `audivane-io-pw` (a
 single-attempt playback open, a threshold readback and access to the
 driver's audio-thread overload guard). The default build contains none of

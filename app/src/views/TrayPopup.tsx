@@ -8,7 +8,7 @@
 
 import { useEffect, useRef } from "react";
 import { fmtDb } from "../lib/format";
-import { clipMarks } from "../lib/volumeSettings";
+import { clipMarks } from "../lib/volume/volumeSettings";
 import { verdict } from "../lib/passthrough";
 import { useVolumeModel, VolumeModeTag } from "../components/TopBar";
 import { HeldHeadroomTag } from "../components/HeldHeadroom";

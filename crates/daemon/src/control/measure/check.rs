@@ -1,7 +1,12 @@
 //! The request checked against the config and the file: what plays where.
 
 use super::registry::RunFailure;
-use audivane_protocol::ipc::{EngineConfig, MeasureChain, MeasureErrorCode, MeasurePlayRequest};
+use crate::engine::measure::OutputPairGuard;
+use audivane_protocol::ipc::{
+    EngineConfig, MeasureChain, MeasureErrorCode, MeasureErrorReason, MeasurePlayRequest,
+    OutputChannels,
+};
+use std::collections::BTreeMap;
 
 use super::limits::{KEEPALIVE_DB, LEAD_IN_MS, max_peak_dbfs, peak_dbfs};
 use super::wav::Wav;
@@ -17,10 +22,55 @@ struct Route {
 /// One device's routes: (device, [(channel, file channel)]).
 pub(super) type DeviceRoutes = Vec<(Option<String>, Vec<(usize, usize)>)>;
 
+pub(super) fn output_pair_guard(
+    mut pairs: BTreeMap<String, OutputChannels>,
+    master: &str,
+    routes: &DeviceRoutes,
+) -> Result<OutputPairGuard, RunFailure> {
+    for (device, pair) in &pairs {
+        if device.trim().is_empty() || device == "master" {
+            return Err(RunFailure::invalid(
+                MeasureErrorCode::InvalidParams,
+                "expect.output_pairs requires resolved device names",
+            ));
+        }
+        if let Some(message) = pair.error() {
+            return Err(RunFailure::invalid(
+                MeasureErrorCode::InvalidParams,
+                format!("{device}: {message}"),
+            ));
+        }
+    }
+    let mut main = None;
+    let mut followers = BTreeMap::new();
+    for (follower, _) in routes {
+        let device = follower.as_deref().unwrap_or(master);
+        let pair = pairs.remove(device).ok_or_else(|| {
+            RunFailure::precondition(
+                MeasureErrorReason::OutputPair,
+                format!("no confirmed physical output pair for routed device {device}"),
+            )
+        })?;
+        if follower.is_some() {
+            followers.insert(device.to_owned(), pair);
+        } else {
+            main = Some((device.to_owned(), pair));
+        }
+    }
+    if let Some((device, _)) = pairs.first_key_value() {
+        return Err(RunFailure::precondition(
+            MeasureErrorReason::OutputPair,
+            format!("confirmed output {device} is not routed by this measurement"),
+        ));
+    }
+    Ok(OutputPairGuard::new(main, followers))
+}
+
 /// Check the request against the config and the file: what plays where.
 pub(super) fn check_request(
     req: &MeasurePlayRequest,
     cfg: &EngineConfig,
+    endpoint_id: Option<&str>,
     channels: usize,
     wav: &Wav,
 ) -> Result<DeviceRoutes, RunFailure> {
@@ -46,9 +96,21 @@ pub(super) fn check_request(
     let mut routes: Vec<Route> = Vec::new();
     for (i, r) in req.routes.iter().enumerate() {
         let device = r.device.trim();
-        let follower = if device == "master" || device == cfg.device {
+        let follower = if device == "master" || device == cfg.device || endpoint_id == Some(device)
+        {
             None
-        } else if let Some(f) = cfg.outputs.followers.iter().find(|f| f.device == device) {
+        } else if let Some((slot, f)) = cfg
+            .outputs
+            .followers
+            .iter()
+            .enumerate()
+            .find(|(_, f)| f.device == device)
+        {
+            if slot >= cfg.outputs.playing().len() {
+                return Err(route(format!(
+                    "measure_play: routes[{i}]: follower {device} is parked"
+                )));
+            }
             if !f.enabled {
                 return Err(route(format!(
                     "measure_play: routes[{i}]: follower {device} is disabled"

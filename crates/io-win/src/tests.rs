@@ -3,20 +3,31 @@
 //! periods (10 ms).
 
 use crate::Driver;
-use crate::endpoint::{EP_DIRECT, EP_DSP};
+use crate::endpoint::{EP_DIRECT, EP_DSP, EndpointBackend, EpState, Exchange};
 use crate::soft::{SoftCore, SoftEndpoints};
 use crate::system::{CmdEvent, Dac, DacError, DacParams, DacSystem, OpenRequest, Reading, Wake};
 use audivane_io_core::driver::{
     DriverHandle, EngineAudioProcessor, EngineDriverConfig, NegotiatedChain, RatioNegotiator,
 };
 use audivane_io_core::output_plan::RatioOpen;
-use audivane_protocol::ipc::{DeviceCapabilities, EngineState, RatePolicy, SinkChoice};
+use audivane_protocol::ipc::{
+    DeviceCapabilities, EngineState, OutputChannels, RatePolicy, SinkChoice,
+};
 use audivane_protocol::{RateRatio, RateTarget, SampleFormat};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 const PERIOD_MS: u64 = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenEvent {
+    Planned(u64),
+    Begin(u64),
+    Open,
+    End,
+    SetClock(bool),
+}
 
 /// What the fake platform does and saw (one test at a time).
 #[derive(Default)]
@@ -32,10 +43,23 @@ pub(crate) struct World {
     opens: Mutex<Vec<u32>>,
     /// Device of each open.
     devices: Mutex<Vec<String>>,
+    endpoint_id: Mutex<Option<Arc<str>>>,
     starts: AtomicUsize,
     stops: AtomicUsize,
     /// The next wait fails as a lost device.
     lose: AtomicBool,
+    busy: AtomicBool,
+    /// Opens fail for good, but not for the format.
+    exclusive_off: AtomicBool,
+    busy_opens: AtomicUsize,
+    probes: AtomicUsize,
+    open_events: Mutex<Vec<OpenEvent>>,
+    maintenance: Mutex<(usize, usize)>,
+    block_open: Mutex<Option<mpsc::Receiver<()>>>,
+    reopen_inhibit: Mutex<Option<Arc<AtomicUsize>>>,
+    /// Streams the engine said the DAC plays (endpoint, `seq`), first time
+    /// each.
+    started: Mutex<Vec<(usize, u64)>>,
 }
 
 pub(crate) fn world() -> &'static World {
@@ -55,12 +79,22 @@ pub(crate) fn reset_world(rates: &[u32]) -> Arc<SoftCore> {
     w.present.store(true, Ordering::SeqCst);
     *w.rates.lock().unwrap() = rates.to_vec();
     w.written.lock().unwrap().clear();
+    w.started.lock().unwrap().clear();
     w.silent_periods.store(0, Ordering::SeqCst);
     w.opens.lock().unwrap().clear();
     w.devices.lock().unwrap().clear();
+    *w.endpoint_id.lock().unwrap() = None;
     w.starts.store(0, Ordering::SeqCst);
     w.stops.store(0, Ordering::SeqCst);
     w.lose.store(false, Ordering::SeqCst);
+    w.busy.store(false, Ordering::SeqCst);
+    w.exclusive_off.store(false, Ordering::SeqCst);
+    w.busy_opens.store(0, Ordering::SeqCst);
+    w.probes.store(0, Ordering::SeqCst);
+    w.open_events.lock().unwrap().clear();
+    *w.maintenance.lock().unwrap() = (0, 0);
+    *w.block_open.lock().unwrap() = None;
+    *w.reopen_inhibit.lock().unwrap() = None;
     core
 }
 
@@ -109,10 +143,20 @@ impl DacError for FakeError {
     fn is_lost(&self) -> bool {
         self.1
     }
+
+    fn retry_open(&self) -> bool {
+        self.is_lost() || self.0 == "device busy"
+    }
+
+    fn refuses_format(&self) -> bool {
+        self.0 == "format refused"
+    }
 }
 
 pub(crate) struct FakeDac {
     params: DacParams,
+    endpoint_id: Arc<str>,
+    output_pair: OutputChannels,
     next: Option<Instant>,
 }
 
@@ -122,6 +166,10 @@ impl Dac for FakeDac {
 
     fn params(&self) -> DacParams {
         self.params
+    }
+
+    fn output_route(&self) -> (&Arc<str>, OutputChannels) {
+        (&self.endpoint_id, self.output_pair)
     }
 
     fn start(&mut self) -> Result<(), FakeError> {
@@ -189,13 +237,78 @@ impl Dac for FakeDac {
     }
 }
 
+pub(crate) struct TestEndpoints {
+    soft: SoftEndpoints,
+    pub(crate) reopen_slot_pending: bool,
+}
+
+impl EndpointBackend for TestEndpoints {
+    fn state(&self) -> [EpState; 2] {
+        self.soft.state()
+    }
+
+    fn prepare_reopen(&mut self, reopen: u64, inhibit: &Arc<AtomicUsize>) {
+        *world().reopen_inhibit.lock().unwrap() = Some(Arc::clone(inhibit));
+        world()
+            .open_events
+            .lock()
+            .unwrap()
+            .push(OpenEvent::Planned(reopen));
+    }
+
+    fn begin_open(&mut self, reopen: u64) {
+        world()
+            .open_events
+            .lock()
+            .unwrap()
+            .push(OpenEvent::Begin(reopen));
+    }
+
+    fn end_open(&mut self) {
+        world().open_events.lock().unwrap().push(OpenEvent::End);
+    }
+
+    fn clock(&mut self, period: Option<DacParams>) {
+        world()
+            .open_events
+            .lock()
+            .unwrap()
+            .push(OpenEvent::SetClock(period.is_some()));
+    }
+
+    fn maintain(&mut self, heartbeat: bool) {
+        let mut count = world().maintenance.lock().unwrap();
+        count.0 += 1;
+        count.1 += usize::from(heartbeat);
+    }
+
+    fn reopen_slot_pending(&self) -> bool {
+        self.reopen_slot_pending
+    }
+
+    fn exchange(&mut self, exchange: &Exchange) -> [usize; 2] {
+        self.soft.exchange(exchange)
+    }
+
+    fn take(&mut self, ep: usize, dst: &mut [f32]) -> usize {
+        self.soft.take(ep, dst)
+    }
+
+    fn stream_started(&mut self, ep: usize, seq: u64) {
+        let mut started = world().started.lock().unwrap();
+        if !started.contains(&(ep, seq)) {
+            started.push((ep, seq));
+        }
+    }
+}
+
 pub(crate) struct FakeSystem;
 
 impl DacSystem for FakeSystem {
     type Error = FakeError;
     type Event = FakeEvent;
     type Dac = FakeDac;
-    type Endpoints = SoftEndpoints;
+    type Endpoints = TestEndpoints;
     type ThreadGuard = ();
     type TimerGuard = ();
 
@@ -206,9 +319,14 @@ impl DacSystem for FakeSystem {
         })
     }
 
-    fn endpoints(_channels: u32) -> Result<SoftEndpoints, String> {
+    fn endpoints(_channels: u32) -> Result<TestEndpoints, String> {
         let core = world().core.lock().unwrap().clone().ok_or("no core")?;
-        core.endpoints().ok_or_else(|| "held".into())
+        core.endpoints()
+            .map(|soft| TestEndpoints {
+                soft,
+                reopen_slot_pending: false,
+            })
+            .ok_or_else(|| "held".into())
     }
 
     fn set_idle_rate(rate: u32) {
@@ -225,8 +343,20 @@ impl DacSystem for FakeSystem {
 
     fn open(req: &OpenRequest) -> Result<(FakeDac, RatioOpen), FakeError> {
         let w = world();
+        w.open_events.lock().unwrap().push(OpenEvent::Open);
+        let unblock = w.block_open.lock().unwrap().take();
+        if let Some(unblock) = unblock {
+            let _ = unblock.recv_timeout(Duration::from_secs(4));
+        }
         if !w.present.load(Ordering::SeqCst) {
             return Err(FakeError("no such device", true));
+        }
+        if w.busy.load(Ordering::SeqCst) {
+            w.busy_opens.fetch_add(1, Ordering::SeqCst);
+            return Err(FakeError("device busy", false));
+        }
+        if w.exclusive_off.load(Ordering::SeqCst) {
+            return Err(FakeError("exclusive mode off", false));
         }
         let rates = w.rates.lock().unwrap().clone();
         let mut refused = Vec::new();
@@ -248,8 +378,23 @@ impl DacSystem for FakeSystem {
                 period_frames: (u64::from(out) * PERIOD_MS / 1000) as u32,
                 latency_frames: 0,
             };
+            let endpoint_id = w
+                .endpoint_id
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| Arc::from(req.device.as_str()));
+            let output_pair = match req.channel_map.as_slice() {
+                [left, right, ..] => OutputChannels([*left, *right]),
+                _ => OutputChannels::DEFAULT,
+            };
             return Ok((
-                FakeDac { params, next: None },
+                FakeDac {
+                    params,
+                    endpoint_id,
+                    output_pair,
+                    next: None,
+                },
                 RatioOpen {
                     ratio: q,
                     refused,
@@ -261,6 +406,11 @@ impl DacSystem for FakeSystem {
     }
 
     fn probe(_: &str, _: u32, _: &[u32]) -> Result<DeviceCapabilities, String> {
+        let w = world();
+        w.probes.fetch_add(1, Ordering::SeqCst);
+        if w.busy.load(Ordering::SeqCst) {
+            return Ok(DeviceCapabilities::default());
+        }
         Err("no probe in tests".into())
     }
 
@@ -283,6 +433,7 @@ impl DacSystem for FakeSystem {
 struct TestProcessor {
     tail: usize,
     resets: Arc<AtomicUsize>,
+    measurement_route: Option<Arc<AtomicUsize>>,
 }
 
 fn to_i32(x: f32) -> i32 {
@@ -290,6 +441,17 @@ fn to_i32(x: f32) -> i32 {
 }
 
 impl EngineAudioProcessor for TestProcessor {
+    fn note_output_route(&mut self, device: &str, pair: OutputChannels) {
+        if let Some(route) = &self.measurement_route {
+            let id = match (device, pair.0) {
+                ("{endpoint-a}", [1, 0]) => 1,
+                ("{endpoint-b}", [1, 0]) => 2,
+                _ => 0,
+            };
+            route.store(id, Ordering::Release);
+        }
+    }
+
     fn process_block(
         &mut self,
         active_sink: SinkChoice,
@@ -369,12 +531,13 @@ fn spawn_answering(
     let n = Arc::clone(&negs);
     let neg: RatioNegotiator = Arc::new(move |dev, rate, ratio, sink, _fmt, _key| {
         n.lock().unwrap().push((rate, ratio, sink));
-        answer(dev)
+        answer(&dev.device)
     });
     let resets = Arc::new(AtomicUsize::new(0));
     let p = TestProcessor {
         tail,
         resets: Arc::clone(&resets),
+        measurement_route: None,
     };
     let eps = FakeSystem::endpoints(2).unwrap();
     let d = Driver::<FakeSystem>::spawn_with(cfg, p, Some(neg), None, eps).unwrap();
@@ -507,7 +670,10 @@ fn the_idle_endpoint_is_consumed_at_its_own_rate() {
         }
         w.end();
     });
-    std::thread::sleep(Duration::from_millis(300));
+    // The DSP stream is being consumed (a tenth of a second of it).
+    wait_for("the DSP client to play", 5, || {
+        core.stats(EP_DSP).consumed >= 4_410
+    });
     let (f, _) = sequence(48_000, 9);
     let before = (core.stats(EP_DSP).consumed, core.stats(EP_DIRECT).consumed);
     play(&core, EP_DIRECT, 48_000, &f);
@@ -517,11 +683,10 @@ fn the_idle_endpoint_is_consumed_at_its_own_rate() {
     let dsp = (after.0 - before.0) as f64;
     let direct = (after.1 - before.1) as f64;
     assert!(direct >= 48_000.0);
+    // 44.1/48 = 0.919, not the device's 1.0 (or 48/44.1). Scheduling under
+    // load only delays the paced DSP client, so the lower bound has room.
     let ratio = dsp / direct;
-    assert!(
-        (ratio - 44_100.0 / 48_000.0).abs() < 0.05,
-        "idle share {ratio}"
-    );
+    assert!((0.82..0.97).contains(&ratio), "idle share {ratio}");
     d.stop();
 }
 
@@ -569,6 +734,55 @@ fn a_missing_device_runs_on_the_own_clock_and_opens_when_back() {
 }
 
 #[test]
+fn a_busy_device_is_probed_again_and_opens_when_free() {
+    let _l = serial();
+    reset_world(&[48_000]);
+    let w = world();
+    w.busy.store(true, Ordering::SeqCst);
+    let (d, _, _) = spawn(config(RateTarget::Off), 0);
+    assert!(!d.snapshot().waiting_for_device);
+    assert_eq!(d.snapshot().error.as_deref(), Some("device busy"));
+    assert_eq!(w.busy_opens.load(Ordering::SeqCst), 1);
+    wait_for("a retry while the device is held", 5, || {
+        w.busy_opens.load(Ordering::SeqCst) >= 2
+    });
+    w.busy.store(false, Ordering::SeqCst);
+    wait_for("the exclusive device to open", 5, || {
+        d.snapshot().state == EngineState::Ready
+    });
+    assert!(w.probes.load(Ordering::SeqCst) >= 3);
+    assert_eq!(d.snapshot().error, None);
+    d.stop();
+}
+
+#[test]
+fn a_new_stream_retries_an_open_that_failed_for_another_reason() {
+    let _l = serial();
+    let core = reset_world(&[44_100, 48_000]);
+    let w = world();
+    let (d, _, _) = spawn(config(RateTarget::Off), 0);
+    wait_for("the idle open", 5, || {
+        d.snapshot().state == EngineState::Ready
+    });
+    w.exclusive_off.store(true, Ordering::SeqCst);
+    let (a, _) = sequence(4410, 41);
+    play(&core, EP_DSP, 44_100, &a);
+    assert!(!w.opens.lock().unwrap().contains(&44_100));
+    // Exclusive mode on again; the same sink and rate, a new stream.
+    w.exclusive_off.store(false, Ordering::SeqCst);
+    let c = Arc::clone(&core);
+    let client = std::thread::spawn(move || {
+        let (b, _) = sequence(44_100, 43);
+        play(&c, EP_DSP, 44_100, &b);
+    });
+    wait_for("an open for the new stream", 5, || {
+        w.opens.lock().unwrap().contains(&44_100)
+    });
+    client.join().unwrap();
+    d.stop();
+}
+
+#[test]
 fn a_lost_device_is_waited_for() {
     let _l = serial();
     let core = reset_world(&[48_000]);
@@ -584,9 +798,49 @@ fn a_lost_device_is_waited_for() {
     wait_for("the wait for the device", 5, || {
         d.snapshot().waiting_for_device
     });
+    assert!(
+        world()
+            .open_events
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|event| !matches!(event, OpenEvent::Planned(_)))
+    );
     world().present.store(true, Ordering::SeqCst);
     client.join().unwrap();
     wait_for("the reopen", 5, || world().opens.lock().unwrap().len() >= 2);
+    d.stop();
+}
+
+#[test]
+fn a_reopened_friendly_name_reports_the_new_endpoint_to_measurement() {
+    let _l = serial();
+    let core = reset_world(&[48_000]);
+    let w = world();
+    *w.endpoint_id.lock().unwrap() = Some("{endpoint-a}".into());
+    let observed = Arc::new(AtomicUsize::new(0));
+    let p = TestProcessor {
+        tail: 0,
+        resets: Arc::default(),
+        measurement_route: Some(Arc::clone(&observed)),
+    };
+    let mut cfg = config(RateTarget::Off);
+    cfg.device = "USB Audio".into();
+    cfg.output_channels = Some(OutputChannels([1, 0]));
+    let eps = FakeSystem::endpoints(2).unwrap();
+    let d = Driver::<FakeSystem>::spawn_with(cfg, p, None, None, eps).unwrap();
+    let (samples, _) = sequence(4800, 17);
+    assert_eq!(d.open_endpoint_id().as_deref(), Some("{endpoint-a}"));
+    play(&core, EP_DSP, 48_000, &samples);
+    assert_eq!(observed.load(Ordering::Acquire), 1);
+    d.release_device().unwrap();
+    assert!(d.open_endpoint_id().is_none());
+    *w.endpoint_id.lock().unwrap() = Some("{endpoint-b}".into());
+    d.acquire_device().unwrap();
+    assert_eq!(d.open_endpoint_id().as_deref(), Some("{endpoint-b}"));
+    play(&core, EP_DSP, 48_000, &samples);
+    assert_eq!(observed.load(Ordering::Acquire), 2);
+    assert_eq!(*w.devices.lock().unwrap(), ["USB Audio", "USB Audio"]);
     d.stop();
 }
 
@@ -669,17 +923,40 @@ fn a_live_reopen_fades_out_and_back_in() {
         }
         w.end();
     });
+    let full = to_i32(0.25);
+    let left_written = || -> Vec<i32> {
+        world()
+            .written
+            .lock()
+            .unwrap()
+            .iter()
+            .step_by(2)
+            .copied()
+            .collect()
+    };
     wait_for("playback", 5, || d.snapshot().state == EngineState::Playing);
-    std::thread::sleep(Duration::from_millis(100));
+    // Some full-level output before the reopen, so its fade out shows.
+    wait_for("full-level playback", 5, || {
+        left_written().iter().filter(|&&x| x == full).count() >= 1_000
+    });
     let opens = world().opens.lock().unwrap().len();
     d.update_config(config(RateTarget::Ratio(2)), true);
     wait_for("the reopen", 5, || {
         world().opens.lock().unwrap().len() > opens && d.snapshot().state == EngineState::Playing
     });
-    std::thread::sleep(Duration::from_millis(100));
+    // Back at full level after the gap: the fade in is complete.
+    wait_for("the fade back in", 5, || {
+        let left = left_written();
+        let Some(start) = left.iter().position(|&x| x == full) else {
+            return false;
+        };
+        let Some(gap) = left[start..].iter().position(|&x| x == 0) else {
+            return false;
+        };
+        left[start + gap..].contains(&full)
+    });
     stop.store(true, Ordering::SeqCst);
     client.join().unwrap();
-    let full = to_i32(0.25);
     let w = world().written.lock().unwrap().clone();
     let left: Vec<i32> = w.iter().step_by(2).copied().collect();
     // The first stretch of silence after playback started is the reopen.
@@ -694,6 +971,129 @@ fn a_live_reopen_fades_out_and_back_in() {
     assert!(left[back] < full / 50, "restart at {}", left[back]);
     assert_eq!(d.snapshot().gaps.fade_ins, 1);
     d.stop();
+}
+
+#[test]
+fn an_output_change_uses_one_planned_reopen_for_both_open_attempts() {
+    use OpenEvent::*;
+
+    let _l = serial();
+    let core = reset_world(&[44_100, 48_000]);
+    let fallback = AtomicBool::new(false);
+    let (d, _, _) = spawn_answering(config(RateTarget::Off), 0, move |dev| {
+        if dev == "other" && !fallback.swap(true, Ordering::SeqCst) {
+            NegotiatedChain {
+                fatal: true,
+                ..NegotiatedChain::default()
+            }
+        } else {
+            NegotiatedChain::default()
+        }
+    });
+    let client = std::thread::spawn(move || {
+        let (f, _) = sequence(48_000, 31);
+        play(&core, EP_DSP, 48_000, &f);
+    });
+    wait_for("playback", 5, || d.snapshot().state == EngineState::Playing);
+    {
+        let mut startup = world().open_events.lock().unwrap();
+        assert!(matches!(
+            startup.as_slice(),
+            [Begin(_), Open, End, SetClock(true)]
+        ));
+        startup.clear();
+    }
+
+    let mut cfg = config(RateTarget::Rate(44_100));
+    cfg.device = "other".into();
+    d.update_config(cfg, false);
+    wait_for("playback after reopen", 5, || {
+        world().starts.load(Ordering::SeqCst) == 2 && d.snapshot().state == EngineState::Playing
+    });
+    assert_eq!(*world().opens.lock().unwrap(), [48_000, 44_100, 48_000]);
+    assert_eq!(d.open_endpoint_id().as_deref(), Some("other"));
+    let events = world().open_events.lock().unwrap().clone();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [Planned(id), Begin(first), Open, End, SetClock(true), Begin(second), Open, End, SetClock(true)]
+                if id == first && id == second
+        ),
+        "{events:?}"
+    );
+    client.join().unwrap();
+    d.stop();
+}
+
+#[test]
+fn release_and_stop_revoke_heartbeats_during_open_and_negotiation() {
+    use OpenEvent::*;
+
+    let _l = serial();
+    for stop in [false, true] {
+        reset_world(&[48_000]);
+        let (negotiating, negotiation_arrived) = mpsc::channel();
+        let (finish_negotiating, negotiation_wait) = mpsc::channel();
+        let negotiation_wait = Mutex::new(negotiation_wait);
+        let (d, _, _) = spawn_answering(config(RateTarget::Off), 0, move |device| {
+            if device == "other" {
+                negotiating.send(()).unwrap();
+                let _ = negotiation_wait
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(4));
+            }
+            NegotiatedChain::default()
+        });
+        let (unblock, blocked) = mpsc::channel();
+        let w = world();
+        w.open_events.lock().unwrap().clear();
+        *w.block_open.lock().unwrap() = Some(blocked);
+        let mut cfg = config(RateTarget::Off);
+        cfg.device = "other".into();
+        d.update_config(cfg, true);
+        wait_for(
+            "WASAPI open to block",
+            2,
+            || matches!(w.open_events.lock().unwrap().as_slice(), [Planned(id), Begin(loan), Open] if id == loan),
+        );
+        let inhibit = w.reopen_inhibit.lock().unwrap().clone().unwrap();
+        assert_eq!(inhibit.load(Ordering::Acquire), 0);
+        assert!(d.open_endpoint_id().is_none());
+
+        std::thread::scope(|scope| {
+            let lifecycle = scope.spawn(|| {
+                if stop {
+                    d.stop();
+                } else {
+                    d.release_device().unwrap();
+                }
+            });
+            wait_for("the worker's heartbeat to be inhibited", 2, || {
+                inhibit.load(Ordering::Acquire) != 0
+            });
+            assert_eq!(w.open_events.lock().unwrap().last(), Some(&Open));
+            let (before, heartbeats) = *w.maintenance.lock().unwrap();
+            unblock.send(()).unwrap();
+            negotiation_arrived
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            wait_for("render to maintain metadata during negotiation", 2, || {
+                w.maintenance.lock().unwrap().0 >= before + 3
+            });
+            assert_eq!(w.maintenance.lock().unwrap().1, heartbeats);
+            assert!(d.open_endpoint_id().is_none());
+            finish_negotiating.send(()).unwrap();
+            lifecycle.join().unwrap();
+        });
+        if !stop {
+            assert!(d.open_endpoint_id().is_none());
+            d.acquire_device().unwrap();
+            assert_eq!(d.open_endpoint_id().as_deref(), Some("other"));
+            assert_eq!(inhibit.load(Ordering::Acquire), 0);
+            d.stop();
+        }
+    }
 }
 
 #[test]
@@ -774,6 +1174,19 @@ fn a_stream_back_during_the_flush_shows_its_sink() {
         d.snapshot().active_sink == Some(SinkChoice::Dsp)
     });
     assert_eq!(world().starts.load(Ordering::SeqCst), 1);
+    // The stream that took over without a reopen or a start is
+    // acknowledged too (a player's rate change waits for it).
+    wait_for("both streams acknowledged", 5, || {
+        world().started.lock().unwrap().len() == 2
+    });
+    assert!(
+        world()
+            .started
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.0 == EP_DSP)
+    );
     client.join().unwrap();
     d.stop();
 }
@@ -782,7 +1195,7 @@ fn a_stream_back_during_the_flush_shows_its_sink() {
 #[test]
 fn answers_to_expired_requests_are_dropped() {
     use crate::control::{Control, CtrlMsg};
-    use crate::rt::{RtCmd, RtEvent};
+    use crate::rt::{OpenedOutput, RtCmd, RtEvent};
     use crate::shared::Shared;
 
     let _l = serial();
@@ -820,7 +1233,11 @@ fn answers_to_expired_requests_are_dropped() {
     ev_tx
         .push(RtEvent::Opened {
             id: 0,
-            result: Ok((params(48_000), RatioOpen::default())),
+            result: Ok(OpenedOutput {
+                params: params(48_000),
+                negotiation: RatioOpen::default(),
+                endpoint_id: "old".into(),
+            }),
         })
         .ok()
         .unwrap();
@@ -836,7 +1253,11 @@ fn answers_to_expired_requests_are_dropped() {
                     ev_tx
                         .push(RtEvent::Opened {
                             id,
-                            result: Ok((params(96_000), RatioOpen::default())),
+                            result: Ok(OpenedOutput {
+                                params: params(96_000),
+                                negotiation: RatioOpen::default(),
+                                endpoint_id: "current".into(),
+                            }),
                         })
                         .ok()
                         .unwrap();
@@ -865,8 +1286,9 @@ fn answers_to_expired_requests_are_dropped() {
         channels: 2,
         channel_map: Vec::new(),
     };
-    let (p, _) = ctl.open_remote(req).unwrap();
-    assert_eq!(p.rate, 96_000, "took the expired open's answer");
+    let open = ctl.open_remote(0, req).unwrap();
+    assert_eq!(open.params.rate, 96_000, "took the expired open's answer");
+    assert_eq!(open.endpoint_id.as_ref(), "current");
     let t0 = Instant::now();
     ctl.close_remote(false);
     assert!(
@@ -992,4 +1414,203 @@ fn a_direct_file_after_a_stream_that_ended_fading_in_is_bit_exact() {
         "the new file is not bit-exact from its first frame"
     );
     d.stop();
+}
+
+/// The fake system with both endpoint families behind the composite: the
+/// world's core as the Windows endpoints, a second core as the player
+/// outputs.
+mod composite_rt {
+    use super::*;
+    use crate::composite::Composite;
+    use audivane_protocol::ipc::WindowsInputSource;
+
+    struct Both;
+
+    type Eps = Composite<TestEndpoints, SoftEndpoints>;
+
+    impl DacSystem for Both {
+        type Error = FakeError;
+        type Event = FakeEvent;
+        type Dac = FakeDac;
+        type Endpoints = Eps;
+        type ThreadGuard = ();
+        type TimerGuard = ();
+
+        fn event() -> Result<FakeEvent, String> {
+            FakeSystem::event()
+        }
+        fn endpoints(_: u32) -> Result<Eps, String> {
+            unreachable!("built by the test")
+        }
+        fn set_idle_rate(rate: u32) {
+            FakeSystem::set_idle_rate(rate);
+        }
+        fn audio_thread() {}
+        fn fine_timer() -> Option<()> {
+            Some(())
+        }
+        fn open(req: &OpenRequest) -> Result<(FakeDac, RatioOpen), FakeError> {
+            FakeSystem::open(req)
+        }
+        fn probe(_: &str, _: u32, _: &[u32]) -> Result<DeviceCapabilities, String> {
+            use audivane_protocol::ipc::{FormatCapability, RateCapability};
+            Ok(DeviceCapabilities {
+                channels: 2,
+                formats: vec![SampleFormat::S32],
+                rates: world()
+                    .rates
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|&rate| RateCapability {
+                        rate,
+                        formats: vec![FormatCapability {
+                            format: SampleFormat::S32,
+                            sbits: Some(32),
+                        }],
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+        }
+        fn open_timeout() -> FakeError {
+            FakeSystem::open_timeout()
+        }
+        fn present(d: &str) -> bool {
+            FakeSystem::present(d)
+        }
+        fn now_ns() -> u64 {
+            FakeSystem::now_ns()
+        }
+    }
+
+    fn spawn_both() -> (Driver<Both>, Arc<SoftCore>, Arc<SoftCore>) {
+        spawn_with_rates(&[44_100, 48_000, 96_000])
+    }
+
+    fn spawn_with_rates(rates: &[u32]) -> (Driver<Both>, Arc<SoftCore>, Arc<SoftCore>) {
+        let win = reset_world(rates);
+        let player = SoftCore::new(2);
+        let eps = Composite::new(Some(FakeSystem::endpoints(2).unwrap()), player.endpoints());
+        let p = TestProcessor {
+            tail: 0,
+            resets: Arc::default(),
+            measurement_route: None,
+        };
+        let neg: RatioNegotiator = Arc::new(|_, _, _, _, _, _| NegotiatedChain::default());
+        let mut cfg = config(RateTarget::Off);
+        cfg.rate_policy.default_rate = 48_000;
+        cfg.bypass_buildable = audivane_io_core::lifecycle::RatePairMask::ALL;
+        let d = Driver::<Both>::spawn_with(cfg, p, Some(neg), None, eps).unwrap();
+        (d, win, player)
+    }
+
+    /// A client writing quiet frames at `rate` until `stop`.
+    fn client(
+        core: &Arc<SoftCore>,
+        ep: usize,
+        rate: u32,
+        stop: &Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        let (c, s) = (Arc::clone(core), Arc::clone(stop));
+        std::thread::spawn(move || {
+            let mut w = c.writer(ep).unwrap();
+            assert!(w.begin(rate, Duration::from_secs(5)));
+            let block = vec![0.001f32; 2 * (rate as usize / 100)];
+            let target = w.target_frames(rate);
+            while !s.load(Ordering::SeqCst) {
+                w.write_paced(&block, target, &|| s.load(Ordering::SeqCst));
+            }
+            w.end();
+        })
+    }
+
+    #[test]
+    fn the_first_source_keeps_the_dac_and_a_muted_player_keeps_real_time() {
+        let _l = serial();
+        let (d, win, player) = spawn_both();
+        let stop = Arc::new(AtomicBool::new(false));
+        let windows = client(&win, EP_DSP, 48_000, &stop);
+        wait_for("Windows DSP to play", 5, || {
+            d.snapshot().state == EngineState::Playing
+        });
+        // The player's file drains in real time while it is muted.
+        let (f, expect) = sequence(96_000 / 4, 21);
+        let t0 = Instant::now();
+        play(&player, EP_DIRECT, 96_000, &f);
+        assert!(t0.elapsed() >= Duration::from_millis(200));
+        assert!(!world().opens.lock().unwrap().contains(&96_000));
+        assert!(find(&world().written.lock().unwrap(), &expect[..64]).is_none());
+        let inputs = d.windows_endpoint_status();
+        // No Windows status without the kernel worker's connection report.
+        assert!(inputs.is_none());
+        // The Windows client went on meanwhile.
+        let before = win.stats(EP_DSP).consumed;
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(win.stats(EP_DSP).consumed >= before + 2_400);
+        stop.store(true, Ordering::SeqCst);
+        windows.join().unwrap();
+        d.stop();
+    }
+
+    #[test]
+    fn the_user_plays_the_muted_player_until_it_stops() {
+        let _l = serial();
+        let (d, win, player) = spawn_both();
+        let stop = Arc::new(AtomicBool::new(false));
+        let windows = client(&win, EP_DSP, 48_000, &stop);
+        wait_for("Windows DSP to play", 5, || {
+            d.snapshot().state == EngineState::Playing
+        });
+        let stop_player = Arc::new(AtomicBool::new(false));
+        let p = client(&player, EP_DIRECT, 96_000, &stop_player);
+        std::thread::sleep(Duration::from_millis(100));
+        d.play_windows_input(SinkChoice::Direct, WindowsInputSource::Player);
+        wait_for("the player to own the DAC", 5, || {
+            world().opens.lock().unwrap().last() == Some(&96_000)
+                && d.snapshot().state == EngineState::Playing
+        });
+        stop_player.store(true, Ordering::SeqCst);
+        p.join().unwrap();
+        // After the linger, the waiting Windows stream plays again.
+        let t0 = Instant::now();
+        wait_for("Windows DSP back", 5, || {
+            world().opens.lock().unwrap().last() == Some(&48_000)
+                && d.snapshot().state == EngineState::Playing
+        });
+        assert!(t0.elapsed() >= Duration::from_millis(1_400));
+        stop.store(true, Ordering::SeqCst);
+        windows.join().unwrap();
+        d.stop();
+    }
+
+    #[test]
+    fn direct_rates_are_native_and_a_refusal_does_not_silence_windows() {
+        let _l = serial();
+        let (d, win, player) = spawn_with_rates(&[48_000]);
+        assert_eq!(d.player_rates().lists.unwrap()[EP_DIRECT], [48_000]);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let windows = client(&win, EP_DIRECT, 44_100, &stop);
+        wait_for("Windows Direct converting", 5, || {
+            d.snapshot().state == EngineState::Playing
+        });
+        // A player may have seen an earlier device's rates.
+        let stop_player = Arc::new(AtomicBool::new(false));
+        let p = client(&player, EP_DIRECT, 44_100, &stop_player);
+        wait_for("muted player", 5, || player.stats(EP_DIRECT).consumed > 0);
+        d.play_windows_input(SinkChoice::Direct, WindowsInputSource::Player);
+        wait_for("native rate refused", 5, || {
+            d.snapshot().state == EngineState::Error
+        });
+        stop_player.store(true, Ordering::SeqCst);
+        p.join().unwrap();
+        wait_for("Windows Direct converting again", 5, || {
+            d.snapshot().state == EngineState::Playing
+        });
+        assert!(d.snapshot().error.is_none());
+        stop.store(true, Ordering::SeqCst);
+        windows.join().unwrap();
+        d.stop();
+    }
 }

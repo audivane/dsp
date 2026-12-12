@@ -1,0 +1,372 @@
+import { Power } from "../../components/Icons";
+import { RECOMMENDED_TARGET } from "../../lib/upsampling/upsamplerRecommended";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { RateTarget, ResponseWindowRequest, UpsamplerConfig } from "../../api/types";
+import { Seg } from "../../components/Seg";
+import { fmtInt, fmtMs, fmtRate, fmtRateShort } from "../../lib/format";
+import { isResampling, rateRatioText, upsamplingLatencyMs } from "../../lib/summary";
+import {
+  MAX_PLOT_HEIGHT,
+  PLOT_HEIGHT_KEYS,
+  UPS_IMPULSE_DEFAULT_HEIGHT,
+  UPS_IMPULSE_MIN_HEIGHT,
+  UPS_TRANS_DEFAULT_HEIGHT,
+  UPS_TRANS_MIN_HEIGHT,
+  usePersistentHeight,
+} from "../../lib/plot/plotHeight";
+import { sameView, viewForCrossing, type ViewRange } from "../../lib/plot/plotView";
+import { cutoffTips, fmtHzStat, fmtRipple, responsePlotTop, windowRequestFor } from "../../lib/upsampling/upsamplerPlot";
+import { fallbackNowNote, perRateNote } from "../../lib/upsampling/filterDesign";
+import { chosenPreviewRate, dacRates, deviceLandingNote, deviceResampleNote, landsLowerNote, isUnmeasuredRatio, viewSourceRate } from "../../lib/upsampling/upsamplerRate";
+import { convertedRates, previewRates } from "../../lib/device/rates";
+import { buildEnvelope, impulseFrame } from "../../lib/plot/impulsePlot";
+import { store, useApp } from "../../store/store";
+import { FilterControls, RateControls, type RateLive } from "./UpsamplingControls";
+import { FilterCompare } from "./FilterCompare";
+import type { BoxAxis, DragMode } from "../plot/ZoomPlot";
+import { UpsamplingTransitionPlot, transitionFrame } from "./UpsamplingTransitionPlot";
+import { UpsamplingImpulsePlot } from "./UpsamplingImpulsePlot";
+import { useResponseWindow, useUpsamplingResponse } from "./upsamplingResponse";
+import { PresetControl } from "../../components/PresetMenu";
+
+type PlotId = "trans" | "imp";
+
+export function UpsamplingView() {
+  const st = store();
+  const u = useApp((s) => s.config?.chain.upsampler);
+  const statusState = useApp((s) => s.status?.state);
+  const rawGraphRate = useApp((s) => s.status?.graph_rate);
+  const effectiveDefaultRate = useApp((s) => s.status?.effective_default_rate ?? null);
+  const statusRateRatio = useApp((s) => s.status?.rate_ratio ?? null);
+  const statusOutputRate = useApp((s) => s.status?.output_rate ?? null);
+  const perRate = perRateNote(useApp((s) => s.status?.upsampler_rates));
+  const fallbackNow = useApp((s) => s.status?.upsampler_fallback_now ?? null);
+  const fallbackNowText = fallbackNowNote(fallbackNow);
+  const deviceCaps = useApp((s) => s.status?.device_caps ?? null);
+  const deviceRates = useMemo(() => (deviceCaps ? deviceCaps.rates.filter((c) => c.formats.length > 0).map((c) => c.rate) : null), [deviceCaps]);
+  // What the engine can open the DAC at with the configured formats.
+  const formats = useApp((s) => s.config?.formats);
+  const dac = useMemo(() => dacRates(deviceCaps, formats ?? []), [deviceCaps, formats]);
+  const activeSink = useApp((s) => s.status?.active_sink ?? null);
+  // A reopen (filter length, ratio...) reports "switching" for a moment: keep
+  // the last rate so the readout, plot and measurement do not jump to another
+  // rate and back.
+  const effectiveRates = useApp((s) => s.status?.effective_rates);
+  // The engine's fallback after a DSP overload (the saved setting is kept).
+  const overload = useApp((s) => s.status?.overload ?? null);
+  const allowedRates = useApp((s) => s.config?.rate.allowed_rates);
+  const quantum = useApp((s) => s.config?.quantum);
+  const rates = useMemo(() => previewRates(effectiveRates, allowedRates), [effectiveRates, allowedRates]);
+  const heldRate = useRef<number | null>(null);
+  const playingRate = viewSourceRate({ state: statusState, graphRate: rawGraphRate, effectiveDefaultRate, held: heldRate.current, rates });
+  if (statusState !== "switching") heldRate.current = playingRate;
+  // "Preview at" is only a view: a pick that is no longer offered (the rate
+  // was turned off on the Device page) falls back to following playback.
+  const [pickedRate, setPickedRate] = useState<number | null>(null);
+  const chosenRate = chosenPreviewRate(pickedRate, rates);
+  useEffect(() => {
+    if (pickedRate !== null && chosenRate === null) setPickedRate(null);
+  }, [pickedRate, chosenRate]);
+  const sourceRate = chosenRate ?? playingRate;
+  const playingNow = statusState === "playing" && rawGraphRate ? rawGraphRate : null;
+  const [recentPlayingRate, setRecentPlayingRate] = useState<number | null>(() =>
+    statusState === "playing" && rawGraphRate && rawGraphRate > 0 ? rawGraphRate : null,
+  );
+  useEffect(() => {
+    if (statusState === "playing" && rawGraphRate && rawGraphRate > 0) {
+      setRecentPlayingRate(rawGraphRate);
+    }
+  }, [statusState, rawGraphRate]);
+
+  const [mode, setMode] = useState<DragMode>("box");
+  const [boxAxis, setBoxAxis] = useState<BoxAxis>("x");
+  const [views, setViews] = useState<Record<PlotId, ViewRange | null>>({ trans: null, imp: null });
+  const [selected, setSelected] = useState<number | null>(null);
+  const transHeight = usePersistentHeight({
+    storageKey: PLOT_HEIGHT_KEYS.upsTrans,
+    defaultHeight: UPS_TRANS_DEFAULT_HEIGHT,
+    minHeight: UPS_TRANS_MIN_HEIGHT,
+    maxHeight: MAX_PLOT_HEIGHT,
+  });
+  const impHeight = usePersistentHeight({
+    storageKey: PLOT_HEIGHT_KEYS.upsImpulse,
+    defaultHeight: UPS_IMPULSE_DEFAULT_HEIGHT,
+    minHeight: UPS_IMPULSE_MIN_HEIGHT,
+    maxHeight: MAX_PLOT_HEIGHT,
+  });
+
+  const pipelines = useApp((s) => (s.config?.ab ? 4 : 2));
+  // The engine resolves the target where it would open this device for the
+  // source rate (it may cap the ratio to what the DAC plays, or not offer
+  // the rate at all): at the rate playing now that is what runs.
+  const engineLive = (statusState === "playing" || statusState === "ready") && activeSink !== "direct";
+  // During an overload fallback the engine runs a lighter setting than this
+  // one: the plots then show the saved setting, labelled as such.
+  // Upsampling off: the plots preview the filter at the Recommended rate.
+  const offPreview = u?.target === "off";
+  const offTarget = useApp((s) => s.upsOffTarget);
+  const measuredU = u && offPreview ? { ...u, target: offTarget ?? RECOMMENDED_TARGET } : (u ?? null);
+  // The device's landings change with the device, its formats and the allowed rates.
+  const deviceKey = deviceCaps ? `${deviceCaps.device}:${deviceCaps.rates.map((c) => c.rate).join(",")}:${(formats ?? []).join(",")}:${(allowedRates ?? []).join(",")}` : "";
+  const measure = useCallback((config: UpsamplerConfig | null, rate: number, window?: ResponseWindowRequest) =>
+    st.upsamplerResponse(config, rate, window), [st]);
+  const { response, responseKey, current, loading, err, retry, fetchWindow } = useUpsamplingResponse(measuredU, deviceKey, sourceRate, measure);
+
+  // A new source rate or ratio changes the axes: start from the home views.
+  const frameKey = response ? `${response.source_rate}/${response.output_rate}` : "";
+  useEffect(() => {
+    setViews({ trans: null, imp: null });
+    setSelected(null);
+  }, [frameKey]);
+
+  const frames = useMemo(() => (response ? { trans: transitionFrame(response), imp: impulseFrame(response.impulse, response.impulse_peak) } : null), [response]);
+  const viewOf = (id: PlotId) => views[id] ?? frames?.[id].home ?? { x0: 0, x1: 1, y0: -150, y1: 0 };
+  const transView = viewOf("trans");
+  const impView = viewOf("imp");
+  const envelope = useMemo(() => (response ? buildEnvelope(response.impulse) : null), [response]);
+
+  const zoomed = (id: PlotId) => !!frames && views[id] !== null && !sameView(views[id]!, frames[id].home);
+  const wanted = response && zoomed("trans") ? windowRequestFor(transView, "lin", responsePlotTop(response)) : null;
+  const window = useResponseWindow(response, responseKey, !loading && current, wanted, fetchWindow);
+
+  if (!u) return null;
+  const set = (p: Partial<UpsamplerConfig>, ok?: string) => st.setUpsampler(p, ok);
+  const off = u.target === "off";
+  const r = response;
+  const ratioOff = r ? !isResampling(r.rate_ratio) : off;
+  // The plots show the filter the engine runs (the rate and ratio playing
+  // now), or only a preview of the target on this device (the saved setting
+  // while an overload fallback runs instead).
+  const liveShown =
+    r !== null && current && !offPreview && !overload && engineLive && rawGraphRate === r.source_rate && !!statusRateRatio && statusRateRatio.up === r.rate_ratio.up && statusRateRatio.down === r.rate_ratio.down;
+  const landings = r?.device_landings ?? [];
+  const converted = convertedRates(landings);
+  const landingNote = current ? deviceLandingNote(landings.find((l) => l.source_rate === sourceRate), measuredU?.target ?? "off") : null;
+  const applyBest = (target: RateTarget) => (offPreview ? st.setUpsOffTarget(target) : void set({ target }));
+  const savedShown = overload !== null;
+  const savedWhy = "not what plays now: after a DSP overload the engine runs a lighter setting until you change this one (see the notice above)";
+  const previewWhy = !engineLive
+    ? "the engine is not running the DSP path now"
+    : rawGraphRate && rawGraphRate !== sourceRate
+      ? `the engine plays ${fmtRate(rawGraphRate)} now`
+      : offPreview
+        ? "upsampling is off"
+        : statusRateRatio
+          ? `the engine runs ${rateRatioText(statusRateRatio)} now`
+          : "the engine has not reported what it runs yet";
+  const latMs = r ? upsamplingLatencyMs(measuredU ?? u, r.source_rate, r, r.plan ?? null, quantum) : null;
+  const tips = cutoffTips(sourceRate, r && r.source_rate === sourceRate ? r : null, u.design?.kind === "windowed_sinc" ? u.design.cutoff.mode : undefined);
+  const knownSourceRate = chosenRate ?? (statusState === "playing" && rawGraphRate && rawGraphRate > 0 ? rawGraphRate : recentPlayingRate);
+  const readoutSourceRate = knownSourceRate ?? playingRate;
+  const notes: string[] = [];
+  // A selected target the DAC cannot take: one note with the reason (the
+  // format) and where the engine lands, instead of the bare cap note.
+  const lower = off ? null : landsLowerNote(u.target, dac, engineLive && statusOutputRate ? statusOutputRate : null);
+  const devNote =
+    !off && engineLive && rawGraphRate && statusRateRatio
+      ? deviceResampleNote({ graphRate: rawGraphRate, outputRate: statusOutputRate ?? rawGraphRate, ratio: statusRateRatio, target: u.target, deviceRates })
+      : null;
+  if (devNote) notes.push(devNote);
+  const live: RateLive = {
+    live: !off && engineLive && !!rawGraphRate,
+    graphRate: rawGraphRate ?? 0,
+    outputRate: statusOutputRate ?? 0,
+    ratio: statusRateRatio,
+    dac,
+    lower,
+  };
+  const setView = (id: PlotId) => (v: ViewRange) => setViews((prev) => ({ ...prev, [id]: v }));
+  const resetAll = () => {
+    setViews({ trans: null, imp: null });
+    setSelected(null);
+  };
+
+  return (
+    <section className="view" aria-labelledby="ups-title">
+      <div className="view-head">
+        <button className="pwr stage-pwr" aria-pressed={!off} aria-label="Upsampling on" title={off ? "Turn upsampling on" : "Turn upsampling off (the settings are kept)"} onClick={() => st.setUpsamplingEnabled(off)}>
+          <Power />
+        </button>
+        <h1 id="ups-title">Upsampling</h1>
+        <span className={"tag" + (off ? "" : " on")}>{off ? "Off" : "On"}</span>
+        {!off && fallbackNow?.fallback && (
+          <span className="tag mod" title={fallbackNowText ?? undefined}>
+            {fallbackNow.fallback.action === "recommended" ? "Recommended" : "Fallback"} at {fmtRateShort(fallbackNow.source_rate)}
+          </span>
+        )}
+        <span className="preview-at">
+          <span className="preview-label" id="ups-preview-label" title="The source rate the readouts and plots below are shown for. Only a view: it changes nothing in the engine.">
+            Preview at
+          </span>
+          <Seg
+            className="preview-seg"
+            label="Preview at source rate"
+            value={sourceRate}
+            onChange={(rate) => setPickedRate(rate === playingNow ? null : rate)}
+            options={rates.map((rate) => {
+              const to = converted.get(rate);
+              const title = rate === playingNow ? "Playing now" : to ? `PipeWire converts ${fmtRate(rate)} to ${fmtRate(to)} before Audivane on this DAC` : `Show the filter for a ${fmtRate(rate)} source`;
+              return [rate, fmtRateShort(rate), title, false, to ? "converted" : undefined];
+            })}
+          />
+          {playingNow !== null && sourceRate !== playingNow && (
+            <button type="button" className="preview-playing" title="Follow the playing rate again" onClick={() => setPickedRate(null)}>
+              Playing: {fmtRateShort(playingNow)}
+            </button>
+          )}
+        </span>
+        {loading && (
+          <span className="ups-loading" role="status">
+            Measuring…
+          </span>
+        )}
+        <span className="spacer" />
+        {u && <FilterCompare u={u} />}
+        <PresetControl part="upsampling" />
+      </div>
+
+      {!off && fallbackNowText && !overload && (
+        <div className="notice warn ups-overload" role="status" title="The rate playing now plays a fallback; the other rates play your filter. Your settings are kept as they are.">
+          <span>{fallbackNowText}</span>
+        </div>
+      )}
+
+      {overload && (
+        <div
+          className="notice warn ups-overload"
+          role="status"
+          title="The engine measured more work than real time allows and runs a lighter setting until you change the upsampler. The settings below are what you chose; they are saved as they are."
+        >
+          <span>{overload.message}</span>
+        </div>
+      )}
+
+      <div className="panel">
+        <RateControls u={u} set={set} live={live} notes={notes} allowedRates={allowedRates ?? []} pipelines={pipelines} />
+        <div className="ups-sep" />
+        <FilterControls
+          u={u}
+          set={set}
+          allowedRates={allowedRates ?? []}
+          measured={current ? r : null}
+          tips={tips}
+          readoutRate={readoutSourceRate}
+          readoutAssumed={knownSourceRate === null}
+          pipelines={pipelines}
+        />
+      </div>
+
+      {err && !isUnmeasuredRatio(err) && (
+        <div className="notice warn ups-err" role="alert">
+          <span>{err}</span>
+          <button type="button" className="btn small" onClick={retry}>
+            Retry
+          </button>
+        </div>
+      )}
+
+      {perRate && !off && (
+        <div className="notice ups-device-note" role="status" title="The engine admits a filter that fits the source rate playing and builds a lighter one, before it opens, at the rates over the CPU budget (or where it overloaded). Back at a rate it fits, this filter runs again.">
+          <span>{perRate}</span>
+        </div>
+      )}
+
+      {landingNote && (
+        <div className="notice ups-device-note" role="status">
+          <span>{landingNote.text}</span>
+          {landingNote.best && (
+            <>
+              <span className="hint">{landingNote.best.text}</span>
+              <button type="button" className="btn small" title="Highest rate the DAC plays, crossing to the other rate family when that plays higher" onClick={() => applyBest(landingNote.best!.target)}>
+                Use Best for DAC
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {r && frames && !landingNote?.converted && (
+        <>
+          <div className="ups-plots">
+            <UpsamplingTransitionPlot
+              r={r}
+              window={window}
+              frame={frames.trans}
+              view={transView}
+              height={transHeight}
+              mode={mode}
+              boxAxis={boxAxis}
+              badge={{
+                live: liveShown,
+                label: liveShown ? "Playing now" : savedShown ? "Saved setting" : "Target preview",
+                title: liveShown
+                  ? "Measured from what the engine runs now, as its status reports it"
+                  : savedShown
+                    ? `Saved setting: what this setting designs for a ${fmtRate(r.source_rate)} source; ${savedWhy}`
+                    : `Target preview: what this setting runs for a ${fmtRate(r.source_rate)} source${landings.length > 0 ? " on this DAC" : ""}; ${previewWhy}`,
+              }}
+              selected={selected}
+              canReset={zoomed("trans") || zoomed("imp")}
+              onView={setView("trans")}
+              onCrossing={(i) => {
+                setSelected(i);
+                setViews((prev) => ({ ...prev, trans: viewForCrossing(r.crossings, i, frames.trans.limits) }));
+              }}
+              onReset={resetAll}
+              setMode={setMode}
+              setBoxAxis={setBoxAxis}
+            />
+            <UpsamplingImpulsePlot
+              r={r}
+              envelope={envelope}
+              frame={frames.imp}
+              view={impView}
+              height={impHeight}
+              mode={mode}
+              boxAxis={boxAxis}
+              onView={setView("imp")}
+            />
+          </div>
+
+          <div className="facts ups-facts" aria-label="Measured filter statistics">
+            <div className="fact">
+              <div className="k">Output rate</div>
+              <div className="v">{ratioOff ? `Off · ${fmtRate(r.output_rate)}` : `${rateRatioText(r.rate_ratio)} · ${fmtRate(r.output_rate)}`}</div>
+            </div>
+            <div className="fact" title="Largest minus smallest level below 90% of the source Nyquist">
+              <div className="k">Passband ripple</div>
+              <div className="v">{ratioOff ? "0 dB" : fmtRipple(r.passband_ripple_db)}</div>
+            </div>
+            <div className="fact" title="From here to the output Nyquist the response stays at or below the stopband attenuation">
+              <div className="k">Stopband from</div>
+              <div className="v">{ratioOff ? "-" : `${fmtHzStat(r.stopband_start_hz, 1)} Hz`}</div>
+            </div>
+            <div className="fact" title="Worst level from the stopband start to the output Nyquist">
+              <div className="k">Stopband atten.</div>
+              <div className="v">{ratioOff ? "-" : `${r.stopband_atten_db.toFixed(1)} dB`}</div>
+            </div>
+            <div className="fact" title={`${liveShown ? "Measured" : savedShown ? "Saved setting" : "Target preview"}: ${fmtInt(r.latency_samples)} samples at ${fmtRate(r.output_rate)}`}>
+              <div className="k">Latency</div>
+              <div className="v">{latMs === null ? "-" : fmtMs(latMs)}</div>
+            </div>
+          </div>
+
+          <p className="ups-caption">Measured with a full-scale impulse through the engine&apos;s own filter.</p>
+          {r.design?.kind === "block_fft" && (
+            <p
+              className="ups-caption"
+              title="Block FFT is not time-invariant: these curves are its response to an impulse at the start of a block, so they show how much it changes across a block, not how a steady tone images. Its brick wall sits at the source Nyquist, so the stopband starts a tenth above it, where the images are."
+            >
+              Block FFT: response at one block position. A steady tone&apos;s images come out far lower.
+            </p>
+          )}
+        </>
+      )}
+      {err && isUnmeasuredRatio(err) && (
+        <p className="ups-unmeasured" role="status">
+          {err}
+        </p>
+      )}
+    </section>
+  );
+}

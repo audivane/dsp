@@ -72,6 +72,7 @@ impl FollowerState {
 #[derive(Debug, Default)]
 pub struct FollowerStatus {
     timing_seq: AtomicU64,
+    pub(super) cpu_projection: crate::engine::cpu_projection::ProjectionMeter,
     timing_identity: AtomicU64,
     period_timing: AtomicU64,
     pub(super) config_generation: AtomicU32,
@@ -106,12 +107,13 @@ pub struct FollowerStatus {
     pub(super) device_channels: AtomicU64,
     pub(super) device_channels_max: AtomicU64,
     pub(super) reopens: AtomicU64,
+    pub(super) device_rejoined: AtomicBool,
     /// The engine rates its device plays with its chain, from its probe
     /// (empty before one).
     pub(super) playable_rates: Mutex<Vec<u32>>,
     /// The probe its thread made of its device (two channels, as the
     /// master), kept across reopens and chain edits: what it plays with
-    /// its chain now is computed from it ([`super::host::publish_playable`]).
+    /// its chain now is computed from it ([`super::device::publish_playable`]).
     pub(super) caps: Mutex<Option<Arc<DeviceCapabilities>>>,
     /// Its chain's latency as installed, without the pad: graph frames
     /// (`NaN` while closed) and device frames; the pad, device frames.
@@ -131,6 +133,7 @@ pub struct FollowerSnapshot {
     pub state: FollowerState,
     /// Heard now (locked, the master on the DSP path, nothing pending).
     pub audible: bool,
+    pub cpu_projection: Option<ipc::CpuProjection>,
     /// The follower's clock offset relative to the master, ppm (the loop's
     /// rate state).
     pub ppm: f64,
@@ -360,6 +363,7 @@ impl FollowerStatus {
         FollowerSnapshot {
             state: self.state(),
             audible: self.audible.load(r),
+            cpu_projection: self.cpu_projection.read(self.playing().bits()),
             ppm: unbits(self.ppm.load(r)),
             phase_error_frames: unbits(self.phase_error.load(r)),
             bandwidth_hz: unbits(self.bandwidth.load(r)),
@@ -458,6 +462,7 @@ pub fn view(
         auto_solver_rate_hz: snap
             .filter(|s| s.state == FollowerState::Locked)
             .and_then(|s| s.auto_solver_rate_hz),
+        cpu_projection: snap.filter(|s| s.audible).and_then(|s| s.cpu_projection),
         class_ab_work_cap: snap.filter(|s| s.audible).and_then(|s| s.class_ab_work_cap),
         playable_rates: if muted {
             Vec::new()

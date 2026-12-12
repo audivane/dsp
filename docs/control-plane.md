@@ -2,9 +2,9 @@
 
 This note explains how the `audivane-dsp` daemon implements the types in
 [the protocol IPC module](../crates/protocol/src/ipc) and why it makes some
-of its control decisions. The daemon reaches the engine (ALSA, PipeWire and
-DSP) through `crates/daemon/src/api.rs::Engine`, so a mock engine can exercise
-the control plane.
+of its control decisions. The daemon reaches the platform audio backend and
+DSP through `crates/daemon/src/api.rs::Engine`. A mock engine exercises the
+control plane.
 
 ```
 avdsp ctl  ──unix socket──▶  control::ipc ──▶ control::service ──▶ Engine
@@ -21,15 +21,27 @@ avdsp ctl  ──unix socket──▶  control::ipc ──▶ control::service �
 | --- | --- |
 | IPC and storage | [Socket](#socket), [config](#config-file), [presets](#presets), [user service](#systemd-user-unit) |
 | Devices and routing | [Devices](#devices), [rate policy](#rate-policy), [PipeWire](#pipewire-watcher-and-routing), [followers](#multi-device-output), [room calibration](#room-calibration-bundles) |
-| Signal path | [Chain and stage config](#chain-wire-shapes-eq--convolution), [volume](#volume-balance-and-mute), [passthrough](#passthrough-status), [output format](#output-format-and-dither), [limiter](#post-volume-limiter), [varispeed](#varispeed) |
+| Signal path | [Chain and stage config](control-plane/chain.md#chain-wire-shapes-eq--convolution), [Harmonics](control-plane/harmonics.md#harmonics), [volume](#volume-balance-and-mute), [passthrough](#passthrough-status), [output format](#output-format-and-dither), [limiter](#post-volume-limiter), [varispeed](#varispeed) |
 | Filters and analysis | [EQ](#eq-layout), [filter designs](#filter-designs), [upsampler response](#upsampler-response), [spectrum](#spectrum), [measurement](#measurement) |
 | Runtime status | [Meters](#meters), [device and rate fields](#status-device-and-rate-fields), [DSP overload](#dsp-overload), [A/B and self-test](#ab-self-test-and-device-release) |
 
 ## Socket
 
+The [IPC module](../crates/daemon/src/control/ipc) separates connection I/O,
+request dispatch, slow calls and the event pump. Config storage and
+validation live in [`control/config/`](../crates/daemon/src/control/config),
+and bundle preparation and installation live in
+[`control/calibration/`](../crates/daemon/src/control/calibration).
+
 - Path: `--socket`, else `$AUDIVANE_DSP_SOCKET`, else
-  `$XDG_RUNTIME_DIR/audivane-dsp.sock`, else `/tmp/audivane-dsp-<uid>.sock`;
-  longer than 107 bytes is rejected (`sun_path`). Mode `0600`.
+  the platform default in [`platform::paths`](../crates/platform/src/paths.rs).
+  Linux uses `$XDG_RUNTIME_DIR/audivane-dsp.sock` or
+  `/tmp/audivane-dsp-<uid>.sock` and mode `0600`. Windows uses
+  `%LOCALAPPDATA%\Audivane\DSP\audivane-dsp.sock` with profile and temp
+  fallbacks. The default socket directory grants access to the current user
+  and SYSTEM. The daemon rejects paths beyond 107 bytes (`sun_path`).
+  The daemon, CLI and desktop treat empty `AUDIVANE_DSP_SOCKET` and
+  `XDG_RUNTIME_DIR` values as unset. An explicit `--socket` takes precedence.
 - A stale socket (nothing answers a `status` probe within 300 ms) is removed; a
   live daemon makes a new one refuse to start. The probe comes first, before the
   config is read or the device opened, so a second copy started by hand exits
@@ -43,9 +55,12 @@ avdsp ctl  ──unix socket──▶  control::ipc ──▶ control::service �
   older side after an upgrade and `avdsp upgrade` waits for the two to match.
 - `subscribe` takes any subset of `meters`, `status`, `streams`, `now_playing`,
   `config`, `presets`, `spectrum`, `devices`. A snapshot of the change-driven
-  topics follows the reply, then meters at 30 Hz and the rest only on change. A
-  connection's outbound queue holds 256 lines, so a client that stops reading is
-  disconnected instead of stalling the daemon.
+  topics follows the reply, then meters at 30 Hz and the rest only on change.
+  When only `dsp_load`, `latency_ms` or `rt_load_max` change, the daemon sends
+  the latest `status` at most once per second. Other status changes include
+  current readings on the next pump tick. A connection's outbound queue holds
+  256 lines, so a client that stops reading is disconnected instead of stalling
+  the daemon.
 - `config` events carry the whole `EngineConfig` after any change from any
   client (preset load/save included); `presets` events carry the whole list (as
   `list_presets`); both use generation counters, so a new subscriber may see one
@@ -55,13 +70,21 @@ avdsp ctl  ──unix socket──▶  control::ipc ──▶ control::service �
 - Requests are answered in order on their connection, except the slow read-only
   calls below; clients may pipeline and must match replies by `id`. `shutdown`
   replies first, waits ~20 ms, then stops the daemon.
-- A call that designs a filter (`set_upsampler`, and `set_config`,
-  `load_preset`, `set_ab` when they bring a new upsampler or side-B design) is
-  answered once the design is built and in place; what played before plays until
-  then. There is no build limit: most take a fraction of a second, the longest
-  tens of seconds. Later calls on any connection wait (changes apply one at a
-  time) and builds run in order, the last staying. A client that must stay live
-  uses its own connection and allows minutes before calling one lost.
+- Calls that design a filter reply once the engine accepts the built chain.
+  The current chain plays during construction. There is no build limit.
+  On a stable DSP output, targeted filter edits, `load_preset`,
+  `blank_preset`, `set_ab` rebuilds and
+  `set_config` changes limited to master processing build one at a time.
+  Use another connection for volume, balance, mute, A/B selection, `status`
+  and `get_config` during a build. Reads show the previous filters and the
+  latest live controls until acceptance. Changes that reopen the output or
+  change routing, sink policy, bypass, varispeed or calibration still
+  serialize writes during apply.
+- A staged edit can return `STALE_REVISION` if the configuration, negotiated
+  playback format, rate plan or fallback changes before acceptance. The
+  daemon discards the candidate. Read the current state and reconsider the
+  edit before resubmitting it. Replaying a whole config can overwrite a
+  newer edit. Live level and side changes carry into the swap.
 - Slow read-only calls (`harmonics_readout`, `harmonics_spectrum`,
   `upsampler_response`, `conv_response`) run on a worker per connection and
   method, so later calls answer without waiting and may overtake their replies,
@@ -74,13 +97,20 @@ avdsp ctl  ──unix socket──▶  control::ipc ──▶ control::service �
 
 `$XDG_CONFIG_HOME/audivane-dsp/config.json` (override `--config`), written
 atomically: temp file in the same directory, `fsync`, `rename`, directory
-`fsync` (best effort). The file is `{ "version": 1, "config": { ... } }`.
+`fsync` (best effort). The file is `{ "version": 2, "config": { ... } }`.
 
 - A bare `EngineConfig` (no envelope) is accepted, so hand-written files keep
   working. Unknown fields are ignored at both levels, a newer version is read
   with a warning, and a file that is not valid JSON or fails validation is moved
   to `config.json.corrupt-<unix-seconds>` with the defaults used (logged): old
   content is never silently discarded.
+- Version 1 configs use the current Harmonics schema. Compatible graphs and
+  fits load as saved. The daemon logs and drops an unreadable or invalid
+  Harmonics graph or override, keeps the other settings, and saves the usable
+  config on a best-effort basis. An A/B patch whose Harmonics override was
+  dropped inherits the main chain's Harmonics. A follower whose override was
+  dropped plays without Harmonics. Presets with unreadable Harmonics are
+  skipped with a warning and left on disk.
 - Defaults are `EngineConfig::default` in `ipc/config.rs` (quantum 1024, rates 44.1k to
   192k at 48 kHz, formats `S32, S24, S24_3, S16`, `device_lost` `pause`,
   `channel_workers` on, `convolution_safety` 12 dB (20 dB for a measured
@@ -114,14 +144,14 @@ atomically: temp file in the same directory, `fsync`, `rename`, directory
   the per-stage ranges, IR files and convolution length, A/B sides, volume,
   balance, varispeed, the upsampler rules below). A rejected edit changes
   nothing and names the rule.
-- Upsampler `target` is a `RateTarget` (`crates/protocol/src/lib.rs`). Direct
+- Upsampler `target` is a `RateTarget` (`crates/protocol/src/upsampling.rs`). Direct
   fractional conversion limits both reduced ratio terms to 4096. An FFT
   primary and a fractional bridge can also reach 1.536 and 3.072 MHz from
   44.1 kHz and 3.072 MHz from 88.2 kHz.
   Above 768 kHz the ladder uses the four high output
   rates and requires the DAC to report support for the selected rate.
 - Wire shape: `UpsamplerConfig` and `FilterDesign`, each field documented in
-  `crates/protocol/src/{lib,design}.rs`. The upsampler has no headroom of its
+  `crates/protocol/src/{upsampling,design}.rs`. The upsampler has no headroom of its
   own; `preset` and `design` are mutually exclusive, and with
   neither the engine runs `"recommended"`.
 - Upsampler validation (`validate_upsampler`, also applied to an explicit
@@ -168,6 +198,25 @@ atomically: temp file in the same directory, `fsync`, `rename`, directory
   field (`set_output`, `set_formats`, `set_rate`, `set_device`, `set_eq`,
   `set_upsampler`, `set_dsp_enabled` and the rest); `set_config` stays for
   whole-file replacement.
+
+### Keep DACs awake
+
+On Linux, `outputs.keep_dac_awake` defaults to `false`. Set it with
+`set_keep_dac_awake` and `{"enabled": true}`, or in the Output view beside
+DAC format. The setting is stored in engine config and applies live. When
+playback stops, the main DAC and configured followers play out their tails,
+then feed exact zero samples at their last negotiated rates. The first open
+uses the effective default rate. An idle preference change takes effect at
+the next playback unless it invalidates the current landing. PipeWire can
+idle while the DACs keep running. A later track that needs a different rate
+can still require the DAC to relock. Some DACs also mute on digital silence.
+
+While the setting is enabled, `release_device` yields the master and
+followers, and returns after their PCM handles close. A higher-priority
+ReserveDevice1 request for a follower yields that card, and a request for
+the master yields the group. Released cards stay yielded through hotplug
+and config edits until `acquire_device`. Idle PCM wakeups and USB traffic
+can raise power use. The setting has no effect on the Windows backend.
 
 ### Rate policy
 
@@ -332,9 +381,14 @@ types are `PresetInfo` and `Preset` in `ipc/presets.rs`; beyond those:
 - Errors: `INVALID_PARAMS` for an unknown `get_preset` or an empty `parts`,
   `BAD_STATE` when `save_preset` would overwrite without `overwrite` and for a
   `rename_preset` name collision.
-- `load_preset` and `blank_preset` go through the normal edit path (chain B is
-  still realigned); a global load clears `active_part_presets` of the parts it
-  holds, and `delete_preset` clears the name it held.
+- `load_preset` and `blank_preset` realign chain B and commit the active
+  names with the chain. A global load clears `active_part_presets` for the
+  parts it holds. `delete_preset` clears the name it held.
+- If a client saves, imports, renames or deletes a preset during a staged
+  load or blank, the pending call returns `STALE_REVISION`, even for an
+  overwrite under the same name. This check also runs before falling back
+  to a full apply. The daemon leaves concurrent level changes in place and
+  does not retry the edit.
 - `PresetInfo.bands` and `convolution` count only the parts a preset holds.
 - `import_apo` parses the text with `dsp-core`'s `eq_apo` into an EQ preset and
   does not load it.
@@ -442,8 +496,7 @@ device can be picked; a device change opens the new one at once.
 
 `release_device` (or a ReserveDevice1 request) ends the wait: status no longer
 says it waits, and `acquire_device` opens the device from scratch. A successful
-acquire ends it as well. `AUDIVANE_TEST_UNPLUG=<file>` makes the device count as
-unplugged while the file holds `1`, for rig tests.
+acquire ends it as well.
 
 **Device present but failing at start-up.** The daemon still starts and answers
 on its socket with a stand-in engine: `status.state` is `error` and
@@ -477,1137 +530,11 @@ The settings journal records the PipeWire server cookie so a new server
 keeps its own initial clock settings. Within one server the journal recovers
 only values still owned by the old connection. The default-sink journal is
 recovered once WirePlumber's default metadata has been read, even when
-system-default routing is disabled.
+system-default routing is disabled. If a reconnect reaches a live server but
+times out registering both sinks, the partial session tears down and attempts
+to restore clock policy before the reconnect error is returned.
 
-#### Laptop check for PipeWire recovery
-
-With this build installed on a laptop, start playback at a comfortable
-volume in a player that reconnects to PipeWire. Enable a follower if one is
-configured. Open the app and run:
-
-```sh
-avdsp ctl mode system
-avdsp ctl status
-wpctl status
-systemctl --user show audivane-dsp.service -p MainPID
-systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service
-avdsp ctl status
-wpctl status
-systemctl --user show audivane-dsp.service -p MainPID
-```
-
-Check that the daemon PID stays the same, both Audivane sinks return, the
-DSP sink is the default again, and the master and follower play. Use
-`avdsp ctl streams` to find the player's app name or binary and repeat the
-restart in app mode with `avdsp ctl mode apps --rule 'PLAYER=dsp'` (replace
-`PLAYER` with that name). Check that the rule routes the player's new stream
-and the normal default remains in place.
-
-For a sustained outage, stop the sockets as well as the services to prevent
-socket activation:
-
-```sh
-systemctl --user stop pipewire-pulse.socket pipewire.socket pipewire-pulse.service wireplumber.service pipewire.service
-avdsp ctl --json status
-avdsp ctl release
-systemctl --user start pipewire.socket pipewire-pulse.socket pipewire.service pipewire-pulse.service wireplumber.service
-avdsp ctl status
-avdsp ctl acquire
-```
-
-Before release, check for `pipewire_reconnecting: true` in the JSON and
-**Waiting for PipeWire** in the app. The DAC should be silent throughout
-the outage. Release should succeed, with the engine still idle when
-PipeWire comes back. After acquire, check playback returns. To check quit,
-repeat the stop command, run `avdsp ctl shutdown`, and check
-`systemctl --user is-active audivane-dsp.service` reports `inactive`. Run
-the same start command to restore the audio services. With the engine
-stopped, record `pw-metadata -n settings 0 clock.force-rate` and
-`pw-metadata -n settings 0 clock.allowed-rates`. Start the engine with
-`systemctl --user start audivane-dsp.service`, then run `avdsp ctl release`
-and check both values match what you recorded.
-
-### Chain wire shapes (EQ & convolution)
-
-DC block, pitch, stereo image, EQ, convolution, upsampling and Harmonics can
-be switched off or left out of the chain. DSP playback always applies the
-output limiter, volume and output quantizer, with the configured dither.
-
-- **Per-channel EQ (`EqProfile`):** shape in `lib.rs`: a linked section
-  (`bands`, `linked_enabled`) plus optional `left`/`right` `ChannelEq`, which
-  apply only to channels 0 and 1 (channels 2 and up get the preamp and the
-  linked section only). Analytic A/B level matching uses the mean power
-  response of left and right. See "EQ layout".
-- **DC blocker (`ChainConfig.dc_block`, `set_dc_block`):** first stage, at
-  the source rate before pitch and the stereo image; `null` or
-  `enabled: false` is off, absent by default. Shape: `DcBlockConfig` in
-  `lib.rs` (`{}` enables it at 5 Hz). `set_dc_block` updates chain A, accepts
-  `null` to clear, returns `null`. Zero latency. Its worst-case peak gain is
-  +7.7 dB with no gain compensation, so the limiter has to catch it. It breaks passthrough when enabled; Direct and DSP-off
-  paths skip it. CLI: `avdsp ctl dc-block`.
-- **Stereo image (`ChainConfig.crossfeed`, `set_crossfeed`):** stereo only
-  (2 channels required when active), before the EQ: headphone crossfeed plus
-  a width control. Shape: `CrossfeedConfig` in `lib.rs`. `mode` is
-  `bs2b_default` (700 Hz, 4.5 dB), `bs2b_chu_moy` (700 Hz, 6.0 dB),
-  `bs2b_jan_meier` (650 Hz, 9.5 dB), `bs2b_custom` (uses `cutoff_hz` and
-  `feed_db`), `linkwitz` (796.4 Hz, 6.0 dB, mono-flat, 0.3 ms delay) or
-  `none` (the stage runs for its width alone). Active when `enabled` and
-  (`mode` is not `none` or `width` is not 1); width 1 with a crossfeed mode is
-  the crossfeed alone, bit for bit, and the mid is never touched, so mono
-  passes bit-exact at every width. `width` is the side gain `k`, never
-  loudness-compensated (wider is louder); `width_shape: above_bass` applies
-  the change above `width_corner_hz` only. A width change rebuilds the chain
-  and crossfades like any other crossfeed edit.
-
-  **Measured binaural (`mode: binaural`).** Instead of the filter model,
-  four measured responses run through the convolution engine's matrix
-  convolver: left speaker to left ear (`LL`), left to right (`LR`), right to
-  left (`RL`) and right to right (`RR`); output left is `LL·L + RL·R`, output
-  right `LR·L + RR·R`. `binaural_path` names one of:
-  - a SOFA file (`SimpleFreeFieldHRIR`, `SingleRoomSRIR` or
-    `MultiSpeakerBRIR`; pure-Rust HDF5 reader, contiguous and chunked/deflate
-    storage), or
-  - a HeSuVi 14-channel `hesuvi.wav` (channel order as HeSuVi documents it) or
-    an Impulcifer 16-channel `hrir.wav`; the 14/16 counts are distinguished
-    automatically and only the front left/right pair is used.
-
-  `speaker_azimuth_deg` (default 30, each side of the centre; the left
-  speaker is `+`, the right `-`) and `speaker_elevation_deg` (default 0) are
-  the requested angles. For SOFA the measurement nearest each requested angle
-  is used, judged by great-circle distance on the position data (a
-  `MultiSpeakerBRIR` uses the two emitters nearest the angles and the
-  measurement whose listener view faces front; a `SingleRoomSRIR` uses its two
-  receivers as the ears, and is accepted only with exactly 2). The pick is
-  refused when both speakers resolve to the same measurement (the image would
-  collapse to mono) or when either misses the requested angle by more than
-  15 degrees (the set has nothing like a pair of speakers there); the error
-  says which. `avdsp ctl crossfeed show` reports the chosen positions, their
-  distance to the request, the file's sample rate, the response length, the
-  stage's level and worst case, and the loudest row's sine peak (the value the
-  boost cap holds). A WAV carries no positions: the front pair is taken at
-  the requested angles.
-
-  The responses are resampled to the stream rate with `resample_ir` (the
-  convolution IRs' resampler, the filter kept). One constant scales them so
-  that a centred mono signal plays at the same A-weighted loudness as with
-  crossfeed off: measured on the stage's centre path, 20 Hz to 20 kHz, pink
-  noise, the two ears at equal weight (their mean power).
-  `binaural_left_trim_db` and `binaural_right_trim_db` are independent ear
-  gains, each finite and in -12..=12 dB, with a default of 0 dB. In measured
-  binaural mode the gains apply after the common level and stereo width.
-  They count towards frequency response, A/B level matching, and the
-  time-domain peak bound. The stage adds the matrix convolver's latency (its
-  base block) and IR tail to the chain's readouts. It can hand over its history
-  on a chain swap when the four responses are unchanged and the copy fits the
-  swap's budget (`conv_state_bytes` counts it beside the room convolution's):
-  over the budget the stage starts fresh and the chain warms up for its tail
-  instead, as for a room convolution. A trim edit can retain the measured
-  response history within that budget. With an unchanged room convolver,
-  a compatible trim edit can fade at the room input while one downstream
-  chain keeps playing, including with the PP triode circuit active. The room
-  IR's fade bound sets the ramp length. If the bound refuses the edit, the
-  measured history does not fit the copy budget, or the room IR, measured
-  response or upstream DC filter changes, the incoming room warms up for
-  its tail under the ordinary swap's one-second ring cap. Compatible copied
-  binaural history can also carry the EQ's state scaled by the ear gains.
-  Fresh upstream EQ settles before delayed room taps have finished warming
-  up. Push-pull circuit swaps warm up at silence when they need the fallback.
-
-  A measured crossfeed is convolution, so `convolution_safety` holds it: the
-  subsonic warnings apply, and a row over
-  `binaural_max_boost_db` (default 20, 0..=30) is refused. Row checks include
-  the common level and ear trims, with width off. That cap is its own
-  because an uncompensated HRTF carries the ear's own resonance at 2.3 to
-  2.5 kHz: the public sets all reach +12 dB or more after the level rule (MIT
-  KEMAR +12.0, Impulcifer's demo +12.1), which the
-  room cap (default 12) reads as a fault although the resonance belongs to the
-  ear. The cap still catches a real one: a 1e-3 DC offset in the responses
-  reads +27 dB. With headphone compensation in the chain (a later step) that
-  resonance is equalised away, and the room cap applies again. The raw file's
-  A-weighted ear levels are compared before trim. A difference greater than
-  3 dB warns of an off-centre image, and a difference greater than 10 dB is
-  refused as an invalid two-ear measurement. `avdsp ctl conv safety --binaural-max-boost-db`
-  moves the cap.
-  No headphone compensation is applied in this step: Impulcifer's
-  `headphone-responses.wav` and similar are ignored for now.
-  In the app, choose **Binaural (measured)** in **Stereo image**, select the
-  response file, then apply it. SOFA speaker angles are applied with the
-  file, and WAV uses the recorded front pair. **Left ear trim** and
-  **Right ear trim** are available once the measured response is configured.
-  The CLI accepts `avdsp ctl crossfeed binaural --file <path> [--azimuth-deg 30]
-  [--elevation-deg 0] [--left-trim-db <dB>] [--right-trim-db <dB>]`.
-  It stores the path as absolute.
-
-  Known limits of the measured mode: a width change keeps the convolution
-  history but resets the width's one-pole state, so the swap fades the width
-  step briefly; `SingleRoomSRIR` translates by `ListenerPosition` but does not
-  rotate by `ListenerView`; an HDF5 user block before the signature is not
-  recognised; with a filter matrix after the crossfeed the A/B analytic
-  offset uses the crossfeed's power factor without its phase into the matrix;
-  and `Data.Delay` is read for the scalar, (M, R) and (M, R, E) layouts only,
-  in samples unless its `Units` says seconds.
-
-  The stage's constant gain, computed when the chain is built, keeps the
-  same A-weighted loudness with crossfeed on and off for stereo pink noise at
-  correlation 0.5 (within ±0.5 dB of unity). Worst-case signals still reach
-  +5.6 dB over the input's peak (+4.3 dB for `bs2b_default`), and the width's
-  own worst case comes on top. The stage leaves the EQ preamp alone. The
-  final limiter handles remaining overs during DSP playback. Analytic A/B
-  level matching includes the stage and its width, with its
-  worst-case bound entering the A/B `headroom_bound_db` readout. CLI: `avdsp ctl crossfeed`;
-  preset commands keep the current width.
-- **Harmonic distortion (`ChainConfig.harmonics`, `set_harmonics`):** after
-  the upsampler. The engine compiles the device graph for playback and
-  analysis. When loading a saved configuration or preset from before device
-  wiring, the daemon converts its Harmonics settings to a graph.
-  `HarmonicsConfig` has `devices`, directed `edges`, `enabled` and
-  `dc_block` (a stored `drive_follows_volume` is dropped on load: the master
-  volume now drives the path itself). `null` or `enabled: false`
-  bypasses playback. Each edge names a source device and output jack and a
-  destination device and input jack. The engine follows the edges to
-  determine signal order. Changing array order leaves that wiring intact.
-
-  `source`, `amplifier`, `load_box`, `crossover`, and `load` are
-  device kinds. The `volume_position` field places the knob in or after the
-  path. Each device has a stable ID, a channel span `{first, count}`, and
-  named input and output jacks. A stereo chassis has a
-  single span with two channels. Separate monoblocks have separate spans.
-  Jacks are `line` or `speaker`. Headphone outputs use speaker level. An
-  input jack owns its impedance. A source's output jack sets the open-circuit
-  voltage and source impedance at the digital full-scale reference.
-
-  Playback supports one complete source-to-load path with a common channel
-  span and one terminal load section. The graph format
-  also describes parallel speaker sections, multiple channels and
-  crossover bands. The playback planner reports these layouts as
-  unsupported. The callback works from the compiled path.
-
-  **Layers.** `ChebyshevLayer` (signed terms H2..=H9, a static curve):
-  `levels_db` has 8 entries, `null` is that order off and −120 dB is a level,
-  not off. At drive 0 dB and amount 1 the levels are exact for a full-scale
-  sine and a sign is that harmonic's phase against a cosine input.
-  `invert_even` flips every even order. With `HarmonicsTilt` each order's
-  term goes through its own filter `G_k`, so harmonic `k` of a 0 dBFS sine
-  at `f` reads `h_k + 20 log10
-  |G_k(k f)|` dBc and the levels hold at 1 kHz; the low shelf is odd-only
-  unless `low_even`, and a flat tilt is the same as none and does not mark a
-  preset layer modified. An odd order's term also carries the curve's
-  compression, so a full-scale fundamental's level moves a little with
-  frequency (`gain_db`). Sag (`HarmonicsSag`) is rail compression: an
-  envelope of the effective grid swing (the drive times `|x|`, so it follows
-  the drive and the drive follow) lowers the supply rail `s` by up to
-  `depth_db` at full output, and the curve becomes `s c(x/s)`: the
-  small-signal gain holds, loud passages come out a little quieter and more
-  distorted (the curve is driven harder; past its edge the fitted curve
-  continues for now). `supply` names the supply (`solid_state`,
-  `solid_state_choke`, `tube_rectifier`, `tube_rectifier_choke` fill in
-  typical values; `regulated` is no sag whatever the depth); `screen`
-  (`HarmonicsScreen`: `depth_db`, `attack_ms`, `release_ms`) adds a pentode's
-  screen supply. Its detector follows the squared swing and its rail
-  multiplies the layer's plate rail. On a layer that follows the load, the
-  plate envelope follows the current that the load draws (a load above the
-  tap's sags less). Bias (`HarmonicsBias`) moves the operating point, so only the
-  even/odd balance shifts, never the small-signal level, and its reach is
-  cut where it would raise the peak bound more than 1 dB over the curve's
-  under its rail alone (`bias_limited`); `kind` is `cathode` (default: an
-  envelope of the grid swing moves it, and it follows the rail) or `fixed`
-  (only the sag moves it, by `depth` at the full sag); `topology` is
-  `single_ended` (default: the shift adds even harmonics) or `push_pull` (a
-  balanced pair shifts both halves together, so the shift moves only the odd
-  harmonics; the curve's even terms, the pair's mismatch, are read unshifted
-  at the same rail, so sag still moves them). Own sag and bias depths scale
-  with `amount`. Each plate has its own feed by default. Set
-  `shared_supply: { "donor_layer": 1, "rc_ms": 100 }` on a Chebyshev layer
-  to take its B+ from another Chebyshev layer with its own supply.
-  `donor_layer` is the zero-based index in config order, and `rc_ms` is the
-  decoupling time constant (0.1 to 10000 ms). The tap reads the donor's
-  plate voltage after its current detector and before its screen drop,
-  filters the voltage with a one-pole RC, and applies it from the next
-  output sample. Either signal order works. Each channel has its own
-  reservoir and RC state. The receiver uses this voltage at the donor's
-  scaled depth and keeps its local screen and cathode bias. Its fixed bias
-  follows the tapped plate voltage. A donor at zero plate sag supplies
-  steady B+. A disabled or zero-amount donor lets the receiver use its
-  own supply until the donor is active. When editing the layer list, remap
-  donor indices and clear taps whose donor is removed.
-  Each of these RC taps represents one isolated branch from the main
-  reservoir. During live edits, identifiable taps on the same donor retain
-  their charge. Newly connected and ambiguous taps begin at idle.
-  The live `sag_db` (plate and screen together) and `bias` are what each
-  layer plays. Settled sweeps, the full-stage spectrum and A/B matching
-  run the linked chain. An `after` trace retains downstream supply
-  donors, and a standalone `layer` trace uses the layer's own supply.
-  Long RC values lengthen the simulation used for settled readouts.
-  A tilt on a dynamic layer applies under load too.
-  `load_law.exponent` (−1..=1) marks the layer as the stage that drives the
-  load and acts only with an enabled `output_stage` (else the layer is bit for
-  bit unchanged): harmonic `k` of a quiet tone moves by about `k × exponent`
-  dB per dB of load, optional `load_law.low_exponent` (−1..=1, defaults to
-  `exponent`) sets the slope below nominal impedance (smoothly blended across
-  `|Z| = 1`, e.g. for a triode into its transformer's primary inductance), the
-  linear path is not driven, excursions past the preset's full swing into low
-  loads compress smoothly rather than hard-clamping, and the layer runs on its
-  own with a looser peak bound (closed-form readouts without sag or bias, and
-  no live split). `load_law.oversample` (optional, default false) runs the
-  load core's distortion and envelope detectors at 4× below 240 kHz,
-  with the direct signal and subsequent output response at the playback
-  rate. The FIR adds 78 playback frames, including to the aligned direct
-  path and live tap. At 240 kHz and above, the load runs at playback rate
-  to keep A/B callback cost down. The fitted pentodes' tested audible folds
-  at 240 kHz stayed below −116 dBc on both loads.
-  Crossover and shared plate links use the existing load path. A
-  layer driven into clipping by its configured drive or volume range
-  uses the clip core's own oversampling. The A/B peak estimate includes
-  the additional reach of the interpolation and return filters. Automatic
-  headroom uses measured playback peaks.
-  `load_law.supply_gain` (optional, 0..=1) gives the fractional gain loss
-  per fractional drop of the effective supply, including the screen.
-  The two PP pentode systems use 0.76. Loss is applied to the load layer
-  and its driven clip path while the rail is low. The quiet gain at the
-  idle rail stays the same.
-  `load_law.primary_cutoff` (optional, 0..=1) couples the estimated
-  transformer magnetizing current into a single-ended stage's cutoff
-  curve. The clip core uses the reflected load and primary inductance to
-  advance cutoff on heavy bass swings.
-
-  **Drive past 0 dB and clipping.** `drive_db` runs −40..=+24. Above 0 dB
-  the layer is driven past its curve's edge and clips the way its device
-  does: `clip` (`HarmonicsClip`; absent: a generic soft clip) gives each
-  half its curve past the edge (`positive`/`negative`, each `ClipSide`:
-  `headroom` 0..=8 in input units, `knee` 1..=32, `conduct` 0..=1 the grid
-  divider's slope once the grid conducts, `onset` 0.001..=1 its knee,
-  `conduct_from` where conduction starts), `device` (`generic`, `triode`,
-  `pentode`, `solid_state`, `class_d`: defaults per device), `blocking`
-  (`charge_ms`, `recover_ms`, 0.01..=10000: a coupling capacitor charged by
-  grid current, which shifts the bias after a loud burst; optional `curves`
-  (`BlockingCurves`): the device's curve around the shifted operating point,
-  `shifts` 1..=16 rising in (0, 8] swings toward cutoff, `span` (0, 16] the
-  tables' input range, `deltas` one table per shift, 5..=1025 equal-length
-  points, each the change from the curve at rest; `load_follow` 0..=1 and
-  `load_ms` 0..=10000 let the output transformer's current pull that point
-  back; a balanced push-pull pair charges one capacitor per half) and
-  `recovery_ms`
-  (a solid-state stage's sticking). The output is the curve over the drive,
-  so the volume after the stage restores the level: the gain compresses as
-  the amp's does. The stage oversamples such a layer to at least 352.8 kHz
-  (8x at 44.1/48 kHz, 4x at 88.2/96, 2x at 176.4/192, none above) and runs
-  late by a few samples (`latency_frames`, the stage delays its other parts
-  to match). A clipping layer takes the stage's whole input, however far
-  past full scale, so at `amount` 1 its output holds at the device's limit
-  and at `amount` a the input passes at `1 − a` (finite samples are clamped
-  to ±1e6). Sag, bias and a load law go on past the edge: the curve plays
-  on the sag's rail and the bias's operating point, and a load-following
-  layer clips where its load sets it (a lower load clips earlier and lower,
-  by the law's midband emphasis). The drive follow stops at 0 dB on every
-  layer that does not clip.
-  `crossover` (`HarmonicsCrossover`: `class` `a`|`ab` (default)|`b`, `law`
-  `three_halves` (tubes, default)|`square` (MOSFETs)|`exponential`
-  (bipolar), `idle` 0..=8 the standing current over the overlap, AB needs it
-  above 0, `feedback_db` 0..=80 and `loop_hz` 1..=200000 the loop gain
-  around the stage) adds the crossover distortion of a push-pull pair: worst
-  at low levels, lowered by the feedback where the loop gain is high; class A
-  adds none. The clipping readout (`HarmonicsReadout.clipping`, one entry per
-  clipping or crossover layer: `layer`, `onset_dbfs` where it starts,
-  `oversampling`, `latency_frames`) reports them. In a wired path it also
-  lists each approximation layer at drive 0 dB or below that plays the
-  clip core (a current fit, or an unfitted curve the wiring drives past its
-  edge), with its onset at the curve's edge (`-drive_db`).
-
-  A Layers chain can include a connected `rectified_set` block
-  (`{ "kind": "rectified_set", "model": { ... } }`). Its `model` uses
-  the SE triode circuit fields for the driver, driver load, interstage
-  coupling, power tube, drive, rectifier and transformer. `drive_v` is
-  the calibrated 1 kHz swing at the power grid for full-scale input.
-  The supply supports tube and silicon rectifiers, CLC or choke input,
-  optional mains frequency, winding and choke resistance, capacitance
-  and choke inductance. Omitting `mains_hz` gives an averaged source.
-  A resistor-loaded driver sets its plate resistor and idle decoupled rail
-  voltage. The feed resistor follows from the voltage drop at quiescent
-  current, with the same 10 µF decoupler as Circuit.
-  The block uses the stage's selected speaker impedance and includes the
-  output transformer and loaded response.
-  Feed-forward layers can precede or follow the block. Any legacy RC tap
-  stays on the same side of the block as its donor. Volume follows the
-  block as a unit and the solver uses the standard rate family. The driver
-  and power stage both use the previous B+ and return their signed
-  branch current. The B+ filter can overshoot its idle voltage during
-  recovery.
-
-  `FluxLayer`: core saturation in one of two forms. Without `transformer`
-  it is the record-head (current-driven) form, as the `tape` flux preset: a
-  low shelf, an odd `tanh` saturator with anti-aliasing and the exact
-  inverse shelf, so small signals pass flat; H3 rises about 12 dB/oct below
-  the corner and 2 dB per dB of level, with no DC and no linear part. With
-  `transformer` (`TransformerCore`: `material`, one of
-  `non_oriented_steel`, `grain_oriented_steel` (default), `nickel50`,
-  `nickel80`, `amorphous`, `nanocrystalline`; `magnetization` is
-  `material` (default) or `smooth` (the tanh magnetisation of the
-  push-pull triode reference); `gap` 0..=100, the air gap's
-  reluctance over the iron's; `dc_bias` -0.9..=0.9 of the knee, the standing
-  flux of a single-ended stage, signed against the signal (a tube's plate
-  current rises as the winding's drive falls, so a single-ended stage's is
-  negative and the core's H2 opposes the tube's; the shipped cores use
-  -0.3); `hysteresis` 0..=4, a scale on the
-  material's low-level Rayleigh loops, default 1) it is a voltage-driven
-  transformer core: the flux is the source voltage's integral through the
-  source impedance, `corner_hz` is the primary inductance's corner against
-  it (below it the flux stops rising), and the layer adds the magnetising
-  current's drop across the source impedance (`x − R_s i(Φ)`), so the
-  output stage's divider and load then scale the distortion by
-  `R_s ∥ Z(f)` as the circuit does (into a speaker's impedance peaks too:
-  a linked core's flux follows the loaded primary, its response to the
-  core's own current included). Linked, the layer's small-signal response
-  is 1 (the stage applies the primary inductance); unlinked it is a
-  winding of its own, its output the primary voltage: `-3 dB` at
-  `corner_hz`, no DC, with or without the stage's DC blocker. The flux and
-  the path are held to limits a steady signal up to 1.5 times full scale
-  never reaches; with the drive following the volume they are those of the
-  drive applied, and a volume drop never amplifies the flux the core
-  stored.
-  A biased core makes mostly H2 (rising 12 dB/oct toward the bass, 1 dB per
-  dB); a balanced one odd orders, Rayleigh's 1 dB per dB at low level, and
-  past the knee the core runs into hard saturation (no cap on the level).
-  Both forms calibrate from `target_h3_db` at `calibration_hz` for a sine at
-  `calibration_level_db` (optional, -40..=30 dBFS, default 0), on total
-  harmonic distortion when `calibration_thd` (optional), when the chain
-  builds; `target_h3_db` is -120..=-3 dBc. `follow_output` links the layer
-  to the output stage's transformer: with an enabled `output_stage` that has
-  `low_hz`, the fields derive from it through `audivane_protocol::flux_link`
-  (engine, readouts, spectrum and CLI share it; `power_ratio` is the core
-  size; optional `headroom_db`, 0..=30, says how far 0 dBFS sits below rated
-  power). A record-head layer's derived H3 drops 2 dB per dB of headroom; a
-  transformer layer turns at the stage's core corner, calibrates on THD at
-  `power_ratio × f_open` and `headroom_db` above full scale, and with
-  feedback reads less by the feedback's cut in the source impedance. Changing
-  `low_hz` rebuilds the layer like any other harmonics change.
-
-  `HysteresisLayer`: tape magnetic hysteresis (Jiles-Atherton). The drive
-  is calibrated on the symmetric core from `target_h3_db` (-120..=-10) at
-  `calibration_hz`, then `asymmetry` (a DC offset of the core's field) goes
-  on and adds H2 and the other even orders; above 0.16 × the output rate it
-  is calibrated at 0.16 × the rate. `bass_eq` is a record/playback pair
-  around the core, so only the distortion rises toward the bass, and its
-  5 Hz high-pass on the residual removes remanent and even-order DC in
-  silence. The core runs oversampled (16× at 44.1/48 kHz, 8× at 88.2/96,
-  4× at 176.4/192, 2× at 352.8/384, none from 705.6 kHz), each core sample
-  the residual's mean over its step, between linear-phase filters, so
-  nothing folds into the audio band (the aliasing readout stays at -64 dBc
-  or lower on the tape presets from 44.1 to 384 kHz, -69 or lower on all
-  but the 7.5 ips one). The filters and the
-  playback gap (centred on the widest gap the rate holds, so every tape
-  layer at a rate shares one latency) delay the layer: the stage's latency
-  (`latency_frames`) is 58 frames at 44.1 kHz, 35 at 48, 19/20 at
-  88.2/96, 23/24 at 176.4/192, 31/33 at 352.8/384 and 87/90 at 705.6/768,
-  and the stage delays its other layers and direct path to match (in
-  series each tape layer adds its own). The live tap's input is delayed by
-  the same frames (cleared on a reset). Readouts of a stage with tape
-  simulate at the output rate.
-
-  `machine` (optional; `null` or `enabled: false` = an ideal machine,
-  flat record and playback): the tape machine around the core.
-  `speed_ips` (3.75, 7.5, 15, 30) and `eq` (`nab`, `iec`, `aes`; AES only
-  and always at 30 ips) set the record and playback time constants (NAB
-  50/3180 us at 15 and 7.5 ips, IEC 35 us at 15 and 70 us at 7.5, 90/3180
-  us at 3.75, AES 17.5 us). The treble reaches the core at its playback
-  level (NAB's bass boost drives the bass into it), so H3 stays about flat
-  with frequency as on real decks; short wavelengths saturate after the
-  core, each on its own level: a level-dependent loss of the band just
-  below the loud content's frequency (it follows that frequency), which
-  peaks a tone's output at its saturation output level (SOL) and holds it
-  down past that, while a tone an octave and more below keeps within a dB
-  (a -2 dBFS 10 kHz tone moves a -14 dBFS 1 or 2 kHz one by under 1 dB). `sol_gap_db` (-3..=16) is the
-  formulation's SOL at 10 kHz below its 1 kHz MOL (3 % H3) at 15 ips IEC
-  (long play 1.5, high output 2.5, mastering 4.5, from datasheets); the
-  engine fits the loss's ceiling so a level sweep meets both, and other
-  speeds and curves follow by wavelength and the standard's flux (the
-  datasheets' 15 ips NAB gaps within a dB, 7.5 ips within about 1.5,
-  30 ips about 2 dB cleaner). `bias_db` (-3..=6, 0 = the standard alignment) is extra
-  over-bias at the alignment wavelength (10 kHz at 15 ips): treble falls
-  that much there and twice that higher up, and the loop narrows by
-  `2^(-bias/3)` (under-bias: treble up, a wider loop, more distortion).
-  `head_bump_db` (0..=6) at `head_bump_hz` (5..=300, default 3.33 Hz per
-  ips) is the playback head's bass ripple, and `gap_um` (0..=10) its gap
-  loss (`sin x / x`). Bias, head bump and gap shape the music as well as
-  the distortion.
-
-  **Peak bound.** The stage plays at its natural gain: `peak_gain_db`
-  (`20·log10 B`) reports its certified bound `B` for any input within full
-  scale, composed through the chain (a single layer's own), and the A/B
-  `headroom_bound_db` readout counts it. Peaks
-  over full scale are the limiter's to catch, and
-  strong tilts on loud levels raise the bound a lot. A standalone bank
-  passes input past full scale at unity slope. Clipping cores process
-  overs through their own curves. A wired approximation with no current
-  fit whose only active part is a Chebyshev curve at drive at most 0 dB
-  reads that curve and then its clip curve past full scale, as a chain
-  layer does. When the device's certified input reach for a full-scale
-  Source (the knob, trim and pot fully open, the gain switch and input
-  gains applied) passes the curve's own edge `1 / d` by more than
-  0.01 dB, it plays the fitted clip core instead, with its latency
-  (39 frames at 48 kHz). A Gain or input gain change that crosses that
-  edge rebuilds the path.
-
-  **Amplifier models.** An amplifier keeps an editable `circuit` and an
-  editable `approximation` where available. `active_model` selects its
-  playback implementation. The selected model is checked against the
-  graph's playback bounds. Manual alternatives are also checked before an
-  edit applies. Circuit-derived approximations are certified at their fit
-  references and checked against the current graph when selected.
-  A fitted amplifier contains its own ordered curve parts. A speaker-level
-  fitting also owns one `output_network` with its nominal tap impedance,
-  transformer corners and optional feedback or resonance. The output jack's
-  impedance sets the network's source resistance. A fitted PP supply
-  derives sag from its editable supply parts on the control thread. Circuit
-  output networks are built directly into the circuit models. A network
-  that blocks DC (a transformer primary, or feedback with its own bass
-  roll-off) is realised with a zero at DC.
-  An optional `approximation.input_gain_db` (within the input gain range,
-  omitted when absent) replaces the device's `input_gain_db` while the
-  approximation plays; the circuit and its fits keep the device's own.
-  The app sets it when a stock approximation is picked, so a full-scale
-  Source reaches the curve's edge. Recording devices have none.
-
-  **Input high-pass.** An optional `approximation.input_high_pass`
-  (`{corners_hz: [f64]}`, at most 4 corners of 0.01 to 50 Hz) is the
-  circuit's sub-sonic coupling at the device input: coupling capacitors, a
-  DC servo, or a transformer's low corner where the output network has
-  none. Each corner is a first-order high-pass `s / (s + 2π f_c)` after the
-  input trim and before the curves, so DC never reaches them, as in the
-  circuit. A circuit fit measures the corners against the finished
-  model's own low end from 0.5 to 20 Hz and keeps at least one (0.05 Hz
-  where the output network already carries the circuit's roll-off). An
-  empty list filters nothing; absent means not measured and filters
-  nothing. The filter's certified gain (its L1 norm, just under 2 for one
-  corner) is part of `peak_gain_db` and of the input reach that decides
-  whether an unfitted curve plays its clip core. A live rebuild carries
-  each device's filter state channel by channel, so a settled offset stays
-  settled: paired by device id within the same loaded `system` (wherever
-  the device sits in the rebuilt path, and whether Harmonics runs whole or
-  per channel), when the corners are the same in number and each within 1%
-  (a refit of the same circuit). A preset switch, a larger corner change,
-  a device with no playing filter, a probe or a fresh build starts at
-  rest, as the circuits do. The corners are not
-  part of a downstream fit's `source_hash`. Loading a saved fit from a circuit
-  without the field gives it the corners of the stock fit of the same
-  circuit (same `source_hash`, else same circuit), else one corner at
-  0.05 Hz, and logs it. Fits not made from a circuit keep none.
-
-  **Circuit-derived fits.** An optional `approximation.circuit_fit` stores
-  the versioned `source_hash`, a signed voltage `gain`, the approximated
-  midband `source_ohm` and measured `limitations`. Optional `circuit_name`
-  and `load_name` record the circuit and effective termination at fit time.
-  Optional `core_note` records whether a transformer core was tried and
-  why it was retained or omitted. `edited` defaults to false and is omitted
-  when false. An edit clears measured accuracy and both volume claims
-  and sets `edited`. Loading a saved fit with the legacy edit notice
-  sets `edited` and clears those measurements. A refit replaces them. These calibration
-  values apply when the approximation plays. The circuit still uses its
-  own parts. The fingerprint covers circuit parts, the device calibration
-  and its graph termination, including line series resistance. A `v3-`
-  fingerprint also covers the path and gain settings that set the device's
-  input drive. A manual
-  approximation without fit metadata keeps the output jack's source
-  resistance and its original gain. Existing files load with the metadata
-  absent. Catalog fits are generated by `tools/fit-harmonics-catalog.py`
-  using the same playback planner used to render the fitted models. Fits
-  with `v2-` or `v3-` fingerprints exercise the clip curve at physical input
-  voltage, including when the input jack's nominal peak is below the knee.
-  The version marks older measurements out of date.
-
-  Optional `circuit_fit.accuracy` records the worst H2 through H5
-  `magnitude_db` and `phase_deg` errors at 1 kHz, -6 and 0 dBFS, for
-  circuit harmonics at or above -60 dBc. The errors are omitted when no
-  settled harmonics qualify. `settled` indicates that both renderers
-  settled at both levels, and `reason` explains a missed target or an
-  unsettled measurement. The editor shows Close when both levels settle
-  and qualifying errors stay within 1 dB and 15 degrees, and Rough
-  otherwise. Existing fits can omit the summary. Refitting writes it,
-  and editing the fitted parameters clears it.
-
-  `circuit_fit.across_volume_clean` (default false, left out when false)
-  covers the quiet end of the volume span through nominal jack level
-  (0 dBFS), ending earlier if the circuit's measured 0.5 dB compression
-  crossing or full wired input reach comes first. Measurements use the
-  device's input jack at 1 kHz. The quiet end is at least 30 dB below
-  full wired drive. `circuit_fit.across_volume_overdrive` covers the clean
-  endpoint through full wired input reach, including the pre-clip knee
-  above nominal. It is absent if the clean range already reaches the top.
-  Both checks include their endpoints. Each sampled level
-  must settle on both paths, with fundamental gain within 0.5 dB and
-  H2 through H5 at or above -60 dBc within 1 dB. An absent or unsettled
-  measurement leaves that range unverified. A saved legacy
-  `across_volume` value migrates to the clean claim.
-
-  `harmonics_fit_sources` takes `{config}` and returns fingerprints
-  keyed by device ID. `harmonics_fit_start` takes `{config, device_id}`
-  and returns a job ID. Starting a new fit cancels the previous job.
-  `harmonics_fit_poll` takes `{job}` and returns the current phase, a
-  completed approximation with residuals, or a failure message.
-  `harmonics_fit_cancel` takes `{job}` and cancels a fit when the editor closes.
-  `harmonics_fit_apply` takes `{job}`, rechecks the current device and
-  load fingerprint, the previous approximation and the current graph's
-  playback headroom, and commits the
-  fitted parameters through the normal validation and persistence path.
-  The device keeps its selected playback model.
-
-  **Loading and voltage.** A device drives the impedance of the connected
-  input jack. An intermediate line circuit therefore sees a line
-  termination. Its loaded output voltage is the next device's drive.
-  An optional line edge `series_ohm` raises the load seen by the previous
-  device and divides voltage at the next input. A speaker-level output can
-  feed a line input through a visible `load_box` with a resistive or
-  reactive input termination and an editable output pad. The pad's
-  Thevenin resistance participates in the divider into the line input.
-  A terminal speaker or headphone has one input per section. Each section
-  references its jack and may have a frequency response. The supported
-  single-section stage normalizes against that same response driven by an
-  ideal amplifier. The load's interaction with the amplifier remains in
-  the result. The terminal load's input `nominal_peak_v` is the voltage
-  that plays at digital full scale. The compiled path checks its output
-  reach before playback (refused past +60 dBFS: a nonsense calibration).
-
-  **Calibration rules.** Stock calibration is checked by a test
-  (`harmonics_calibration` in dsp-core). The Source is at
-  line level (2.83 V peak at full scale), each device at the drive it was
-  designed for through its `input_gain_db` (a recording device's jacks
-  scale with the Source instead). The power amp (the last amplifier that is
-  not a recording device) clips (0.5 dB of compression, both channels
-  driven) at 0 dB on the knob at Gain 0 with a full-scale Source, its
-  `input_gain_db` (its sensitivity) placing the clip (a path that never
-  compresses there, a line stage, keeps its gain; the class D's curve
-  edge sits past full scale, so it clips at about +3.37 dB on the knob). The stock
-  push-pull pentode approximations keep their circuit-matched clip at
-  about +2.01 dB (solid-state rectifier) and +0.92 dB (tube rectifier).
-  The load's reference is set for unity level against Harmonics off on small
-  signals on the system's own load. Full scale follows that small-signal
-  level, not the worst case: an amp driven past its clip peaks above it
-  (3 to 6 dB for soft clippers at Gain 0), which the output limiter keeps
-  under the ceiling. A saved copy of a stock system from before these rules
-  (it still has a Volume device) migrates once to the stock system as it
-  is now, keeping its load, volume position, gain switch, amp protection,
-  circuit solver tiers and on/off; an edited copy stays as saved.
-
-  **Source point.** The path starts at a virtual DAC with its own full
-  scale: samples clip at ±1 there, as a real DAC's output does. With the
-  limiter in `auto_headroom` it applies the output's virtual DAC headroom
-  (see "Limiter": one need per output, which the Source point raises from
-  its input peaks in 0.5 dB steps, up to a 12 dB cut). With need `N` it is
-  a cut at the virtual DAC, which never clips:
-  - volume `digital`: the knob sits before the virtual DAC and covers the
-    need as far as it goes; at `v` dB the cut heard is `max(0, N + v)`, on
-    the knob's one ramp (a step down never plays above both ends);
-  - volume `pot`, `device` or `after_harmonics`: the cut is `N` whatever
-    the volume (hot tracks play that much quieter), and the volume is
-    never raised to make up for it. An A/B pair with such a side cuts both
-    sides by the same `N` (a plain or digital side too), so the match
-    holds.
-  A rising need never plays louder. Its headroom fills `LimiterStatus`
-  (`headroom_db` the cut heard, the whole need with the volume after the
-  Source point; `learned_db` the need).
-
-  **Recording devices.** A tape (an approximation with a hysteresis layer
-  and no circuit) is part of the record: it sits only in the Recording slot,
-  right after the Source (or another recording device); validation refuses
-  one anywhere else. It plays before the Source point, at the Source's
-  drive, and never follows the volume, wherever the volume sits.
-
-  **Volume position (`volume_position`).** Where the master volume (the
-  knob) sits, `{"kind": ...}`:
-  - `digital` (default, left out): clean digital attenuation at the Source
-    point, before the virtual DAC's full scale, so it drives every device
-    (an amp distorts more as it goes up and clips at high settings);
-  - `pot` (`{"kind": "pot", "ohm"?, "taper"?}`): a passive pot right after
-    the virtual DAC, before the first device (a real pot, below; `ohm`
-    default 100000, `taper` `log` (default) or `linear`);
-  - `device` with `device` naming an amplifier (not a recording device): that
-    device's own pot, at its input. Devices before it hold their drive;
-  - `after_harmonics`: the devices run at a fixed drive (their trims, the
-    Source knob at 0 dB) and the volume turns down after the path, as on a
-    chain without Harmonics (the Source point's headroom stays a cut at the
-    Source).
-  A config saved with the old `volume` device loads without it: the device
-  is taken out of the path, the edges around it joined with their series
-  resistance summed (the volume stays where `volume_position` puts it).
-  Every amplifier carries its own pot as a fixed trim, `trim_db`
-  (`-60..=0`, default 0: fully open, left out), at its input; the device the
-  volume sits at takes the knob there instead. The knob's gain ramps over
-  10 ms. Without Harmonics every position is the chain's digital volume.
-
-  **Real pots.** The passive pot and every amplifier's own pot (`pot:
-  {ohm, taper?}`, default 100 kΩ log, left out at the default; `ohm` within
-  1 kΩ to 1 MΩ) are real pots. The wiper sits where the divider, loaded by
-  the next device's input resistance, gives exactly the attenuation the
-  knob (or the trim) asks for, so the level is the knob's. The pot's
-  output resistance there (its upper part in parallel with the lower part
-  and the load) works into the next device's input capacitance (a tube's
-  grid with its Miller capacitance at about 0.7 mu of gain, or 100 pF for
-  a solid-state or unknown input) plus 100 pF of interconnect: a one-pole
-  low-pass, so a pot part way down loses a little treble, most near
-  -6 dB, none fully open or fully down. `taper` maps the attenuation to
-  the knob's rotation for display (a log pot is 15 % of its track at half
-  rotation); it does not change the sound. A trim (`trim_db` below 0)
-  plays on the device's own pot the same way, held at its setting.
-
-  **Amp protection (`amp_protection`):** `off` (default, left out) or
-  `limiter` (a config with the dropped `cap_volume` reads as `limiter`).
-  When the stage is built with protection on, a copy of the path is
-  probed with a full-scale 1 kHz sine at the Source while the knob steps up
-  from -36 dB to +2 dB: the knob level where the fundamental compresses
-  0.5 dB is the amp's clip, and protection acts from 1 dB below it
-  (`HarmonicsReadout.amp_protection_db`; left out when that is not below
-  0 dB, then protection does nothing). `limiter` runs a linked
-  look-ahead peak limiter (2 ms, its latency; 50 ms release) right after the
-  knob at the level a full-scale sine has there at that knob. Each channel
-  lane of a split stage limits on its own. The stock systems whose circuit
-  amp follows the volume set their Source so a full-scale sine reaches the
-  rails near 0 dB on the knob. The same probe gives the clip point
-  (`HarmonicsReadout.amp_clip_db`, and the volume slider's marker
-  `VolumeStatus.amp_clip_db`) with protection off too, measured on request:
-  it never holds the volume.
-
-  **Amp gain (`amp_gain`):** the amp's gain switch, `unity` (default, left
-  out), `plus3` or `plus6`: that much fixed gain right after the knob (after
-  the Source has clipped at the virtual DAC's full scale, and after
-  protection), so the path plays louder at the same knob position and the
-  amp clips earlier on the knob (a stock amp at about -3 or -6 dB).
-  Protection is measured through it, so it follows the selected gain. The
-  protection probe renders the path as it plays (the Source clipping); past
-  the knob's top it raises the gain after the knob instead, so the virtual
-  DAC's clip never counts as the amp's. With protection on, the readout's
-  `amp_clip_db` is the measured knob level at which a full-scale sine
-  reaches the amp's clip (above 0 dB: it does not clip on the knob); the
-  app words the gain's clip point from it only. An adjacent regulated tube voltage
-  stage and regulated SET or servo MOSFET follower can share a nodal solve
-  when connected directly with no knob or trim between them. The
-  SET's `input_network` supplies its input coupling and capacitances. The
-  receiving jack supplies the grid-leak resistance for that connection.
-
-  **Single-ended triode bias.** With `grid.coupling: "direct"`, the driver
-  plate connects to the power grid through its stopper. The power cathode
-  uses a raised DC reference. It includes the fixed bias offset in fixed
-  mode, or lets the cathode resistor develop that offset in cathode mode.
-  The solver raises B+ to maintain the requested plate-to-cathode voltage.
-  A current-source driver has a 10 MΩ DC path from its plate to B+.
-  The build rejects driver points where the shunt alone supplies more than
-  the requested idle current. A resistor-loaded driver needs enough voltage
-  between B+ and its own rail for the minimum 1 Ω feed resistor at idle.
-  The build also reports cutoff and excess plate-to-cathode voltage or
-  dissipation by stage.
-
-  **Stereo chassis.** Native push-pull circuits and unregulated SET and
-  tube line circuits advance one B+ rail from both channels' accepted
-  currents on the common solver clock. An unregulated MOSFET follower or
-  class AB feedback amplifier shares both power rails. A chassis with one
-  channel carrying signal still includes the idle channel's standing draw.
-  Fitted PP uses a common plate envelope driven by both curves' demand.
-  Regulated models use ideal rails. A pipeline keeps a shared stage together
-  when selecting channel workers.
-
-  **Circuit rates.** Circuit families include single-ended triode,
-  push-pull triode, push-pull pentode, bipolar class AB, MOSFET follower,
-  and tube line or OTL headphone stages. Their part fields and ranges are in
-  `crates/protocol/src/circuit/`. Each circuit chooses a `solver_rate`.
-  `standard` follows the 176.4/192 kHz family, `low` selects 88.2/96 kHz,
-  `high` 352.8/384 kHz, and `highest` 705.6/768 kHz. `output` solves at the
-  DAC rate. `auto` starts at Standard and may reduce eligible standalone
-  line circuits under sustained playback pressure. Rate conversion requires
-  a supported integer ratio. Solver iteration budgets and bounded fallback
-  remain active at all rates.
-
-  **Solver floor.** A circuit can have a minimum tier
-  (`CircuitModel::min_solver_rate`, the one rule; the app mirrors it):
-  `ss_feedback` needs `standard`, every other family `low`. `auto` never
-  goes below a circuit's floor. A fixed tier below it, or an `output` rate
-  below the floor tier's rate, is refused (`INVALID_PARAMS`, naming the
-  circuit, the tier and both rates, and suggesting the fitted
-  Approximation). An optimized daemon also times one channel of a
-  floor-bound circuit (one lane's work) at the tier asked for, on a clean
-  multitone, once per harmonics graph and output rate (at most about
-  200 ms of rendering: it stops at the first run clearly over real time).
-  Above real time, a user edit that brings the circuit in (or moves it to
-  another tier or output rate) is refused with the tier and the measured
-  share: at the floor it suggests the fitted Approximation, above it a
-  lower tier or `auto`. Nothing else is refused or waits for the timing: a
-  chain that lands without an edit (startup, a rate change), an overload
-  fallback step or its end, and an edit that leaves the circuit as it
-  plays all play it as set; the timing runs off the audio thread when not
-  known yet, and `Status.circuit_floor` then carries the same finding
-  (`action: circuit_floor`), so audio never switches silently. Debug
-  builds skip the timing. A marginal machine plays it and gets the runtime
-  notice ("DSP overload"). Saved configs migrate a tier below a circuit's
-  floor to `auto` (logged).
-
-  **Class AB feedback.** The `ss_feedback` circuit has a line input and
-  a speaker output. Its physical parts include the input coupling and
-  bias network, differential tail source, voltage amplifier current source
-  and Miller capacitor, Vbe multiplier, complementary driver and power
-  followers, emitter resistors, global feedback divider, Zobel, and
-  damped output inductor. The rectified supply models a center-tapped
-  secondary with a bridge and a reservoir per rail. `secondary_rms_v` is
-  per half of the secondary, and `reservoir_mf` is per rail. Capacitance,
-  current and inductance fields carry their units in the wire names. The
-  stock standalone and tube-preamp systems select `auto` (Standard, its
-  floor). Its transistors follow a Gummel-Poon law: high injection (IKF),
-  SPICE depletion charge with the forward-bias knee, and storage (TR).
-  The active circuit's input load follows
-  `input_bias_ohm`. The editor shows the derived impedance as read-only,
-  and upstream fit fingerprints use it as the termination. An
-  approximation uses its stored jack impedance.
-  Non-convergence restarts the reactive and load states at zero drive
-  and fades the output to silence over 1 ms. The solver ramps the drive
-  and checks for stable output before fading playback back in. The
-  rectifier keeps its phase and charge and sees quiescent draw when
-  the signal state resets.
-
-  In stereo, each class AB lane solves on its own, and the right lane
-  runs on the channel-worker pool when available. The lanes share the
-  rectifier through 16-sample blocks on the solver's sample grid: within
-  a block each lane's supply sees its own current and the other lane's
-  mean current over the previous block, and at the block's end the
-  reservoir replays both lanes' currents in order. The blocks do not
-  move with the callback size, and the output is the same with the
-  worker, without it or with a late one. The near-rail borrowing
-  allowance still resets every callback, so where it binds the output
-  can depend on the callback size. Identical channels share one
-  solve.
-
-  **Solver work cap.** Every circuit lane has a hard cap on its solver work,
-  whatever the drive. At a fixed cap, work is counted on the solver's sample
-  grid independently of the callback size. Most circuits may use at most 8
-  device evaluations per solver sample over any 128 consecutive solver
-  samples, plus one admitted solve that can overrun the share. The Class AB
-  amp counts a near-rail solve's evaluations with 2 extra units. Its default
-  Extended cap allows 9 units per solver sample over any 128 samples, plus
-  one admitted solve, with a sustained rate of 5.625 and a bucket of 3,840
-  units. The Reduced cap allows 6 over the same span with the same one-solve
-  allowance, a sustained rate of 3.75 and a bucket of 2,560 units. The cap
-  changes at a render boundary and carries forward work history and bucket
-  debt. The solver rate, gain and circuit state carry through the change.
-  Offline rendering, analysis, A/B and Approximation fitting use a fixed
-  Extended cap on playback-capped paths. Explicitly uncapped probes remain
-  uncapped.
-
-  **Overload budget.** The budget reads the amp's drive against its own
-  measured clip and acts on drive sustained 1.25 dB over it (a tone engages
-  from about 3.25 dB over the clip). The realism bar is music 2 dB over the
-  clip at Standard. The stock class AB amp may fall back on short musical
-  peaks at this level. Steady
-  full-scale tones fit the cap up to just under the clip (100 Hz 1 dB under
-  it, 1 kHz 2 dB under) and may fall back past it. Fallback shows in the
-  circuit's fallback count.
-
-  **Known limitation.** Full-power treble near the clip (a full-scale
-  6 kHz tone) can exceed the ordinary per-sample credit at any gain and
-  skip samples; music does not reach it.
-
-  **Presets and readouts.** `harmonics_systems` returns
-  `{id, name, gear, sound, carries_load?, config}` for each stock system.
-  Loading one is `set_harmonics` with its stored `config`, except that the
-  listener's load (their speakers or headphones) stays: the app remembers
-  the last load used at each jack level (speaker, line) and puts the one
-  of the system's level on its load, with the system's load input nominal
-  (its calibration); a line-level preset keeps its line load and leaves
-  the speaker load for the next speaker amp.
-  `carries_load: true` marks a full-system preset (the headphone systems)
-  whose load comes with it. The app sets the config's `system` to the
-  preset's id when it loads one (part edits keep it; comparing a config
-  with a preset ignores it).
-
-  **Output calibration follows the load.** A system's output calibration
-  (its load's input reference, the calibration rules above) holds unity
-  against Harmonics off on its own load. The engine measures each playing
-  side's level against Harmonics off with the load in use (the K-weighted
-  level of a quiet pink reference, without a loudness gate, so a lossy
-  load cannot drop it), at the stage's rate, and the playing chain takes
-  it back out as a live gain at the end of the Harmonics path, so the
-  system plays at unity into any load. It measures when the system
-  (`system`, else the wiring), the load or the rate changes, never on a
-  part edit (a part edit changes the level as on a real amp): it measures
-  the system as loaded (the stock system `system` names, else the config
-  as it first played) with the load in use, off the audio thread, one
-  measurement at a time, each side's latest request only (a newer one
-  replaces it and cancels it if it runs; a result no side wants any more
-  is dropped), and remembers the last 64 results. A value belongs to what
-  it was measured for (system, load, rate). During playback, a new
-  uncached path can wait while the previous calibrated path keeps playing.
-  New edits replace the waiting path. A cached path can start its
-  handover immediately. After a failed measurement or five seconds of
-  waiting, the replacement uses 0 dB correction on sides with no
-  result. Any later result reaches only the chains built for its key,
-  with no rebuild. A correction ramps in dB over 500 ms when it raises
-  the level and 100 ms when it lowers it. Target corrections stay within
-  +-30 dB.
-  Same-system load edits use the ordinary chain crossfade when the
-  paths are latency-aligned and can warm up in parallel. When both loads
-  calibrate to unity, there is no extra level transition. If a correction
-  is capped, the incoming side starts from the residual level predicted
-  by the outgoing side's live correction and the two keyed measurements.
-  On an A/B pair this accounts for each side's match trim. The starting
-  gain can lie outside the target cap to preserve the reference level.
-  A load released without a result starts at a conservative correction of
-  at most -20 dB and ramps toward 0 dB. A later result retargets the same
-  gain. Both A/B sides advance their own correction on the mix clock,
-  including the unselected side. A superseding request freezes the old
-  correction while its replacement waits. System or preset changes use
-  the normal DAC-headroom transition. Unequal latency or limited processor
-  budget can call for the ordinary short fade out and in.
-  `Status.load_calibration` reports each requested side's correction
-  (`load_calibration_db`, 0 while pending or if unmeasurable) and whether
-  its measurement is pending (`load_calibration_pending`).
-  `Status.load_calibration_held_generation` identifies the config edit
-  waiting for a result and is omitted once its chain is queued for
-  handover. A side can still be pending after the hold times out.
-  The readout and spectrum for the requested system use its keyed
-  correction. An A/B pair uses each side's own calibration. Analytic
-  matching adds A's calibration and subtracts B's from the built offset.
-  Measured matching retains each side's calibration in the meter and
-  removes the physical trim that reached the mix on that frame. Both
-  calibrations advance on the mix clock. If an analytic update changes
-  the physical trims as well, their ramps are scheduled to reach the mix
-  together. The clip marker
-  (`amp_clip_db`) is measured as before (the calibration moves the output
-  level, not the drive). `harmonics_presets` provides
-  fitted curve parts. `harmonics_circuit_presets` returns
-  `{id, name, description, circuit}` for each reference circuit. The
-  `circuit` is a `HarmonicsCircuitModel`, ready to use as an amplifier's
-  circuit implementation. It contains `model`, optional `solver_rate`
-  and optional `input_network`. A tube swap brings the new tube's
-  operating point for its role from `harmonics_tube_points.json`
-  (protocol: `se_tube_point`, `line_tube_point`, `with_tube`): the app
-  sends the swapped tube together with that point (a SET driver or power
-  stage: `plate_v`, `bias_v` and, with cathode parts, its cathode
-  resistor; a line stage's gain triode: `plate_ohm` and `cathode_ohm`).
-  No new field: an operating point that cuts a tube off is still refused
-  with that reason. The amplifier device and graph define
-  the active model, jacks and connections. CLI commands live under
-  `avdsp ctl harmonics`.
-
-  `harmonics_readout {config?, sweep?, sweep_freq_hz?, sweep_level_dbfs?}`
-  measures the loaded playback path and reports peak gain, level against
-  Harmonics off (`level_vs_off_db`: the loudness change on pink noise played
-  30 dB down with the volume fully up, the volume taken out; what the A/B
-  match counts), distortion, and optional sweeps. The level probe uses the
-  same output rate as the other measurements. Fitted sag and bias are applied for the
-  `under_load` sweep. Circuit tones run with their physical supplies.
-  Device diagnostics use the device array index. `harmonics_spectrum
-  {config?, freq_hz, level_dbfs, traces?}` runs the same path. The default
-  `stage` trace measures the whole wiring. A `device` trace names the
-  device ID and may set `isolated` to drive that device at its input
-  reference with its routed load attached. The analyser works off the audio
-  thread. The live tap reads the complete path before the digital volume
-  at the chain's end.
-
-  **Live view.** `harmonics_live` → `HarmonicsLive` (fields and states in
-  `ipc/harmonics/live.rs`): what the harmonics stage of the side playing (A, or B during an
-  A/B comparison; when only the side not heard has a stage, that side's,
-  since both sides run) does to the music playing now. `state` is `playing`
-  normally, else `waiting`, `idle`, `off`, `silent` or `hidden` (see
-  `HarmonicsLiveState`). The latest frame wins: clients poll it a few times a
-  second and compare `seq`. Each call keeps the analysis on for 3 s
-  (`HARMONICS_LIVE_HOLD_MS`); while nobody calls nothing is analysed, and the
-  first call after a pause answers `waiting`. `hidden` means a blind test
-  runs, so nothing is analysed; setting or clearing the mask drops what the
-  analysis holds, and the first call after it starts afresh from `waiting`
-  with `seq` 0. Both Layers and Circuit tap the whole Harmonics device
-  path from its input (before the virtual Source) to its loaded output,
-  before output headroom, the volume after Harmonics and limiting. The
-  mono sum is taken at the output rate. Inside the tap: the Source voltage
-  and its clip, the learned Source cut, device trims, the knob where it
-  sits in the path (digital at the Source or a pot, with an A/B side's
-  level offset when that side carries the knob) and, on a single chain,
-  the load calibration at the path's end. An A/B pair applies its load
-  calibration at the mix, outside the tap. Each block taps
-  one side only, and a side or path change restarts the window. Every
-  `interval_ms` (200 ms, doubled while one analysis takes over a quarter of
-  it, up to 1.6 s; only the newest window counts) one Hann window is
-  analysed. The headline numbers cover about the last second of music.
-  `added_db` and `added_pct` measure the output difference relative to a
-  gain-matched copy of the latency-aligned input. The difference includes
-  frequency-dependent gain, phase changes, hum and distortion. Test-tone
-  THD measures the harmonic bins relative to the fundamental.
-  `nonlinear_db` measures the AC residual relative to a quiet linear
-  prediction for that same window. An off-thread impulse measurement of
-  the applied path, at the level the tapped stage played (with A/B on, its
-  side's level offset included when the side carries the knob) and at its
-  learned Source cut, supplies the prediction's magnitude and phase; the
-  prediction is scaled by the load calibration the tap carries (1 on an
-  A/B side). None of these gains reads as nonlinear. The response and the measured
-  output both pass the same 10 Hz high-pass (2nd order) first, so an amp's
-  sub-audio settling (a DC servo, a large feedback capacitor) neither
-  blocks the response nor reads as distortion. The
-  residual includes distortion, level-dependent gain and hum above 10 Hz.
-  The field is absent until a matching response and a continuous input
-  window at settled settings are available (a knob, Source cut or load
-  calibration ramp anywhere in the window suppresses it); a response that
-  exceeds the probe's settling budget is measured again after 2 s.
-  `nonlinear_spectrum` is the same residual by frequency on the music's log
-  grid in absolute dBFS. `added` retains the full output difference spectrum.
-  `level_change_db` is the output's gain fitted on the input over the
-  quiet prediction's gain fitted the same way (same windows, same
-  estimator), through about the last second: a linear path reads 0 dB at
-  any volume, compression and sag read below. It is absent when the newest
-  window has no prediction. `linear_gain_db` is the layers' nominal
-  small-signal gain. `drive_vs_sweep_db` is the tapped drive against the
-  readout sweeps' (the master knob alone when it sits inside the path, 0 dB
-  when the volume plays after Harmonics): an A/B side's in-path level
-  offset less the learned Source cut. Away from 0, an estimate read off the
-  sweeps at the music's level (the app's live Gm) does not apply.
-  `parts` splits the added content by order or parity
-  where the static curve can be evaluated, else reports the total with a note
-  for memory-bearing layers or a loaded output filter. Several even orders share the stage's one DC
-  blocker, so their split is an estimate just after a level change in deep
-  bass while their total stays exact. `BAD_STATE` without the audio
-  engine. CLI: `avdsp ctl harmonics`; its `--help` has the layer, tilt, sag,
-  bias, output, load and volume position options.
-- **Convolution chain (`ChainConfig.convolution`, `set_convolution`):**
-  `Vec<ConvolutionConfig>` (shape in `lib.rs`), accepting `null` or missing
-  (→ `[]`, convolution off), a single object (→ `[item]`) or an array. The
-  engine resamples each enabled IR to the graph rate as a filter, its
-  frequency response and DC gain kept (taps scaled by the file's rate over
-  the graph rate, so the IR does not get louder), scales by `gain_db`, and
-  convolves them into one combined IR per channel (mono applies to all
-  channels; stereo maps L→L, R→R; combined tap count capped at 4 000 000).
-
-  **FIR matrix.** An item can carry a filter matrix in place of `ir_path`
-  (then `""` and optional): `out_j = Σ_i F_ji * in_i` over the chain's
-  channels, one `MatrixEntry` per non-zero filter (shape in `lib.rs`). A pair
-  not listed is absent (zero); an output with no entry is silent. Enabled
-  items compose in series, first item first: per-channel items alone take the
-  path above bit for bit (a matrix with no cross term counts as per-channel,
-  an absent diagonal entry as a zero filter); with any cross term the combined
-  filter is the matrix product `M_k · … · M_1`, each entry capped at 4 000 000
-  taps. It runs as one partitioned convolver per present entry, summed into
-  each output, every entry at the same base block, so the matrix has the one
-  latency a convolution has (`status` and A/B alignment count it). Routes that
-  never reach an output are dropped before combining, in the check and the
-  build alike. A/B loudness composes each output's response to each source
-  channel and takes it at correlation 0.5; the A/B headroom bound's peak is
-  certified between bins, and past 1 Mi taps each entry takes its L1 norm
-  instead (a bound for any input, looser). CPU admission prices a matrix
-  with a cross term (see "DSP overload"), and `avdsp process --config` checks
-  an item's shape as the daemon does. CLI: `avdsp ctl conv set|add` take
-  `IN:OUT[:CH]=PATH` entries, a run of them being one matrix item.
-
-  **Edits with a convolution loaded.** An edit rebuilds the chain; how it
-  swaps in depends on what it changed (master and followers alike).
-  - *Before an unchanged convolution* (an EQ band, crossfeed, the DC block, a
-    commit that changes nothing; the convolution and everything after it the
-    same; no pitch shift; a single chain): the new chain takes the playing one
-    over in place and replaces it in the next period, with no warm-up. The
-    convolver and the stages after it keep their state, and the old and new
-    DC block, crossfeed and EQ fade against each other at the convolver's
-    input, so the output never jumps. The fade is held off while the fresh
-    sections settle on the live input, unheard (6.9 time constants of the
-    slowest), then runs over 10 ms or over the shortest length whose measured
-    bound stays within 0.125 FS (−18 dBFS; at most 500 ms). A hold over 5 s,
-    an IR over 131072 taps or a fade that needs longer is refused, and the
-    edit takes the warm-up path. An unchanged section keeps its state, an
-    edited one and the ones after it start fresh, and a preamp change alone
-    keeps them scaled by the gain ratio (exact), so it needs no hold. Another
-    edit during a hold or fade waits for its end (the newest wins).
-  - *After the convolution, keeping its input* (the upsampler, harmonics,
-    limiter or output): the incoming chain copies the convolver state and
-    warms up for its latency alone; the copy is budgeted per period, and a
-    larger state is not copied.
-  - *Otherwise* (a new or changed IR, a state over the budget, a lane still
-    busy on a worker, an edit before the convolution on an A/B pair): the
-    convolution starts from silence and the new chain warms up for its ring
-    too, past the reported latency (the IR's length less one, at most 1 s),
-    and for its fresh EQ, DC block and crossfeed to settle (at most 5 s).
-
-  When two single chains run push-pull tube circuits and an in-place
-  takeover cannot apply, the current chain fades to silence before the
-  incoming one starts rendering. At that boundary the new chain takes
-  ownership of compatible unchanged input and room filters, including
-  the IR history. It warms up under silence, then fades in.
-
-  Replacing a staged fractional upsampler can also use a serial swap
-  when both chains together exceed 90% of a period. The outgoing chain
-  fades to silence. The usual mute lasts for the incoming chain's reported
-  latency plus 1,024 DAC frames, with up to another 6 seconds for room-filter
-  history and input settling when needed. A successful state transfer with
-  stage overlap waits for the fresh stages and queues. It adds 1,024 DAC
-  frames only when the incoming Harmonics stage uses a solver.
-
-  For a 768 kHz to 44.1 kHz linear
-  DPSS with 524,288 taps per input frame, a default limiter and no room
-  filters, the mute is about 371 ms, followed by a 5 ms fade-in. With the
-  maximum room and settling allowance, that example can mute for about
-  6.37 seconds plus any additional latency from those stages.
-
-  A follower keeps the newest chain that arrives during a swap (latest wins),
-  so the last of several quick edits always lands; its queue holds two built
-  chains and it takes at most two a period. A chain that joins a running one
-  off its rational frame grid resets to the grid's position on the audio
-  thread, and a chain that has not run yet leaves its (clean) convolution as
-  it is. An in-place takeover counts as a chain swap for a measurement
-  (`measure_play`: an `active` run faults with `ChainSwap`), on the master and
-  on a follower.
-
-  **Convolution guards.** `EngineConfig.convolution_safety`
-  (`set_convolution_safety`), shape `ConvolutionSafety` in `ipc/config.rs`:
-  room-correction filters can boost a lot, and a sub's driver has limited
-  excursion below its tuning. A machine setting, not part of presets and left
-  out of `config.json` at its defaults. The engine checks each chain's
-  combined convolution per output row (a per-channel IR is a row of one
-  entry; a matrix output sums its entries) when it validates a config, off
-  the audio thread, so every path that installs one goes through it:
-  `set_config`, `set_convolution`, a preset load (global or the convolution
-  part), `set_ab` (side B) and the daemon's starting config. Every chain build
-  is guarded too, holding the exact IRs it loaded at the rate it builds for:
-  a build over the cap is refused there, the master falling back to a chain
-  without convolution (`status.error` says so) and a follower staying off.
-  - **Boost cap.** A row whose certified sine worst-case gain is more than
-    `max_boost_db` (+0.01 dB slack) is refused (`INVALID_PARAMS`) and nothing
-    changes, with a message naming the row, the gain and the cap, prefixed
-    `A/B side B: ` for chain B. Past 1 Mi taps the bound is the L1 norm
-    (looser), so a very long filter can be refused below its real peak. A
-    measured binaural crossfeed's rows are held to
-    `binaural_max_boost_db` instead (default 20, 0..=30): its ear's own
-    resonance is not a room-filter fault (see "Stereo image").
-  - **Warnings** (not refusals): a row with more than 0.1 dB of gain below
-    `subsonic_hz` (a flat filter at 0 dB does not); a measured binaural
-    crossfeed whose raw ears are more than 3 dB apart, A-weighted (the image
-    sits off centre before trim; more than 10 dB is refused); and with the
-    limiter off (`chain.limiter.mode: off`, only in offline use: the daemon
-    never plays it) a row whose peak exceeds unity, so loud passages can clip.
-  - `ConvWarning` (`ipc/config.rs`) appears in `Status.conv_warnings` and in the
-    reply of the call that installed the config: `set_convolution`,
-    `set_convolution_safety`, `set_config` and `load_preset` reply
-    `{"notes": [message, ...]}` instead of `null` when there are any;
-    `set_ab` adds them to its `notes`.
-  - Followers run chain A as the master does, its limiter included, so the
-    guards cover them too; a follower with its own chain
-    (`outputs.followers[].chain_patch`) is guarded on its own.
-  - CLI: `avdsp ctl conv safety [--max-boost-db] [--binaural-max-boost-db]
-    [--subsonic-hz]` shows or sets the guards, and `conv list`
-    and the other `conv` commands print them and the notes.
-
-  **Convolution response.** `conv_response { side?: "a" | "b", device?:
-  string }` (`{}` for the defaults) → `ConvResponse` (fields in `ipc/analysis.rs`):
-  the frequency response of a chain's convolution, for the app's plot.
-  `side: "b"` is A/B side B's chain (refused without A/B, or with a
-  `device`); `device` a follower's own chain (its `chain_patch` applied); the
-  default is chain A on the master. The IRs are the ones the engine plays
-  (its IR cache, resampled, every `gain_db` applied, combined as the engine
-  combines them), so `INVALID_PARAMS` covers a file that does not load or a
-  chain the engine would refuse. Read-only, off the mutation lock, a slow
-  call; the curves are kept for the last four loaded IR sets and rates.
-  `freqs_hz` is 241 log-spaced points from 20 Hz to 20 kHz, those above
-  Nyquist left out and shared by every curve, unsmoothed. `items` is each
-  enabled item in chain order, one curve per channel of its file or per
-  matrix route; `outputs` is the whole stage per output in series, a matrix
-  output summing its inputs coherently, an output with no entry at −200 dB.
-  `combined_taps` is the combined convolution's longest entry at `rate_hz`,
-  what the engine runs. CLI: `avdsp ctl conv response`.
-- **Pitch shift (`ChainConfig.pitch`, `set_pitch`):** shape `PitchConfig` in
-  `lib.rs`. At most one of `cents` (non-zero), `semitones`, or the
-  `reference_hz`/`target_hz` pair may be set. Quality steps down at high rates
-  to stay inside the callback deadline: `max` runs as `high` above 96 kHz,
-  `high` as `low` above 192 kHz. With `enabled: false` or an effective shift
-  of `0.0` the stage is bypassed bit for bit. `set_pitch` validates, persists
-  and applies chain A's pitch config. CLI: `avdsp ctl pitch`.
-
+[Laptop check for PipeWire recovery](../DEV.md#laptop-check-for-pipewire-recovery).
 
 ## Volume, balance, and mute
 
@@ -1619,7 +546,8 @@ output limiter, volume and output quantizer, with the configured dither.
 - **The level belongs to `set_volume`.** `set_config` ignores the incoming
   `volume_db`, `balance_db` and `muted`, keeps the live ones and does not
   validate them; other volume settings apply, and a lower ceiling still lowers
-  the level.
+  the level. This includes changes made on another connection while the
+  filters build. The accepted config persists the updated levels.
 - `set_volume` (`Call::SetVolume`) sets those three absolutely, validates,
   persists, returns the `VolumeStatus`.
 - `set_volume_guarded` (`Call::SetVolumeGuarded`): compare-and-set, only present
@@ -1674,6 +602,7 @@ output limiter, volume and output quantizer, with the configured dither.
   master DAC's playback switch when it opens the device, for
   `hardware_muted`. The one writer is the user's hardware slider below.
 - **Hardware volume** (`get_hardware_volume`, `set_hardware_volume`,
+  `step_hardware_volume`,
   `avdsp ctl hw-volume`; Linux): a plain mixer slider per DAC, read and
   written on the connection thread, never the audio thread. The mixer is
   its own ALSA interface, so it works whether or not Audivane holds the
@@ -1681,19 +610,27 @@ output limiter, volume and output quantizer, with the configured dither.
   (`ipc/volume.rs`) per card: the master's first, then the followers' in
   config order; outputs on one card share one entry (`outputs`), addressed
   by its first (`device`). Each has `available`, else a one-line `reason`
-  (no usable volume element, not a card, not connected, a mixer error),
+  (no usable volume element, not a card, not connected, awaiting device
+  assignment, a mixer error),
   and the element (`control`, the same one the old trim used: `Master`,
   `PCM`, `Headphone`, `Speaker`, else the card's only one), its audible
   range `min_db`..`max_db` (a mute step at the bottom is left out) and
   `level_db`, its quietest channel. `set_hardware_volume {device,
-  level_db}` takes the master's or a follower's device (another device is
+  card_token, level_db}` takes the master's or a follower's device (another device is
   `INVALID_PARAMS`), clamps to the range, rounds down to a card step (a
   raise never lands above the level asked for), never writes the mute step
   or the playback switch, sets every channel, and replies with the card
-  read back (`BAD_STATE` with the reason when the write fails). Per card
-  one write runs at a time; calls that arrive meanwhile wait (up to 2 s),
-  only the newest of them is written next, and each answers with the
-  card's level after it. Nothing is stored or restored: no write on start,
+  read back (`BAD_STATE` with the reason when the write fails).
+  `step_hardware_volume {device, card_token, up}` moves one audible
+  hardware dB step from the card's quietest channel and has the same
+  reply. Both writes require the opaque `card_token` from the mixer row.
+  A token for a previous assignment is rejected with `BAD_STATE`.
+  The current device identity and pin are checked at the mixer before each operation,
+  including a write that waited for the previous one. Per card one write
+  runs at a time. Calls that arrive meanwhile wait up to 2 s for the batch
+  to finish, with only the newest pending change applied. All replies carry
+  the final readback and a write that was replaced by a different change
+  has `superseded: true`. Nothing is stored or restored: no write on start,
   open, release or a device switch. Independent of the software volume
   and of a follower's `follow_volume`.
 - **Migration** from the older volume modes (`volume.mode`,
@@ -1739,9 +676,49 @@ available. With `follow`, both DSP and Direct endpoint sliders request engine
 volume through the same ceiling and guard and show the same volume and mute.
 100 % is the ceiling (0 dB without one). The driver forwards samples unchanged.
 `status.windows_endpoints` reports
-whether the engine owns the Windows virtual endpoints and the most recent
-connection error, if any. The Windows DAC can be ready while the engine
-is still attaching to the virtual endpoints.
+whether the engine owns the Windows virtual endpoints (`attached`) and the
+most recent connection error, if any (`last_error`). The Windows DAC can be
+ready while the engine is still attaching to the virtual endpoints.
+`driver` says whether the Audivane driver is there, from setup's record
+(`HKLM\SOFTWARE\Audivane\DriverSetup`) and the attach result:
+
+- `{"state": "installed"}`: the driver runs. A client holding the control
+  device or a contract mismatch still reads as installed; `last_error` says
+  why the engine is not attached.
+- `{"state": "not_installed"}`: the limited version, installed without the
+  driver. Windows outputs, routing and endpoint volume are unavailable; the
+  DAC output works as usual, and players play through the player outputs
+  ("Audivane DSP", "Audivane Direct"), which feed the same two endpoints.
+  `last_error` stays `null`.
+- `{"state": "not_loaded", "reason": "..."}`: setup installed the driver but
+  Windows does not run it, for example a test-signed driver after Windows
+  Test Mode was turned off. Nothing is removed; `reason` says what to do.
+- `{"state": "pending"}`: a driver install, update or removal finishes after
+  a restart.
+
+Engines that predate `driver` read as `installed`.
+
+Players can also play through the player outputs ("Audivane DSP",
+"Audivane Direct") in both versions; `player_outputs` is true when the engine
+set them up. Four inputs share the DAC: the Windows outputs ("DSP (Audivane)",
+"Direct (Audivane)") and the player outputs. One plays at a time, first come,
+first served: the input that started first keeps the DAC until it has been
+silent for 1.5 s (a gap between tracks keeps it), then the input that has
+waited longest plays. The others are muted: the engine consumes them at their
+own rate and discards the audio, so their apps keep running. `inputs` lists
+the inputs with audio now:
+
+```json
+"inputs": [
+  {"sink": "dsp", "source": "windows", "heard": true},
+  {"sink": "direct", "source": "player", "heard": false}
+]
+```
+
+`play_windows_input` with `{"sink": "direct", "source": "player"}` makes a
+muted input play instead; it then keeps the DAC under the same rule. An input
+with no audio is ignored. Off Windows the call fails with `BAD_STATE`. Engines
+that predate these fields read as `player_outputs: false` and no inputs.
 
 `status.endpoint_volume_keys` is
 true when Windows handles the keys through a default Audivane endpoint.
@@ -1839,7 +816,7 @@ The watcher touches only the streams it routes and its own two sinks.
 ### Windows: audio sessions
 
 On Windows `control::graph` is the session watcher (`control::sessions`, COM
-backend in `control/graph/win`). The facts and calls are the same:
+backend in `control/sessions/backend.rs`). The facts and calls are the same:
 
 - **Streams** are the audio sessions of the render endpoints, one per process
   (its sessions grouped; the active one, else the most recently active, tells
@@ -1849,10 +826,21 @@ backend in `control/graph/win`). The facts and calls are the same:
   endpoint's shared mix format, not the app's own (Windows resamples shared
   streams before the endpoint and does not report their rate). The system
   sounds session is not listed.
-- **Our sinks** are the endpoints whose friendly name contains "Audivane DSP"
-  and "Audivane Direct". For tests, `AUDIVANE_DSP_ENDPOINT` and
-  `AUDIVANE_DIRECT_ENDPOINT` name stand-ins (an endpoint id or a piece of the
-  friendly name).
+- The configured `rate.default_rate` selects a stereo float32 shared format
+  of 44.1 or 48 kHz on Audivane DSP and Direct. The session watcher applies
+  the latest edit without waiting for idle, so existing shared clients can
+  be interrupted. Exclusive clients negotiate their own formats.
+  `Status.windows_shared_format` reports the requested rate and each
+  endpoint's actual shared rate, format, override flag and any error.
+  The watcher applies a pending rate when an endpoint becomes available.
+  A format Windows changes after a verified write is shown as an override
+  until the next default-rate edit, including after reconnect or daemon
+  restart. Other configured rates remain available to the engine and are
+  reported as unsupported for the shared default.
+- **Our sinks** are the DSP and Direct render endpoints, identified by their
+  KS circuits. For routing tests, `AUDIVANE_DSP_ENDPOINT` and
+  `AUDIVANE_DIRECT_ENDPOINT` name stand-ins (an endpoint id or a piece of
+  the friendly name). Shared format writes target the Audivane circuits.
 - **System**: makes our DSP endpoint the default for the console and
   multimedia roles (`IPolicyConfig`), after saving the previous defaults to
   `%LOCALAPPDATA%\Audivane\DSP\default-endpoint-restore.json`. Each role is
@@ -1915,24 +903,29 @@ format }` and `intact` stays true. Caveats are `#[serde(default)]`, never in
 `broken_because`, and `avdsp ctl status` renders e.g. `source precision
 unknown: S32LE container`.
 
+`Status::source_bits` is the known depth of the one stream on the sink (none
+while several mix), with the MPRIS hint used only when the playing player is
+that stream's app (`passthrough::source_bits_of`). The Harmonics spectrum's
+floor uses it.
+
 `intact` means "no breaks". The output word length is the negotiated ALSA
 format, not the dither target, so a 24-bit source dithered to 16 bits inside a
 32-bit container is not reported as truncated.
 
 ## Output format and dither
 
-`OutputConfig` (`output.rs`, `chain.output`, set with `set_output`; chain B always
-follows chain A's). `bits` is the dither target, capped at the container width
-of the negotiated format for both chains (`Status.dither_bits` =
-`min(chain.output.bits, container bits)`, chain A's reported). Format choice is
-not strict (the first of `formats` the device takes at the rate), so "Dither to
-24" on an S16-only device dithers to 16 bits instead of truncating.
+The `OutputConfig` type in `output.rs` describes `chain.output`.
+`set_output` sets chain A's quantizer. A side-B patch can set its own
+`bits` and `dither`; both sides use A's output settings for filter design.
+The bit target is capped at the negotiated container width.
+`Status.dither_bits` reports A's effective target. The device opens the
+first supported format from `formats` at the selected rate, so a 24-bit
+target on an S16-only device dithers to 16 bits.
 
-`chain.output.dither` accepts the `DitherKind` variants of `lib.rs`; the default
-is `tpdf`. `none`, `tpdf` and `shaped` keep the rule that an otherwise empty
-chain bypasses quantization; the nine fixed modes enable the DSP quantizer even
-with EQ, convolution and upsampling off. All modes round to nearest, ties to
-even; input clamps and output saturations increment the clip counters. The
+`chain.output.dither` accepts the `DitherKind` variants in `output.rs` and
+defaults to `tpdf`. An enabled DSP path keeps the output quantizer with all
+optional stages off. The quantizer rounds to nearest with ties to even. Input
+clamps and output saturations increment the clip counters. The
 master DSP switch and Direct bypass the configured dither, except that the
 engine bypass resampler's resample-only chain quantizes to the output section's
 bits with its dither.
@@ -2018,7 +1011,7 @@ linked section (`Channel:` directives warn).
   single-section rules (errors name `tilt_high`), they run as one cascade
   checked against the sum, and `tilt_high` needs `tilt`.
 - Optional `tone` (`ToneConfig`, all channels): `bass_db` and `treble_db`
-  (±6 dB, default 0; the shelves are in `lib.rs`). A knob at 0 dB adds no
+  (±6 dB, default 0; the shelves are in `eq.rs`). A knob at 0 dB adds no
   filter, so 0/0 is no `tone`. They run after every channel's bands and are not
   in any band list. APO export writes them as the last two linked filters; an
   import ending in exactly those shelves reads them back as the tone.
@@ -2032,7 +1025,7 @@ linked section (`Channel:` directives warn).
 
 ## Post-volume limiter
 
-`ChainConfig.limiter` is `LimiterConfig` (`lib.rs`), default `auto_headroom` (a
+`ChainConfig.limiter` is `LimiterConfig` (`output.rs`), default `auto_headroom` (a
 stored mode is kept; only a missing `limiter` or `mode` takes the default).
 The output limiter always runs while processing does (nothing plays above
 full scale): `off` is not a setting the daemon plays. A config, a side B or a
@@ -2122,7 +1115,16 @@ sum of the stage delays in output frames, rounded once.
 `Status.conv_latency_ms` is the convolution's own delay at the graph rate (bulk
 delay plus partition block; the block is in `filter_latency_ms`, the bulk delay
 is not); 0 without convolution, on Direct or DSP off. With a calibration bundle
-it is the master's, and in A/B the playing side's.
+it is the master's, and in A/B the playing side's. Room convolution uses a
+128-frame partition at the graph rate (2.67 ms at 48 kHz) independently of
+the buffer setting. Admission prices the worst single PCM callback for
+partitioned stages, including the FFT upsampler and any buffered input.
+The estimate includes a 5% margin. The realized chain must fit its
+negotiated period at every ratio. An edit uses a serial fade when both chains together would exceed the
+callback budget. State copies share the period with the render. The fixed
+partition applies to ordinary convolution and matrix paths
+on the master and followers. Upsampling and measured binaural crossfeed use
+their own partition schedules.
 
 ## Status: device and rate fields
 
@@ -2235,16 +1237,48 @@ filter or a lower output rate` (`Keep pitch is not available at <rate> Hz:
 
 ## Multi-device output
 
-The engine's device (the **master**) plays as always; up to three
+The engine's device (the **master**) plays as always. On Linux,
 **followers** play the same source on other DACs, each on its own thread, in
 sync through a drift loop, each with its own instance of the master's chain or
 its **own chain** (a patch over it).
 
+**Maximum extra outputs.** `outputs.max_followers` is an unsigned 32-bit
+integer outside presets. It defaults to 3, including for older configs.
+`set_config` replaces the whole config. If an older client or backup omits
+`outputs.max_followers`, the limit resets to 3. This can reopen parked outputs
+muted or park saved outputs beyond the first three.
+
+An invalid value on disk falls back to 3 with a warning. If the saved
+outputs cannot run at that limit, for example because varispeed exceeds
+1.996 or a follower exceeds its individual processing budget, the daemon
+saves 0 instead and keeps the followers parked and muted. Zero means main
+only and survives restart. The limit alone reserves no hardware or memory.
+
+- `get_follower_limit` takes no parameters (`avdsp ctl follower limit`).
+- `set_max_followers` takes `{"max_followers":2}` to set the limit to two
+  (`avdsp ctl follower limit 2`).
+- Both return `FollowerLimit`, for example
+  `{"max_followers":2,"suggested_max_followers":0}`. The second field is
+  omitted unless estimated aggregate CPU use exceeds the budget. It gives
+  the largest number of consecutive followers from the start of the list
+  that fit alongside the master at every allowed rate. This approximate
+  recommendation uses configured devices within the limit and is never
+  applied automatically. Read `outputs.followers` for the saved list.
+
+The first N entries count, including muted followers that keep their clocks
+running and unplugged devices. Later entries report `state: "parked"` in
+`status.outputs.followers`. They retain their IDs, EQ, routing, trim and level
+with `enabled: false` persisted. Their hardware closes and they take no part
+in processing, measurement, live volume updates, clock tracking or CPU estimates.
+Raising the limit or removing an earlier entry brings them back muted.
+Check the level before enabling them. Adding at capacity or enabling a parked
+entry fails. Disable an active calibration before parking a required output.
+Installing or enabling a bundle that would need a parked output fails.
+
 **Config** (top level of `EngineConfig`, `#[serde(default)]`, no followers):
 `OutputsConfig` and `FollowerConfig` in `ipc/outputs.rs`. Beyond those doc comments:
 
-- `device` is an ALSA `hw:` device, not the master's, each listed once; at
-  most 3.
+- `device` is an ALSA `hw:` device, not the master's, each listed once.
 - `follow_volume` / `follow_ref_db`: the follower plays at `volume_db +
   (master − follow_ref_db)`, at most 0 dB (a master raised further stops
   there; the offset holds again on the way down), by the master's knob
@@ -2279,7 +1313,7 @@ its **own chain** (a patch over it).
 - **Checked as chain A is**, under `outputs.followers[<i>].chain`: stage
   ranges, its filter at every rate, CPU admission on its own thread (no
   master per-rate substitutes, so a patch over budget at any rate is refused,
-  naming the rate), the multi-device budget, and the convolution guards (a
+  naming the rate), the individual follower budget, and the convolution guards (a
   boost over the cap refused as `follower <device>: the convolution boosts
   ...`, warnings in `conv_warnings` prefixed `follower <device>: `). The guard
   re-runs every build; over the cap the follower stays `"off"` with `error`
@@ -2291,19 +1325,75 @@ its **own chain** (a patch over it).
   an earlier build refusal displaced.
 - **Budget:** at every allowed rate, a follower's clock-correcting stage
   (varispeed at speed 2 worst case) plus its chain's resampling at its ratio
-  (twice, for a swap) must fit 800 M MAC/s per channel of one thread, and all
-  devices together that times the cores they can run on.
-- Chain commands take no device: a master chain edit reaches every follower
-  except where `chain_patch` overrides it. A/B stays on the master; followers
+  (twice, for a swap) must fit 800 M MAC/s per channel of one thread.
+  The aggregate estimate across available cores is advisory. More devices
+  consume CPU and memory and can cause dropouts.
+- Master chain edits reach every follower except where `chain_patch`
+  overrides them (see follower EQ below). A/B stays on the master; followers
   mute while the master plays Direct or with DSP off.
-- While any follower is configured, an enabled varispeed's `speed` is at most
+- While any follower is within the limit, an enabled varispeed's `speed` is at most
   **1.996**.
 
-**Live call (`set_follower`):** adds, edits or removes one follower through
-the ordinary config edit. An unlisted `device` is added (omitted fields at
-defaults); `remove: true` removes it (an unlisted one is refused). Omitted
-fields keep their value; `null` is rejected except for `chain_patch` (`null`
-or `{}` clears it), and `period_ms: 0` restores the default. → `OutputsStatus`
+**Live call (`set_follower`).** Adds, edits or removes one follower by
+`device` and returns `OutputsStatus`. A new manual addition starts muted
+(`enabled: false`) and follows the master (`follow_volume: true`). The daemon
+captures the effective main level once for both `volume_db` and
+`follow_ref_db`, so the initial offset is zero. Explicit settings take
+precedence. Check the level before enabling with
+`avdsp ctl follower DEVICE --enabled on`. Existing saved levels, returning
+calibrated followers and bundle installs keep their own level rules.
+
+Omitted fields on an edit keep their values. A supplied `chain_patch`
+replaces the entire patch, including EQ ownership. Only `chain_patch`
+accepts `null` (like `{}`, it clears the patch). Use `period_ms: 0` to restore
+the default period. Use `remove: true` to remove a listed device.
+
+For queued edits and removals, send the optional `if_output_id` with the
+`device` from the same `get_config` or `get_output_eq` snapshot. Under the
+mutation lock the daemon requires an existing follower with that exact
+device and nonempty ID. If the ID is empty or mismatched, or the follower
+has been removed, renamed or replaced, the daemon returns `STALE_REVISION`
+without changing any outputs. Refresh the list before editing again.
+Explicit `null` is invalid. Omit the guard for manual adds.
+Unguarded edits keep the existing behavior of adding an unlisted device.
+Older daemons can ignore unknown fields, so the guard requires daemon support.
+
+**Follower EQ.** Each follower has a persistent, daemon-issued `output_id`.
+It survives device renames, reordering and restart. Older configs get IDs
+on migration. Removal retires the ID, even if the same DAC returns.
+
+- `get_output_eq` takes no parameters and returns `OutputEqState` with an
+  opaque string `revision` and a `followers` array. Each entry has `output_id`,
+  `device`, `mode` and `profile` (the effective `EqProfile`, or `null`).
+- `set_output_eq` takes `output_id`, `revision`, `mode` and, for `own` only,
+  a full `profile`. It returns the updated `OutputEqState`. It preserves
+  other patch keys, including calibrated convolution. An unknown ID never
+  creates a follower. The daemon checks the revision under the edit lock.
+  After `STALE_REVISION` (including a daemon restart), inspect the new state
+  before deciding whether to edit again. The CLI never retries the write.
+
+| Mode | Stored EQ and behavior |
+|---|---|
+| `inherit` | No `chain_patch.eq`. Follows chain A's EQ. |
+| `off` | `chain_patch.eq` is `null`. No EQ on this follower. |
+| `own` | `replace_eq: true` and a complete `chain_patch.eq`. Omitted tone and per-ear settings stay absent even if chain A changes. |
+| `custom` | Existing EQ object merged over chain A with `replace_eq: false` (the default). Read-only mode. Choose `own` to copy the resolved result or `inherit` to reset. |
+
+Run `avdsp ctl follower eq list` for IDs and the revision. Use the revision
+from the state you inspected for each edit. These edits are alternatives.
+With `--json`, `show` keeps the revision and filters the array to one entry.
+
+```sh
+avdsp ctl follower eq show "$id"
+avdsp ctl follower eq inherit "$id" --revision "$rev"
+avdsp ctl follower eq off "$id" --revision "$rev"
+avdsp ctl follower eq own "$id" --revision "$rev"
+avdsp ctl follower eq own "$id" --revision "$rev" --profile profile.json
+```
+
+Without `--profile`, `own` copies the effective EQ and fails if it is absent.
+Supply a JSON file or inline profile such as `'{"version":2,"bands":[]}'`
+to start from a specific profile.
 
 **Alignment.** A follower reads the source only once the master has, so the
 master is delayed (`alignment_ms`, at most **120 ms**) until the slowest
@@ -2380,8 +1470,8 @@ and `measure_play` waits for it.
 
 **Errors (`INVALID_PARAMS`, code −32602):** the ranges above; a device that is
 the main one or listed twice; the `chain_patch` and `chain.<field>` errors;
-`follower <device>: <refusal>` (guards or CPU admission); the per-follower and
-total admission messages; `varispeed.speed is at most 1.996 while followers
+`follower <device>: <refusal>` (guards or CPU admission); adding at capacity,
+enabling a parked device or splitting an active calibration; `varispeed.speed is at most 1.996 while followers
 play (got <value>)`; `<device> is not a follower`.
 
 ## Room calibration bundles
@@ -2393,13 +1483,14 @@ measurement tool writes. It is loaded atomically and removed exactly.
 **Manifest** (`bundle_version` 1; unknown keys ignored): `label` (1–128
 characters), `design_rate_hz`, optional `notes`, and `devices[]`: at most one
 `master` part and any number of `follower` parts. Each part has `role`;
-`device` (a follower's, required and not the main device, each once; optional
-on the master); `gain_db` (default 0, `-60..=24`, counted by the boost cap);
+`device` (required and unique for followers, optional on the master);
+`gain_db` (default 0, `-60..=24`, counted by the boost cap);
 `trim_ms` (default 0, `-50..=50`: a follower's, the master's must be 0); and
 `matrix[]` (at least one) of `{ "in", "out", "ir", "channel"?, "gain_db"? }`,
 a convolution `MatrixEntry` with `ir` a WAV relative to the manifest (or
 absolute) and `channel` its channel (left out: mono). Polarity and delays live
-in the IRs.
+in the IRs. Each follower must resolve to an output distinct from the main
+device and the other followers.
 
 **What it maps onto:**
 
@@ -2422,9 +1513,19 @@ in the IRs.
   A a follower inherits leaves the tagged item out, so a master-only
   calibration never reaches another output, and a whole config keeps the
   loaded calibration and its record whatever its `calibration` field says.
-- **The record follows the followers:** a calibrated follower removed drops
-  out (one added again by hand is the user's); one whose patch `convolution`
-  is edited keeps playing the part, and unload puts back what the edit set.
+- **The record follows the followers.** Removing a calibrated follower sets
+  its part aside. Adding the same device restores its filters, gain and trim.
+  USB identity follows card renames. A part without a recorded identity uses
+  the device ID. A returned slot belongs to the user. If the bundle originally
+  added it, the saved level and main-volume following return too. The removed
+  record stores the follow choice as `follow_volume` independently of the
+  level and its reference. An explicit follow choice or level in the
+  `set_follower` re-add takes effect on the returned slot. The record saves
+  any edited or newly supplied patch convolution and re-add trim for unload.
+  Replacement bundles keep explicit removals of the same DAC and update
+  their stored parts. Saved manifest bindings identify the DAC across ALSA
+  name changes, including after a rejoin. Replacing a loaded part preserves
+  its main-volume reference for future rejoins. Unload discards set-aside parts.
 
 **Level.** `bundle_gain { device?, gain_db }` sets one part's level: its item's
 `gain_db` (`-60..=24`; `null`: the manifest's). `device` names a follower part;
@@ -2456,12 +1557,25 @@ following are left as they are (an unload never moves, raises or unmutes);
 other edits stay. What is no longer valid to put back is skipped with a note
 each. Reply `null` or `{"notes": [...]}`; `BAD_STATE` without one.
 
-**At start-up**, a loaded calibration whose IRs are not all readable is
-dropped on its own, as an unload does, and the rest of the config loads as
-saved; the log names the missing file.
+**At start-up**, a removed part stays set aside. A missing IR on a removed
+part is logged and prevents its return until the IR is readable. A missing
+IR on an installed part unloads the bundle and keeps the rest of the config.
+For older records, the daemon recovers missing follower slots from unique
+matrix references in the saved manifest. If a replacement could displace an
+identity-bound follower whose original slot could not be recovered, the
+daemon reports the unresolved binding and keeps the loaded bundle.
 
 **Rates.** The filters are designed at `design_rate_hz` and resampled to the
-graph rate. Status warns when the graph rate differs, when a calibrated
+graph rate. At bundle load the daemon finds the lead before the first tap above
+−60 dB relative to each IR's own peak. It keeps a 0.25 ms margin, cuts a common
+duration on the native grids, and limits the gain-weighted discarded response
+of each matrix row to 0.001 of that row's weighted entry peaks. The daemon
+checks the error on the resampled grids too. A bundle retains the same cut at
+restart and when a follower returns. A saved cut is tied to the WAV samples
+it was computed from. Reload the bundle after replacing those samples.
+`removed_lead_ms` reports the cut.
+`conv_latency_ms` includes the resulting bulk delay and the partition block.
+Status warns when the graph rate differs, when a calibrated
 follower's DAC runs at another rate than the main device's ("Multi-device
 output", known limits), and, while nothing plays, when a follower's chain asks
 for another upsampling target than chain A.
@@ -2476,7 +1590,9 @@ master part in its place. `bundle_ab { path }` sets B to chain A (an empty
 patch) with the bundle at `path`, labelled `Calibration: <label>`; `null`
 compares against no calibration. Level matching and shared headroom are the
 defaults; the bundle's master part is checked as side B. **Known limit: A/B
-switches the master only.** The followers keep playing the loaded calibration
+switches the master only.** Each bundle computes its own shared cut. The
+two master sides compensate the difference in cuts during the comparison.
+The followers keep playing the loaded calibration
 on both sides (`notes` says so when the compared bundle has follower parts),
 so two sub-plus-mains calibrations compare their mains only.
 
@@ -2492,9 +1608,28 @@ so two sub-plus-mains calibrations compare their mains only.
 | `bundle_enable { on }` | `CalibrationStatus` plus `notes` (the guards' warnings) |
 
 **Status (`Status.calibration: CalibrationStatus | null`):** `CalibrationStatus`
-in `ipc/config.rs`; `warnings` holds the rate warnings above.
+in `ipc/config.rs`. Removed parts have `installed: false`. `warnings` holds
+the rate warnings above.
 
 ## DSP overload
+
+`status.cpu_projection` and `status.outputs.followers[].cpu_projection`
+describe the DSP route playing on the respective output. `load` is the
+estimated share of the negotiated callback deadline. The daemon probes
+each stock or custom Harmonics graph on a background thread when a route
+needs its price. It measures inline and worker playback for the route's
+output rate and callback block size and caches a bounded set of results
+in memory. `load` is omitted while a price is unknown. `dominant_stage`
+names the largest estimated stage. The Harmonics view warns above the 90%
+budget and also warns when recent playback exceeds that budget with a High
+or Highest solver pin. The engine keeps the applied pinned solver rate.
+The measured Circuit admission check for a new pin still applies.
+
+The projection includes the whole Harmonics stage and, in A/B, both
+sides. Swaps use the larger of the outgoing estimate and recent callback
+load, plus the incoming estimate. A total over 90%, or an unknown
+Harmonics price, selects the serial fade. Warm-up deadline checks still
+apply. Advisory Harmonics prices are separate from filter admission.
 
 Two parts keep a chain that costs more than real time from taking the engine
 down (the audio thread's guard is in `architecture.md`, "Overload").
@@ -2515,13 +1650,13 @@ Over 90 % of a core
 yet); the refusal names the source rate and ends `Use fewer taps or a lower
 output rate.`
 
-A convolution matrix with a cross term runs on the audio thread with the EQ
-before it and is priced there in full (per-channel convolution in the channel
-lanes is not priced). Where a matrix counts before or after, no change that
-costs no more than the config it replaces is refused; an upsampler alone over
-the share still is. Chain A's convolution, and its EQ while a matrix is
-enabled, are part of the per-rate plan's key. The refusal says when the matrix
-tips it over; when side B does, it names side B (`ab.chain_b.upsampler` at a
+A convolution matrix with a cross term is priced in full on the audio thread
+with the EQ before it. Per-channel convolution is priced on the busiest lane,
+using both channels when admission assumes one lane. Convolution is priced
+at the master and follower callback sizes. An edit that reduces the cost of
+a path with convolution can still apply over budget. Chain A's convolution,
+and its EQ while a matrix is enabled, are part of the per-rate plan's key.
+The refusal says when convolution tips it over. When side B does, it names side B (`ab.chain_b.upsampler` at a
 rational ratio). The figures use this machine's measured in-cache dot rate,
 with a conservative floor so a busy start never refuses ordinary designs. An
 edit that leaves those fields alone is never refused, and the startup config
@@ -2531,11 +1666,11 @@ is not checked: an overload there goes to the fallback.
 prices every landing and keeps a per-rate plan: where the design is over the
 share by the estimate (`cause: estimate`) or overloaded there earlier in this
 run (`cause: overload`), the engine builds the last setting that ran without
-overload if it fits there, else the bypass resampler's recommended design
-(`light_upsampler`). The plan acts before the rate opens, so the heavy design
-is never built there; a plan change at the playing rate goes through the chain
-swap. It is remade when the request, the device probe, the last setting that
-ran or the overloaded rates change.
+overload if it fits there, else Recommended or a lighter version of it.
+An estimate alone replaces A only if the total cost falls. The plan acts
+before the rate opens. A plan change at the playing rate goes through the
+chain swap. It is remade when the request, the device probe, the last setting
+that ran or the overloaded rates change.
 
 **A custom design that builds at some rates only.** Chain A's custom design is
 applied when it builds at one of the landings the ladder picks for
@@ -2698,7 +1833,7 @@ way in a refusal (`chain.upsampler.design.length: 1,279 taps is too short ...`).
 
 ## Upsampler response
 
-`upsampler_response` builds the real `dsp_core::resample::Upsampler` for a
+`upsampler_response` builds the real `dsp_core::upsampling::resample::Upsampler` for a
 design (default: chain A's upsampler at the current graph rate, else 44.1 kHz),
 pushes a full-scale impulse through it and reports the measured response; every
 field is on `UpsamplerResponse` in `ipc/analysis.rs`.
@@ -2721,8 +1856,11 @@ field is on `UpsamplerResponse` in `ipc/analysis.rs`.
   external ratio. The response runs to the Nyquist of the external
   prototype grid (`source_rate * rate_ratio.up`). With an FFT primary and
   bridge, the response combines the two FIRs and accounts for the samples
-  retained on that grid. `latency_samples` includes the primary FIFO, FIR
-  and bridge delay, rounded once in DAC frames.
+  retained on that grid. For presets with the -150 dB threshold, the
+  staged response searches the combined response for the last lobe above
+  it and refines the trailing crossing with the exact factored response.
+  `latency_samples` includes the primary FIFO, FIR and bridge delay,
+  rounded once in DAC frames.
 - A staged `DesignPlan` reports primary grid terms and taps, with a
   `bridge` object giving the intermediate rate, reduced ratio from there
   to the DAC, taps and delay in intermediate frames. The memory and CPU
@@ -2738,6 +1876,9 @@ field is on `UpsamplerResponse` in `ipc/analysis.rs`.
 - `set_ab` configures side B (or disables A/B with `null`); `AbConfig` is in
   `ipc/ab.rs`. Both chains run all the time; `ab_select` switches with a crossfade
   (default 10 ms). The reply is `AbStatus` plus optional `notes`.
+  Enabling A/B starts on A. When A/B stays enabled, `set_ab` and `set_config`
+  keep the latest selection, including a switch during construction.
+  Disabling A/B returns to A.
 
 **Side B.** **Patch.** `{"patch": ...}` (RFC 7386) on chain A, re-applied on
 every config edit and load, so B follows later edits to A outside the patched
@@ -2879,9 +2020,9 @@ read 0, `ab_measure` cannot start (`BAD_STATE`), and the app shows no side
 (`avdsp ctl` prints `hidden`). Cleared by `{"enabled": false}`, any `set_ab`,
 or A/B turning off (`INVALID_PARAMS` without A/B).
 
-- `self_test` plays a known signal through the Direct path and compares an
-  FNV-1a hash of the expected samples with the bytes handed to ALSA
-  (`SelfTestResult`).
+- `self_test` converts 1,024 deterministic stereo frames on the audio
+  thread and compares the FNV-1a hashes of the converted and expected words
+  (`SelfTestResult`). The conversion test works in memory.
 - `release_device` gives the DAC back to WirePlumber and idles the engine;
   `acquire_device` takes it again; both complete after the hand-off (see
   [pipewire-driver.md](pipewire-driver.md)).
@@ -2976,8 +2117,9 @@ latency when the tap hands back.
 **Real time.** The job is built on the control side and handed over through a
 lock-free slot (a stalled thread's job is dropped later, off the audio threads);
 nothing on the audio threads allocates, locks or frees
-(`tests/processor_no_alloc.rs`). A worker that stalled just before the run armed
-is not caught. The scoped API can bind the main device and calibration at arm.
+([`processor_no_alloc/measurement.rs`](../crates/daemon/tests/processor_no_alloc/measurement.rs)).
+A worker stall immediately before arm can escape detection. The scoped API
+can bind the physical routes, main device and calibration at arm.
 
 CLI: `avdsp ctl measure play`, `status` and `stop` (`--help` has the options);
 `play` exits 1 when the run ended early.
@@ -3070,11 +2212,33 @@ an active run pins the selected and enabled calibration. It is the opaque field
 of the same name returned by `bundle_load` and `status.calibration` and includes
 the daemon instance. A reload, a change to the calibration or its gains,
 enabling or disabling it, or a change of A/B selection invalidates the old
-revision. Both expectations are checked before audio arms. A
+revision.
+
+`expect.output_pairs` pins the physical mapping of every routed device. Pass
+an object keyed by resolved device name, with a zero-based `[left, right]` pair
+for each. For the main output use `status.measure_output_device` on Windows
+and `status.device` on Linux, even when the route uses `"master"`. Windows
+reports the open WASAPI endpoint's ID because a friendly name can refer to
+different endpoints. Confirm the route with the endpoint open. The default
+pair is `[0, 1]`. For example,
+`"output_pairs": {"hw:CARD=USB,DEV=0": [2, 3]}` expects the main device to use
+physical outputs 3 and 4. The accepted routing and the open PCM must match at
+arm. EQ, volume and filter edits do not change this check. A routing edit
+reverted before arm is allowed when the open outputs also match. Omit the
+field to use ordinary route resolution.
+
+Clients should check `status.measure_output_pairs: true` before sending this
+expectation. Save the pairs when the destinations are confirmed and pass those
+same pairs with the request. The CLI checks the capability on the playback
+connection when given the repeatable `--expect-output-pair DEVICE:LEFT:RIGHT`
+option with `--id`.
+
+Expectations are checked before audio arms. A
 `precondition_failed` reply includes `reason` on the operation error or on
 the failed run status. Its value is `main_device` for a main output mismatch,
-`calibration` for a failed calibration check, or `configuration` if an
-engine-side configuration change could not be attributed to either check.
+`calibration` for a failed calibration check, `output_pair` for a failed
+physical routing check, or `configuration` if an engine-side configuration
+change could not be attributed to a specific check.
 
 The CLI prints structured replies with `--json`. Reserve, targeted Stop and
 targeted Status print the operation reply. Blocking `play --id` prints a
@@ -3089,13 +2253,14 @@ rejects the scoped method.
 ```text
 avdsp ctl measure reserve --client roomcal --nonce TOKEN --json
 avdsp ctl measure play FILE --id ID --route master:0 --ceiling-dbfs -18 --json
+avdsp ctl measure play FILE --id ID --route master:0 --expect-output-pair hw:CARD=USB,DEV=0:2:3 --json
 avdsp ctl measure play FILE --id ID --route master:0 --active --ceiling-dbfs -18 --expect-main-device hw:CARD=USB,DEV=0 --expect-calibration-revision REV --json
 avdsp ctl measure status --id ID --json
 avdsp ctl measure stop --id ID --json
 avdsp ctl measure stop --nonce TOKEN --client roomcal --json
 ```
 
-## Upsampling CLI
+## CLI
 
 `avdsp ctl upsample` and `avdsp ctl design resolve` / `design check`; their
 `--help` lists the flags. `design check` prints each refusal, the advice, the
@@ -3103,7 +2268,16 @@ fixes and each rate's plan, and exits 1 when the design is refused. `status`
 prints when a rate plays Recommended instead of the requested filter, and lists
 the rates that do.
 
+On Unix, `avdsp` exits successfully and quietly when a consumer closes its
+standard-output pipe early, for example when piping status output to
+`head`.
+
 ## Tests
 
 How to run the daemon and IPC/CLI suites (and what they cover):
 [DEV.md](../DEV.md#build-and-test).
+
+The Linux rig’s simulated stall and unplug hooks require the daemon's
+opt-in `pipewire-test-faults` build feature, which enables the matching
+`audivane-io-pw` feature. The engine pause hooks used by daemon unit tests are
+compiled only under `cfg(test)`.

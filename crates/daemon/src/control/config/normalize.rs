@@ -8,6 +8,7 @@ use super::*;
 pub fn normalize_config(cfg: &mut EngineConfig) -> Option<String> {
     // The room calibration's items first: side B is materialised from A.
     crate::control::calibration::normalize(cfg);
+    crate::control::id::ensure_outputs(&mut cfg.outputs.followers);
     // `[0, 1]` is the default pair: stored as no setting.
     cfg.output_channels = OutputChannels::normalized(cfg.output_channels);
     for f in &mut cfg.outputs.followers {
@@ -59,7 +60,7 @@ pub fn normalize_limiter(cfg: &mut EngineConfig) -> Option<String> {
 /// The stored volume never sits above the ceiling: a config (or an edit)
 /// that sets both is clamped, so status, the sinks and a later mode change
 /// all see the level that actually plays. Values outside the protocol range
-/// are left for [`validate`] to reject.
+/// are left for [`fn@validate`] to reject.
 pub fn normalize_volume(volume: &mut audivane_protocol::ipc::VolumeConfig) -> Option<String> {
     let ceiling = volume.max_volume_db?;
     let in_range = |db: f64| (VOLUME_MIN_DB..=VOLUME_MAX_DB).contains(&db);
@@ -74,11 +75,13 @@ pub fn normalize_volume(volume: &mut audivane_protocol::ipc::VolumeConfig) -> Op
     Some(note)
 }
 
-/// A follower that follows the master's volume has the master level its own
+/// Parked slots are always stored muted. A follower that follows the
+/// master's volume has the master level its own
 /// `volume_db` is relative to (`follow_ref_db`): one without it (a hand
 /// edit, an older file) takes the master's configured level now, so it
 /// keeps the level it has; one that does not follow has none.
 pub fn normalize_followers(cfg: &mut EngineConfig) {
+    cfg.outputs.park_excess();
     let master = crate::engine::volume::target_db(&cfg.volume);
     for f in &mut cfg.outputs.followers {
         f.follow_ref_db = if !f.follow_volume {
@@ -97,7 +100,7 @@ pub fn normalize_followers(cfg: &mut EngineConfig) {
 /// sorted without duplicates, and a `default_rate` that is not allowed moves
 /// to the nearest allowed rate (same 44.1k/48k family first, then the
 /// closest, 48 kHz on a tie: io-pw's `nearest_rate`, which the app mirrors).
-/// An empty or unsupported list is left for [`validate`] to reject.
+/// An empty or unsupported list is left for [`fn@validate`] to reject.
 pub fn normalize_rates(rate: &mut RatePolicy) -> Option<String> {
     let mut sorted = rate.allowed_rates.clone();
     sorted.sort_unstable();

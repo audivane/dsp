@@ -12,33 +12,25 @@
 
 mod block;
 mod chain;
-#[cfg(test)]
-mod class_ab_cap_tests;
 mod cmd;
-#[cfg(test)]
-mod conv_swap_tests;
-#[cfg(test)]
-mod load_handover_tests;
 mod meters;
 mod mode;
 mod swap;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 mod traits;
 mod volume;
-#[cfg(test)]
-mod volume_swap_tests;
 
 use crate::engine::harmonics_live::HarmonicsLiveRt;
 use crate::engine::measure::{MasterMeasure, MeasureSlot};
 use crate::engine::spectrum::SpectrumRt;
 use crate::engine::tee::{StageView, TeeRt};
 use crate::engine::varispeed::{VarispeedApplied, VarispeedRt, VarispeedRtCmd};
-use audivane_dsp_core::dac_headroom::DacHeadroom;
-use audivane_dsp_core::dither::TpdfDither;
-use audivane_dsp_core::drift::FRAME;
-use audivane_dsp_core::gain::{MuteRamp, StereoGainRamp};
-use audivane_dsp_core::varispeed::Varispeed;
+use audivane_dsp_core::level::gain::{MuteRamp, StereoGainRamp};
+use audivane_dsp_core::output::dac_headroom::DacHeadroom;
+use audivane_dsp_core::output::dither::TpdfDither;
+use audivane_dsp_core::time::drift::FRAME;
+use audivane_dsp_core::time::varispeed::Varispeed;
 use audivane_protocol::RateRatio;
 use block::out_rate;
 use std::sync::Arc;
@@ -46,16 +38,44 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use swap::Transition;
 
 pub use chain::ActiveChain;
-pub(crate) use chain::{DspIn, handover_budget, warm_ring_cap};
+pub(crate) use chain::{
+    DspIn, FollowerSwapWindow, SerialHandover, SwapRender, handover_budget, warm_ring_cap,
+};
 pub use cmd::{PendingSwap, PlayMode, RtDspCmd, SelfTestJob};
 pub use meters::{MAX_METER_CHANNELS, MeterBank};
-pub(crate) use swap::{OutFade, SerialFadeIn, SwapPhase};
+pub(crate) use swap::{
+    OutFade, SWAP_CROSSFADE_MS, SWAP_FADE_HALF_MS, SerialFadeIn, SwapFade, SwapPhase,
+};
 pub use volume::{SharedVolume, VolumeTarget};
 
 const RECYCLE_STASH_CAP: usize = 4;
 /// Recent load calibration landings the processor keeps for chains still
 /// on their way ([`RtDspCmd::LoadCalibration`]).
 pub(crate) const LOAD_LANDED: usize = 4;
+
+/// The producer and consumer count the same FIFO of successful selects.
+/// Clearing a pair retires its commands without enqueueing an audible
+/// switch on the outgoing chain. Selections within a pair keep their order.
+#[derive(Clone, Default)]
+pub(super) struct AbSelectCursor {
+    count: u64,
+    retired_through: Arc<AtomicU64>,
+}
+
+impl AbSelectCursor {
+    pub(super) fn sent(&mut self) {
+        self.count += 1;
+    }
+
+    pub(super) fn retire_pair(&self) {
+        self.retired_through.store(self.count, Ordering::Release);
+    }
+
+    fn receive(&mut self) -> bool {
+        self.count += 1;
+        self.count > self.retired_through.load(Ordering::Acquire)
+    }
+}
 
 /// Real-time audio processor bridging `PlatformDriver` and `dsp-core`.
 pub struct DaemonProcessor {
@@ -88,13 +108,14 @@ pub struct DaemonProcessor {
     hold_outgoing: bool,
     max_block: usize,
     active_rate: u32,
-    /// The device ratio of the last update or block ([`Self::dsp_active`]).
+    /// The device ratio of the last update or block ([`Self::plays_active`]).
     running_ratio: RateRatio,
     /// Input position the next DSP block starts at (the driver's frame
     /// grid; see `EngineAudioProcessor::process_block`). New chains join
     /// the stream here.
     next_pos: u64,
     ab_side: Arc<AtomicU8>,
+    ab_selects: Option<AbSelectCursor>,
     shared_volume: Arc<SharedVolume>,
     volume_gen: u64,
     volume_target: VolumeTarget,
@@ -126,8 +147,8 @@ pub struct DaemonProcessor {
     /// begun: it waits while the swap phase is busy or a transition holds
     /// it for its switch.
     held_swap: Option<PendingSwap>,
-    /// Graph frames of the last block: the period a swap's handover is
-    /// budgeted against ([`handover_budget`]).
+    /// Negotiated period. Use the latest block only without a live PCM.
+    device_period: Option<u32>,
     period_frames: usize,
     /// Multi-device: the followers' tee, the master's position at the DAC,
     /// the command log and the alignment delay (`tee`). Inert until a
@@ -136,7 +157,7 @@ pub struct DaemonProcessor {
     /// Measurement playback (`measure_play`): the mute of other streams
     /// and the file on the routed channels. Inert until a job is posted.
     measure: MasterMeasure,
-    /// The output's virtual DAC headroom ([`audivane_dsp_core::dac_headroom`]):
+    /// The output's virtual DAC headroom ([`audivane_dsp_core::output::dac_headroom`]):
     /// every chain it plays reads and learns it; reset with the stream.
     dac_headroom: Arc<DacHeadroom>,
     /// The latest [`RtDspCmd::LoadCalibration`] landings (key, dB; key 0:
@@ -192,6 +213,7 @@ impl DaemonProcessor {
             running_ratio: RateRatio::ONE,
             next_pos: 0,
             ab_side,
+            ab_selects: None,
             shared_volume: Arc::new(SharedVolume::default()),
             volume_gen: 0,
             volume_target: VolumeTarget::default(),
@@ -212,6 +234,7 @@ impl DaemonProcessor {
             vs: VarispeedRt::inert(),
             transition: Transition::Idle,
             held_swap: None,
+            device_period: None,
             period_frames: 0,
             tee: TeeRt::inert(),
             measure: MasterMeasure::inert(channels),
@@ -318,7 +341,7 @@ impl DaemonProcessor {
     /// varispeed stages (after [`Self::with_varispeed`]).
     pub fn with_stretch_recycle(
         mut self,
-        recycle: rtrb::Producer<Box<audivane_dsp_core::tempo::TempoStretch>>,
+        recycle: rtrb::Producer<Box<audivane_dsp_core::time::tempo::TempoStretch>>,
     ) -> Self {
         self.vs =
             std::mem::replace(&mut self.vs, VarispeedRt::inert()).with_stretch_recycle(recycle);
@@ -456,6 +479,14 @@ impl DaemonProcessor {
         self.active_generation
     }
 
+    /// Connect the builder before either end of the command ring runs.
+    /// A standalone processor receives its selections from the ring alone.
+    pub(super) fn bind_ab_selects(&mut self) -> AbSelectCursor {
+        let sent = AbSelectCursor::default();
+        self.ab_selects = Some(sent.clone());
+        sent
+    }
+
     pub(crate) fn with_requested_swap_seq(mut self, sequence: Arc<AtomicU64>) -> Self {
         self.requested_swap_seq = Some(sequence);
         self
@@ -507,10 +538,12 @@ impl DaemonProcessor {
         self.active_swap_seq
     }
 
+    #[cfg(test)]
     pub fn swap_drain_paused_handle(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.swap_drain_paused)
     }
 
+    #[cfg(test)]
     pub fn set_swap_drain_paused(&self, paused: bool) {
         self.swap_drain_paused.store(paused, Ordering::Release);
     }

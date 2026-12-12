@@ -3,8 +3,8 @@
 //! Own test binary: it reads this process's resident set size.
 #![cfg(target_os = "linux")]
 
-use audivane_dsp_core::filter_design::automatic_design_uncached;
-use audivane_dsp_core::resample::ManualConfig;
+use audivane_dsp_core::upsampling::design::auto::automatic_design_uncached;
+use audivane_dsp_core::upsampling::resample::ManualConfig;
 use audivane_protocol::{BandSpec, FilterErrorBudget, FilterPhase, RateTarget};
 
 fn rss_kib() -> usize {

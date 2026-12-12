@@ -1,0 +1,129 @@
+/* ---------- top bar ---------- */
+.top {
+  grid-area: top;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px;
+  padding: 8px 16px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  position: relative; z-index: 20;
+}
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; letter-spacing: .01em; margin-right: 2px; white-space: nowrap; }
+.brand svg { width: 24px; height: 24px; color: var(--accent); }
+.brand svg.wordmark { width: auto; height: 14px; color: var(--fg); }
+.brand .wordmark-product { fill: var(--accent); }
+.top-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.preset { position: relative; display: flex; gap: 6px; }
+.preset-btn { min-width: 172px; justify-content: space-between; }
+.preset-btn .name { max-width: 150px; }
+.preset-btn .name { overflow: hidden; text-overflow: ellipsis; max-width: 170px; }
+.preset.page { gap: 4px; }
+.preset.page .preset-btn { min-width: 0; max-width: 200px; gap: 6px; }
+.preset.page .preset-btn .name { max-width: 150px; white-space: nowrap; }
+.menu.page-presets { top: 32px; width: 270px; }
+.menu .preset-parts { border: 0; margin: 0; padding: 2px 8px 6px; display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; font-size: 12px; color: var(--muted); }
+.menu .preset-parts legend { grid-column: 1 / -1; padding: 0 0 2px; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--faint); }
+.menu .preset-parts legend .link-btn { font-size: 11px; text-transform: none; letter-spacing: 0; }
+.menu .preset-parts label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.dirty { width: 7px; height: 7px; border-radius: 50%; background: var(--warn); flex: none; }
+.menu {
+  position: absolute; top: 38px; left: 0; z-index: 40; width: 300px; max-height: min(560px, calc(100vh - 80px)); overflow: auto;
+  background: var(--raised); border: 1px solid var(--line-strong); border-radius: 10px;
+  box-shadow: var(--shadow); padding: 6px;
+}
+.menu .label { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--faint); padding: 6px 8px 4px; }
+.menu .item {
+  width: 100%; text-align: left; border: 0; background: transparent; border-radius: 6px;
+  padding: 7px 8px; display: flex; align-items: center; gap: 8px; cursor: pointer;
+}
+.menu .item:hover:not(:disabled), .menu .item:focus-visible { background: var(--accent-soft); outline: none; }
+.menu .item:disabled { color: var(--faint); cursor: default; }
+.menu .item .check { width: 14px; flex: none; color: var(--accent); }
+.menu .item .sub { margin-left: auto; color: var(--faint); font-size: 12px; white-space: nowrap; }
+.menu .item.danger { color: var(--bad); }
+.menu hr { border: 0; border-top: 1px solid var(--line); margin: 6px 0; }
+.menu .inline-form { display: flex; gap: 6px; padding: 4px; }
+.menu .inline-form input { flex: 1; min-width: 0; height: 30px; }
+.menu .note { padding: 6px 8px; color: var(--muted); font-size: 12px; }
+.menu .confirm { padding: 6px 8px; display: flex; flex-direction: column; gap: 8px; }
+.menu .confirm .row { gap: 6px; }
+
+.ab button { font-weight: 600; min-width: 34px; justify-content: center; }
+.bypass { font-weight: 500; }
+.bypass[aria-pressed="true"] { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
+
+.ctl { display: flex; align-items: center; gap: 8px; min-height: 32px; }
+.ctl label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .08em; }
+.ctl output { min-width: 58px; text-align: right; font-size: 12px; }
+.ctl .hw { font-size: 10px; padding: 1px 5px; border-radius: 4px; border: 1px solid var(--ok); color: var(--ok); letter-spacing: .05em; }
+.ctl .sw { font-size: 9.5px; padding: 1px 4px; border-radius: 4px; border: 1px solid var(--line); color: var(--faint); letter-spacing: .05em; cursor: help; }
+.ctl .hw { cursor: help; }
+.held { font-size: 10.5px; color: var(--muted); white-space: nowrap; cursor: help; }
+.clip-warn { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+
+/* Fine sliders: the travel is tapered, the value is always dB. */
+.fine { display: inline-flex; align-items: center; gap: 8px; }
+.fine-slider {
+  width: 110px; height: 22px; flex: none; display: flex; align-items: center;
+  cursor: pointer; touch-action: none; border-radius: 6px;
+}
+.fine-slider:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.fine-slider[aria-disabled="true"] { opacity: .45; cursor: default; }
+.fine-track { position: relative; width: 100%; height: 4px; border-radius: 2px; background: var(--line); }
+.fine-fill { position: absolute; top: 0; bottom: 0; border-radius: 2px; background: var(--accent); }
+.fine-knob {
+  position: absolute; top: 50%; width: 12px; height: 12px; margin-left: -6px; transform: translateY(-50%);
+  border-radius: 50%; background: var(--raised); border: 2px solid var(--accent);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .28); pointer-events: none;
+}
+/* An informational tick on the track (the amp's clip point on the volume). */
+.fine-mark {
+  position: absolute; top: -4px; bottom: -4px; width: 2px; margin-left: -1px;
+  border-radius: 1px; background: var(--warn);
+}
+/* Past the clip marker: the range where a full-scale recording clips the amp. */
+.fine-over {
+  position: absolute; top: -2px; bottom: -2px; right: 0; border-radius: 2px;
+  background: repeating-linear-gradient(135deg, var(--warn-soft) 0 3px, transparent 3px 6px);
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+}
+.vol-col { display: flex; flex-direction: column; justify-content: center; gap: 0; min-height: 32px; }
+.vol-col .fine-slider { height: 18px; width: clamp(200px, 14vw, 400px); }
+.vol-cap { display: flex; gap: 10px; font-size: 10.5px; line-height: 12px; color: var(--faint); white-space: nowrap; max-width: 274px; overflow: hidden; }
+.vol-cap > span { overflow: hidden; text-overflow: ellipsis; }
+.vol-cap .c { flex: none; }
+.vol-cap .c { color: var(--warn); }
+.fine output { cursor: text; }
+.fine-input {
+  width: 64px; height: 24px; border-radius: 6px; border: 1px solid var(--accent);
+  background: var(--panel-2); padding: 0 4px; font-family: var(--mono); font-size: 12px; text-align: right;
+}
+#bal { width: 90px; }
+
+.theme-menu { position: relative; }
+.menu.right { left: auto; right: 0; width: 240px; }
+.menu.page-presets.right { width: 270px; }
+.swatch.big { width: 16px; height: 16px; }
+.swatch { width: 12px; height: 12px; border-radius: 50%; border: 1px solid rgba(128, 128, 128, .45); flex: none; }
+.sw-system { background: linear-gradient(135deg, #f3f5f8 0 50%, #171719 50% 100%); }
+.sw-dark { background: #171719; }
+.sw-light { background: #f3f5f8; }
+
+/* Global preset preview: what a load replaces and clears, before Apply. */
+/* Long names wrap; a global entry's scope drops below its name when they do not fit. */
+.preset .menu .item { overflow-wrap: anywhere; }
+.preset:not(.page) .menu .item[role="menuitemradio"] { flex-wrap: wrap; row-gap: 2px; }
+.menu .preset-preview { display: flex; flex-direction: column; gap: 6px; outline: none; }
+.menu .preset-preview .label { padding-bottom: 0; }
+.menu .preset-preview .pv-name { padding: 0 8px; font-weight: 600; overflow-wrap: anywhere; }
+.menu .preset-preview .pv-target { padding: 0 8px; color: var(--muted); font-size: 12px; }
+.menu .preset-preview .pv-head { padding: 2px 8px 0; font-size: 12px; color: var(--muted); }
+.menu .preset-preview .pv-parts { list-style: none; margin: 0; padding: 0 8px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.menu .preset-preview .pv-parts li { display: flex; flex-direction: column; gap: 1px; }
+.menu .preset-preview .pv-clears { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.menu .preset-preview .pv-clears .dirty { display: inline-block; margin: 0 4px 1px 2px; vertical-align: middle; }
+.menu .preset-preview .pv-lost { color: var(--warn); }
+.menu .preset-preview p { margin: 0; }
+.menu .preset-preview .note { padding: 0 8px; }
+.menu .preset-preview .pv-warn { padding: 0 8px; font-size: 12px; color: var(--warn); overflow-wrap: anywhere; }
+.menu .preset-preview .pv-actions { position: sticky; bottom: -6px; padding: 6px 8px; margin: 0 -6px -6px; background: var(--raised); border-top: 1px solid var(--line); gap: 6px; }

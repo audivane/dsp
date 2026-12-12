@@ -6,7 +6,7 @@
 // never shows the old value in between.
 
 import { useEffect, useRef, useState } from "react";
-import { WHEEL_HINT, WHEEL_IDLE_MS, WheelAccumulator, attachSliderWheelGate, wheelDirection } from "./sliderWheel";
+import { WHEEL_HINT, WHEEL_IDLE_MS, WheelAccumulator, attachSliderWheelGate, wheelNotchPx, wheelDirection } from "./sliderWheel";
 import { stepValue } from "./valueSliderKeys";
 
 /** How long a committed value stays shown when `onCommit` returns no promise and `value` never reaches it, ms. */
@@ -89,7 +89,7 @@ export function StepSlider({
     const gate = attachSliderWheelGate(el);
     const onWheel = (e: WheelEvent) => {
       if (e.ctrlKey || now.current.disabled) return;
-      const dir = wheelDirection(e.deltaY, e.deltaX);
+      const dir = wheelDirection(wheelNotchPx(e));
       if (dir === 0) return;
       const ts = performance.now();
       if (!gate.canTakeWheel(ts)) {
@@ -102,7 +102,7 @@ export function StepSlider({
         wheelAcc.current.reset();
         return;
       }
-      const { steps } = wheelAcc.current.push(e.deltaY, e.deltaMode, ts, e.deltaX);
+      const { steps } = wheelAcc.current.pushPx(wheelNotchPx(e), ts);
       if (steps === 0) return;
       const next = stepValue(steps, cur, r);
       if (next === cur) return;

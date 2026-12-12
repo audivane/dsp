@@ -4,53 +4,92 @@
 use super::align::{ALIGN_FADE_MS, AlignDelay};
 use super::command::{CommandLog, PlaybackState, PlaybackStateSlot, VsCommand};
 use super::limits::{
-    MAX_ALIGN_MS, MAX_FOLLOWERS, MAX_LEAD_MS, QUIET_MARGIN_MS, max_align_frames, max_comp_frames,
-    ms_frames,
+    MAX_ALIGN_MS, MAX_LEAD_MS, QUIET_MARGIN_MS, max_align_frames, max_comp_frames, ms_frames,
 };
 use super::position::{
     MasterPoint, MasterPositionSlot, STEP_MIN, STEP_UNIT_SHIFT, StageView, encode_pos, fixed,
 };
 use super::ring::TeeWriter;
 use crate::engine::processor::SharedVolume;
-use audivane_dsp_core::drift::{FRAME, MAP_LEN, PositionMap, Reading};
+use audivane_dsp_core::time::drift::{FRAME, MAP_LEN, PositionMap, Reading};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// Retired parts the RT side can hold while the recycle queue is full.
-const STASH: usize = MAX_FOLLOWERS + 2;
+pub(super) const QUEUE_LEN: usize = 16;
+pub(super) const SHRINK_ACCEPTED: u64 = 1 << 63;
 
-// ---------------------------------------------------------------------------
-// The RT side.
-
-/// What the control side sends the processor's tee slot.
-pub enum TeeCmd {
-    /// A follower's ring in slot `slot` (`< MAX_FOLLOWERS`).
-    Attach { slot: usize, writer: Box<TeeWriter> },
-    /// Stop writing slot `slot` (its writer retires).
-    Detach { slot: usize },
-    /// The delay line (replaces one installed).
-    InstallDelay(Box<AlignDelay>),
-    /// Fade the delay to zero, then retire the line.
-    RemoveDelay,
-    /// The master's alignment delay, ms (capped at [`MAX_ALIGN_MS`]).
-    /// `quiet`: a shrink, applied only once the delay line's history has
-    /// been silent for the longer of the two delays plus
-    /// [`QUIET_MARGIN_MS`] (at once after a restart: a pause, a new
-    /// stream), never during a measurement; until then the alignment holds
-    /// and a later one replaces it. Without `quiet` it applies now and
-    /// drops a shrink waiting.
-    SetAlign { ms: f64, quiet: bool },
-    /// The master's chain compensation, graph frames (capped at
-    /// [`MAX_COMP_MS`](super::limits::MAX_COMP_MS)): on top of the alignment, in the same delay line,
-    /// but a chain latency to the followers, not a step
-    /// ([`TeeShared::comp_frames`]).
-    SetComp { frames: usize },
+/// New attachments own their writer. A surviving attachment arrives
+/// empty and takes its live writer from the previous list.
+pub(super) struct Output {
+    pub id: u64,
+    pub writer: Option<Box<TeeWriter>>,
 }
 
-/// What the processor's tee slot hands back to be freed off the RT thread.
-pub enum TeeRetired {
-    Writer(Box<TeeWriter>),
-    Delay(Box<AlignDelay>),
+pub(super) struct Topology {
+    pub outputs: Box<[Output]>,
+    /// Supplied on transitions from zero to one or more outputs.
+    pub delay: Option<Box<AlignDelay>>,
+}
+
+impl Topology {
+    fn install(
+        mut self,
+        live: &mut Box<[Output]>,
+        delay: &mut Option<Box<AlignDelay>>,
+    ) -> TeeRetired {
+        // Increasing IDs put all new attachments after the survivors.
+        // Removed writers stay in the old allocation.
+        let mut next = self.outputs.iter_mut().peekable();
+        for old in live.iter_mut() {
+            if let Some(row) = next.next_if(|row| row.id == old.id) {
+                std::mem::swap(&mut row.writer, &mut old.writer);
+            }
+        }
+        debug_assert!(next.all(|row| row.writer.is_some()));
+        std::mem::swap(live, &mut self.outputs);
+
+        // Reattachment during fade-out keeps the live line and its
+        // history. Return the unused fresh line in the same record.
+        if delay.is_none() {
+            std::mem::swap(delay, &mut self.delay);
+        }
+        TeeRetired {
+            _outputs: Some(self.outputs),
+            _delay: self.delay,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DelayChanges {
+    /// The last follower left, possibly followed by a new group in the
+    /// same edit. Discard the previous group's scheduled step.
+    pub reset: bool,
+    pub align_ms: Option<f64>,
+    pub comp_frames: Option<usize>,
+    /// A ticket and target in ms. A later alignment cancels this request.
+    pub shrink: Option<(u64, f64)>,
+}
+
+impl DelayChanges {
+    pub fn is_empty(&self) -> bool {
+        !self.reset
+            && self.align_ms.is_none()
+            && self.comp_frames.is_none()
+            && self.shrink.is_none()
+    }
+}
+
+/// One control edit, optionally replacing the entire set of outputs.
+pub struct TeeCmd {
+    pub(super) topology: Option<Topology>,
+    pub(super) changes: DelayChanges,
+}
+
+/// Storage returned together for destruction on the control thread.
+pub struct TeeRetired {
+    _outputs: Option<Box<[Output]>>,
+    _delay: Option<Box<AlignDelay>>,
 }
 
 /// The handles followers read (shared with the RT side).
@@ -68,6 +107,8 @@ pub struct TeeShared {
     /// The master's alignment the RT side applies, ms (`f64` bits): a
     /// shrink waiting for silence shows here once it lands.
     pub align_ms: Arc<AtomicU64>,
+    /// The current shrink ticket, with the top bit set once RT claims it.
+    pub(super) shrink_ticket: Arc<AtomicU64>,
     /// How long the master's stage holds a speed command back (ms, `f64`
     /// bits; set by the control side from the followers' leads), so each
     /// follower reads its log entry before its stage reaches it.
@@ -150,15 +191,14 @@ struct Span {
 pub struct TeeRt {
     rx: Option<rtrb::Consumer<TeeCmd>>,
     recycle: Option<rtrb::Producer<TeeRetired>>,
-    stash: [Option<TeeRetired>; STASH],
-    outs: [Option<Box<TeeWriter>>; MAX_FOLLOWERS],
+    outs: Box<[Output]>,
     active: bool,
     delay: Option<Box<AlignDelay>>,
     retire_delay: bool,
     align_ms: f64,
     /// A shrink of the alignment waiting for silence, ms; a measurement
     /// runs (it holds it).
-    align_quiet: Option<f64>,
+    align_quiet: Option<(f64, u64)>,
     measuring: bool,
     /// The alignment part of the delay applied (frames), and a change of
     /// it scheduled at a source index (announced: [`TeeShared::step_announce`]);
@@ -234,8 +274,7 @@ impl TeeRt {
         Self {
             rx,
             recycle,
-            stash: std::array::from_fn(|_| None),
-            outs: std::array::from_fn(|_| None),
+            outs: Box::default(),
             active: false,
             delay: None,
             retire_delay: false,
@@ -278,49 +317,6 @@ impl TeeRt {
     #[inline]
     pub fn is_active(&self) -> bool {
         self.active
-    }
-
-    /// Retired parts still held on the RT thread (tests).
-    pub fn stash_len(&self) -> usize {
-        self.stash.iter().filter(|s| s.is_some()).count()
-    }
-
-    fn flush_stash(&mut self) {
-        let Some(tx) = self.recycle.as_mut() else {
-            return;
-        };
-        for slot in &mut self.stash {
-            if let Some(r) = slot.take()
-                && let Err(rtrb::PushError::Full(r)) = tx.push(r)
-            {
-                *slot = Some(r);
-                break;
-            }
-        }
-    }
-
-    fn can_retire(&self) -> bool {
-        self.recycle.as_ref().is_some_and(|tx| tx.slots() > 0)
-            || self.stash.iter().any(Option::is_none)
-    }
-
-    fn retire(&mut self, r: TeeRetired) {
-        let r = match self.recycle.as_mut() {
-            Some(tx) => match tx.push(r) {
-                Ok(()) => return,
-                Err(rtrb::PushError::Full(r)) => r,
-            },
-            None => r,
-        };
-        for slot in &mut self.stash {
-            if slot.is_none() {
-                *slot = Some(r);
-                return;
-            }
-        }
-        // Not reached (a command is taken only with room to retire).
-        debug_assert!(false, "tee recycle queue and stash full");
-        std::mem::forget(r);
     }
 
     /// The alignment at the running rate, frames: the request, at most
@@ -485,13 +481,13 @@ impl TeeRt {
         self.measuring = on;
     }
 
-    /// Apply the shrink waiting ([`TeeCmd::SetAlign`] `quiet`) once the
-    /// delay line's history is silent for long enough.
+    /// Apply a pending shrink once the delay line's history has been
+    /// silent for both delays plus [`QUIET_MARGIN_MS`].
     fn try_quiet(&mut self) {
-        let Some(ms) = self.align_quiet else {
+        let Some((ms, ticket)) = self.align_quiet else {
             return;
         };
-        if self.measuring {
+        if self.measuring || self.shared.shrink_ticket.load(Ordering::Acquire) != ticket {
             return;
         }
         let quiet = match self.delay.as_deref() {
@@ -504,7 +500,18 @@ impl TeeRt {
                 d.quiet_frames() >= need as u64
             }
         };
-        if quiet {
+        if quiet
+            && self
+                .shared
+                .shrink_ticket
+                .compare_exchange(
+                    ticket,
+                    ticket | SHRINK_ACCEPTED,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
             // In silence the step is not heard on any device: at once.
             self.align_quiet = None;
             self.align_ms = ms;
@@ -519,66 +526,68 @@ impl TeeRt {
 
     /// Drain the control queue (RT, from `poll_updates`), at `graph_rate`.
     pub fn poll_cmds(&mut self, graph_rate: u32) {
-        self.flush_stash();
         let rate = graph_rate.max(8_000);
         let mut changed = rate != self.rate;
         self.rate = rate;
         if self.shared.graph_rate.load(Ordering::Relaxed) != rate {
             self.shared.graph_rate.store(rate, Ordering::Relaxed);
         }
-        while self.can_retire() {
-            let Some(cmd) = self.rx.as_mut().and_then(|rx| rx.pop().ok()) else {
-                break;
-            };
-            changed = true;
-            match cmd {
-                TeeCmd::Attach { slot, writer } => {
-                    if slot >= MAX_FOLLOWERS {
-                        self.retire(TeeRetired::Writer(writer));
-                    } else if let Some(old) = self.outs[slot].replace(writer) {
-                        self.retire(TeeRetired::Writer(old));
-                    }
+        let mut reset = false;
+        if let (Some(rx), Some(recycle)) = (&mut self.rx, &mut self.recycle) {
+            // Snapshot the work so a concurrent producer cannot extend this
+            // poll. Reserve a return slot before accepting any ownership.
+            for _ in 0..rx.slots().min(QUEUE_LEN) {
+                let Ok(entry) = recycle.write_chunk_uninit(1) else {
+                    break;
+                };
+                let Ok(TeeCmd { topology, changes }) = rx.pop() else {
+                    break;
+                };
+                changed = true;
+                if let Some(topology) = topology {
+                    let retired = topology.install(&mut self.outs, &mut self.delay);
+                    self.retire_delay = self.outs.is_empty() && self.delay.is_some();
+                    entry.fill_from_iter([retired]);
                 }
-                TeeCmd::Detach { slot } => {
-                    if let Some(old) = self.outs.get_mut(slot).and_then(Option::take) {
-                        self.retire(TeeRetired::Writer(old));
-                    }
+                reset |= changes.reset;
+                if let Some(ms) = changes.align_ms {
+                    self.align_quiet = None;
+                    self.align_ms = ms;
                 }
-                TeeCmd::InstallDelay(d) => {
-                    self.retire_delay = false;
-                    if let Some(old) = self.delay.replace(d) {
-                        self.retire(TeeRetired::Delay(old));
-                    }
+                if let Some(frames) = changes.comp_frames {
+                    self.comp_want = frames;
                 }
-                TeeCmd::RemoveDelay => self.retire_delay = true,
-                TeeCmd::SetAlign { ms, quiet } => {
-                    let ms = if ms.is_finite() { ms.max(0.0) } else { 0.0 };
-                    if quiet {
-                        self.align_quiet = Some(ms);
-                    } else {
-                        self.align_quiet = None;
-                        self.align_ms = ms;
-                    }
+                if let Some((ticket, ms)) = changes.shrink {
+                    self.align_quiet = Some((ms, ticket));
                 }
-                TeeCmd::SetComp { frames } => self.comp_want = frames,
             }
+        }
+        if reset {
+            self.align_due = None;
+            self.announce_clear = false;
+            self.shared.step_announce.store(0, Ordering::Release);
+        }
+        let active = !self.outs.is_empty();
+        if active != self.active || (reset && active) {
+            self.active = active;
+            self.clear_position();
         }
         if changed {
             self.apply_align();
         }
         self.try_quiet();
+        // This return is independent of any edit. Leave an identity line
+        // installed until control has made room to take it back.
         if self.retire_delay
             && self.delay.as_ref().is_some_and(|d| d.is_identity())
-            && self.can_retire()
-            && let Some(d) = self.delay.take()
+            && let Some(recycle) = &mut self.recycle
+            && let Ok(entry) = recycle.write_chunk_uninit(1)
         {
             self.retire_delay = false;
-            self.retire(TeeRetired::Delay(d));
-        }
-        let active = self.outs.iter().any(Option::is_some);
-        if active != self.active {
-            self.active = active;
-            self.clear_position();
+            entry.fill_from_iter([TeeRetired {
+                _outputs: None,
+                _delay: self.delay.take(),
+            }]);
         }
     }
 
@@ -605,8 +614,10 @@ impl TeeRt {
     /// Write a block of source frames (interleaved, `channels`) carrying
     /// indices from `index` to every follower's ring.
     pub fn write(&mut self, index: u64, block: &[f32], channels: usize) {
-        for w in self.outs.iter_mut().flatten() {
-            if w.channels() == channels {
+        for row in &mut self.outs {
+            if let Some(w) = &mut row.writer
+                && w.channels() == channels
+            {
                 w.write(index, block);
             }
         }

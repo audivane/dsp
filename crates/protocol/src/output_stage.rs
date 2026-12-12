@@ -496,7 +496,7 @@ pub struct LoadPreset {
 pub fn output_stage_presets() -> &'static [OutputStagePreset] {
     static PRESETS: std::sync::OnceLock<Vec<OutputStagePreset>> = std::sync::OnceLock::new();
     PRESETS.get_or_init(|| {
-        serde_json::from_str(include_str!("harmonics_output_stages.json"))
+        serde_json::from_str(include_str!("../catalog/harmonics_output_stages.json"))
             .expect("harmonics_output_stages.json parses")
     })
 }
@@ -510,7 +510,7 @@ pub fn output_stage_preset(id: &str) -> Option<&'static OutputStagePreset> {
 pub fn load_presets() -> &'static [LoadPreset] {
     static LOADS: std::sync::OnceLock<Vec<LoadPreset>> = std::sync::OnceLock::new();
     LOADS.get_or_init(|| {
-        serde_json::from_str(include_str!("harmonics_loads.json"))
+        serde_json::from_str(include_str!("../catalog/harmonics_loads.json"))
             .expect("harmonics_loads.json parses")
     })
 }

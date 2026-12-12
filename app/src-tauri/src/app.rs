@@ -211,8 +211,6 @@ pub fn run() {
             commands::overlays_list,
             commands::overlay_save,
             commands::overlay_delete,
-            commands::eq_response,
-            commands::eq_auto_preamp,
             commands::impedance_import,
             windows::popup_hide,
             windows::show_main_window,
@@ -256,6 +254,11 @@ pub fn run() {
             let state = shared.clone();
             let h = handle.clone();
             let sink = Arc::new(move |msg: SubMsg| {
+                // Meter and spectrum frames go straight to the main window:
+                // nothing below reads them.
+                let Some(msg) = state.hub.take_frame(msg) else {
+                    return;
+                };
                 state.hub.on_message(&msg);
                 if let SubMsg::Event(v) = &msg
                     && v.get("event").and_then(Value::as_str) == Some("status")

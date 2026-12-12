@@ -5,11 +5,13 @@ use super::pipeline::Pipeline;
 use super::tail::ChannelTail;
 use super::{AbChain, Chain, MAX_CHANNELS};
 use crate::Stage;
-use crate::biquad::Eq;
-use crate::crossfeed::Crossfeed;
-use crate::dc_block::DcBlock;
+use crate::chain::workers::{Lane, LaneWork};
+use crate::eq::biquad::Eq;
+use crate::eq::dc_block::DcBlock;
 use crate::harmonics::Harmonics;
-use crate::workers::Lane;
+use crate::harmonics::layer::input_hp::InputHighPass;
+use crate::harmonics::process::InputHighPassSnapshot;
+use crate::stereo::crossfeed::Crossfeed;
 use std::f64::consts::PI;
 
 /// The stages before the convolution of the chain an upstream edit
@@ -232,7 +234,8 @@ impl Pipeline {
                 }
                 fits
             }
-            _ => false,
+            // One side split: the EQ and room filters must all be whole.
+            (Some(split), None) | (None, Some(split)) => split.input_filters_whole(),
         };
         // What starts fresh, and how slowly it settles (lanes not taken
         // over: everything, as built).
@@ -305,7 +308,7 @@ impl Pipeline {
                     _ => false,
                 }
         };
-        let same_split = match (&self.split, &from.split) {
+        let same_split = match (&mut self.split, &mut from.split) {
             (None, None) => true,
             (Some(d), Some(s)) => {
                 !s.stalled
@@ -319,7 +322,10 @@ impl Pipeline {
                     && !d.poisoned()
                     && !s.poisoned()
             }
-            _ => false,
+            // Room history alone moves with whole input filters.
+            (Some(split), None) | (None, Some(split)) => {
+                !keep_output && split.input_filters_whole()
+            }
         };
         self.has_conv == from.has_conv
             && self.channels == from.channels
@@ -375,7 +381,7 @@ impl Pipeline {
     /// stays exactly 0 for a hold of [`SETTLE_TIME_CONSTANTS`] time constants
     /// of the slowest fresh section (to -60 dB of its start-up: the fresh
     /// sections run on the live input meanwhile, unheard), then the edit
-    /// fades in over `fade_min`, or as long as the IR's [`crate::fade_bound::FadeBound`] asks
+    /// fades in over `fade_min`, or as long as the IR's [`crate::convolution::fade_bound::FadeBound`] asks
     /// (no hold or fade when nothing before the convolution changed). False,
     /// with nothing of `from` changed, when it cannot
     /// ([`Self::can_take_over`]), the hold passes `settle_max` or no measured
@@ -526,12 +532,17 @@ impl Pipeline {
                         )
                     }
                 };
-                crate::fade_bound::weighted_edit_size(old, new, weights, &mut self.edit_buf);
+                crate::convolution::fade_bound::weighted_edit_size(
+                    old,
+                    new,
+                    weights,
+                    &mut self.edit_buf,
+                );
             } else {
                 // A changed DC block or crossfeed: their part taken at
                 // twice full scale (no response kept for them).
                 let flat = if dc_kept && cf_kept { 0.0 } else { 2.0 };
-                crate::fade_bound::edit_size(old, new, flat, &mut self.edit_buf);
+                crate::convolution::fade_bound::edit_size(old, new, flat, &mut self.edit_buf);
             }
             let Some((l, t)) = bound.fade_len(&self.edit_buf) else {
                 return false;
@@ -740,8 +751,8 @@ impl Chain {
         let (d, s) = (&mut self.pipeline, &mut from.pipeline);
         let mut up_latency: f64 = 0.0;
         let mut move_up =
-            |dst: &mut Option<Box<dyn crate::presets::UpsamplerRuntime>>,
-             src: &mut Option<Box<dyn crate::presets::UpsamplerRuntime>>| {
+            |dst: &mut Option<Box<dyn crate::upsampling::presets::UpsamplerRuntime>>,
+             src: &mut Option<Box<dyn crate::upsampling::presets::UpsamplerRuntime>>| {
                 if keep_up {
                     std::mem::swap(dst, src);
                 } else if let Some(up) = dst {
@@ -808,7 +819,7 @@ impl Chain {
     /// (held at the old side until the sections that start fresh settle,
     /// [`SETTLE_TIME_CONSTANTS`] time constants of the slowest, up to
     /// [`UPSTREAM_SETTLE_MAX_MS`]; then [`UPSTREAM_FADE_MIN_MS`] at least,
-    /// or as long as the IR's [`crate::fade_bound::FadeBound`] asks for this edit, up to
+    /// or as long as the IR's [`crate::convolution::fade_bound::FadeBound`] asks for this edit, up to
     /// [`UPSTREAM_FADE_BOUND_MAX_MS`]). It plays on `from`'s output
     /// (without an upsampler or harmonics, whose filters reach ahead of
     /// their reported latency, its first `hold + latency + 1` output frames
@@ -817,7 +828,7 @@ impl Chain {
     /// at once, no warm-up. Each tap of the IR hears the fade at its own
     /// delay, so it is close to a crossfade of the two chains' outputs only
     /// as the bound allows: an edit whose bound stays over
-    /// [`crate::fade_bound::FADE_TRANSIENT_MAX`] at the longest fade is not
+    /// [`crate::convolution::fade_bound::FADE_TRANSIENT_MAX`] at the longest fade is not
     /// taken over. `from` is left with stages of no use (drop it off the
     /// audio thread). `max_copy_bytes` bounds the state copied (a measured
     /// crossfeed's, [`Crossfeed::state_bytes`]). A measured stage whose
@@ -858,7 +869,7 @@ impl Chain {
 
     /// The last upstream takeover's fade ([`Self::take_over_upstream`]):
     /// its length (input frames) and the bound on how far it can take the
-    /// output past both settings' ([`crate::fade_bound::FadeBound`], FS); `None` when nothing
+    /// output past both settings' ([`crate::convolution::fade_bound::FadeBound`], FS); `None` when nothing
     /// before the convolution changed.
     pub fn upstream_fade(&self) -> Option<(usize, f64)> {
         self.pipeline.fade_chosen
@@ -902,57 +913,68 @@ impl Chain {
     }
 }
 
-/// Channel `c`'s Harmonics in `p`, wherever it runs (the whole stage, an
-/// overlap job or a channel tail), with that channel's index there. `None`
-/// for a channel without one, or while a worker holds it.
-fn harmonics_of_channel(p: &mut Pipeline, c: usize) -> Option<(&mut Harmonics, usize)> {
-    if c >= p.channels {
-        return None;
-    }
-    if p.harmonics.is_some() {
-        return p.harmonics.as_mut().map(|h| (h, c));
-    }
-    fn job(split: &mut super::tail::SplitTail, c: usize) -> Option<&mut Harmonics> {
-        split
-            .overlap
-            .as_mut()?
-            .jobs
-            .as_mut()?
-            .get_mut(c)?
-            .get_mut()?
-            .tail
-            .harmonics
-            .as_mut()
-    }
-    let split = p.split.as_mut()?;
-    if job(split, c).is_some() {
-        return job(split, c).map(|h| (h, 0));
-    }
-    let mut k = 0;
-    for lane in &mut split.lanes {
-        let work = lane.get_mut()?;
-        let n = work.tails.len();
-        if c < k + n {
-            return work.tails[c - k].harm.harmonics.as_mut().map(|h| (h, 0));
-        }
-        k += n;
-    }
-    None
+/// A channel's Harmonics, or its input high-pass history while a worker
+/// owns the live stage.
+enum ChannelHarmonics<'a> {
+    Live(&'a mut Harmonics, usize),
+    Saved(&'a InputHighPassSnapshot),
 }
 
-/// Carry every input high-pass's state from `s`, the playing pipeline, into
-/// `d`, channel by channel, whichever way each runs its Harmonics (whole or
-/// per channel: a layer edit can change it). Real-time safe: idle stages
-/// only, copies into `d`'s own state.
+impl ChannelHarmonics<'_> {
+    fn input_high_pass_of(&self, owner: &str) -> Option<(&InputHighPass, usize)> {
+        match self {
+            Self::Live(harmonics, c) => harmonics.input_high_pass_of(owner).map(|hp| (hp, *c)),
+            Self::Saved(saved) => saved.filter(owner).map(|hp| (hp, 0)),
+        }
+    }
+}
+
+fn worker_harmonics<'a, W: LaneWork + 'static>(
+    lane: &'a mut Lane<W>,
+    saved: &'a InputHighPassSnapshot,
+    harmonics: impl FnOnce(&mut W) -> Option<&mut Harmonics>,
+) -> Option<ChannelHarmonics<'a>> {
+    if !lane.is_idle() {
+        return Some(ChannelHarmonics::Saved(saved));
+    }
+    if lane.is_poisoned() {
+        return None;
+    }
+    lane.get_mut()
+        .and_then(harmonics)
+        .map(|harm| ChannelHarmonics::Live(harm, 0))
+}
+
+fn harmonics_of_channel(p: &mut Pipeline, c: usize) -> Option<ChannelHarmonics<'_>> {
+    if let Some(harmonics) = &mut p.harmonics {
+        return Some(ChannelHarmonics::Live(harmonics, c));
+    }
+    let split = p.split.as_mut()?;
+    let saved = &split.input_hp[c];
+    if let Some(jobs) = split.overlap.as_mut().and_then(|o| o.jobs.as_mut()) {
+        return worker_harmonics(&mut jobs[c], saved, |job| job.tail.harmonics.as_mut());
+    }
+    // Invert the channel ranges assigned by Pipeline::split without
+    // reading any other lane's work.
+    let lanes = split.lanes.len();
+    let lane = ((c + 1) * lanes - 1) / p.channels;
+    let first_channel = lane * p.channels / lanes;
+    worker_harmonics(&mut split.lanes[lane], saved, |work| {
+        work.tails[c - first_channel].harm.harmonics.as_mut()
+    })
+}
+
+/// Carry compatible input high-passes from the playing pipeline, wherever
+/// Harmonics runs. Busy source lanes contribute their pre-dispatch history.
 pub(super) fn carry_input_high_passes(d: &mut Pipeline, s: &mut Pipeline) {
     if d.channels != s.channels {
         return;
     }
     for c in 0..d.channels {
-        if let (Some((next, nc)), Some((old, oc))) =
+        if let (Some(ChannelHarmonics::Live(next, nc)), Some(old)) =
             (harmonics_of_channel(d, c), harmonics_of_channel(s, c))
         {
-            next.inherit_input_high_pass(nc, old, oc);
+            next.inherit_input_high_pass(nc, &|owner| old.input_high_pass_of(owner));
         }
     }
 }

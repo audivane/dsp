@@ -1,6 +1,6 @@
 //! Measured A/B level matching ("Match to this track"), the control-plane
 //! half: BS.1770 gating of the audio thread's 100 ms hops
-//! ([`audivane_dsp_core::ab_measure`]) and the lock rule.
+//! ([`audivane_dsp_core::level::ab_measure`]) and the lock rule.
 //!
 //! - **Blocks.** Four consecutive hops make a 400 ms block (75 % overlap),
 //!   one per hop once four have arrived.
@@ -22,7 +22,7 @@
 //!
 //! Nothing here runs on the audio thread.
 
-use audivane_dsp_core::ab_measure::{AbHop, HOP_SECONDS};
+use audivane_dsp_core::level::ab_measure::{AbHop, HOP_SECONDS};
 use audivane_protocol::ipc::AbMeasuring;
 use std::collections::VecDeque;
 
@@ -318,10 +318,10 @@ mod tests {
 #[cfg(test)]
 mod material {
     use super::*;
-    use audivane_dsp_core::ab_level::AbLevel;
     use audivane_dsp_core::chain::{AbChain, Chain, ChainSpec};
-    use audivane_dsp_core::gain::StereoGainRamp;
-    use audivane_dsp_core::loudness::LufsMeter;
+    use audivane_dsp_core::level::ab_level::AbLevel;
+    use audivane_dsp_core::level::gain::StereoGainRamp;
+    use audivane_dsp_core::level::loudness::LufsMeter;
     use audivane_protocol::{
         Band, ChainConfig, CrossfeedConfig, CrossfeedMode, EqProfile, FilterType,
     };
@@ -428,6 +428,36 @@ mod material {
         }
         let (at, o) = lock.unwrap_or((f64::NAN, f64::NAN));
         (at, o, m.offset_db().unwrap())
+    }
+
+    #[test]
+    fn limiter_burst_on_locking_hop_reaches_measurement() {
+        let mut config = ChainConfig::neutral();
+        config.limiter.mode = audivane_protocol::LimiterMode::Limit;
+        config.limiter.ceiling_dbfs = -3.0;
+        let mut ab = AbChain::new(spec(config.clone()), spec(config), AbLevel::fixed(0.0)).unwrap();
+        ab.set_measure_epoch(1);
+        let mut m = Measurement::new(1, 300.0);
+        let tone = |peak: f32| {
+            std::array::from_fn::<_, 1920, _>(|i| {
+                peak * (std::f32::consts::TAU * (i / 2) as f32 / 48.0).sin()
+            })
+        };
+        // Five 20 ms blocks per hop. Hop 203 completes the 200th gating block.
+        let steady = tone(0.2);
+        let mut out = [0; 1920];
+        for _ in 0..(203 * 5 - 1) {
+            ab.process_f32(&steady, &mut out);
+            if let Some(hop) = ab.pop_measure_hop() {
+                m.push(hop);
+            }
+        }
+        assert!(!m.limited() && m.lock().is_none());
+        let stats = ab.process_f32(&tone(0.95), &mut out);
+        assert!(stats.limiter.gain_reduction_db > 0.1);
+        m.push(ab.pop_measure_hop().unwrap());
+        assert!(m.lock().is_some());
+        assert!(m.limited());
     }
 
     #[test]

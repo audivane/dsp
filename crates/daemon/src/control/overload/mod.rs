@@ -19,8 +19,8 @@
 //! 1. the last upsampler setting that ran without overload in this run;
 //! 2. the upsampler off, where the device plays a graph rate at x1;
 //! 3. DSP off: at x1, else through the engine bypass resampler;
-//! 4. as a last resort, that resampler's design at the requested target and
-//!    output rate ([`cheapest_upsampler`]).
+//! 4. as a last resort, Recommended or a lighter form at the requested target
+//!    and output rate.
 //!
 //! A step is a transition the caller stages: apply [`Supervisor::config_for`]
 //! and commit with [`Supervisor::commit`] only once the engine accepted it. Each
@@ -61,7 +61,9 @@ mod supervisor;
 mod tests;
 
 pub(crate) use circuit::{MIN_STAGE_LOAD, auto_requested, reduced_rate};
-pub use landing::{Landing, cheapest_upsampler};
+pub use landing::Landing;
+#[cfg(test)]
+pub use landing::cheapest_upsampler;
 pub use sample::{Sample, TICK};
 pub use step::{Step, Transition};
 pub use supervisor::Supervisor;

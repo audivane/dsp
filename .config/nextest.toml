@@ -1,3 +1,15 @@
+# The default suite leaves out the filter fingerprint Tier A shards (minutes
+# of CPU, and the upsampling filters are settled); the binary's quick
+# self-tests still run. `tools/fingerprints-if-needed` runs the whole binary
+# with `--profile fingerprints` when a change touches the filter builders.
+[profile.default]
+default-filter = "not (binary(filter_fingerprints) & test(/^tier_a_fingerprints/))"
+
+# Tier A in full (Tier B stays `--ignored`). Overrides of the default
+# profile, including the priority below, apply here too.
+[profile.fingerprints]
+default-filter = "all()"
+
 # The heaviest tests start first, so the short ones fill the cores around
 # them instead of the run ending on a few long tests.
 [[profile.default.overrides]]
@@ -5,11 +17,18 @@ filter = "test(tier_a_fingerprints)"
 priority = 100
 
 [[profile.default.overrides]]
-filter = "test(/^engine::follower::tests::/) | test(/conv_swap_tests/) | test(/^harmonics/) | binary(no_alloc) | binary(channel_workers) | binary(design_properties) | binary(limiter) | binary(nupc_presets) | test(/^varispeed::/) | test(analytic_k_offset_matches_offline_lufs)"
+filter = '''
+test(/^engine::follower::tests::/) | test(/^engine::processor::tests::conv_swap::/)
+| (test(/^harmonics/) & not binary(=harmonics))
+| binary(no_alloc) | binary(design_properties)
+| (binary(=engine) & test(/^(channel_workers|nupc_presets)::/))
+| (binary(=level) & test(/^limiter::/))
+| test(/^time::varispeed::/) | test(analytic_k_offset_matches_offline_lufs)
+'''
 priority = 50
 
 # The engine's volume tests wait on background work (the amp clip probe):
 # one that hangs is killed after 5 minutes instead of holding a slot.
 [[profile.default.overrides]]
-filter = "test(/^engine::volume_tests::/)"
+filter = "test(/^engine::builder::tests::master_volume::/)"
 slow-timeout = { period = "60s", terminate-after = 5 }

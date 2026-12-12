@@ -10,6 +10,7 @@
       "../../target/windows-installer/stage/bin/audivane-dsp-supervisor.exe": "bin/audivane-dsp-supervisor.exe",
       "../../target/windows-installer/stage/bin/avdsp.exe": "bin/avdsp.exe",
       "../../target/windows-installer/stage/licenses/LICENSE.txt": "licenses/LICENSE.txt",
+      "../../target/windows-installer/stage/licenses/MS-PL-driver.txt": "licenses/MS-PL-driver.txt",
       "../../target/windows-installer/stage/licenses/THIRD_PARTY_LICENSES.txt": "licenses/THIRD_PARTY_LICENSES.txt",
       "../../target/windows-installer/stage/licenses/OFL-IBM-Plex.txt": "licenses/OFL-IBM-Plex.txt",
       "../../target/windows-installer/stage/licenses/OFL-Geist.txt": "licenses/OFL-Geist.txt",
@@ -21,6 +22,8 @@
     "windows": {
       "nsis": {
         "installMode": "currentUser",
+        "compression": "lzma",
+        "template": "../../target/windows-installer/stage/installer.nsi",
         "installerIcon": "icons/icon.ico",
         "installerHooks": "../../packaging/windows/hooks.nsh"
       }

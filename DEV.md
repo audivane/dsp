@@ -16,7 +16,7 @@ configuration and restore files.
 | `crates/io-alsa` | | Direct ALSA `hw:` output, DAC clock and `ReserveDevice1` |
 | `crates/io-pw` | | PipeWire sinks paced by the DAC clock, plus routing |
 | `crates/io-wasapi` | | WASAPI exclusive output, endpoints, DAC clock and MMCSS (Windows) |
-| `crates/io-win` | | Windows driver loop over `io-wasapi` and software endpoints |
+| `crates/io-win` | | Windows driver loop connecting virtual and player output endpoints to `io-wasapi` |
 | `crates/daemon` | `audivane-dsp` | Audio engine daemon (systemd user service on Linux) |
 | `crates/cli` | `avdsp` | Offline DSP tools, benchmarks and daemon control |
 | `crates/brir` | | SOFA, HeSuVi and Impulcifer binaural impulse response loaders |
@@ -29,6 +29,7 @@ configuration and restore files.
 cargo build                       # dev build (dsp-core uses opt-level 3)
 cargo nextest run --workspace     # workspace test suite in parallel
 cargo nextest run -p audivane-dsp-core
+tools/fingerprints-if-needed      # tier A filter fingerprints, when filter code changed
 cargo build --profile fastrel     # thin LTO, incremental build for local profiling
 cargo build --release             # fat LTO, single codegen unit for shipped binaries
 python3 tests/reference/run.py    # NumPy/SciPy reference checks (requires avdsp)
@@ -37,9 +38,35 @@ python3 tests/reference/run.py    # NumPy/SciPy reference checks (requires avdsp
 Code on the audio thread must not allocate, take locks or make syscalls other
 than the ALSA or PipeWire calls themselves.
 
+The default nextest profile leaves out the tier A filter fingerprint shards.
+`tools/fingerprints-if-needed [BASE]` runs them (`--profile fingerprints`)
+when the diff from BASE (default `engine-features`) touches filter design,
+presets, the resamplers, the chain's upsampler build, the fingerprint test or
+fixtures, `Cargo.lock` or the toolchain; `--force` runs them regardless.
+
 Long-running and hardware-dependent tests sit behind `#[ignore]` (run with
 `cargo nextest run --run-ignored all`), including tier B filter fingerprints,
-the live PipeWire default-sink test, the music corpus and overload reports.
+the live PipeWire default-sink test (built with the daemon feature
+`live-pipewire`), the music corpus and the stock catalog generators.
+
+The DSP core groups most integration tests into the `harmonics`, `level`
+and `engine` binaries. Select the binary and module prefix to run one module.
+
+```sh
+cargo nextest run -p audivane-dsp-core --test level -E 'test(/^limiter::/)'
+```
+
+### Compare upsampling presets offline
+
+```sh
+cargo run --release -p audivane-dsp-core --example measure_filter -- 48000 192000 kaiser_steep kaiser_steep_mp
+```
+
+Give source and output rates in Hz (integer upsampling only), then preset
+names. Each JSON line includes the peak window for a unit impulse and the
+default engine latency in output frames. Phase uses the full impulse with
+leading zeros removed. For each tone, the corresponding image level is
+measured at source rate minus tone frequency, relative to passband gain.
 
 ### Feature-gated suites and examples
 
@@ -49,8 +76,26 @@ Long Harmonics qualification suites and catalog fitting tools require the
 ```sh
 cargo nextest run --cargo-profile fastrel -p audivane-dsp-core --features qualification \
     -E 'test(/clipping_playback_sweep|line_stage_full_qualification/)'
-AUDIVANE_MUSIC_CORPUS=<dir> cargo nextest run --cargo-profile fastrel -p audivane-dsp-core \
+AUDIVANE_MUSIC_CORPUS=/path/to/flac-directory cargo nextest run --cargo-profile fastrel -p audivane-dsp-core \
     --features qualification --run-ignored all -E 'test(feedback_music_corpus)'
+```
+
+The music corpus test reads `.flac` files from the specified directory and
+uses `$HOME/.local/bin/ffmpeg` to decode them.
+
+The routine suite keeps one representative per circuit family, rate and
+load. The whole-catalog sweeps (stock calibration, wiring and reset, catalog
+tone characterizations, the extra Class AB rates and tiers, the 384 kHz
+handover cells, the 4 ohm live residual) carry the `qualification_` prefix.
+Run them after a change to Harmonics physics, the circuit solvers or
+`crates/protocol/catalog/harmonics_systems.json`. The prefix also marks the
+Class AB worker timeout test, which needs a real worker to meet a callback
+deadline: run it on a quiet machine after a change to the Class AB worker
+exchange or its overload feedback.
+
+```sh
+cargo nextest run --cargo-profile fastrel -p audivane-dsp-core -p audivane-dsp-daemon \
+    --features qualification -E 'test(/qualification_/)'
 ```
 
 The Harmonics circuit fitter starts with a loaded magnitude fit and then
@@ -91,7 +136,7 @@ with `AVDSP_BIN`):
 cargo nextest run -p audivane-dsp-daemon
 # Live PipeWire default-sink test (temporarily switches and restores default sink):
 AUDIVANE_IT_DEFAULT_SINK=1 cargo nextest run -p audivane-dsp-daemon \
-    --run-ignored all -E 'test(graph_it)'
+    --features live-pipewire --run-ignored all -E 'test(graph_it)'
 ```
 
 The default-sink test holds `$TMPDIR/avdsp-f3-default-sink.lock` to prevent
@@ -118,7 +163,7 @@ This produces `target/release/audivane-dsp`, `target/release/avdsp` and
 `target/release-ui/audivane-dsp-ui`. On Arch Linux, `packaging/arch/` builds a
 package with `makepkg` (see [packaging/arch/README.md](packaging/arch/README.md)).
 
-## Windows build (in progress)
+## Windows build (experimental)
 
 Windows binaries cross-compile from Linux with
 [cargo-xwin](https://github.com/rust-cross/cargo-xwin) targeting
@@ -151,9 +196,9 @@ session or over ssh when no other program holds the DAC exclusively.
 The desktop app requires WebView2 (included with Windows 11). Platform paths
 and socket locations are defined in `crates/platform/src/paths.rs`, and
 `avdsp ctl --socket` and `$AUDIVANE_DSP_SOCKET` work as on Linux. On Windows,
-the daemon runs `io-win` over `io-wasapi` with software endpoints fed by a test
-socket until the virtual audio driver is integrated; `io-alsa` and `io-pw`
-compile as empty crates. See "Platforms" in
+`io-win` supports virtual audio endpoints and player output endpoints.
+Set `AUDIVANE_SOFT_ENDPOINTS=1` for in-process test endpoints.
+`io-alsa` and `io-pw` compile as empty crates. See "Platforms" in
 [docs/architecture.md](docs/architecture.md) and
 [packaging/windows/README.md](packaging/windows/README.md).
 
@@ -167,7 +212,17 @@ packaging/release/release.sh --fast     # thin LTO test build into dist/release/
 packaging/release/release.sh --skip-smoke
 ```
 
-One build produces `.deb`, `.rpm`, Arch `.pkg.tar.zst`, the AppImage and
+To include the experimental Windows 11 x64 installer, follow the
+[Windows build guide](packaging/windows/README.md) to build the driver,
+player output DLL and driver helper from the same revision. On the Linux
+builder, set `AUDIVANE_WINDOWS_HELPER` to the helper executable and run
+`packaging/release/release.sh --windows` for both platforms or
+`packaging/release/release.sh --windows-only` for Windows alone.
+The release asset is `Audivane-DSP-<version>-x64-setup.exe`. Verify its
+entry in `SHA256SUMS` and test the final installer on Windows before
+distribution. Neither command uploads files.
+
+By default the script produces `.deb`, `.rpm`, Arch `.pkg.tar.zst`, the AppImage and
 `SHA256SUMS` from a single staged tree. Compilation runs inside a rootless
 Ubuntu 24.04 sysroot (`packaging/release/baseline.sh`, without root or
 containers), producing binaries that require glibc 2.39 or newer for Ubuntu
@@ -178,7 +233,7 @@ the protocol unit tests in release mode in a third target directory with thin
 LTO. Unless `--skip-smoke` is passed, the local script installs the Arch and
 Debian packages twice in build roots to exercise upgrade scriptlets and runs
 the AppImage's bundled CLI and setup status. The manual `Release packages`
-GitHub workflow builds and uploads the artifacts on Ubuntu 24.04. See
+GitHub workflow builds and uploads the Linux artifacts on Ubuntu 24.04. See
 [packaging/appimage/README.md](packaging/appimage/README.md) for AppImage
 details.
 
@@ -243,33 +298,59 @@ Offline CLI subcommands (`avdsp process`, `render`, `eq`, `levelmatch`,
 `kernel`, `nulltest`, `bypass-test`, `gen` and `bench`) run without the daemon;
 see `avdsp --help`. `avdsp upgrade` updates a packaged install (see the README).
 
+### Laptop check for PipeWire recovery
+
+With this build installed on a laptop, start playback at a comfortable
+volume in a player that reconnects to PipeWire. Enable a follower if one is
+configured. Open the app and run:
+
+```sh
+avdsp ctl mode system
+avdsp ctl status
+wpctl status
+systemctl --user show audivane-dsp.service -p MainPID
+systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service
+avdsp ctl status
+wpctl status
+systemctl --user show audivane-dsp.service -p MainPID
+```
+
+Check that the daemon PID stays the same, both Audivane sinks return, the
+DSP sink is the default again, and the master and follower play. Use
+`avdsp ctl streams` to find the player's app name or binary and repeat the
+restart in app mode with `avdsp ctl mode apps --rule 'PLAYER=dsp'` (replace
+`PLAYER` with that name). Check that the rule routes the player's new stream
+and the normal default remains in place.
+
+For a sustained outage, stop the sockets as well as the services to prevent
+socket activation:
+
+```sh
+systemctl --user stop pipewire-pulse.socket pipewire.socket pipewire-pulse.service wireplumber.service pipewire.service
+avdsp ctl --json status
+avdsp ctl release
+systemctl --user start pipewire.socket pipewire-pulse.socket pipewire.service pipewire-pulse.service wireplumber.service
+avdsp ctl status
+avdsp ctl acquire
+```
+
+Before release, check for `pipewire_reconnecting: true` in the JSON and
+**Waiting for PipeWire** in the app. The DAC should be silent throughout
+the outage. Release should succeed, with the engine still idle when
+PipeWire comes back. After acquire, check playback returns. To check quit,
+repeat the stop command, run `avdsp ctl shutdown`, and check
+`systemctl --user is-active audivane-dsp.service` reports `inactive`. Run
+the same start command to restore the audio services. With the engine
+stopped, record `pw-metadata -n settings 0 clock.force-rate` and
+`pw-metadata -n settings 0 clock.allowed-rates`. Start the engine with
+`systemctl --user start audivane-dsp.service`, then run `avdsp ctl release`
+and check both values match what you recorded.
+
 ## Rig scripts
 
-Run the loopback rig scripts sequentially:
-`for t in tests/daemon/*.sh; do bash "$t" || break; done`. Each script requires
-WirePlumber 0.5, a free loopback substream (default 1 for `test_bitperfect.sh`)
-and built `audivane-dsp` and `avdsp` binaries (default `target/fastrel`), locks
-the rig, and runs inside its own isolated PipeWire and D-Bus session.
-
-| Script | Coverage |
-| --- | --- |
-| `tests/daemon/daemon_ctl_e2e.sh` | Live daemon and `avdsp ctl`: EQ+×4 gain, A/B level, selftest, Direct bit-perfect, release/acquire and shutdown |
-| `tests/daemon/test_bitperfect.sh` | 48 kHz 24-bit Direct bit-exact capture (optional args: binary dir, loopback substream, word format `s32`, `s24_3` or `s16`) |
-| `tests/daemon/engine_direct.sh` | Direct sink activation and handoff |
-| `tests/daemon/engine_dsp.sh` | 60 s EQ + 65k-tap ×4 playback without xruns, level within 0.05 dB |
-| `tests/daemon/engine_ab.sh` | Gapless A/B switching with level offset |
-| `tests/daemon/engine_swap_gap.sh` | Live EQ edits on a long filter without audio gaps |
-| `tests/daemon/engine_rate_follow.sh` | `MaxRate` resolution across 44.1, 48 and 96 kHz |
-| `tests/daemon/engine_high_rates.sh` | 352.8/384 kHz at ×2 and 705.6/768 kHz at ×1 under `MaxRate(768000)`, quantum capped at 8192 |
-| `tests/daemon/engine_rate_conflict.sh` | Simultaneous 44.1 and 48 kHz clients, handover and 2 s dwell |
-| `tests/daemon/engine_direct_dsp_upsample.sh` | Preserving upsampling across Direct/DSP transitions and config edits |
-| `tests/daemon/engine_release.sh` | 20× rapid release/acquire cycles with WirePlumber |
-| `tests/daemon/engine_device_switch.sh` | Device switching, error state and recovery |
-| `tests/daemon/engine_metadata.sh` | PipeWire metadata restoration on normal exit and after `kill -9` |
-| `tests/daemon/engine_volume.sh` | Single-stage volume application, ceiling, guard lock/limit and Direct unity handling |
-| `tests/daemon/engine_xrun.sh` | Recovery after a forced xrun |
-| `tests/stress/direct_start.sh` | 30× fresh-start Direct stress script (`tests/stress/direct_start.sh 30`, outside the loop above) |
-| `tests/reference/run.py` | DSP cross-check against NumPy and SciPy |
+The loopback rig scripts in `tests/daemon/` and `tests/stress/` are manual
+checks against a live PipeWire session and `snd-aloop`. See
+[tests/README.md](tests/README.md) for prerequisites and what each covers.
 
 ### Gap telemetry
 

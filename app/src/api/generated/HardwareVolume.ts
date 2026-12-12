@@ -18,6 +18,10 @@ device: string,
  */
 outputs: Array<string>, 
 /**
+ * Opaque token for the current DAC. Echo it when writing this mixer.
+ */
+card_token?: string, 
+/**
  * The card has a volume element in dB that Audivane can set.
  */
 available: boolean, 
@@ -33,6 +37,10 @@ control?: string,
  * The card's level, dB (its quietest channel), on a card step.
  */
 level_db?: number, 
+/**
+ * A newer, different change replaced this write in its coalesced batch.
+ */
+superseded?: boolean, 
 /**
  * The element's audible range, dB (a mute step is not part of it).
  */

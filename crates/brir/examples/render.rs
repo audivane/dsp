@@ -7,7 +7,7 @@
 
 use audivane_dsp_brir::{Angles, load};
 use audivane_dsp_core::Stage;
-use audivane_dsp_core::crossfeed::Crossfeed;
+use audivane_dsp_core::stereo::crossfeed::Crossfeed;
 use audivane_protocol::{CrossfeedConfig, CrossfeedMode};
 use std::path::PathBuf;
 

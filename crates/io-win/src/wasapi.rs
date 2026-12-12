@@ -1,7 +1,9 @@
 //! The Windows system: WASAPI exclusive output (`audivane-io-wasapi`), the
 //! software endpoints, MMCSS and QPC.
 
+use crate::composite::Composite;
 use crate::endpoint::EndpointBackend;
+use crate::kernel::KernelEndpoints;
 use crate::soft::SoftCore;
 use crate::system::{CmdEvent, Dac, DacError, DacParams, DacSystem, OpenRequest, Reading, Wake};
 use audivane_io_core::output_plan::RatioOpen;
@@ -9,7 +11,8 @@ use audivane_io_wasapi::render::{self, RenderThread};
 use audivane_io_wasapi::{
     Event, TimerResolution, Wake as WWake, WasapiConfig, WasapiError, WasapiOutput, qpc_now_ns,
 };
-use audivane_protocol::ipc::DeviceCapabilities;
+use audivane_protocol::ipc::{DeviceCapabilities, OutputChannels};
+use std::sync::Arc;
 use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::System::Threading::WaitForSingleObject;
 
@@ -34,6 +37,14 @@ impl DacError for WasapiError {
     fn is_lost(&self) -> bool {
         self.is_device_lost()
     }
+
+    fn retry_open(&self) -> bool {
+        self.is_in_use() || self.is_device_lost()
+    }
+
+    fn refuses_format(&self) -> bool {
+        WasapiError::is_capability(self)
+    }
 }
 
 /// An open WASAPI stream ([`Dac`]); lives on the audio thread.
@@ -53,6 +64,10 @@ impl Dac for WasapiDac {
             period_frames: p.buffer_frames,
             latency_frames: p.stream_latency_frames,
         }
+    }
+
+    fn output_route(&self) -> (&Arc<str>, OutputChannels) {
+        self.0.output_route()
     }
 
     fn start(&mut self) -> Result<(), WasapiError> {
@@ -126,9 +141,22 @@ impl DacSystem for WasapiSystem {
                     "the virtual endpoints require a stereo engine, got {channels} channels"
                 ));
             }
-            return crate::kernel::KernelEndpoints::new()
-                .map(|ep| Box::new(ep) as Self::Endpoints)
-                .map_err(|err| err.to_string());
+            // The player outputs run in both versions; a failure to set
+            // them up (a squatted name) leaves the Windows endpoints on.
+            let player = crate::player_out::win::endpoints()
+                .map_err(|err| log::error!("player output endpoints: {err}"))
+                .ok();
+            // The limited version has no driver: only players feed the
+            // endpoints.
+            if crate::kernel::driver_not_installed() {
+                let player = player.ok_or("player output endpoints could not start")?;
+                return Ok(Box::new(Composite::<KernelEndpoints, _>::new(
+                    None,
+                    Some(player),
+                )));
+            }
+            let kernel = KernelEndpoints::new().map_err(|err| err.to_string())?;
+            return Ok(Box::new(Composite::new(Some(kernel), player)));
         }
         let core = SoftCore::global();
         if core.channels() != channels {

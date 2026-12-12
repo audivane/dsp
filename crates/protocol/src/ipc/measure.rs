@@ -1,6 +1,7 @@
 //! Measurement playback requests, routing and status.
 
 use super::*;
+use std::collections::BTreeMap;
 
 /// Where a measurement plays the file ([`MeasurePlayRequest::chain`]).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -119,6 +120,15 @@ pub struct MeasureExpect {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub calibration_revision: Option<String>,
+    /// The confirmed physical [left, right] channels for every routed
+    /// device, keyed by its resolved name. Indices start at zero.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::envelope::deserialize_some"
+    )]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub output_pairs: Option<BTreeMap<String, OutputChannels>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +156,7 @@ pub enum MeasureErrorCode {
 pub enum MeasureErrorReason {
     MainDevice,
     Calibration,
+    OutputPair,
     /// The engine's configuration changed and the failed check is ambiguous.
     Configuration,
     /// This instance issued the ID and discarded its terminal record.
@@ -445,7 +456,11 @@ mod tests {
                 "routes": [{"device": "master", "channel": 0}],
                 "chain": "active",
                 "ceiling_dbfs": -18.0,
-                "expect": {"main_device": "hw:CARD=USB,DEV=0", "calibration_revision": "opaque-rev"}
+                "expect": {
+                    "main_device": "hw:CARD=USB,DEV=0",
+                    "calibration_revision": "opaque-rev",
+                    "output_pairs": {"hw:CARD=USB,DEV=0": [2, 3]}
+                }
             },
         });
         let request: Request = serde_json::from_value(raw).unwrap();
@@ -467,11 +482,33 @@ mod tests {
         let wire = serde_json::to_value(request).unwrap();
         assert_eq!(wire["params"]["file"], "/stimulus.wav");
         assert_eq!(wire["params"]["ceiling_dbfs"], -18.0);
+        assert_eq!(
+            wire["params"]["expect"]["output_pairs"]["hw:CARD=USB,DEV=0"],
+            serde_json::json!([2, 3])
+        );
         let legacy: Request = serde_json::from_value(serde_json::json!({
             "id": 2, "method": "measure_stop"
         }))
         .unwrap();
         assert_eq!(legacy.call, Call::MeasureStop);
+    }
+
+    #[test]
+    fn omitted_output_pairs_remain_optional_but_null_is_rejected() {
+        let mut params = serde_json::json!({
+            "op": "play",
+            "run_id": "opaque",
+            "file": "/stimulus.wav",
+            "routes": [{"device": "master", "channel": 0}],
+            "expect": {"main_device": "hw:CARD=USB,DEV=0"},
+        });
+        let request: MeasureRunRequest = serde_json::from_value(params.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(request).unwrap()["expect"],
+            params["expect"]
+        );
+        params["expect"]["output_pairs"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<MeasureRunRequest>(params).is_err());
     }
     #[test]
     fn explicit_null_ceiling_is_never_an_omitted_ceiling() {

@@ -10,7 +10,7 @@
 //! `meta.txt`, for comparing against a reference reader.
 
 use audivane_dsp_brir::{Angles, load};
-use audivane_dsp_core::binaural::{Binaural, BinauralSet};
+use audivane_dsp_core::stereo::binaural::{Binaural, BinauralSet};
 use std::path::PathBuf;
 
 fn main() {
@@ -68,9 +68,9 @@ fn report(set: &BinauralSet, angles: Angles) {
             println!(
                 "level: {:+.2} dB, worst-case peak {:+.2} dB",
                 b.level_db(),
-                audivane_dsp_core::lin_to_db(b.peak_gain_bound())
+                audivane_dsp_core::math::db::lin_to_db(b.peak_gain_bound())
             );
-            let gains = audivane_dsp_core::conv_safety::row_gains(
+            let gains = audivane_dsp_core::convolution::safety::row_gains(
                 &b.conv_irs(),
                 f64::from(set.sample_rate),
                 2,
@@ -97,7 +97,7 @@ fn report(set: &BinauralSet, angles: Angles) {
         mode: audivane_protocol::CrossfeedMode::Binaural,
         ..Default::default()
     };
-    match audivane_dsp_core::crossfeed::Crossfeed::try_new_with(
+    match audivane_dsp_core::stereo::crossfeed::Crossfeed::try_new_with(
         &cfg,
         f64::from(set.sample_rate),
         2,

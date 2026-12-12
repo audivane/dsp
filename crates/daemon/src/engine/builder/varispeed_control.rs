@@ -1,5 +1,4 @@
-//! Varispeed control from the host side, and the in-flight chain records the
-//! static budget is checked against.
+//! Varispeed control from the host side.
 use super::*;
 
 impl BuilderState {
@@ -8,43 +7,6 @@ impl BuilderState {
     pub(crate) fn varispeed_retired(&self) -> bool {
         let applied = self.varispeed_applied.snapshot();
         applied.phase == 0 && applied.stage_rate == 0 && !self.varispeed.pending()
-    }
-
-    /// Drop in-flight chain records that the RT processor's atomic swap state
-    /// proves are completely promoted past and no longer crossfading.
-    pub(crate) fn prune_in_flight(&mut self) {
-        let word = self.swap_state.load(Ordering::Acquire);
-        let active_gen = word >> 1;
-        let rt_in_flight = (word & 1) != 0;
-        let any_pending = rt_in_flight || self.pending_publication.is_some();
-        self.in_flight_cfgs.retain(|(replaced_by, _)| {
-            if any_pending {
-                // While a swap is warming/crossfading/held at `active_gen`,
-                // the chain replaced BY `active_gen` may still be `fading_old`
-                // and chains replaced by `> active_gen` may still be active or
-                // warming.
-                *replaced_by >= active_gen
-            } else {
-                *replaced_by > active_gen
-            }
-        });
-    }
-
-    pub(crate) fn record_in_flight(&mut self, swap_gen: u64, prev_cfg: EngineConfig) {
-        self.prune_in_flight();
-        // The previous edit's chain never reached the RT thread: this one
-        // supersedes it, so it can never run and needs no record. The chains
-        // it was replacing still run until this swap completes.
-        if let Some(p) = &self.pending_publication {
-            let superseded = p.built_generation;
-            for (replaced_by, _) in &mut self.in_flight_cfgs {
-                if *replaced_by == superseded {
-                    *replaced_by = swap_gen;
-                }
-            }
-            return;
-        }
-        self.in_flight_cfgs.push((swap_gen, prev_cfg));
     }
 
     /// Check varispeed's static budget for `cfg` alongside `extra_outgoing`
@@ -70,7 +32,7 @@ impl BuilderState {
         ratio: RateRatio,
         keep_pitch: bool,
     ) -> Result<(), String> {
-        self.prune_in_flight();
+        self.publication.prune_in_flight();
         crate::control::config::check_stage_budget_for(
             cfg,
             extra_outgoing,
@@ -79,7 +41,7 @@ impl BuilderState {
             ratio,
             keep_pitch,
         )?;
-        for (_, prev) in &self.in_flight_cfgs {
+        for prev in self.publication.in_flight_configs() {
             crate::control::config::check_stage_budget_for(
                 cfg,
                 Some(prev),
@@ -145,7 +107,7 @@ impl BuilderState {
         )
     }
 
-    /// [`Self::set_varispeed`] with Keep pitch: the stage kind
+    /// `Self::set_varispeed` with Keep pitch: the stage kind
     /// `vs_cfg.keep_pitch` asks for must fit the static budget at the
     /// running rate while varispeed is on (the stretch does not at 176.4
     /// kHz and above), or nothing changes.
@@ -163,7 +125,7 @@ impl BuilderState {
         } = vs_cfg;
         crate::control::config::validate_varispeed(&vs_cfg)
             .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e))?;
-        let (rate, ratio) = (self.last_rate, self.last_ratio);
+        let (rate, ratio) = (self.landing.graph_rate, self.landing.ratio);
         if enabled {
             let cfg_now = self.cfg.clone();
             self.check_stage_budget_in_flight(&cfg_now, None, rate, ratio, keep_pitch)
@@ -199,7 +161,7 @@ impl BuilderState {
             return;
         }
         let cfg_now = self.cfg.clone();
-        let (rate, ratio) = (self.last_rate, self.last_ratio);
+        let (rate, ratio) = (self.landing.graph_rate, self.landing.ratio);
         let budget = self.check_varispeed_budget_in_flight(&cfg_now, None, rate, ratio);
         if let Err(e) = self.varispeed.reconcile(rate, budget) {
             log::debug!("varispeed: queued work not taken yet: {e}");

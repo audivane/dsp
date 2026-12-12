@@ -1,14 +1,14 @@
 //! Fixed-block Harmonics timing through the playback chain at unity rate.
 //! Run under `heavy --solo` for timing comparisons; see `--help`.
 
-#[path = "support/callback_signal.rs"]
+#[path = "../../../test-support/callback_signal.rs"]
 mod callback_signal;
 
 use audivane_dsp_core::Stage;
+use audivane_dsp_core::chain::workers::LanePool;
 use audivane_dsp_core::chain::{Chain, ChainSpec};
-use audivane_dsp_core::gain::StereoGainRamp;
 use audivane_dsp_core::harmonics::Harmonics;
-use audivane_dsp_core::workers::LanePool;
+use audivane_dsp_core::level::gain::StereoGainRamp;
 use audivane_protocol::{
     ChainConfig, CircuitSolverRate, EqProfile, HarmonicsConfig, harmonics_system,
 };
@@ -243,16 +243,19 @@ struct Timing {
     worst: f64,
     over_period: usize,
     late: u64,
+    pending_handbacks: u64,
 }
 
 fn measure(spec: &ChainSpec, input: &[f32], worker: bool, paced: bool) -> Result<Timing, String> {
     let mut chain = Chain::try_new(spec.clone()).map_err(|e| e.to_string())?;
     chain.set_harmonics_master_volume(0.0);
+    let mut pool = None;
     if worker {
-        let pool = LanePool::spawn(1, |_| ()).map_err(|e| e.to_string())?;
-        if !pool.wait_started(Duration::from_secs(1)) || !chain.attach_workers(&pool) {
+        let workers = LanePool::spawn(1, |_| ()).map_err(|e| e.to_string())?;
+        if !workers.wait_started(Duration::from_secs(1)) || !chain.attach_workers(&workers) {
             return Err("could not attach the playback worker".into());
         }
+        pool = Some(workers);
     }
     let samples = spec.max_block * spec.channels;
     let mut output = vec![0; samples];
@@ -287,6 +290,11 @@ fn measure(spec: &ChainSpec, input: &[f32], worker: bool, paced: bool) -> Result
         worst: times[n - 1],
         over_period: times.iter().filter(|&&time| time > 100.0).count(),
         late: chain.worker_late_blocks(),
+        pending_handbacks: pool.map_or(0, |pool| {
+            pool.stats()
+                .pending_handbacks
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }),
     })
 }
 
@@ -359,7 +367,7 @@ fn run(opts: Options) -> Result<(), String> {
     };
 
     println!(
-        "preset\tover_db\ttier\trate\tblock\tsignal\tstereo\tmode\trun\tcallbacks\tmedian_pct\tp99_pct\tworst_pct\tover_100\treplay_failed\treplay_skipped\treplay_evals_median\treplay_evals_p99\treplay_evals_max\tlate_worker_blocks\tcadence"
+        "preset\tover_db\ttier\trate\tblock\tsignal\tstereo\tmode\trun\tcallbacks\tmedian_pct\tp99_pct\tworst_pct\tover_100\treplay_failed\treplay_skipped\treplay_evals_median\treplay_evals_p99\treplay_evals_max\tlate_worker_blocks\tpending_handbacks\tcadence"
     );
     let cadence = if opts.paced { "paced" } else { "back_to_back" };
     for &(label, signal) in signals {
@@ -398,7 +406,7 @@ fn run(opts: Options) -> Result<(), String> {
                 for &(mode, worker) in modes {
                     let timing = measure(&spec, &input, worker, opts.paced)?;
                     println!(
-                        "{id}\t{over}\t{tier}\t{}\t{}\t{label}\t{}\t{mode}\t{run}\t{}\t{:.2}\t{:.2}\t{:.2}\t{}\t{failed}\t{skipped}\t{evals_median:.2}\t{evals_p99:.2}\t{evals_max:.2}\t{}\t{cadence}",
+                        "{id}\t{over}\t{tier}\t{}\t{}\t{label}\t{}\t{mode}\t{run}\t{}\t{:.2}\t{:.2}\t{:.2}\t{}\t{failed}\t{skipped}\t{evals_median:.2}\t{evals_p99:.2}\t{evals_max:.2}\t{}\t{}\t{cadence}",
                         opts.rate,
                         opts.block,
                         opts.stereo,
@@ -407,7 +415,8 @@ fn run(opts: Options) -> Result<(), String> {
                         timing.p99,
                         timing.worst,
                         timing.over_period,
-                        timing.late
+                        timing.late,
+                        timing.pending_handbacks
                     );
                 }
             }

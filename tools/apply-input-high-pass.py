@@ -2,7 +2,7 @@
 """Write measured input high-pass corners into the stock catalog.
 
 Measure first:
-  cargo test -p audivane-dsp-core --test stock_input_high_pass -- --ignored measure
+  cargo test -p audivane-dsp-core --test harmonics -- --ignored --exact stock_input_high_pass::measure
 then run this from the repository root. Only `input_high_pass` changes; every
 other field of each approximation stays as it is.
 """
@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 
 MEASURED = Path("target/stock_input_high_pass.json")
-CATALOG = Path("crates/protocol/src/harmonics_systems.json")
+CATALOG = Path("crates/protocol/catalog/harmonics_systems.json")
 
 
 def main():

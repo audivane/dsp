@@ -1,12 +1,12 @@
 //! The output calibration follows the load in use.
 //!
 //! A system's output calibration (its terminal load's input reference,
-//! calibration rule 3 in [`audivane_dsp_core::harmonics_calibration`])
+//! calibration rule 3 in [`audivane_dsp_core::harmonics::calibration`])
 //! holds Harmonics at unity against Harmonics off on small signals on the
 //! system's own load. Into another load (the listener's speakers or
 //! headphones) the level moves; this measures it for the load in use, and
 //! the playing chain takes the difference as a live gain at the end of its
-//! Harmonics path ([`audivane_dsp_core::harmonics_volume::LoadGain`],
+//! Harmonics path ([`audivane_dsp_core::harmonics::volume::load_gain::LoadGain`],
 //! through [`crate::engine::processor::RtDspCmd::LoadCalibration`]): no
 //! rebuild, ramped, reported in status with a pending flag.
 //!
@@ -26,8 +26,8 @@
 //! The thread is cancelled and joined at shutdown ([`LoadCalibrator::stop`])
 //! or when the calibrator goes.
 
-use audivane_dsp_core::harmonics_calibration as calibration;
-use audivane_dsp_core::harmonics_volume::LoadCalibration;
+use audivane_dsp_core::harmonics::calibration;
+use audivane_dsp_core::harmonics::volume::load_gain::LoadCalibration;
 use audivane_protocol::ipc::EngineConfig;
 use audivane_protocol::{AmpGain, AmpProtection, HarmonicsConfig, HarmonicsDeviceKind};
 use std::collections::VecDeque;
@@ -190,7 +190,7 @@ impl LoadCalibrator {
 
     /// Each side's calibration for `cfg` with the stage at `rate` (Hz):
     /// its key, its gain (minus the level measured, dB, within
-    /// [`audivane_dsp_core::harmonics_volume::LOAD_GAIN_MAX_DB`]; 0 while
+    /// [`audivane_dsp_core::harmonics::volume::load_gain::LOAD_GAIN_MAX_DB`]; 0 while
     /// pending) and whether it is pending (`None`: no Harmonics side there).
     /// Asks for what is not measured yet (replacing what the side asked
     /// before); never blocks on a measurement.

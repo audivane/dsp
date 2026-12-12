@@ -216,7 +216,7 @@ const SE_TRANSFORMER: SeTransformer = SeTransformer {
     winding_nf: 0.966,
 };
 
-/// Primary inductance of [`SE_TRANSFORMER`], H (the `set_triode` output
+/// Primary inductance of `SE_TRANSFORMER`, H (the `set_triode` output
 /// stage's 15 Hz corner into 8 ohm, primary referred).
 pub const SET_PRIMARY_H: f64 = 9.92;
 

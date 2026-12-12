@@ -155,7 +155,7 @@ impl Service {
         }
         // A calibration's parts stay with their followers.
         if let Some(cal) = next.calibration.as_mut() {
-            for part in &mut cal.followers {
+            for part in cal.followers.iter_mut().filter(|p| p.removed.is_none()) {
                 if let Some((_, new)) = moved.iter().find(|(old, _)| *old == part.device) {
                     part.device = new.clone();
                 }
@@ -174,20 +174,24 @@ impl Service {
         old: &EngineConfig,
         next: &EngineConfig,
     ) -> Result<(), RpcError> {
-        // The probe as `next`'s output pair sees it.
-        let caps = self.caps_for(next);
-        config::validate_against_device(next, caps.as_ref()).map_err(invalid_params)?;
-        if let Some(rates) = self.engine.cpu_rates() {
-            crate::control::cpu_budget::admit(rates, old, next, caps.as_ref(), self.playing_rate())
-                .map_err(invalid_params)?;
-            // Each follower must fit inline at its own landing.
-            for f in next.outputs.followers.iter().filter(|f| f.enabled) {
-                let caps = self.engine.follower_device_caps(&f.device);
-                crate::control::cpu_budget::admit_follower(rates, old, next, f, caps.as_deref())
-                    .map_err(invalid_params)?;
-            }
+        self.live_admission(next)
+            .validate(self.engine.cpu_rates(), old, next)
+    }
+
+    pub(super) fn live_admission(&self, cfg: &EngineConfig) -> LiveAdmission {
+        let caps = self.caps_for(cfg);
+        let followers = cfg
+            .outputs
+            .playing()
+            .iter()
+            .filter(|f| f.enabled)
+            .map(|f| self.engine.follower_device_caps(&f.device))
+            .collect();
+        LiveAdmission {
+            caps,
+            followers,
+            playing_rate: self.playing_rate(),
         }
-        Ok(())
     }
 
     /// The device probe viewed for `cfg`'s output pair and formats.
@@ -210,5 +214,39 @@ impl Service {
         config::mark_active(&mut devices, &cfg.device);
         device_identity::annotate(&mut devices, &self.scan_cards());
         devices
+    }
+}
+
+#[derive(PartialEq)]
+pub(super) struct LiveAdmission {
+    pub(super) caps: Option<audivane_protocol::ipc::DeviceCapabilities>,
+    followers: Vec<Option<Arc<audivane_protocol::ipc::DeviceCapabilities>>>,
+    playing_rate: Option<u32>,
+}
+
+impl LiveAdmission {
+    pub(super) fn validate(
+        &self,
+        rates: Option<&audivane_dsp_core::upsampling::cpu_bench::KernelRates>,
+        old: &EngineConfig,
+        next: &EngineConfig,
+    ) -> Result<(), RpcError> {
+        use crate::control::cpu_budget;
+        let caps = self.caps.as_ref();
+        config::validate_against_device(next, caps).map_err(invalid_params)?;
+        if let Some(rates) = rates {
+            cpu_budget::admit(rates, old, next, caps, self.playing_rate).map_err(invalid_params)?;
+            for (f, caps) in next
+                .outputs
+                .playing()
+                .iter()
+                .filter(|f| f.enabled)
+                .zip(&self.followers)
+            {
+                cpu_budget::admit_follower(rates, old, next, f, caps.as_deref())
+                    .map_err(invalid_params)?;
+            }
+        }
+        Ok(())
     }
 }

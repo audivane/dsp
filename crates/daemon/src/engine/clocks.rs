@@ -13,7 +13,7 @@
 use super::follower::ClockMemory;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 /// The least time between two writes, seconds.
@@ -61,7 +61,27 @@ pub struct ClockStore {
     pairs: BTreeMap<(String, String), [ClockMemory; 2]>,
     alignments: BTreeMap<String, f64>,
     dirty: bool,
+    save_requested: bool,
     last_save: Option<Instant>,
+}
+
+/// An owned snapshot so encoding and file I/O can run without the builder lock.
+pub struct ClockSave {
+    path: PathBuf,
+    file: FileFormat,
+}
+
+impl ClockSave {
+    pub fn write(self) -> bool {
+        let result = serde_json::to_vec_pretty(&self.file)
+            .map_err(std::io::Error::other)
+            .and_then(|json| crate::control::config::write_atomic(&self.path, &json));
+        if let Err(e) = result {
+            log::warn!("followers: {} not written: {e}", self.path.display());
+            return false;
+        }
+        true
+    }
 }
 
 fn moved(a: &ClockMemory, b: &ClockMemory) -> bool {
@@ -148,10 +168,12 @@ impl ClockStore {
 
     /// The master's alignment now (0: none is kept).
     pub fn note_alignment(&mut self, master: &str, ms: f64) {
-        if master.is_empty() || !ms.is_finite() || ms <= 0.0 {
+        if master.is_empty() || !ms.is_finite() || ms < 0.0 {
             return;
         }
-        if self.alignments.get(master) != Some(&ms) {
+        if ms == 0.0 {
+            self.dirty |= self.alignments.remove(master).is_some();
+        } else if self.alignments.get(master) != Some(&ms) {
             self.alignments.insert(master.to_string(), ms);
             self.dirty = true;
         }
@@ -184,26 +206,30 @@ impl ClockStore {
         }
     }
 
-    /// Write when something moved and the last write is [`SAVE_EVERY_S`]
-    /// old (`force`: now, a follower stops).
-    pub fn save(&mut self, force: bool) {
+    /// Save on the next reaper pass, even when a follower just stopped.
+    pub fn request_save(&mut self) {
+        self.save_requested = true;
+    }
+
+    /// A failed write leaves the latest state eligible after the usual
+    /// interval. Changes made during a successful write stay dirty too.
+    pub fn retry_save(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Snapshot a changed store when the last attempt is old enough, or
+    /// immediately on shutdown or after a device change.
+    pub fn take_save(&mut self, force: bool) -> Option<ClockSave> {
         let recent = self
             .last_save
             .is_some_and(|t| t.elapsed().as_secs_f64() < SAVE_EVERY_S);
-        if !self.dirty || (!force && recent) {
-            return;
+        let requested = std::mem::take(&mut self.save_requested);
+        if !self.dirty || (!force && !requested && recent) {
+            return None;
         }
         self.dirty = false;
         self.last_save = Some(Instant::now());
-        let Some(path) = self.path.clone() else {
-            return;
-        };
-        if let Err(e) = self.write(&path) {
-            log::warn!("followers: {} not written: {e}", path.display());
-        }
-    }
-
-    fn write(&self, path: &Path) -> std::io::Result<()> {
+        let path = self.path.clone()?;
         let mut pairs = Vec::new();
         for ((master, follower), mem) in &self.pairs {
             for (fam, m) in mem.iter().enumerate() {
@@ -220,12 +246,13 @@ impl ClockStore {
                 });
             }
         }
-        let json = serde_json::to_vec_pretty(&FileFormat {
-            version: 1,
-            pairs,
-            alignments: self.alignments.clone(),
+        Some(ClockSave {
+            path,
+            file: FileFormat {
+                version: 1,
+                pairs,
+                alignments: self.alignments.clone(),
+            },
         })
-        .map_err(std::io::Error::other)?;
-        crate::control::config::write_atomic(path, &json)
     }
 }

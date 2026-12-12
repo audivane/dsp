@@ -15,7 +15,7 @@ rate_hz: number,
  */
 freq_hz: number, level_dbfs: number, 
 /**
- * The FFT's bin width, Hz.
+ * FFT bin spacing in Hz, shared by all traces, including windowed lines.
  */
 bin_hz: number, word: HarmonicsSpectrumWord, 
 /**

@@ -2,8 +2,8 @@
 //!
 //! `cargo run --release -p audivane-dsp-core --example auto_taps_timing`
 //! Optional args: `<ratio> <passband_end> <stopband_start> <db>` for one row.
-use audivane_dsp_core::filter_design::{automatic_design_uncached, automatic_estimate};
-use audivane_dsp_core::resample::ManualConfig;
+use audivane_dsp_core::upsampling::design::auto::{automatic_design_uncached, automatic_estimate};
+use audivane_dsp_core::upsampling::resample::ManualConfig;
 use audivane_protocol::{BandSpec, FilterErrorBudget, FilterPhase, RateTarget, WindowKind};
 use std::time::Instant;
 

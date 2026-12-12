@@ -8,14 +8,20 @@ authors.workspace = true
 publish.workspace = true
 
 [features]
+# Synthetic stalls and device unplugging for the Linux audio rig.
+pipewire-test-faults = ["audivane-io-pw/pipewire-test-faults"]
 # Exhaustive analyzer test matrices.
 qualification = []
+# Builds `tests/graph_it.rs`, the live PipeWire default-sink test (still
+# `#[ignore]`d: it needs a running session, see tests/README.md).
+live-pipewire = []
 # The paced Class AB work-cap measurement: the `classab-measure` example
 # (`engine/processor/class_ab_adaptive_measure.rs`, docs/classab-research.md).
 # It adds nothing to the daemon binary or the default build.
 classab-research = ["audivane-io-alsa/classab-research", "audivane-io-pw/classab-research"]
 
 [dependencies]
+sha2 = "0.10"
 audivane-dsp-core.workspace = true
 audivane-dsp-brir.workspace = true
 audivane-protocol.workspace = true
@@ -30,6 +36,13 @@ hound.workspace = true
 log.workspace = true
 env_logger.workspace = true
 rtrb = "0.4"
+
+[dev-dependencies]
+audivane-dsp-core = { workspace = true, features = ["test-worker-sync"] }
+
+[[test]]
+name = "graph_it"
+required-features = ["live-pipewire"]
 
 # The Linux engine: ALSA output, PipeWire sinks and graph, D-Bus (MPRIS).
 [target.'cfg(target_os = "linux")'.dependencies]

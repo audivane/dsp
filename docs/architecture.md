@@ -1,14 +1,13 @@
 # Audivane DSP architecture
 
 Audivane DSP is a background audio processing engine with a desktop UI, built
-for Linux with PipeWire and an in-progress Windows port (see "Platforms"
-below). For build and test instructions see [DEV.md](../DEV.md), for the IPC
-protocol see [control-plane.md](control-plane.md), and for PipeWire clock
-ownership see [pipewire-driver.md](pipewire-driver.md).
+for PipeWire on Linux and the Audivane virtual audio driver on Windows.
+See the [build instructions](../DEV.md), [IPC protocol](control-plane.md)
+and [PipeWire driver notes](pipewire-driver.md).
 
 The engine applies 64-bit float DSP to system-wide or per-app audio. With
-processing bypassed and volume at unity, output is bit-perfect and verified by
-the app.
+processing bypassed at unity volume and a matching rate and format, the
+app reports whether the conditions for bit-perfect playback hold.
 
 ## Goals and scope
 
@@ -30,11 +29,10 @@ out of scope.
 
 ## Platforms
 
-Linux is the shipped platform. On Windows 11 (x64), the daemon, `avdsp` CLI and
-desktop app build and communicate, and the daemon runs `io-win` over WASAPI
-exclusive mode with two in-process software endpoints (DSP and Direct) until
-the virtual audio driver is integrated. Only a test socket feeds those
-endpoints today, so system audio does not yet reach the engine on Windows.
+Linux is the released platform. On Windows 11 (x64), the virtual audio driver
+exposes stereo DSP and Direct endpoints to Windows applications, and the
+daemon opens the physical DAC in WASAPI exclusive mode. The Windows
+[build and installer notes](../packaging/windows/README.md) cover local setup.
 
 | Component | Linux | Windows |
 | --- | --- | --- |
@@ -42,13 +40,13 @@ endpoints today, so system audio does not yet reach the engine on Windows.
 | Paths | XDG config, state and runtime directories | `%APPDATA%\Audivane\DSP`, `%LOCALAPPDATA%\Audivane\DSP` |
 | Daemon lifecycle | `SIGTERM`/`SIGINT`, `exec` restart, systemd user unit | Console control handler, end-of-session window, per-user scheduled task running `audivane-dsp-supervisor` (`avdsp service`) |
 | Channel worker wait | futex | `WaitOnAddress` |
-| Output driver | `io-pw` (PipeWire sinks) and `io-alsa` (ALSA `hw:` DAC) | `io-win` loop paced by `io-wasapi` (WASAPI exclusive event mode); endpoint volume is not yet driven |
-| Inputs | PipeWire sinks (DSP and Direct) | Two endpoints behind `io-win`'s `EndpointBackend` (currently in-process software endpoints fed by a test socket) |
-| Followers | ALSA devices | Not yet supported (configured followers remain lost) |
+| Output driver | `io-pw` (PipeWire sinks) and `io-alsa` (ALSA `hw:` DAC) | `io-win` loop paced by `io-wasapi` (WASAPI exclusive event mode) |
+| Inputs | PipeWire sinks (DSP and Direct) | ACX virtual audio endpoints behind `io-win`’s `EndpointBackend` |
+| Followers | ALSA devices | Not yet supported (unparked followers remain lost) |
 | Device discovery | `/proc/asound`, USB serial and port via sysfs | Active WASAPI render endpoints addressed by endpoint ID |
 | Real-time scheduling | `rtkit`, `SIGXCPU` backstop, `RunGuard` | MMCSS "Pro Audio" for audio thread and workers, 1 ms timer while open (no backstop; MMCSS reserves system share) |
 | Measurement carrier | Silent PipeWire stream into DSP sink | Hold keeping the DSP endpoint active |
-| Routing, streams, now playing | PipeWire graph watcher, MPRIS | Not yet implemented |
+| Routing, streams, now playing | PipeWire graph watcher, MPRIS | Windows audio session watcher and system media transport controls |
 | Desktop integration | StatusNotifierItem tray, GlobalShortcuts portal, Plasma OSD, systemd, XDG autostart | Tauri notification-area tray, `RegisterHotKey`, app OSD, scheduled task, Run key |
 
 `crates/platform` holds per-OS paths, local IPC transport and the Windows
@@ -57,24 +55,26 @@ shared by the daemon, `avdsp` and the app. The engine reaches its
 driver through `io-core`'s `DriverHandle` trait (`engine/platform.rs` selects
 `PlatformDriver`, with `UnsupportedDriver` as fallback). Off Linux, `io-alsa`
 and `io-pw` compile as empty crates. Remaining per-OS daemon modules live under
-`crates/daemon/src/platform`, alongside `unsupported.rs` stand-ins for the
-graph watcher and MPRIS and `carrier/windows.rs` for measurement holds.
+`crates/daemon/src/platform`. Windows measurement holds are implemented in
+`crates/daemon/src/control/measure/carrier/windows.rs`. The Windows session
+backend and watcher live under `control/sessions/`.
 
 ### Windows driver loop (`io-win`)
 
 A single audio thread wakes on the DAC's WASAPI buffer event. On each wakeup it
 reads the DAC clock, performs one exchange with the endpoints (requested frames
 and active endpoint), processes frames for the active endpoint, writes one
-period and publishes its read position. The exchange mirrors the future virtual
-driver's per-period call so the driver can replace the software endpoints
-without changing the loop. The inactive endpoint drains at its own rate so its
-clients do not stall.
+period and publishes its read position. The production backend exchanges
+with the virtual driver once per period through the kernel control device.
+The inactive endpoint drains at its own rate so its clients do not stall.
+`AUDIVANE_SOFT_ENDPOINTS=1` selects the in-process backend for tests.
 
 Because WASAPI streams belong to the thread that opened them, the audio thread
 opens and closes the DAC itself while idle. A control thread makes policy
 decisions (rate policy, ratio ladder, bypass design and engine negotiation) and
-sends open, close and resume commands over a lock-free ring, receiving events
-on a bounded channel without blocking the audio thread.
+sends open, close and resume commands over a lock-free ring. Both output
+drivers use the bounded event stash in `io-core` when the real-time event
+queue fills.
 
 Playback starts on the first incoming frames and flushes the chain tail with a
 short fade before draining and stopping when the endpoint goes silent. Reopens
@@ -111,9 +111,9 @@ WirePlumber.
 
 ## Signal flow
 
-Two sinks feed one ALSA output on the DAC clock: **Audivane DSP** (64-bit float
-chain, quantized once) and **Audivane Direct** (unmodified copy at unity
-volume).
+Two sinks feed one hardware output on the DAC clock. **Audivane DSP** runs
+the 64-bit float chain with one final quantization. **Audivane Direct** can
+copy samples unchanged at unity volume and a matching rate and format.
 
 Chain order:
 
@@ -138,7 +138,10 @@ acts at that position while balance and mute stay at the output.
 All DSP executes in 64-bit float (`f64`) from the input sink to final
 quantization. Every stage allocates all working memory at construction; the
 audio thread never allocates, takes locks, logs or performs non-driver I/O.
-Chains rebuild on background threads and swap in lock-free. Recovered ALSA
+Chains rebuild off the audio thread. The daemon's
+[`builder/publish.rs`](../crates/daemon/src/engine/builder/publish.rs) owns
+swap publication. Core DSP separates pipeline assembly and A/B construction
+from rendering in [`chain/`](../crates/dsp-core/src/chain). Recovered ALSA
 underruns increment an atomic counter logged by the control thread.
 
 ### Input and routing
@@ -153,7 +156,7 @@ underruns increment an atomic counter logged by the control thread.
 ### Varispeed
 
 - Scales speed and pitch together by `s` via an adaptive resampler at the graph
-  rate (`crates/dsp-core/src/varispeed.rs`), executing once before all chains
+  rate (`crates/dsp-core/src/time/varispeed.rs`), executing once before all chains
   so downstream stages see a nominal fixed rate
   (`crates/daemon/src/engine/varispeed.rs`).
 - On Linux, the driver pulls roughly `s` times as many frames per period and
@@ -171,7 +174,7 @@ underruns increment an atomic counter logged by the control thread.
 
 - Second-order Butterworth high-pass filter (`Q = 1/sqrt(2)`, prewarped
   bilinear transform, Direct Form I `f64`, zero latency, per channel) in
-  `crates/dsp-core/src/dc_block.rs`, configurable from 1 to 20 Hz (default
+  `crates/dsp-core/src/eq/dc_block.rs`, configurable from 1 to 20 Hz (default
   5 Hz), off by default.
 - Its bounded-input peak norm is `‖h‖₁ ≈ 2.4345` (+7.73 dB worst case); gain
   compensation is left to EQ preamp or the limiter.
@@ -179,7 +182,7 @@ underruns increment an atomic counter logged by the control thread.
 ### Pitch shift
 
 - Tempo-preserving, phase-coherent multichannel pitch shift in `f64` using
-  Signalsmith Stretch (`crates/dsp-core/src/pitch.rs`) at the source rate,
+  Signalsmith Stretch (`crates/dsp-core/src/time/pitch.rs`) at the source rate,
   before EQ and convolution so transducer and room corrections stay at fixed
   physical frequencies.
 - Configured in cents, semitones or tuning-frequency ratio at Low, High or Max
@@ -188,7 +191,7 @@ underruns increment an atomic counter logged by the control thread.
 
 ### Stereo image
 
-- Stereo stage (`crates/dsp-core/src/crossfeed.rs`) at the source rate before
+- Stereo stage (`crates/dsp-core/src/stereo/crossfeed.rs`) at the source rate before
   EQ so headphone-correction EQ remains closest to the transducer.
 - Built-in crossfeed modes (`bs2b_default`, `bs2b_chu_moy`, `bs2b_jan_meier`,
   `bs2b_custom`, `linkwitz`) use zero-latency first-order IIRs (plus a 0.3 ms
@@ -222,12 +225,12 @@ underruns increment an atomic counter logged by the control thread.
   low latency and larger partitions for long tails. IRs resample offline on rate
   changes while preserving frequency response and gain.
 - Edits upstream of an unchanged convolution (such as EQ) take over in place
-  (`fade_bound.rs`): the incoming chain adopts the playing convolver and later
+  (`convolution/fade_bound.rs`): the incoming chain adopts the playing convolver and later
   stages and fades at the convolution input using the shortest fade keeping
   transients within 0.125 FS, falling back to parallel warm-up if no fade up to
   500 ms stays within bound. New IRs warm up for their ring length (at most
   1 s); see
-  [control-plane.md](control-plane.md#chain-wire-shapes-eq--convolution) for
+  [chain wire shapes](control-plane/chain.md#chain-wire-shapes-eq--convolution) for
   chain wire shapes.
 
 ### Upsampling
@@ -235,7 +238,8 @@ underruns increment an atomic counter logged by the control thread.
 - Every upsampler derives from `FilterDesign` (`crates/protocol/src/design.rs`),
   either a catalogue `preset` or a custom `design`, built off the audio thread
   in three stages: `feasibility` (ratio rules and a `Plan` from
-  `design::budget`), `prepare` (kernel construction behind `design::safety`),
+  `upsampling::design::budget`), `prepare` (kernel construction behind
+  `upsampling::design::safety`),
   and `build` behind `UpsamplerRuntime`.
 - Supported designs include Kaiser (default), Gaussian (analytic erf transition
   about 2x wider with no sidelobes), Tukey (`taper`, default 0.25, linear phase,
@@ -253,20 +257,20 @@ underruns increment an atomic counter logged by the control thread.
   constant time, band specifications (`passband_end`, `stopband_start`,
   `attenuation_db`), absolute `passband_end_hz`, and automatic length
   (`length: { rule: "auto", budget }` in `FilterDesign`, including the
-  `"recommended"` preset), where `dsp-core::design::auto` brackets and bisects
+  `"recommended"` preset), where `upsampling::design::auto` brackets and bisects
   centred windowed-sinc lengths against the final phase-converted response and
   caches results per process across rates. `preserve_samples` turns a
   linear-phase design at cutoff 1.0 into an exact Nyquist filter (1 at centre,
   0 at every `ratio`-th tap).
 - Direct polyphase with 100k taps at 16× would cost about 9 GMAC/s, so long
-  integer upsamplers use `resample::Upsampler` with non-uniform partitioned
-  polyphase FFT convolution (`dsp_core::nupc`): stage 0 at the input block size,
+  integer upsamplers use `upsampling::resample::Upsampler` with non-uniform partitioned
+  polyphase FFT convolution (`dsp_core::convolution::nupc`): stage 0 at the input block size,
   subsequent stages 4× larger, sharing one forward FFT and delay line across
   all `ratio` branches and time-slicing heavy stages. `nupc::polyphase_plan`
   merges stages when cheaper (about 20 base blocks per branch stays
   single-stage). On 512-frame blocks, 8M taps ×16 at 44.1 kHz costs about 6 %
   of a core per channel instead of 110 %. Kernels reach 8 Mi taps
-  (`design::budget::MAX_KERNEL_TAPS`) within a quarter of system RAM.
+  (`upsampling::design::budget::MAX_KERNEL_TAPS`) within a quarter of system RAM.
 
 ### Rational resampling
 
@@ -311,19 +315,20 @@ Supports arbitrary output rates (fractional ratios such as 44.1 to 48 kHz or
 
 ### Harmonic distortion
 
-- Runs after the upsampler at the output rate (`crates/dsp-core/src/harmonics.rs`)
+- Runs after the upsampler at the output rate (`crates/dsp-core/src/harmonics/mod.rs`)
   so H2 to H9 sit below Nyquist at high ratios. The master volume drives
-  devices downstream of its configured position (`harmonics_volume.rs`).
+  devices downstream of its configured position (`harmonics/volume.rs`).
   Small-signal gain is calibrated against Harmonics off on a background worker
   and ramped in during playback.
 - `HarmonicsConfig` (`crates/protocol/src/harmonics/wiring.rs`) stores a graph
   of `source`, `amplifier`, `load_box`, `crossover` and `load` nodes joined at
   typed line or speaker jacks with impedance and channel span. Playback
-  compiles (`crates/dsp-core/src/harmonics_wiring.rs`) one series path from
+  compiles (`crates/dsp-core/src/harmonics/wiring.rs`) one series path from
   source to one load section; crossovers and multi-section loads are stored but
   rejected for playback. Each output sees the next device's input impedance
   plus edge series resistance, and speaker outputs reach line inputs only via a
-  load box.
+  load box. Wiring readouts and probes live in
+  [`harmonics/wiring/`](../crates/dsp-core/src/harmonics/wiring).
 - Amplifiers carry a Circuit model (`CircuitModel` in
   `crates/protocol/src/circuit.rs`: single-ended triode, push-pull triode,
   push-pull pentode, class A MOSFET follower, class AB feedback, tube line
@@ -334,11 +339,16 @@ Supports arbitrary output rates (fractional ratios such as 44.1 to 48 kHz or
   (`levels_db` for H2 to H9 with `drive_db`, `amount`, per-order filtering,
   `y = x + Σ a_k (T_k(x) − T_k(0))`, a 5 Hz DC blocker on even orders, tilt,
   supply sag and bias shift), transformer or tape-core flux, tape hysteresis,
-  and an output network (`crates/dsp-core/src/output_stage.rs`) modelling output
+  and an output network (`crates/dsp-core/src/harmonics/output_stage/mod.rs`) modelling output
   impedance and transformer or filter interaction with the load. Layer presets
-  (`harmonics_presets.json`) and system presets (`harmonics_systems.json`) use
-  the same format ([control-plane.md](control-plane.md#presets)). Certified peak
-  bounds are diagnostic only.
+  (`harmonics_presets.json`) and system presets (`harmonics_systems.json`) live in
+  [the protocol catalog](../crates/protocol/catalog) and use the same format
+  ([control-plane.md](control-plane.md#presets)). Layer
+  assembly and validation live in
+  [`harmonics/layer/construction.rs`](../crates/dsp-core/src/harmonics/layer/construction.rs).
+  The optional `load_law.reference: "flat_nominal"` measures the driven load against a
+  nominal resistor in the same output network. Stock presets leave it unset.
+  Certified peak bounds are diagnostic only.
 
 ### Volume, peak protection and quantization
 
@@ -346,17 +356,18 @@ Supports arbitrary output rates (fractional ratios such as 44.1 to 48 kHz or
   DSP, Direct and Bypass paths, ramped over 10 ms with a hard ceiling. Without
   Harmonics it sits at the chain end; with Harmonics it sits at
   `volume_position` (Source, passive pot, device input pot or post-path),
-  driving downstream devices harder as level rises. The engine never modifies
-  the DAC's hardware mixer or playback switch (reading the master switch on
-  open only for status). An amp's `amp_gain` (0, +3, +6 dB) applies after the
-  Source clip; optional amp protection limits before the amp at its clip point.
+  driving downstream devices harder as level rises. Linux also exposes
+  independent per-device mixer controls through explicit hardware-volume
+  requests. The engine reads the master playback switch on open for status.
+  An amp's `amp_gain` (0, +3, +6 dB) applies after the Source clip.
+  Optional amp protection limits before the amp at its clip point.
   With `sink_volume: follow`, desktop sliders control engine volume (on Linux,
   PipeWire passes unity samples while the DSP slider reflects engine volume and
   Direct shows 100%; on Windows, both endpoints reflect engine volume). The
   volume guard reverts (`lock`) or caps/slews (`limit`) volume rises
   ([control-plane.md](control-plane.md#volume-balance-and-mute)).
-- **Peak protection:** A linked true-peak limiter (`dsp-core::limiter`) always
-  runs during DSP playback after volume/balance and before quantization
+- **Peak protection:** A linked true-peak limiter (`dsp-core::output::limiter`) sits
+  after volume/balance and before quantization
   (sidechain interpolated at 8 points per 44.1/48 kHz sample, unity exact
   delayed copy when inactive, look-ahead counted in latency). Auto headroom
   learns per-output peak needs in 0.5 dB steps up to 12 dB across rebuilds,
@@ -372,8 +383,8 @@ Supports arbitrary output rates (fractional ratios such as 44.1 to 48 kHz or
   the feedback loop so both dither and rounding error are shaped. Bypass at
   unity copies `f32` directly to `S16`/`S24`/`S24_3`/`S32` with no `f64`
   round-trip and no dither; bypass with digital volume runs dither. The UI
-  reports bit-perfect status (cubic volume scale), and self-test hashes bytes
-  handed to ALSA.
+  reports bit-perfect status. The self-test hashes the audio thread’s
+  sample conversion for a deterministic input.
 
 ### A/B comparison
 
@@ -393,17 +404,27 @@ Supports arbitrary output rates (fractional ratios such as 44.1 to 48 kHz or
 
 ### Multi-device output
 
-- Up to three follower DACs (`crates/daemon/src/engine/tee.rs`, `follower.rs`,
-  configured in `EngineConfig.outputs.followers`, controlled via `set_follower`
-  and reported in `Status.outputs`) receive teed source blocks before master
-  varispeed over lock-free rings; the master never blocks on followers.
-- Each follower runs its own RT thread (one priority step below the master),
-  its own varispeed stage at `speed · (1 + ε)` driven by a drift loop against
-  the master's DAC position, and its own chain copy. Chain edits propagate to
-  followers; A/B stays on the master; followers mute on Direct and DSP off.
+- On Linux, `EngineConfig.outputs.max_followers` (default 3) selects the
+  first N saved followers, including muted and unavailable devices. Parked
+  entries keep their settings in `outputs.followers` and appear in
+  `Status.outputs` but use no audio resources. Only actual attachments
+  need rings and threads. A limit change with unchanged membership leaves
+  playback alone.
+- The master tees source blocks before varispeed through lock-free rings
+  (`crates/daemon/src/engine/tee/` and `follower/`). The control thread
+  prepares writer lists and coalesces pending updates when the queue fills.
+  The audio thread reserves retirement space before applying an update,
+  moves surviving writers by attachment ID and returns old storage for
+  disposal off the audio thread. The master never waits for followers.
+- Each running follower has its own thread (normally one priority step
+  below the master), its own varispeed stage at `speed · (1 + ε)` driven
+  by a drift loop against the master's DAC position, and its own processing
+  chain. A follower can
+  mirror shared stages or use its own chain settings. A/B stays on the
+  master and followers mute on Direct and DSP off.
 - The master delays up to 120 ms to supply followers with look-ahead; followers
   needing more run `unaligned` and re-align once within budget. Master speed
-  caps at 1.996× while a follower is configured
+  caps at 1.996× while a follower is within the limit
   ([control-plane.md](control-plane.md#multi-device-output)).
 
 ### Sample rate and clock
@@ -474,14 +495,14 @@ chain.
 ### Channel workers
 
 With `channel_workers` enabled (default), per-channel stages run on one worker
-thread per additional channel (`dsp_core::workers`):
+thread per additional channel (`dsp_core::chain::workers`):
 
 - DC block, pitch and stereo image run on the audio thread; EQ, convolution,
   upsampling and eligible Harmonics stages run as per-channel copies (shared
   read-only spectra, per-thread state) producing output bit-identical to
   single-threaded execution (verified by `bench_channel_workers`); A/B,
   metering, volume/balance, limiter gain, quantizer and dither run on the audio
-  thread. Convolution matrices (`dsp_core::matrix`) keep EQ and matrix
+  thread. Convolution matrices (`dsp_core::convolution::matrix`) keep EQ and matrix
   processing on the audio thread and split starting at upsampling; shared-rail
   Harmonics runs on the audio thread after workers return.
 - Handoff uses an `Arc` slot, one futex wake (or `WaitOnAddress` on Windows),
@@ -491,7 +512,9 @@ thread per additional channel (`dsp_core::workers`):
   the chain to silence until rebuilt. Workers drop lanes on the chain's drop
   thread, never on the worker.
 - Master workers run at the audio thread's `rtkit` priority and register as
-  `SIGXCPU` helpers.
+  `SIGXCPU` helpers. On Linux, only registered helpers receive real-time
+  priority. If the registration pool fills, additional helpers run at
+  normal priority and the daemon logs a warning.
 - Followers receive one dedicated right-channel worker each in config order
   (one priority step below master) after reserving cores for master audio,
   follower audio, master channel workers and optional stage workers. Follower

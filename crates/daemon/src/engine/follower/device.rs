@@ -2,10 +2,10 @@
 //! implementation, and the loop itself.
 
 use super::controls::FollowerControls;
-use super::host::LadderFn;
 use super::rt::FollowerRt;
-use audivane_dsp_core::drift::Reading;
-use audivane_protocol::ipc::{DeviceCapabilities, EngineConfig};
+use super::status::FollowerStatus;
+use audivane_dsp_core::time::drift::Reading;
+use audivane_protocol::ipc::{DeviceCapabilities, EngineConfig, OutputChannels};
 use audivane_protocol::{ALLOWED_RATES, RateRatio, SampleFormat};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -74,6 +74,10 @@ pub trait FollowerPcm {
     fn interrupted(&self) -> bool {
         false
     }
+    /// This PCM owes a close for a granted reservation request.
+    fn release_requested(&self) -> bool {
+        false
+    }
     /// A point where the overload guard runs.
     fn checkpoint(&mut self) {}
 }
@@ -83,6 +87,8 @@ pub trait FollowerPcm {
 pub enum RunExit {
     /// Asked to stop.
     Stopped,
+    /// The reservation was yielded until the user reacquires it.
+    Yielded,
     /// The master's graph rate changed: rebuild for it.
     Rebuild,
     /// The device faulted ([`PcmFault`]'s errno).
@@ -116,6 +122,9 @@ pub fn step_device<P: FollowerPcm>(
         if stop.stopping() || pcm.interrupted() {
             return Ok(Some(RunExit::Stopped));
         }
+        if stop.yielded() || pcm.release_requested() {
+            return Ok(Some(RunExit::Yielded));
+        }
         if rt.shared.graph_rate.load(Ordering::Relaxed) != p.graph_rate || stop.take_reopen() {
             return Ok(Some(RunExit::Rebuild));
         }
@@ -124,6 +133,9 @@ pub fn step_device<P: FollowerPcm>(
             return Ok(None);
         }
         pcm.checkpoint();
+        if stop.yielded() || pcm.release_requested() {
+            return Ok(Some(RunExit::Yielded));
+        }
         // A recovered xrun (here, or inside the status or room query):
         // shut, the device's queue dropped, primed and started again;
         // nothing rendered before it is written after it.
@@ -150,6 +162,9 @@ pub fn step_device<P: FollowerPcm>(
             return restart(pcm, rt);
         }
         while room >= p.period {
+            if stop.yielded() || pcm.release_requested() {
+                return Ok(Some(RunExit::Yielded));
+            }
             let timing = rt.start_period_timing();
             rt.fill(p.period);
             let rendered_reduced = rt.finish_period_timing(timing);
@@ -183,6 +198,9 @@ pub fn run_device<P: FollowerPcm>(
     rt: &mut FollowerRt,
     stop: &FollowerControls,
 ) -> RunExit {
+    if stop.yielded() || pcm.release_requested() {
+        return RunExit::Yielded;
+    }
     if let Err(PcmFault::Lost(e)) = prime_device(pcm, rt) {
         return RunExit::Lost(e);
     }
@@ -197,6 +215,7 @@ pub fn run_device<P: FollowerPcm>(
 /// kept in the slot it was passed).
 pub struct FollowerPcmOpen {
     pub pcm: PlatformFollowerPcm,
+    pub output_pair: OutputChannels,
     pub ratio: RateRatio,
     pub format: SampleFormat,
     pub period: u32,
@@ -204,6 +223,24 @@ pub struct FollowerPcmOpen {
     /// Channels the device was opened with, and the most it has.
     pub device_channels: u32,
     pub device_channels_max: u32,
+}
+
+pub type LadderFn =
+    Arc<dyn Fn(&EngineConfig, u32, Option<&DeviceCapabilities>) -> Vec<RateRatio> + Send + Sync>;
+
+/// Publish what a follower's probe says it plays with its chain now: the
+/// engine rates whose ladder lands on a (rate, format) of its device. A
+/// chain edit changes the ladder, so it is called on an open and on every
+/// config change, not only on an open. No probe: rates stay unknown.
+pub(super) fn publish_playable(
+    status: &FollowerStatus,
+    caps: Option<&DeviceCapabilities>,
+    cfg: &EngineConfig,
+    ladder: &LadderFn,
+) {
+    if let Some(c) = caps {
+        status.set_playable_rates(playable_engine_rates(c, cfg, ladder));
+    }
 }
 
 /// Every engine rate (`ALLOWED_RATES`) the device `caps` describes plays for

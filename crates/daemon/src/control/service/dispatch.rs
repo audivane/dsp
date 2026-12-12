@@ -18,35 +18,33 @@ impl Service {
             Call::GetConfig => to_value(&self.config()),
             Call::SetConfig(cfg) => self.on_set_config(cfg),
             Call::SetDcBlock(dc_block) => {
-                self.edit(|cfg| cfg.chain.dc_block = dc_block)?;
+                self.edit_chain(|cfg| cfg.chain.dc_block = dc_block)?;
                 Ok(Value::Null)
             }
             Call::SetCrossfeed(crossfeed) => {
-                self.edit(|cfg| cfg.chain.crossfeed = crossfeed)?;
+                self.edit_chain(|cfg| cfg.chain.crossfeed = crossfeed)?;
                 Ok(Value::Null)
             }
             Call::SetEq(eq) => {
-                self.edit(|cfg| cfg.chain.eq = eq)?;
+                self.edit_chain(|cfg| cfg.chain.eq = eq)?;
                 Ok(Value::Null)
             }
-            Call::SetConvolution(conv) => {
-                self.edit(|cfg| cfg.chain.convolution = conv)?;
-                self.conv_notes_reply()
-            }
-            Call::SetConvolutionSafety(safety) => {
-                self.edit(|cfg| cfg.convolution_safety = safety)?;
-                self.conv_notes_reply()
-            }
+            Call::SetConvolution(conv) => self
+                .edit_chain(|cfg| cfg.chain.convolution = conv)
+                .map(conv_notes),
+            Call::SetConvolutionSafety(safety) => self
+                .edit_chain(|cfg| cfg.convolution_safety = safety)
+                .map(conv_notes),
             Call::SetUpsampler(upsampler) => {
-                self.edit(|cfg| cfg.chain.upsampler = upsampler)?;
+                self.edit_chain(|cfg| cfg.chain.upsampler = upsampler)?;
                 Ok(Value::Null)
             }
             Call::SetPitch(pitch) => {
-                self.edit(|cfg| cfg.chain.pitch = pitch)?;
+                self.edit_chain(|cfg| cfg.chain.pitch = pitch)?;
                 Ok(Value::Null)
             }
             Call::SetHarmonics(harmonics) => {
-                self.edit(|cfg| cfg.chain.harmonics = harmonics)?;
+                self.edit_chain(|cfg| cfg.chain.harmonics = harmonics)?;
                 Ok(Value::Null)
             }
             Call::HarmonicsPresets => to_value(&audivane_protocol::harmonics_presets()),
@@ -69,6 +67,16 @@ impl Service {
                 }),
             },
             Call::HarmonicsFitSources { config } => self.harmonics_fit_sources(config),
+            Call::HarmonicsStockCurveGain { config, device_id } => {
+                let rate = self.engine.snapshot().output_rate;
+                let rate = if rate > 0 { f64::from(rate) } else { 96_000.0 };
+                to_value(
+                    &audivane_dsp_core::harmonics::stock_curve_input_gain_db(
+                        &config, &device_id, rate,
+                    )
+                    .map_err(invalid_params)?,
+                )
+            }
             Call::HarmonicsFitStart { config, device_id } => {
                 self.start_harmonics_fit(config, device_id)
             }
@@ -86,9 +94,10 @@ impl Service {
                 freq_hz,
                 level_dbfs,
                 traces,
-            } => self.on_harmonics_spectrum(config, freq_hz, level_dbfs, traces),
+                range_hz,
+            } => self.on_harmonics_spectrum(config, freq_hz, level_dbfs, traces, range_hz),
             Call::SetLimiter(limiter) => {
-                self.edit(|cfg| cfg.chain.limiter = limiter)?;
+                self.edit_chain(|cfg| cfg.chain.limiter = limiter)?;
                 Ok(Value::Null)
             }
             Call::SetDspEnabled { enabled } => {
@@ -98,11 +107,15 @@ impl Service {
             // Targeted edits for what a client would otherwise send a whole
             // (possibly stale) config for: only their own field changes.
             Call::SetOutput(output) => {
-                self.edit(|cfg| cfg.chain.output = output)?;
+                self.edit_chain(|cfg| cfg.chain.output = output)?;
                 Ok(Value::Null)
             }
             Call::SetFormats(formats) => {
                 self.edit(|cfg| cfg.formats = formats)?;
+                Ok(Value::Null)
+            }
+            Call::SetKeepDacAwake { enabled } => {
+                self.edit(|cfg| cfg.outputs.keep_dac_awake = enabled)?;
                 Ok(Value::Null)
             }
             Call::SetRate(rate) => {
@@ -145,17 +158,38 @@ impl Service {
                 Some((if_instance, if_revision)),
             ),
             Call::GetHardwareVolume => self.get_hardware_volume(),
-            Call::SetHardwareVolume { device, level_db } => {
-                self.set_hardware_volume(&device, level_db)
-            }
+            Call::SetHardwareVolume {
+                device,
+                card_token,
+                level_db,
+            } => self.set_hardware_volume(&device, &card_token, level_db),
+            Call::StepHardwareVolume {
+                device,
+                card_token,
+                up,
+            } => self.change_hardware_volume(
+                &device,
+                &card_token,
+                crate::control::hardware_volume::MixerChange::Step { up },
+            ),
             Call::SetVarispeed {
                 enabled,
                 speed,
                 ramp_ms,
                 keep_pitch,
             } => self.set_varispeed(enabled, speed, ramp_ms, keep_pitch),
+            Call::GetOutputEq => self.get_output_eq(),
+            Call::SetOutputEq {
+                output_id,
+                revision,
+                mode,
+                profile,
+            } => self.set_output_eq(&output_id, &revision, mode, profile),
+            Call::GetFollowerLimit => self.follower_limit(None),
+            Call::SetMaxFollowers { max_followers } => self.follower_limit(Some(max_followers)),
             Call::SetFollower {
                 device,
+                if_output_id,
                 remove,
                 enabled,
                 trim_ms,
@@ -166,6 +200,7 @@ impl Service {
                 period_ms,
             } => self.set_follower(
                 device,
+                if_output_id.as_deref(),
                 remove,
                 FollowerEdit {
                     enabled,
@@ -186,14 +221,8 @@ impl Service {
                 part,
                 parts,
             } => to_value(&self.save_preset(&name, overwrite, part, parts)?),
-            Call::LoadPreset { name, part } => {
-                self.load_preset(&name, part)?;
-                self.conv_notes_reply()
-            }
-            Call::BlankPreset { part } => {
-                self.blank_preset(part)?;
-                self.conv_notes_reply()
-            }
+            Call::LoadPreset { name, part } => self.load_preset(&name, part).map(conv_notes),
+            Call::BlankPreset { part } => self.blank_preset(part).map(conv_notes),
             Call::DeletePreset { name, part } => {
                 self.delete_preset(&name, part)?;
                 Ok(Value::Null)
@@ -262,7 +291,7 @@ impl Service {
                 window,
             } => self.on_upsampler_response(config, source_rate, window),
             Call::ResolveDesign { preset } => {
-                let design = audivane_dsp_core::design::catalogue::by_name(&preset)
+                let design = audivane_dsp_core::upsampling::design::catalogue::by_name(&preset)
                     .ok_or_else(|| invalid_params(format!("unknown filter preset {preset:?}")))?;
                 to_value(&audivane_protocol::StoredDesign::based_on(preset, design))
             }
@@ -289,6 +318,16 @@ impl Service {
                 self.apply_routing_locked(&cfg);
                 Ok(Value::Null)
             }
+            Call::PlayWindowsInput { sink, source } => {
+                if self.engine.windows_endpoint_status().is_none() {
+                    return Err(RpcError {
+                        code: RpcError::BAD_STATE,
+                        message: "Windows inputs need the engine on Windows".into(),
+                    });
+                }
+                self.engine.play_windows_input(sink, source);
+                Ok(Value::Null)
+            }
             Call::Subscribe { topics } => return Ok(Dispatch::Subscribe(topics)),
             Call::Shutdown => {
                 log::info!("shutdown requested over IPC");
@@ -311,15 +350,14 @@ impl Service {
         }
         // Normalized and validated in `apply_config`, after the live
         // level has replaced the incoming one.
-        self.apply_config(cfg)?;
-        self.conv_notes_reply()
+        self.apply_config(cfg)
     }
 
     /// `config` with the output calibration the playing side takes it at
     /// for the load in use ([`crate::api::Engine::load_level_db`]).
     fn load_calibrated(&self, mut config: HarmonicsConfig) -> HarmonicsConfig {
         if let Some(db) = self.engine.load_level_db(&config) {
-            audivane_dsp_core::harmonics_calibration::trim_to_load(&mut config, db);
+            audivane_dsp_core::harmonics::calibration::trim_to_load(&mut config, db);
         }
         config
     }
@@ -381,6 +419,7 @@ impl Service {
         freq_hz: f64,
         level_dbfs: f64,
         traces: Vec<audivane_protocol::ipc::HarmonicsSpectrumTrace>,
+        range_hz: Option<[f64; 2]>,
     ) -> Result<Value, RpcError> {
         // As the readout: without the mutation lock, read-only
         // (milliseconds cached or without tape layers; up to a few
@@ -407,10 +446,20 @@ impl Service {
             96_000.0
         };
         let output = &cfg.chain.output;
+        let (source_bits, source_rate_hz) = self.source_word(&snap, &self.facts());
         let word = audivane_protocol::ipc::HarmonicsSpectrumWord {
             bits: snap.dither_bits.unwrap_or(output.bits),
             dither: output.dither,
+            source_bits,
+            source_rate_hz,
         };
+        if let Some(range_hz) = range_hz {
+            let bins = audivane_dsp_core::harmonics::wiring_spectrum_bins(
+                &config, rate, freq_hz, level_dbfs, &traces, word, range_hz,
+            )
+            .map_err(|e| invalid_params(e.to_string()))?;
+            return to_value(&bins);
+        }
         let spectrum = audivane_dsp_core::harmonics::wiring_spectrum(
             &config, rate, freq_hz, level_dbfs, &traces, word,
         )
@@ -578,7 +627,7 @@ impl Service {
         let bridge = if ratio.is_integer() {
             None
         } else {
-            use audivane_dsp_core::design::{self, BuildContext};
+            use audivane_dsp_core::upsampling::design::{self, BuildContext};
             let named = design::Named::of(&config).map_err(|e| invalid_params(e.to_string()))?;
             let cx = BuildContext {
                 source_rate,
@@ -598,7 +647,7 @@ impl Service {
             Some(measured) => measured,
             None => {
                 let measured = Arc::new(
-                    audivane_dsp_core::resample::measure_upsampler_for_playback(
+                    audivane_dsp_core::upsampling::resample::measure_upsampler_for_playback(
                         &config,
                         source_rate,
                         max_block,
@@ -634,39 +683,23 @@ impl Service {
         target: Option<audivane_protocol::RateTarget>,
         source_rate: Option<u32>,
     ) -> Result<Value, RpcError> {
-        // Runs without the mutation lock. The check itself designs
-        // no kernel; where the device lands each rate does (the
-        // driver's ladder keeps only the ratios the design builds
-        // at, an automatic length searched at each), so a design
-        // the check refuses is answered without it: its refusals
-        // do not depend on the landings.
+        // Runs without the mutation lock. Only accepted designs need
+        // the driver's potentially expensive automatic length searches.
         let active = self.config();
         let output = self.effective_output(&active);
-        let check = |landings: Option<&[(u32, RateRatio)]>| {
-            config::check_design(
-                &design,
-                target,
-                source_rate,
-                &active,
-                &output,
-                crate::control::cpu_budget::machine(),
-                landings,
-            )
-        };
         let caps = self.engine.snapshot().device_caps;
-        let unplaced = check(None);
-        if !unplaced.errors.is_empty() || caps.is_none() {
-            return to_value(&unplaced);
-        }
-        // On a probed device, plan each rate where the engine would
-        // open it, not at the target's own ratio.
-        let up = UpsamplerConfig {
-            target: target.unwrap_or(active.chain.upsampler.target),
-            preset: None,
-            design: Some(design.clone()),
-        };
-        let landings = crate::engine::preview_landings(&active, &up, caps.as_ref());
-        to_value(&check(landings.as_deref()))
+        to_value(&config::check_design(
+            &design,
+            target,
+            source_rate,
+            &active,
+            &output,
+            crate::control::cpu_budget::machine(),
+            |up| {
+                caps.as_ref()
+                    .and_then(|caps| crate::engine::preview_landings(&active, up, Some(caps)))
+            },
+        ))
     }
 }
 

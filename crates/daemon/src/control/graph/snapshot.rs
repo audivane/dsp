@@ -213,11 +213,7 @@ impl<S: Copy + Eq> RestoreJournalTracker<S> {
 
 /// Crash-safety file for the session default (see `Graph::enter_system_default`).
 pub fn default_restore_path() -> Option<PathBuf> {
-    std::env::var_os("XDG_RUNTIME_DIR").map(|dir| {
-        PathBuf::from(dir)
-            .join("audivane-dsp")
-            .join("default-sink-restore.json")
-    })
+    audivane_platform::paths::runtime_dir().map(|dir| dir.join("default-sink-restore.json"))
 }
 
 pub(super) fn parse_default_name(value: &str) -> Option<String> {

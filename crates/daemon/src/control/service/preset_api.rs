@@ -2,6 +2,27 @@
 
 use super::helpers::*;
 use super::*;
+use audivane_protocol::ipc::ConvWarning;
+
+/// Names are part of the candidate config. Publish the matching cache
+/// entries under the config lock only after the engine accepts it.
+pub(super) struct PresetChange {
+    /// Saving under the active name can change the file without a config edit.
+    pub(super) generation: u64,
+    loaded: Option<Box<Preset>>,
+    cleared: Vec<PresetPart>,
+}
+
+impl PresetChange {
+    pub(super) fn commit(self, cache: &mut PresetCache) {
+        if let Some(preset) = self.loaded {
+            cache.set(preset.part, Some(*preset));
+        }
+        for part in self.cleared {
+            cache.set(Some(part), None);
+        }
+    }
+}
 
 impl Service {
     // ------------------------------------------------------------ presets
@@ -109,56 +130,51 @@ impl Service {
         Ok(info)
     }
 
-    pub(super) fn load_preset(&self, name: &str, part: Option<PresetPart>) -> Result<(), RpcError> {
-        let _mutation = self.lock_mutation();
-        let store = self.preset_store()?.scoped(part);
-        let name = presets::normalize_name(name).map_err(invalid_params)?;
-        let preset = store.load(&name).map_err(preset_error)?;
-        presets::validate(&preset).map_err(invalid_params)?;
-        let preset_name = preset.name.clone();
-        let source = preset.clone();
-        // A global preset replaces the parts it holds: their pages' presets
-        // are no longer what plays, so their names are cleared.
-        let replaced = if part.is_none() {
-            preset.covers()
-        } else {
-            Vec::new()
-        };
-        self.edit_locked(
-            |cfg| {
-                cfg.chain = source.apply_to(&cfg.chain);
-                set_active_name(cfg, part, Some(preset_name));
-                for covered in &replaced {
-                    set_active_name(cfg, Some(*covered), None);
-                }
-            },
-            Some(preset),
-        )?;
-        let mut cache = self.lock_presets();
-        for covered in replaced {
-            cache.set(Some(covered), None);
-        }
-        Ok(())
+    pub(super) fn load_preset(
+        &self,
+        name: &str,
+        part: Option<PresetPart>,
+    ) -> Result<Vec<ConvWarning>, RpcError> {
+        self.edit_chain_with_presets(|cfg| {
+            let store = self.preset_store()?.scoped(part);
+            let name = presets::normalize_name(name).map_err(invalid_params)?;
+            let preset = store.load(&name).map_err(preset_error)?;
+            presets::validate(&preset).map_err(invalid_params)?;
+            cfg.chain = preset.apply_to(&cfg.chain);
+            set_active_name(cfg, part, Some(preset.name.clone()));
+            // A global preset replaces only the pages it covers.
+            let cleared = if part.is_none() {
+                preset.covers()
+            } else {
+                Vec::new()
+            };
+            for &covered in &cleared {
+                set_active_name(cfg, Some(covered), None);
+            }
+            Ok(Some(PresetChange {
+                generation: self.presets_generation(),
+                loaded: Some(Box::new(preset)),
+                cleared,
+            }))
+        })
     }
 
     /// [`Call::BlankPreset`]: `part` back to its defaults, unnamed.
-    pub(super) fn blank_preset(&self, part: PresetPart) -> Result<(), RpcError> {
-        let _mutation = self.lock_mutation();
-        // A blank EQ is an empty one that is on (no EQ reads as switched off).
-        let chain = ChainConfig {
-            eq: Some(audivane_protocol::EqProfile::default()),
-            ..ChainConfig::default()
-        };
-        let blank = Preset::for_part(String::new(), part, chain);
-        self.edit_locked(
-            |cfg| {
-                cfg.chain = blank.apply_to(&cfg.chain);
-                set_active_name(cfg, Some(part), None);
-            },
-            None,
-        )?;
-        self.lock_presets().set(Some(part), None);
-        Ok(())
+    pub(super) fn blank_preset(&self, part: PresetPart) -> Result<Vec<ConvWarning>, RpcError> {
+        self.edit_chain_with_presets(|cfg| {
+            // A blank EQ is an empty one that is on (no EQ reads as switched off).
+            let chain = ChainConfig {
+                eq: Some(audivane_protocol::EqProfile::default()),
+                ..ChainConfig::default()
+            };
+            part.copy(&chain, &mut cfg.chain);
+            set_active_name(cfg, Some(part), None);
+            Ok(Some(PresetChange {
+                generation: self.presets_generation(),
+                loaded: None,
+                cleared: vec![part],
+            }))
+        })
     }
 
     pub(super) fn delete_preset(
@@ -207,7 +223,7 @@ impl Service {
         let _mutation = self.lock_mutation();
         let store = self.preset_store()?.scoped(Some(PresetPart::Eq));
         let name = presets::normalize_name(name).map_err(invalid_params)?;
-        let parsed = audivane_dsp_core::eq_apo::parse(text)
+        let parsed = audivane_dsp_core::eq::apo::parse(text)
             .map_err(|err| invalid_params(format!("cannot parse the EQ text: {err}")))?;
         for warning in &parsed.warnings {
             log::warn!("import_apo: {warning}");

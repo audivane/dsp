@@ -4,11 +4,11 @@ import type { AppStore } from "../store";
 import { type AppUpdateState, type ConnState, isUnknownMethod } from "../../api/transport";
 import type { DaemonEvent, DeviceInfo, EngineConfig, FilterPreset, NowPlaying, PresetInfo, Status, StreamInfo } from "../../api/types";
 import { convList, hasSection, irPaths } from "../../lib/chain";
-import { designKey, RECOMMENDED_PRESET } from "../../lib/filterDesign";
-import { type EqRange, type HarmGraphPrefs, saveEqRange, saveHarmGraph } from "../../lib/graphPrefs";
-import { saveSpectrumPrefs, type SpectrumPrefs } from "../../lib/spectrum";
+import { designKey, RECOMMENDED_PRESET } from "../../lib/upsampling/filterDesign";
+import { type EqRange, type HarmGraphPrefs, saveEqRange, saveHarmGraph } from "../../lib/plot/graphPrefs";
+import { saveSpectrumPrefs, type SpectrumPrefs } from "../../lib/plot/spectrum";
 import { onWindows } from "../../lib/platform";
-import { rateKind } from "../../lib/upsamplerRate";
+import { rateKind } from "../../lib/upsampling/upsamplerRate";
 import { meterStore } from "../meters";
 import { blindFingerprint, errorText, stash } from "../shared";
 import { spectrumStore } from "../spectrum";
@@ -56,6 +56,8 @@ export const lifecycleMethods = {
       meterStore.clear();
       spectrumStore.clear();
       this.set({ conn: "up", connDetail: null, everConnected: true, starting: false, startError: null });
+      // Output EQ revisions belong to the daemon instance: read them again.
+      this.resetOutputEq();
       void this.loadAll();
     } else {
       if (state === "down") {
@@ -157,7 +159,7 @@ export const lifecycleMethods = {
     const phase4a = config.volume !== undefined && config.volume !== null;
     if (phase4a || Array.isArray(config.chain.convolution)) caps.convChain = true;
     if (phase4a || config.chain.eq?.right || config.chain.eq?.left) caps.perChannel = true;
-    const patch: Partial<AppState> = { config, caps };
+    const patch: Partial<AppState> = { config, caps, configEpoch: this.state.connEpoch };
     const run = this.state.blindRun;
     if (run?.phase === "running") {
       if (!config.ab) queueMicrotask(() => this.blindAbandon("A/B was turned off."));
@@ -186,11 +188,13 @@ export const lifecycleMethods = {
     const sc = this.stageCapsFromConfig(config);
     if (sc) patch.stageCaps = sc;
     const eq = config.chain.eq;
-    if (!this.state.eqDraft) {
+    if (!this.state.eqDraft && this.state.eqTarget === null) {
       if (!eq && this.state.eqMode !== "linked") patch.eqMode = "linked";
       else if (this.state.eqMode !== "linked" && !hasSection(eq, this.state.eqMode)) patch.eqMode = "linked";
     }
     this.set(patch);
+    this.followersAfterConfig();
+    this.outputEqAfterConfig();
     // `active` in the device list follows the configured device; re-read it when that changes.
     if (this.state.caps.devices && config.device !== this.devicesFor) void this.refreshDevices();
     for (const c of convList(config.chain)) for (const p of irPaths(c)) void this.loadIrInfo(p);
@@ -295,6 +299,7 @@ export const lifecycleMethods = {
   setView(view: ViewId) {
     if (view !== "ab" && this.state.blindRun?.phase === "running") this.blindAbandon("You left the A/B view.");
     this.set({ view });
+    if ((view === "eq" || view === "device") && this.followers().some((f) => !!f.output_id)) void this.refreshOutputEq();
   },
 
   setSpectrumPrefs(patch: Partial<SpectrumPrefs>) {

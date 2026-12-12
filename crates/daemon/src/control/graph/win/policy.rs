@@ -11,7 +11,7 @@
 //! one, creating it fails and routing reports the reason instead.
 
 use std::ffi::c_void;
-use windows::Win32::Media::Audio::{EDataFlow, ERole, eConsole, eMultimedia, eRender};
+use windows::Win32::Media::Audio::{EDataFlow, ERole, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eRender};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::WinRT::RoGetActivationFactory;
 use windows::core::{
@@ -41,10 +41,19 @@ unsafe impl Interface for IPolicyConfig {
 #[doc(hidden)]
 pub struct IPolicyConfigVtbl {
     base: IUnknown_Vtbl,
-    // GetMixFormat, GetDeviceFormat, ResetDeviceFormat, SetDeviceFormat,
+    _get_mix_format: usize,
+    get_device_format:
+        unsafe extern "system" fn(*mut c_void, PCWSTR, i32, *mut *mut WAVEFORMATEX) -> HRESULT,
+    _reset_device_format: usize,
+    set_device_format: unsafe extern "system" fn(
+        *mut c_void,
+        PCWSTR,
+        *const WAVEFORMATEX,
+        *const WAVEFORMATEX,
+    ) -> HRESULT,
     // GetProcessingPeriod, SetProcessingPeriod, GetShareMode,
     // SetShareMode, GetPropertyValue, SetPropertyValue.
-    _unused: [usize; 10],
+    _after_format: [usize; 6],
     set_default_endpoint: unsafe extern "system" fn(*mut c_void, PCWSTR, ERole) -> HRESULT,
     _set_endpoint_visibility: usize,
 }
@@ -53,6 +62,34 @@ impl IPolicyConfig {
     pub fn create() -> windows::core::Result<Self> {
         // SAFETY: plain COM creation on a thread in the MTA.
         unsafe { CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL) }
+    }
+
+    /// The configured endpoint format, which can differ in encoding
+    /// from the audio engine's internal mix. The caller frees the buffer.
+    pub fn device_format(&self, id: &str) -> windows::core::Result<*mut WAVEFORMATEX> {
+        let id = HSTRING::from(id);
+        let mut format = std::ptr::null_mut();
+        // SAFETY: the vtable layout above and valid borrowed pointers.
+        unsafe {
+            (self.vtable().get_device_format)(self.as_raw(), PCWSTR(id.as_ptr()), 0, &mut format)
+                .ok()?;
+        }
+        Ok(format)
+    }
+
+    pub fn set_device_format(
+        &self,
+        id: &str,
+        format: &WAVEFORMATEXTENSIBLE,
+    ) -> windows::core::Result<()> {
+        let id = HSTRING::from(id);
+        let format = std::ptr::from_ref(format).cast::<WAVEFORMATEX>();
+        // SAFETY: the vtable layout above. The endpoint and mix formats
+        // are the same and both pointers stay valid for the call.
+        unsafe {
+            (self.vtable().set_device_format)(self.as_raw(), PCWSTR(id.as_ptr()), format, format)
+        }
+        .ok()
     }
 
     pub fn set_default_endpoint(&self, id: &str, role: ERole) -> windows::core::Result<()> {
@@ -91,36 +128,35 @@ impl IAudioPolicyConfigFactory {
         unsafe { RoGetActivationFactory(&HSTRING::from(AUDIO_POLICY_CONFIG)) }
     }
 
-    /// The endpoint id process `pid`'s app is persisted to for the
-    /// multimedia role, if any.
-    pub fn persisted(&self, pid: u32) -> windows::core::Result<Option<String>> {
+    /// The endpoint id process `pid`'s app is persisted to for this role.
+    pub fn persisted(&self, pid: u32, role: ERole) -> windows::core::Result<Option<String>> {
         let mut raw: *mut c_void = std::ptr::null_mut();
         // SAFETY: the vtable layout above; the out HSTRING is taken over
         // below (freed when `id` drops).
         unsafe {
-            (self.vtable().get_persisted)(self.as_raw(), pid, eRender, eMultimedia, &mut raw)
-                .ok()?;
+            (self.vtable().get_persisted)(self.as_raw(), pid, eRender, role, &mut raw).ok()?;
             let id: HSTRING = std::mem::transmute::<*mut c_void, HSTRING>(raw);
             Ok(unwrap_device_id(&id.to_string_lossy()))
         }
     }
 
-    /// Persist process `pid`'s app to endpoint `id` for the console and
-    /// multimedia roles; `None` clears it (the app follows the default).
-    pub fn set_persisted(&self, pid: u32, id: Option<&str>) -> windows::core::Result<()> {
+    /// Persist the endpoint for this role. With `None`, follow the default.
+    pub fn set_persisted(
+        &self,
+        pid: u32,
+        role: ERole,
+        id: Option<&str>,
+    ) -> windows::core::Result<()> {
         let path = id
             .map(wrap_device_id)
             .map(HSTRING::from)
             .unwrap_or_default();
-        for role in [eConsole, eMultimedia] {
-            // SAFETY: the vtable layout above; the HSTRING is borrowed for
-            // the call (an empty one is the null handle).
-            unsafe {
-                let raw = std::mem::transmute_copy::<HSTRING, *mut c_void>(&path);
-                (self.vtable().set_persisted)(self.as_raw(), pid, eRender, role, raw).ok()?;
-            }
+        // SAFETY: the vtable layout above. The HSTRING is borrowed for
+        // the call (an empty one is the null handle).
+        unsafe {
+            let raw = std::mem::transmute_copy::<HSTRING, *mut c_void>(&path);
+            (self.vtable().set_persisted)(self.as_raw(), pid, eRender, role, raw).ok()
         }
-        Ok(())
     }
 }
 

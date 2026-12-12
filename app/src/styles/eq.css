@@ -1,0 +1,195 @@
+/* ---------- main ---------- */
+.main { grid-area: main; position: relative; overflow: auto; padding: 16px; min-width: 0; }
+.view { display: flex; flex-direction: column; gap: 12px; min-height: 100%; }
+.view-head { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 8px; min-height: 32px; }
+.view-head h1 { font-size: 16px; font-weight: 600; margin: 0; }
+.lede { color: var(--muted); margin: 0; }
+.preamp { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+.preamp b { color: var(--fg); font-weight: 500; }
+.preamp input { width: 64px; height: 26px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel-2); padding: 0 6px; font-family: var(--mono); text-align: right; }
+
+/* EQ view: graph full width, band chips below */
+.eq-view { min-height: 100%; }
+/* The EQ target: the main output, or a device with its EQ mode. */
+.eq-target { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; }
+.eq-target.device { padding: 6px 10px; border: 1px solid var(--accent); border-radius: 8px; background: var(--panel); }
+.eq-target .chip > span { color: var(--muted); }
+.eq-target .hint { color: var(--muted); font-size: 12px; }
+.eq-target { min-width: 0; }
+.eq-target-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; flex: 1 1 100%; }
+.eq-target-kind { font-size: 10px; text-transform: uppercase; letter-spacing: .07em; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--line-strong); color: var(--fg); background: var(--panel-2); white-space: nowrap; }
+.eq-target-kind.device { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.eq-target-pick { min-width: 0; max-width: 100%; }
+.eq-target-pick select { max-width: min(36ch, 60vw); text-overflow: ellipsis; }
+.eq-target-state.warn { border-color: var(--warn); color: var(--warn); background: var(--warn-soft); }
+.eq-target-state.bad { border-color: var(--bad); color: var(--bad); background: var(--bad-soft); }
+.eq-target-state.idle { color: var(--muted); }
+.eq-target-back { display: inline-flex; gap: 6px; margin-left: auto; flex: none; }
+.eq-graph-scope { display: flex; align-items: center; gap: 4px 14px; flex-wrap: wrap; min-width: 0; }
+.eq-graph-curve { color: var(--muted); min-width: 0; max-width: 40ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.eq-graph-curve b { color: var(--accent); font-weight: 600; }
+.eq-graph-spectrum { color: var(--muted); white-space: nowrap; border-left: 3px solid var(--spec-stroke); padding-left: 6px; }
+/* The sidebar's EQ item: its power button is the main output's once other devices exist. */
+.nav-scope { margin-left: 6px; font-size: 10px; font-weight: 500; text-transform: uppercase; letter-spacing: .07em; padding: 0 4px; border-radius: 4px; border: 1px solid var(--line-strong); color: var(--muted); vertical-align: 1px; }
+.graph-wrap { display: flex; flex-direction: column; flex: 1; background: var(--graph-bg); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; min-height: 300px; }
+.graph-wrap.custom-h { flex: 0 0 auto; min-height: 0; }
+.graph-head { display: flex; align-items: center; justify-content: space-between; gap: 6px 16px; flex-wrap: wrap; padding: 6px 12px; background: var(--panel); border-bottom: 1px solid var(--line); font-size: 11.5px; color: var(--muted); }
+.graph-stage { position: relative; flex: 1; min-height: 0; }
+.graph-wrap.custom-h .graph-stage { flex: 0 0 auto; }
+.graph-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; display: block; }
+.legend { display: flex; gap: 12px; font-size: 11.5px; color: var(--muted); margin-left: auto; flex-wrap: wrap; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend i { width: 14px; height: 3px; border-radius: 2px; display: inline-block; }
+.legend i.dash { background: repeating-linear-gradient(90deg, currentColor 0 4px, transparent 4px 7px) !important; }
+.graph-hint { font-size: 11.5px; color: var(--muted); }
+
+/* Reusable horizontal resize handle for plots */
+.resize-handle {
+  height: 10px; flex: none; cursor: ns-resize; touch-action: none; user-select: none;
+  display: flex; align-items: center; justify-content: center;
+}
+.resize-handle:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.resize-grip {
+  width: 38px; height: 3px; border-radius: 999px; background: var(--line-strong);
+  opacity: 0; transition: opacity .15s, background-color .15s;
+}
+.resize-handle:hover .resize-grip,
+.resize-handle:focus-visible .resize-grip,
+.resize-handle.dragging .resize-grip { opacity: 1; }
+.resize-handle:focus-visible .resize-grip,
+.resize-handle.dragging .resize-grip { background: var(--accent); }
+.resize-handle.x { width: 100%; height: auto; cursor: ew-resize; align-self: stretch; align-items: flex-start; }
+.resize-handle.x .resize-grip { width: 3px; height: 38px; position: sticky; top: 45%; margin-top: 120px; }
+.spec-ctls { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.spec-ctls .seg button, .range-presets.eq-range .seg button { padding: 0 8px; height: 24px; font-size: 12px; }
+.spec-smooth select { height: 24px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel-2); color: var(--fg); font-size: 12px; padding: 0 4px; }
+.clip-warn {
+  display: inline-flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px 0 10px;
+  border-radius: 8px; border: 1px solid var(--warn); background: var(--warn-soft); color: var(--fg);
+  font-size: 12px; white-space: nowrap;
+}
+.clip-warn .tag { border-color: var(--warn); color: var(--fg); background: var(--panel); }
+.clip-warn .tag:hover { border-color: var(--accent); color: var(--accent); }
+
+/* Overlays menu (EQ graph header) */
+.overlay-menu { position: relative; }
+.menu.overlays { left: auto; right: 0; width: min(400px, calc(100vw - 32px)); padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.menu.overlays.align-left { left: 0; right: auto; }
+.ov-line { display: flex; align-items: center; gap: 6px; }
+.ov-label { width: 46px; flex: none; font-size: 11px; color: var(--muted); }
+.ov-line select {
+  flex: 1; min-width: 0; height: 28px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel-2);
+  color: var(--fg); padding: 0 6px; font-size: 12px;
+}
+.ov-line .btn.small { flex: none; }
+.ov-tilt { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); flex: none; }
+/* The overlay number fields keep at least 37px of text room for a signed extreme (−60.0, −12.0, 20000) beside the nudge mark (14px right padding).
+   They set background-color, not the shorthand, so the mark stays one untiled glyph. */
+.ov-tilt input {
+  width: 60px; height: 26px; border-radius: 6px; border: 1px solid var(--line); background-color: var(--panel-2);
+  font-family: var(--mono); font-size: 11px; text-align: right; padding: 0 14px 0 5px;
+}
+.ov-list { display: flex; flex-direction: column; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 4px 0; margin-top: 2px; }
+.ov-empty { font-size: 12px; color: var(--faint); padding: 6px 4px; }
+.ov-row { display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 2px; border-radius: 6px; }
+.ov-row:hover { background: var(--panel-2); }
+.ov-row.off .ov-name { color: var(--faint); }
+.ov-row .ov-eye { width: 24px; height: 24px; flex: none; }
+.ov-row .ov-eye svg { width: 14px; height: 14px; }
+.ov-row .icon-btn { width: 24px; height: 24px; flex: none; }
+.ov-colour {
+  width: 10px; height: 10px; border-radius: 50%; border: 0; padding: 0; cursor: pointer; flex: none;
+  box-shadow: 0 0 0 1px var(--line-strong);
+}
+.ov-name { flex: 1; min-width: 0; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-kind { font-size: 10px; color: var(--faint); flex: none; }
+.ov-offset { display: inline-flex; align-items: center; gap: 2px; font-size: 10px; color: var(--faint); flex: none; }
+.ov-offset input {
+  width: 58px; height: 22px; border-radius: 5px; border: 1px solid transparent; background-color: transparent;
+  font-family: var(--mono); font-size: 11px; text-align: right; padding: 0 14px 0 4px; color: var(--fg);
+}
+.ov-row:hover .ov-offset input:not(:focus) { border-color: var(--line); background-color: var(--panel-2); }
+.ov-row .tag { flex: none; }
+.ov-count { font-size: 10px; font-family: var(--mono); background: var(--accent-soft); color: var(--accent); border-radius: 999px; padding: 0 5px; }
+.ov-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 2px; }
+.ov-ref { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); }
+.ov-ref input {
+  width: 60px; height: 24px; border-radius: 6px; border: 1px solid var(--line); background-color: var(--panel-2);
+  font-family: var(--mono); font-size: 11px; text-align: right; padding: 0 14px 0 5px;
+}
+/* After the hover rule, so a hovered row never hides the focused field's ring. */
+.ov-tilt input:focus, .ov-offset input:focus, .ov-ref input:focus {
+  border-color: var(--accent); background-color: var(--panel-2); box-shadow: 0 0 0 1px var(--accent); outline: none;
+}
+.ov-foot .link-btn { font-size: 11px; }
+.ov-sources { font-size: 11.5px; color: var(--muted); line-height: 1.4; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 6px 9px; }
+.ov-sources p { margin: 3px 0; }
+.ov-sources b { color: var(--fg); font-weight: 500; }
+.ov-sources a { color: var(--accent); }
+.ov-sources .mono { font-size: 10.5px; color: var(--faint); overflow-wrap: anywhere; }
+.off-banner { position: absolute; left: 50%; top: 36px; transform: translateX(-50%); white-space: nowrap; z-index: 6; padding: 6px 12px; border-radius: 8px; background: var(--raised); border: 1px solid var(--line); color: var(--muted); pointer-events: none; }
+
+.editor {
+  position: absolute; height: 96px;
+  background: var(--raised); border: 1px solid var(--line-strong); border-radius: 12px; box-shadow: var(--shadow);
+  padding: 8px 10px; display: flex; flex-direction: column; gap: 8px; z-index: 5;
+}
+.ed-top { display: flex; align-items: center; gap: 6px; }
+.ed-num { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; white-space: nowrap; }
+.ed-num i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.ed-top .tools { margin-left: auto; display: flex; gap: 0; }
+.ed-top .tools .icon-btn, .ed-top .tools .pwr { width: 28px; height: 28px; }
+.ed-fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.field { display: flex; align-items: center; height: 34px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); padding: 0 8px; gap: 6px; min-width: 0; }
+.field:focus-within { border-color: var(--accent); }
+.field .lbl { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); flex: none; }
+.field input { width: 100%; min-width: 0; border: 0; background: transparent; font-family: var(--mono); font-size: 14px; outline: none; text-align: right; }
+.field input:disabled { color: var(--faint); }
+.field .unit { color: var(--faint); font-size: 12px; flex: none; }
+/* Dragging bands, or pressing again after a double-click on the editor's
+   chrome, must never start a text selection or a native drag across the
+   page. The editor's fields stay selectable and editable. */
+.graph-wrap, .bandstrip, .editor { user-select: none; -webkit-user-select: none; }
+.editor input { user-select: text; -webkit-user-select: text; }
+.seg.types { flex-wrap: nowrap; }
+.types button { padding: 0 5px; height: 24px; }
+.types svg { width: 18px; height: 14px; }
+
+/* Band chips: one per band, same number and colour as its graph handle */
+.bandstrip { display: flex; flex-wrap: wrap; gap: 6px; align-items: stretch; }
+.bchip {
+  position: relative; flex: 1 1 184px; min-width: 200px; max-width: 240px; height: 42px;
+  display: flex; align-items: center; gap: 8px; padding: 0 4px 0 8px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--panel);
+  text-align: left; overflow: hidden;
+}
+.bchip:hover { border-color: var(--line-strong); }
+.bchip.sel { border-color: var(--accent); background: var(--accent-soft); }
+.bchip .sel-btn { position: absolute; inset: 0; border: 0; background: transparent; border-radius: 10px; }
+.bchip .sel-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.bchip .dot {
+  position: relative; pointer-events: none; width: 22px; height: 22px; border-radius: 50%; flex: none;
+  display: grid; place-items: center; font: 600 11px/1 var(--font); color: var(--handle-ink, #0b1020);
+}
+.bchip .ty { position: relative; pointer-events: none; color: var(--muted); display: grid; place-items: center; }
+.bchip .ty svg { width: 20px; height: 16px; }
+.bchip .vals { position: relative; pointer-events: none; flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.25; }
+.bchip .f { font-family: var(--mono); font-size: 13px; white-space: nowrap; }
+.bchip .gq { font-family: var(--mono); font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bchip .pwr { position: relative; width: 26px; height: 26px; }
+.bchip.off .dot { background: transparent !important; box-shadow: inset 0 0 0 2px currentColor; }
+.bchip.off .f, .bchip.off .gq { color: var(--faint); text-decoration: line-through; }
+.bchip::after { content: ""; position: absolute; left: 8px; right: 8px; bottom: 0; height: 2px; border-radius: 2px 2px 0 0; background: var(--band); opacity: 0; }
+.bchip.sel::after { opacity: 1; }
+.bchip.add { flex: 0 0 auto; min-width: 0; max-width: none; justify-content: center; gap: 6px; padding: 0 14px; border-style: dashed; color: var(--muted); background: transparent; }
+.bchip.add:hover { color: var(--accent); border-color: var(--accent); }
+.strip-empty { color: var(--muted); padding: 12px 4px; }
+
+/* generic panels for other views */
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+.panel h2 { margin: 0; font-size: 13px; font-weight: 600; }
+.row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.row > .k { width: 140px; color: var(--muted); flex: none; }
+.row > .k[title] { cursor: help; text-decoration: underline dotted var(--line-strong); text-underline-offset: 3px; }
+.row .hint { color: var(--faint); font-size: 12px; }
+.rate-list { display: inline-flex; flex-wrap: wrap; gap: 4px; }

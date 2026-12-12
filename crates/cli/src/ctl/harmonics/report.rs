@@ -79,11 +79,8 @@ pub(crate) fn parse_load_law(text: &str) -> Result<HarmonicsLoadLaw, String> {
         return Err(format!("expected EXPONENT[:LOW_EXPONENT], got {text:?}"));
     }
     let law = HarmonicsLoadLaw {
-        exponent,
         low_exponent,
-        primary_cutoff: None,
-        oversample: false,
-        supply_gain: None,
+        ..HarmonicsLoadLaw::new(exponent)
     };
     law.validate()?;
     Ok(law)

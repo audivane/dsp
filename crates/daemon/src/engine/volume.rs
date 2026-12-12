@@ -1,6 +1,6 @@
 //! The master volume (the knob): always software, in `f64`: at the end of a
 //! chain without Harmonics, at the Harmonics stage's volume point with it
-//! (`dsp-core::harmonics_volume`), and on Direct and bypass. The engine
+//! (`dsp-core::harmonics::volume`), and on Direct and bypass. The engine
 //! never writes a DAC's hardware mixer or playback switch.
 
 use audivane_protocol::ipc::{VOLUME_MAX_DB, VOLUME_MIN_DB, VolumeConfig};

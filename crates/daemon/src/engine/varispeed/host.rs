@@ -2,8 +2,8 @@
 //! thread) and sends it, or retires it.
 
 use super::rt::VarispeedRtCmd;
-use audivane_dsp_core::tempo::{TempoSpec, TempoStretch};
-use audivane_dsp_core::varispeed::{self as vsp, Varispeed, VarispeedSpec};
+use audivane_dsp_core::time::tempo::{TempoSpec, TempoStretch};
+use audivane_dsp_core::time::varispeed::{self as vsp, Varispeed, VarispeedSpec};
 
 pub struct VarispeedHost {
     tx: Option<rtrb::Producer<VarispeedRtCmd>>,

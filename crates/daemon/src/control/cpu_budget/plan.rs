@@ -1,7 +1,7 @@
 //! The per-rate plan: which source rates run a lighter upsampler, and the
 //! status rows that say so.
 
-use audivane_dsp_core::cpu_bench::KernelRates;
+use audivane_dsp_core::upsampling::cpu_bench::KernelRates;
 use audivane_protocol::ipc::{
     DeviceCapabilities, EngineConfig, OverloadAction, RateAdmission, RateFallback,
     RateFallbackCause,
@@ -25,8 +25,8 @@ use super::machine::RT_BUDGET;
 ///   that builds there and fits of `last_good` (the last upsampler setting
 ///   that ran without overload) and [`fallback_upsamplers`], all at the
 ///   requested target so the device lands as it would; the cheapest that
-///   builds when none fits by the estimate (the reactive fallback is the
-///   net).
+///   builds when none fits. An estimate alone only replaces the request
+///   if the substitute lowers the total cost.
 ///
 /// Without `rates` (the CPU not measured yet) only the design's fallbacks
 /// are planned, the first that builds, their rows priced at 0. Empty with
@@ -120,7 +120,12 @@ pub fn plan_rates(
                 &candidates,
                 super::lanes(requested),
             )?;
-            let load = sub.load.unwrap_or(0.0);
+            let load = sub.load?;
+            // A heavy side B can put every candidate over budget. Replacing
+            // A at equal or greater cost would only change what plays.
+            if cause == RateFallbackCause::Estimate && load >= w.load {
+                return None;
+            }
             plan.rates.push((w.source_rate, sub.up));
             Some(RateFallback {
                 action: sub.action,

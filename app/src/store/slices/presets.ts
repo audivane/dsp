@@ -2,8 +2,8 @@
 
 import type { AppStore } from "../store";
 import type { PresetInfo, PresetPart } from "../../api/types";
-import { parseApo, presetNameFromFile } from "../../lib/apo";
-import { convList } from "../../lib/chain";
+import { parseApo, presetNameFromFile } from "../../lib/eq/apo";
+import { bandCount, convList } from "../../lib/chain";
 import { PART_NAME, PRESET_PARTS, presetCovers } from "../../lib/presetParts";
 import { errorText } from "../shared";
 
@@ -31,10 +31,7 @@ export const presetsMethods = {
       const config = this.state.config?.chain.harmonics;
       this.set({ harmonicsEditorOrigin: config ? { config, deviceIds: {} } : null });
     }
-    if (!parts.includes("eq")) return;
-    this.history.clear();
-    this.syncHistory();
-    this.set({ selectedBand: 0, eqDraft: null });
+    if (parts.includes("eq")) this.resetEqAfterPresetLoad();
   },
 
   partsOfPreset(name: string, part?: PresetPart): PresetPart[] {
@@ -114,13 +111,13 @@ export const presetsMethods = {
    */
   async importApoPreset(text: string, fileName: string) {
     if (this.state.caps.presets === false) {
-      this.importApoToEq(text, fileName);
+      this.importApoToEq(text, fileName, null);
       return;
     }
     // The daemon stores text without filters as an empty preset; catch that here.
     try {
       const parsed = parseApo(text, "x").profile;
-      if (parsed.bands.length === 0 && !parsed.tone) {
+      if (!bandCount(parsed) && !parsed.tone) {
         this.toast(`No filters found in ${fileName}.`, "error");
         return;
       }
@@ -148,7 +145,7 @@ export const presetsMethods = {
           if (convList(before).some((c) => c.enabled) && !convList(after).some((c) => c.enabled)) off.push("convolution");
           if (before.upsampler.target !== "off" && after.upsampler.target === "off") off.push("upsampling");
         }
-        this.set({ view: "eq", eqMode: "linked" });
+        this.showImportedEq(null);
         this.toast(`Imported “${info.name}”` + (off.length ? ` (EQ only: ${off.join(" and ")} off)` : ""));
       } catch (e) {
         this.toast(`Could not import ${fileName}. ${errorText(e)}`, "error");

@@ -22,6 +22,7 @@ pub mod graph;
 #[path = "graph/unsupported.rs"]
 pub mod graph;
 pub mod hardware_volume;
+mod id;
 pub mod ipc;
 pub mod measure;
 pub mod media_session;

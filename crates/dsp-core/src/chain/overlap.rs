@@ -7,7 +7,8 @@
 use super::tail::HarmonicTail;
 use super::tap::touched_vec;
 use crate::Stage;
-use crate::workers::{Lane, LanePool, LaneWork};
+use crate::chain::workers::{Lane, LanePool, LaneWork};
+use crate::harmonics::process::InputHighPassSnapshot;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -179,6 +180,7 @@ impl StageOverlap {
     pub(super) fn start(
         &mut self,
         channels: &LanePool,
+        input_hp: &mut InputHighPassSnapshot,
         frames: usize,
         volume: f64,
         tap: bool,
@@ -200,8 +202,13 @@ impl StageOverlap {
             }
             job.timing = None;
         }
-        self.right_submitted =
-            padding < frames && channels.is_idle(0) && channels.submit(0, &mut jobs[1]);
+        self.right_submitted = padding < frames && channels.is_idle(0) && {
+            let right = jobs[1].get_mut().expect("a ready pipeline holds every job");
+            if let Some(harmonics) = &right.tail.harmonics {
+                input_hp.capture(harmonics);
+            }
+            channels.submit(0, &mut jobs[1])
+        };
     }
 
     pub(super) fn run_local(&mut self, channels: &LanePool, frames: usize) {

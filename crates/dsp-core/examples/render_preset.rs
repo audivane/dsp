@@ -21,9 +21,9 @@
 //! the engine's own output quantizer (32 bits, no dither) and writes raw
 //! little-endian i32 instead of f64. A JSON summary goes to stdout.
 
-use audivane_dsp_core::design::{self, BuildContext, Named};
-use audivane_dsp_core::dither::Quantizer;
-use audivane_dsp_core::presets::FilterPreset;
+use audivane_dsp_core::output::dither::Quantizer;
+use audivane_dsp_core::upsampling::design::{self, BuildContext, Named};
+use audivane_dsp_core::upsampling::presets::FilterPreset;
 use audivane_protocol::{DitherKind, OutputConfig, RateRatio};
 use std::io::{Read, Write};
 
@@ -86,7 +86,7 @@ fn main() {
         max_block: block,
         pipelines: design::budget::RATIONAL_SWAP_PIPELINES,
         output: OutputConfig::default(),
-        workspace: audivane_dsp_core::design::budget::design_workspace(),
+        workspace: audivane_dsp_core::upsampling::design::budget::design_workspace(),
     };
     let fail = |e: &dyn std::fmt::Display| -> ! {
         eprintln!("{e}");

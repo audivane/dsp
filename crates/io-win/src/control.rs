@@ -9,10 +9,10 @@
 //! to move on Windows, so a rate the device cannot play for the route is
 //! an error with the reason instead of a move.
 
-use crate::rt::{Resume, RtCmd, RtEvent};
+use crate::rt::{OpenedOutput, Resume, RtCmd, RtEvent};
 use crate::shared::Shared;
 use crate::stats::StreamWatch;
-use crate::system::{CmdEvent, DacError, DacParams, DacSystem, OpenRequest};
+use crate::system::{CmdEvent, DacError, DacSystem, OpenRequest};
 use audivane_io_core::driver::{
     EngineDriverConfig, NegotiatedChain, RatioNegotiator, ReleaseKind, compute_effective_policy,
     engine_probe_rates,
@@ -21,12 +21,12 @@ use audivane_io_core::lifecycle::{
     BypassHeld, BypassMiss, BypassNote, BypassOpen, DesiredDspConfig, DeviceRates, NegotiatedKey,
     Rungs, bypass_note, negotiated_key, open_and_keep,
 };
-use audivane_io_core::output_plan::RatioOpen;
 use audivane_io_core::rate_caps::rate_policies;
 use audivane_protocol::ipc::{DeviceCapabilities, EngineState, SinkChoice};
 use audivane_protocol::scaled_quantum;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -35,8 +35,33 @@ use std::time::{Duration, Instant};
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a missing device is looked for.
 const PRESENCE_POLL: Duration = Duration::from_secs(1);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(8);
+
+enum OpenFailure<E> {
+    Other(String),
+    /// The device cannot play the rate for the sink.
+    Unplayable(String),
+    Absent,
+    Device(E),
+}
 
 pub(crate) type Reply = SyncSender<Result<(), String>>;
+
+/// Inhibit the reopen heartbeat from release intent through the actual close.
+pub(crate) struct ReleaseIntent(Arc<AtomicUsize>);
+
+impl ReleaseIntent {
+    pub(crate) fn new(inhibit: &Arc<AtomicUsize>) -> Self {
+        inhibit.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(inhibit))
+    }
+}
+
+impl Drop for ReleaseIntent {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
 
 /// Messages to the control thread: the handle's requests and the audio
 /// thread's events.
@@ -45,7 +70,7 @@ pub(crate) enum CtrlMsg<E> {
         config: Box<EngineDriverConfig>,
         force: bool,
     },
-    Release(Reply),
+    Release(Reply, ReleaseIntent),
     Acquire(Reply),
     Bypass(BypassNote),
     Stop,
@@ -73,11 +98,12 @@ pub(crate) struct Control<S: DacSystem> {
     caps: Option<(String, Option<DeviceCapabilities>)>,
     /// Messages that came while waiting for the audio thread.
     stash: VecDeque<CtrlMsg<S::Error>>,
-    /// The audio thread holds an open device (or a negotiated one).
-    holding: bool,
+    /// Device held by the audio thread, including during an output change.
+    holding: Option<String>,
     released: bool,
     missing: bool,
-    last_look: Instant,
+    retry_at: Option<Instant>,
+    retry_delay: Duration,
     /// Answered once the first open finished (start-up waits for it).
     started: Option<SyncSender<()>>,
     acquire: Option<Reply>,
@@ -117,10 +143,11 @@ impl<S: DacSystem> Control<S> {
             held: BypassHeld::NONE,
             caps: None,
             stash: VecDeque::new(),
-            holding: false,
+            holding: None,
             released: false,
             missing: false,
-            last_look: Instant::now(),
+            retry_at: None,
+            retry_delay: PRESENCE_POLL,
             started: Some(started),
             acquire: None,
             streams: StreamWatch::default(),
@@ -193,7 +220,7 @@ impl<S: DacSystem> Control<S> {
                 Some(m) => self.handle(m),
                 None => {}
             }
-            self.look_for_device();
+            self.retry_open();
             self.streams.poll(&self.shared);
         }
         self.streams.finish(&self.shared);
@@ -203,8 +230,9 @@ impl<S: DacSystem> Control<S> {
     fn handle(&mut self, m: CtrlMsg<S::Error>) {
         match m {
             CtrlMsg::Update { config, force } => self.on_update(*config, force),
-            CtrlMsg::Release(reply) => {
+            CtrlMsg::Release(reply, intent) => {
                 let r = self.on_release();
+                drop(intent);
                 let _ = reply.send(r);
             }
             CtrlMsg::Acquire(reply) => self.on_acquire(reply),
@@ -217,6 +245,7 @@ impl<S: DacSystem> Control<S> {
     fn on_rt(&mut self, ev: RtEvent<S::Error>) {
         match ev {
             RtEvent::NeedReopen {
+                reopen,
                 rate,
                 sink,
                 error,
@@ -224,20 +253,21 @@ impl<S: DacSystem> Control<S> {
             } => {
                 if let Some(e) = &error {
                     log::warn!("output device failed: {e}");
-                    if self.holding {
-                        let kind = if e.is_lost() {
-                            ReleaseKind::Lost
-                        } else {
-                            ReleaseKind::HandOver
-                        };
-                        self.shared.run_release_hook(kind, &self.config.device);
-                    }
                 }
-                self.holding = false;
+                if let Some(device) = self.holding.take()
+                    && (error.is_some() || device != self.config.device)
+                {
+                    let kind = if error.as_ref().is_some_and(DacError::is_lost) {
+                        ReleaseKind::Lost
+                    } else {
+                        ReleaseKind::HandOver
+                    };
+                    self.shared.run_release_hook(kind, &device);
+                }
                 if self.released {
                     return;
                 }
-                self.reopen(rate, sink, fade_in);
+                self.reopen(reopen, rate, sink, fade_in);
             }
             RtEvent::Resumed => {
                 if let Some(reply) = self.acquire.take() {
@@ -257,8 +287,8 @@ impl<S: DacSystem> Control<S> {
 
     // ------------------------------------------------------------- opens
 
-    /// Probe `device` unless the cache is for it. Errors only when the
-    /// device is not there.
+    /// Probe the selected device unless it is cached. An empty probe
+    /// can mean the endpoint is busy, so try opening it blind.
     fn ensure_caps(&mut self) -> Option<DeviceCapabilities> {
         let device = self.config.device.clone();
         if let Some((d, caps)) = &self.caps
@@ -277,7 +307,7 @@ impl<S: DacSystem> Control<S> {
                 self.shared
                     .probes
                     .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                Some(c)
+                (!c.formats.is_empty() || !c.rates.is_empty()).then_some(c)
             }
             Err(e) => {
                 log::warn!("Probing '{device}' failed ({e}); trying rates blind");
@@ -294,89 +324,191 @@ impl<S: DacSystem> Control<S> {
         let eff = compute_effective_policy(&self.config, self.desired, caps)?;
         let p = rate_policies(eff, caps, &self.config.formats, self.desired);
         self.shared.set_policies(Some(p));
+        // The rates each player output offers on this device (what
+        // `try_open` lands); unknown until the device is probed.
+        let rates = caps.is_some().then(|| {
+            let device = DeviceRates::playable(caps, &self.config.formats);
+            let lands = |sink| {
+                // Player Direct plays native rates only, whoever plays now.
+                let desired = if sink == SinkChoice::Direct {
+                    self.desired.native_only()
+                } else {
+                    self.desired
+                };
+                audivane_protocol::ALLOWED_RATES
+                    .iter()
+                    .copied()
+                    .filter(|&r| {
+                        desired
+                            .open_landing(sink, r, device, &Rungs::EMPTY)
+                            .is_some()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            [lands(SinkChoice::Dsp), lands(SinkChoice::Direct)]
+        });
+        if let Ok(mut g) = self.shared.endpoint_rates.lock() {
+            g.lists = rates;
+        }
         Ok(())
     }
 
+    /// Drop the cached probe, and what the player outputs offer from it:
+    /// unknown until the next probe, under a new generation.
+    fn forget_caps(&mut self) {
+        self.caps = None;
+        if let Ok(mut g) = self.shared.endpoint_rates.lock() {
+            g.generation = g.generation.wrapping_add(1);
+            g.lists = None;
+        }
+    }
+
     /// Open for `rate` and `sink` and negotiate, or say why not.
-    fn reopen(&mut self, rate: u32, sink: SinkChoice, fade_in: bool) {
+    fn reopen(&mut self, reopen: u64, rate: u32, sink: SinkChoice, fade_in: bool) {
+        *self.shared.open_endpoint_id.lock().unwrap() = None;
         let device = self.config.device.clone();
-        let result = self.try_open(rate, sink, fade_in);
-        self.finish_start();
+        // Use one conversion policy throughout the attempt, even if input
+        // ownership changes during the device probe.
+        let native_only =
+            sink == SinkChoice::Direct && self.shared.direct_native_only.load(Ordering::Acquire);
+        let result = self.try_open(reopen, rate, sink, fade_in, native_only);
+        self.retry_at = None;
         match result {
             Ok(()) => {
                 self.aborted = false;
                 self.missing = false;
+                self.retry_delay = PRESENCE_POLL;
                 self.shared
                     .device_missing
                     .store(false, std::sync::atomic::Ordering::Release);
             }
-            Err(msg) => {
-                let present = S::present(&device);
-                self.missing = !present;
+            Err(failure) => {
+                self.missing = !device.trim().is_empty() && !S::present(&device);
                 self.shared
                     .device_missing
-                    .store(!present, std::sync::atomic::Ordering::Release);
-                let msg = if present { msg } else { waiting_text(&device) };
+                    .store(self.missing, std::sync::atomic::Ordering::Release);
+                let transient = matches!(&failure, OpenFailure::Device(e) if e.retry_open())
+                    || matches!(failure, OpenFailure::Absent);
+                if self.missing || transient {
+                    self.forget_caps();
+                    self.shared.set_caps(None);
+                    let delay = if self.missing {
+                        PRESENCE_POLL
+                    } else {
+                        let delay = self.retry_delay;
+                        self.retry_delay = (delay * 2).min(MAX_RETRY_DELAY);
+                        delay
+                    };
+                    self.retry_at = Some(Instant::now() + delay);
+                } else {
+                    self.retry_delay = PRESENCE_POLL;
+                }
+                // The device refused the rate or format: players hear it as
+                // a refusal of their stream (and pick another rate or
+                // output). Other failures (exclusive mode turned off, a
+                // broken setup) are not about the rate.
+                let unplayable = !self.missing
+                    && match &failure {
+                        OpenFailure::Unplayable(_) => true,
+                        OpenFailure::Device(e) => e.refuses_format(),
+                        OpenFailure::Absent | OpenFailure::Other(_) => false,
+                    };
+                let msg = match failure {
+                    OpenFailure::Absent => waiting_text(&device),
+                    _ if self.missing => waiting_text(&device),
+                    OpenFailure::Other(msg) | OpenFailure::Unplayable(msg) => msg,
+                    OpenFailure::Device(error) => error.to_string(),
+                };
                 log::warn!("cannot open '{device}' for {rate} Hz: {msg}");
                 self.shared.set_error(msg.clone());
                 self.aborted = true;
-                self.push(RtCmd::Aborted { rate, sink });
+                self.push(RtCmd::Aborted {
+                    rate,
+                    sink,
+                    unplayable,
+                    native_only,
+                });
                 if let Some(reply) = self.acquire.take() {
                     let _ = reply.send(Err(msg));
                 }
             }
         }
+        self.finish_start();
     }
 
-    fn try_open(&mut self, rate: u32, sink: SinkChoice, fade_in: bool) -> Result<(), String> {
+    fn try_open(
+        &mut self,
+        reopen: u64,
+        rate: u32,
+        sink: SinkChoice,
+        fade_in: bool,
+        native_only: bool,
+    ) -> Result<(), OpenFailure<S::Error>> {
         let device = self.config.device.clone();
         if device.trim().is_empty() {
-            return Err("no output device configured".into());
+            return Err(OpenFailure::Other("no output device configured".into()));
         }
         if !S::present(&device) {
-            return Err(waiting_text(&device));
+            return Err(OpenFailure::Absent);
         }
         let caps = self.ensure_caps();
-        self.publish_policies(caps.as_ref())?;
+        self.publish_policies(caps.as_ref())
+            .map_err(OpenFailure::Other)?;
         let rates = DeviceRates::playable(caps.as_ref(), &self.config.formats);
-        if self
-            .desired
+        let mut desired = if native_only {
+            self.desired.native_only()
+        } else {
+            self.desired
+        };
+        if desired
             .open_landing(sink, rate, rates, &Rungs::EMPTY)
             .is_none()
         {
-            return Err(cannot_play(
+            return Err(OpenFailure::Unplayable(cannot_play(
                 &device,
                 rate,
                 sink,
                 &self.desired,
                 caps.as_ref(),
-            ));
+            )));
         }
         let quantum = scaled_quantum(self.config.quantum, rate);
         let base_cfg = self.config.clone();
         let base = move |keep| base_cfg.desired_dsp(0).keep_bypass(keep);
-        let mut desired = self.desired;
         let mut held = self.held;
         let mut opener = RemoteOpen {
             ctl: self,
+            reopen,
             sink,
             rate,
             quantum,
             caps: caps.clone(),
+            error: None,
         };
-        let opened = open_and_keep(&mut opener, &mut desired, &mut held, base);
-        self.desired = desired;
+        let opened = open_and_keep(&mut opener, &mut desired, &mut held, base).map_err(|msg| {
+            opener
+                .error
+                .take()
+                .map_or(OpenFailure::Other(msg), OpenFailure::Device)
+        });
+        if opened.is_ok() {
+            // Direct's native-only open leaves the bypass leg as configured.
+            desired.bypass = self.desired.bypass;
+            self.desired = desired;
+        }
         self.held = held;
-        self.push(RtCmd::Desired(desired));
-        let (params, (negotiated, key)) = opened?;
+        self.push(RtCmd::Desired(self.desired));
+        let (opened, (negotiated, key)) = opened?;
         if negotiated.superseded {
-            // The engine moved to another device while this one opened:
-            // never play it. The queued config change opens the new one.
-            log::info!("the open of '{device}' is superseded by a device change; closing it");
+            // A newer output request is queued. Close this open before playing it.
+            log::info!(
+                "the open of '{device}' is superseded by a newer output request; closing it"
+            );
             self.close_remote(false);
             return Ok(());
         }
-        self.holding = true;
+        self.holding = Some(device.clone());
+        *self.shared.open_endpoint_id.lock().unwrap() = Some(opened.endpoint_id);
         self.shared.set_open_key(key);
         let (required_seq, hold_error, error) = self.apply_negotiated(negotiated);
         if !hold_error {
@@ -391,16 +523,16 @@ impl<S: DacSystem> Control<S> {
         }
         log::info!(
             "'{device}' open: {rate} Hz x{}/{} -> {} Hz, {:?}, period {} frames, {:?}",
-            params.1.ratio.up,
-            params.1.ratio.down,
-            params.0.rate,
-            params.0.format,
-            params.0.period_frames,
+            opened.negotiation.ratio.up,
+            opened.negotiation.ratio.down,
+            opened.params.rate,
+            opened.params.format,
+            opened.params.period_frames,
             sink
         );
         self.push(RtCmd::Resume(Resume {
             graph_rate: rate,
-            ratio: params.1.ratio,
+            ratio: opened.negotiation.ratio,
             sink,
             desired: self.desired,
             key,
@@ -433,11 +565,13 @@ impl<S: DacSystem> Control<S> {
     /// messages for later.
     pub(crate) fn open_remote(
         &mut self,
+        reopen: u64,
         req: OpenRequest,
-    ) -> Result<(DacParams, RatioOpen), S::Error> {
+    ) -> Result<OpenedOutput, S::Error> {
         let id = self.next_request();
         self.push(RtCmd::Open {
             id,
+            reopen,
             req: Box::new(req),
         });
         let until = Instant::now() + OPEN_TIMEOUT;
@@ -459,6 +593,7 @@ impl<S: DacSystem> Control<S> {
 
     /// Close the audio thread's device and wait for it.
     pub(crate) fn close_remote(&mut self, released: bool) {
+        *self.shared.open_endpoint_id.lock().unwrap() = None;
         let id = self.next_request();
         self.push(RtCmd::Close { id, released });
         let until = Instant::now() + Duration::from_secs(5);
@@ -489,15 +624,17 @@ impl<S: DacSystem> Control<S> {
             || config.max_dsp_ratio != self.config.max_dsp_ratio;
         if device_changed {
             self.held = BypassHeld::NONE;
-            if self.holding {
+            if config.device.trim().is_empty()
+                && let Some(device) = self.holding.take()
+            {
                 self.close_remote(false);
-                self.shared
-                    .run_release_hook(ReleaseKind::HandOver, &self.config.device);
-                self.holding = false;
+                self.shared.run_release_hook(ReleaseKind::HandOver, &device);
             }
         }
         if device_changed || view_changed {
-            self.caps = None;
+            self.forget_caps();
+            self.retry_at = None;
+            self.retry_delay = PRESENCE_POLL;
         }
         S::set_idle_rate(config.rate_policy.default_rate);
         self.config = config;
@@ -528,6 +665,7 @@ impl<S: DacSystem> Control<S> {
         // A failed open is tried again on any change: the new config may
         // make the route playable.
         if device_changed || force || self.aborted {
+            self.retry_at = None;
             self.push(RtCmd::Reopen);
         }
     }
@@ -546,6 +684,7 @@ impl<S: DacSystem> Control<S> {
             // open playable: ask again (an open stream reopens through the
             // audio thread's own check).
             if self.aborted && !self.released {
+                self.retry_at = None;
                 self.push(RtCmd::Reopen);
             }
         }
@@ -554,12 +693,12 @@ impl<S: DacSystem> Control<S> {
     fn on_release(&mut self) -> Result<(), String> {
         self.released = true;
         self.close_remote(true);
-        if self.holding {
-            self.shared
-                .run_release_hook(ReleaseKind::HandOver, &self.config.device);
+        if let Some(device) = self.holding.take() {
+            self.shared.run_release_hook(ReleaseKind::HandOver, &device);
         }
-        self.holding = false;
         self.missing = false;
+        self.retry_at = None;
+        self.retry_delay = PRESENCE_POLL;
         self.shared
             .device_missing
             .store(false, std::sync::atomic::Ordering::Release);
@@ -569,7 +708,7 @@ impl<S: DacSystem> Control<S> {
     }
 
     fn on_acquire(&mut self, reply: Reply) {
-        if !self.released && self.holding {
+        if !self.released && self.holding.is_some() {
             // Held: answered once it can play, never while it cannot.
             match self.shared.state() {
                 EngineState::Ready | EngineState::Playing => {
@@ -592,38 +731,37 @@ impl<S: DacSystem> Control<S> {
             return;
         }
         self.released = false;
-        self.caps = None;
+        self.forget_caps();
+        self.retry_at = None;
+        self.retry_delay = PRESENCE_POLL;
         if let Some(old) = self.acquire.replace(reply) {
             let _ = old.send(Err("superseded by another acquire".into()));
         }
         self.push(RtCmd::Reopen);
     }
 
-    /// A missing device: look for it every second, and reopen once it is
-    /// back.
-    fn look_for_device(&mut self) {
-        if !self.missing
-            || self.released
-            || self.config.device.trim().is_empty()
-            || self.last_look.elapsed() < PRESENCE_POLL
-        {
+    fn retry_open(&mut self) {
+        let now = Instant::now();
+        if self.retry_at.is_none_or(|deadline| now < deadline) {
             return;
         }
-        self.last_look = Instant::now();
-        if S::present(&self.config.device) {
+        if self.missing {
+            if !S::present(&self.config.device) {
+                self.retry_at = Some(now + PRESENCE_POLL);
+                return;
+            }
             log::info!("output device '{}' is back", self.config.device);
-            self.missing = false;
-            self.caps = None;
-            self.push(RtCmd::Reopen);
+            self.retry_delay = PRESENCE_POLL;
         }
+        self.retry_at = None;
+        self.push(RtCmd::Reopen);
     }
 
     fn finish(&mut self) {
         self.finish_start();
-        if self.holding {
+        if let Some(device) = self.holding.take() {
             self.close_remote(true);
-            self.shared
-                .run_release_hook(ReleaseKind::HandOver, &self.config.device);
+            self.shared.run_release_hook(ReleaseKind::HandOver, &device);
         }
         if let Some(reply) = self.acquire.take() {
             let _ = reply.send(Err("the driver stopped".into()));
@@ -659,14 +797,16 @@ fn cannot_play(
 /// [`BypassOpen`] over the audio thread's open.
 struct RemoteOpen<'a, S: DacSystem> {
     ctl: &'a mut Control<S>,
+    reopen: u64,
     sink: SinkChoice,
     rate: u32,
     quantum: u32,
     caps: Option<DeviceCapabilities>,
+    error: Option<S::Error>,
 }
 
 impl<S: DacSystem> BypassOpen for RemoteOpen<'_, S> {
-    type Output = (DacParams, RatioOpen);
+    type Output = OpenedOutput;
     type Negotiated = (NegotiatedChain, NegotiatedKey);
 
     fn open(
@@ -686,7 +826,11 @@ impl<S: DacSystem> BypassOpen for RemoteOpen<'_, S> {
             channel_map: c.channel_map(),
         };
         // The open replaces the previous one on the audio thread.
-        self.ctl.open_remote(req).map_err(|e| e.to_string())
+        self.ctl.open_remote(self.reopen, req).map_err(|error| {
+            let msg = error.to_string();
+            self.error = Some(error);
+            msg
+        })
     }
 
     fn negotiate(
@@ -694,7 +838,8 @@ impl<S: DacSystem> BypassOpen for RemoteOpen<'_, S> {
         out: &Self::Output,
         desired: DesiredDspConfig,
     ) -> (Self::Negotiated, Option<BypassMiss>) {
-        let (params, ro) = out;
+        let params = out.params;
+        let ro = &out.negotiation;
         let c = &self.ctl.config;
         let session = self
             .ctl
@@ -708,21 +853,13 @@ impl<S: DacSystem> BypassOpen for RemoteOpen<'_, S> {
             DeviceRates::playable(self.caps.as_ref(), &c.formats),
             ro,
         )
-        .with_session(session);
+        .with_session(session)
+        .with_period(params.period_frames);
         let negotiated = self
             .ctl
             .on_negotiated
             .as_ref()
-            .map(|cb| {
-                cb(
-                    &c.device,
-                    self.rate,
-                    ro.ratio,
-                    self.sink,
-                    params.format,
-                    &key,
-                )
-            })
+            .map(|cb| cb(c, self.rate, ro.ratio, self.sink, params.format, &key))
             .unwrap_or_default();
         let miss = negotiated.bypass_miss(self.rate, params.rate);
         if let Some(m) = miss {
@@ -741,7 +878,9 @@ impl<S: DacSystem> BypassOpen for RemoteOpen<'_, S> {
     }
 
     fn dsp_miss(&self, out: &Self::Output, result: &Self::Negotiated) -> Option<(u32, u32)> {
-        result.0.dsp_miss(self.rate, out.1.ratio, self.sink)
+        result
+            .0
+            .dsp_miss(self.rate, out.negotiation.ratio, self.sink)
     }
 
     fn republish(&mut self, desired: DesiredDspConfig) {

@@ -2,7 +2,7 @@
 //! tray (its webview, and the store that normally makes the write, are
 //! gone then).
 //!
-//! The same rules as the store's `volumeKey` (`app/src/lib/volumeKeys.ts`):
+//! The same rules as the store's `volumeKey` (`app/src/lib/volume/volumeKeys.ts`):
 //! mute toggles only the mute, up and down move only the volume, kept in
 //! the engine's range and ceiling and on the 0.1 dB grid, nothing is sent
 //! when nothing would change, and the write is `set_volume_guarded` on the

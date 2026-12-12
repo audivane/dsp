@@ -2,7 +2,7 @@
 
 use crate::{ChannelArg, EqCommand};
 use anyhow::{Context, Result, bail};
-use audivane_dsp_core::biquad::Eq;
+use audivane_dsp_core::eq::biquad::Eq;
 use audivane_protocol::EqProfile;
 use serde_json::json;
 use std::fs;
@@ -25,7 +25,7 @@ pub fn run(command: EqCommand) -> Result<i32> {
 fn import(input: &std::path::Path, out: Option<&std::path::Path>) -> Result<i32> {
     let text =
         fs::read_to_string(input).with_context(|| format!("cannot read {}", input.display()))?;
-    let parsed = audivane_dsp_core::eq_apo::parse(&text)
+    let parsed = audivane_dsp_core::eq::apo::parse(&text)
         .map_err(|e| anyhow::anyhow!("{}: {e}", input.display()))?;
     for warning in &parsed.warnings {
         eprintln!("{}: {warning}", input.display());
@@ -76,7 +76,7 @@ fn channel_profile(profile: EqProfile, channel: ChannelArg) -> EqProfile {
 
 fn export(input: &std::path::Path, channel: ChannelArg) -> Result<i32> {
     let profile = channel_profile(crate::profile::load(input)?, channel);
-    print!("{}", audivane_dsp_core::eq_apo::to_apo_string(&profile));
+    print!("{}", audivane_dsp_core::eq::apo::to_apo_string(&profile));
     Ok(0)
 }
 

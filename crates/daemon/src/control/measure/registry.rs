@@ -1,5 +1,7 @@
 //! Admission, cancellation and status for the engine's one measurement slot.
 
+pub(super) mod run_state;
+
 use crate::api::{Engine, EngineError};
 use audivane_protocol::ipc::{
     EngineConfig, MeasureErrorCode as Code, MeasureErrorReason as Reason, MeasureExpect,
@@ -7,16 +9,16 @@ use audivane_protocol::ipc::{
     MeasureRunRequest, MeasureState, MeasureStatus, MeasureStopTarget, RpcError,
 };
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use super::check::check_request;
+use super::check::{check_request, output_pair_guard};
 use super::run::Run;
 use super::wav::read_wav;
+use run_state::{RunState, stop_unconfirmed};
 
 const RESERVATION_TTL: Duration = Duration::from_secs(15);
-const STOP_WAIT: Duration = Duration::from_secs(25);
 const HISTORY: usize = 16;
 
 pub struct Measurer {
@@ -43,13 +45,6 @@ impl Reservation {
     fn matches_nonce(&self, client: Option<&str>, nonce: &str) -> bool {
         self.nonce.as_deref() == Some(nonce) && self.status.client.as_deref() == client
     }
-}
-
-pub(super) struct RunState {
-    status: Mutex<MeasureStatus>,
-    complete: Condvar,
-    pub(super) stop: Arc<AtomicBool>,
-    pub(super) engine_closed: AtomicBool,
 }
 
 #[derive(Clone, Debug)]
@@ -95,77 +90,6 @@ impl From<String> for RunFailure {
     }
 }
 
-impl RunState {
-    fn new(status: MeasureStatus) -> Self {
-        Self {
-            status: Mutex::new(status),
-            complete: Condvar::new(),
-            stop: Arc::new(AtomicBool::new(false)),
-            engine_closed: AtomicBool::new(false),
-        }
-    }
-
-    pub(super) fn lock(&self) -> MutexGuard<'_, MeasureStatus> {
-        self.status.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub(super) fn finish(&self, state: MeasureState, error: Option<RunFailure>) {
-        let mut status = self.lock();
-        status.state = state;
-        status.output_ended.get_or_insert(true);
-        status.result = Some(match state {
-            MeasureState::Done => MeasureResult::Done,
-            MeasureState::Stopped => MeasureResult::Stopped,
-            _ => MeasureResult::Error,
-        });
-        if let Some(error) = error {
-            status.error = Some(error.message);
-            status.error_code = Some(error.code);
-            status.reason = error.reason;
-        }
-        self.complete.notify_all();
-    }
-
-    pub(super) fn fail(&self, error: RunFailure) {
-        if error.code == Code::Cancelled {
-            self.finish(MeasureState::Stopped, None);
-        } else {
-            log::warn!("measure: {}", error.message);
-            self.finish(MeasureState::Error, Some(error));
-        }
-    }
-
-    pub(super) fn drain_unconfirmed(&self) {
-        let mut status = self.lock();
-        if status.result.is_none() {
-            status.output_ended = Some(false);
-            self.complete.notify_all();
-        }
-    }
-
-    fn stop(&self) -> Outcome {
-        let mut status = self.lock();
-        let already_ended = status.result.is_some();
-        if !already_ended {
-            self.stop.store(true, Ordering::Release);
-            (status, _) = self
-                .complete
-                .wait_timeout_while(status, STOP_WAIT, |s| {
-                    s.result.is_none() && s.output_ended != Some(false)
-                })
-                .unwrap_or_else(|e| e.into_inner());
-        }
-        let status = status.clone();
-        if status.result.is_none() || status.output_ended != Some(true) {
-            stop_unconfirmed(status)
-        } else if !already_ended && status.result == Some(MeasureResult::Stopped) {
-            Outcome::Stopped { status }
-        } else {
-            Outcome::AlreadyEnded { status }
-        }
-    }
-}
-
 fn error(code: Code, message: impl Into<String>, status: Option<MeasureStatus>) -> Outcome {
     Outcome::Error {
         code,
@@ -173,15 +97,6 @@ fn error(code: Code, message: impl Into<String>, status: Option<MeasureStatus>) 
         reason: None,
         status,
     }
-}
-
-fn stop_unconfirmed(mut status: MeasureStatus) -> Outcome {
-    status.output_ended = Some(false);
-    error(
-        Code::StopUnconfirmed,
-        "could not confirm that the measurement output stopped",
-        Some(status),
-    )
 }
 
 fn invalid_reservation_key(client: Option<&str>, nonce: Option<&str>) -> Option<Outcome> {
@@ -662,7 +577,27 @@ impl Measurer {
             }
             let wav = read_wav(&req.file)
                 .map_err(|message| RunFailure::invalid(Code::InvalidParams, message))?;
-            let routes = check_request(&req, &cfg, channels, &wav)?;
+            let endpoint_id = expect
+                .output_pairs
+                .as_ref()
+                .and_then(|_| engine.open_endpoint_id());
+            let routes = check_request(&req, &cfg, endpoint_id.as_deref(), channels, &wav)?;
+            let output_pairs = expect
+                .output_pairs
+                .map(|pairs| {
+                    if cfg!(windows)
+                        && endpoint_id.is_none()
+                        && routes.iter().any(|(dev, _)| dev.is_none())
+                    {
+                        return Err(RunFailure::precondition(
+                            Reason::OutputPair,
+                            "the main output has no open endpoint to match the confirmed routing",
+                        ));
+                    }
+                    let master = endpoint_id.as_deref().unwrap_or(&cfg.device);
+                    output_pair_guard(pairs, master, &routes)
+                })
+                .transpose()?;
             let status = {
                 let mut status = state.lock();
                 if state.stop.load(Ordering::Acquire) {
@@ -681,6 +616,7 @@ impl Measurer {
                 state: Arc::clone(&state),
                 expect_main: expect.main_device,
                 expect_calibration,
+                output_pairs,
                 master: cfg.device,
                 ceiling_dbfs,
                 channels,
@@ -706,272 +642,4 @@ impl Drop for Measurer {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn reserve(measurer: &Measurer, client: &str) -> String {
-        let Outcome::Reserved {
-            run_id,
-            expires_in_ms,
-        } = measurer.reserve(Some(client.into()), None)
-        else {
-            panic!("expected a reservation");
-        };
-        assert_eq!(expires_in_ms, 15_000);
-        run_id
-    }
-
-    #[test]
-    fn reserve_nonce_replays_the_live_id_without_extending_it() {
-        let measurer = Measurer::new("one".into());
-        let request =
-            |label: &str, nonce: &str| measurer.reserve(Some(label.into()), Some(nonce.into()));
-        let Outcome::Reserved { run_id: first, .. } = request("roomcal", "token") else {
-            panic!("expected the first reservation");
-        };
-        let expires = Instant::now() + Duration::from_secs(7);
-        measurer.registry().reservation.as_mut().unwrap().expires = expires;
-        let Outcome::Reserved {
-            run_id,
-            expires_in_ms,
-        } = request("roomcal", "token")
-        else {
-            panic!("expected the live reservation on retry");
-        };
-        assert_eq!(run_id, first);
-        assert!(expires_in_ms <= 7_000);
-        assert_eq!(
-            measurer.registry().reservation.as_ref().unwrap().expires,
-            expires
-        );
-        for attempt in [
-            request("other", "token"),
-            request("roomcal", "different"),
-            measurer.reserve(Some("roomcal".into()), None),
-        ] {
-            assert!(matches!(
-                attempt,
-                Outcome::Error {
-                    code: Code::Busy,
-                    ..
-                }
-            ));
-        }
-        measurer.registry().reservation.as_mut().unwrap().expires = Instant::now();
-        let Outcome::Reserved { run_id: next, .. } = request("roomcal", "token") else {
-            panic!("expected a new reservation after expiry");
-        };
-        assert_ne!(next, first);
-    }
-
-    #[test]
-    fn nonce_stop_revokes_only_the_live_matching_reservation() {
-        let measurer = Measurer::new("one".into());
-        let reserve = || measurer.reserve(Some("roomcal".into()), Some("token".into()));
-        let Outcome::Reserved { run_id, .. } = reserve() else {
-            panic!("expected a reservation");
-        };
-        assert!(matches!(
-            measurer.stop_nonce("roomcal", ""),
-            Outcome::Error {
-                code: Code::InvalidParams,
-                ..
-            }
-        ));
-        for (client, nonce) in [("other", "token"), ("roomcal", "other")] {
-            assert!(matches!(
-                measurer.stop_nonce(client, nonce),
-                Outcome::Error {
-                    code: Code::UnknownId,
-                    reason: None,
-                    status: None,
-                    ..
-                }
-            ));
-        }
-        assert!(matches!(
-            measurer.stop_nonce("roomcal", "token"),
-            Outcome::CancelledBeforeStart { status }
-                if status.run_id.as_deref() == Some(run_id.as_str())
-                    && status.output_ended == Some(true)
-        ));
-        assert!(matches!(
-            measurer.stop_nonce("roomcal", "token"),
-            Outcome::Error {
-                code: Code::UnknownId,
-                ..
-            }
-        ));
-        assert!(matches!(reserve(), Outcome::Reserved { .. }));
-        measurer.registry().reservation.as_mut().unwrap().expires = Instant::now();
-        assert!(matches!(
-            measurer.stop_nonce("roomcal", "token"),
-            Outcome::Error {
-                code: Code::UnknownId,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn nonce_stop_leaves_a_claimed_run_alone() {
-        let measurer = Measurer::new("one".into());
-        assert!(matches!(
-            measurer.reserve(Some("roomcal".into()), Some("token".into())),
-            Outcome::Reserved { .. }
-        ));
-        let active = {
-            let mut registry = measurer.registry();
-            let mut status = registry.reservation.take().unwrap().status;
-            status.state = MeasureState::Playing;
-            let active = Arc::new(RunState::new(status));
-            registry.active = Some(Arc::clone(&active));
-            active
-        };
-        let reply = measurer.stop_nonce("roomcal", "token");
-        let stopped = active.stop.load(Ordering::Acquire);
-        active.finish(MeasureState::Done, None);
-        assert!(matches!(
-            reply,
-            Outcome::Error {
-                code: Code::UnknownId,
-                ..
-            }
-        ));
-        assert!(!stopped);
-    }
-
-    #[test]
-    fn stop_before_play_revokes_only_its_own_reservation() {
-        let measurer = Measurer::new("one".into());
-        let id = reserve(&measurer, "roomcal");
-        assert!(matches!(
-            measurer.reserve(None, None),
-            Outcome::Error { code: Code::Busy, status: Some(status), .. }
-                if status.run_id.as_deref() == Some(id.as_str()) && status.client.as_deref() == Some("roomcal")
-        ));
-        assert!(matches!(
-            measurer.stop_id(&id),
-            Outcome::CancelledBeforeStart { .. }
-        ));
-        let next = reserve(&measurer, "other");
-        assert_ne!(id, next);
-        assert!(matches!(
-            measurer.stop_id(&id),
-            Outcome::AlreadyEnded { status } if status.result == Some(MeasureResult::Cancelled)
-        ));
-        let registry = measurer.registry();
-        assert!(!registry.matches_reservation(&id));
-        assert!(registry.matches_reservation(&next));
-    }
-
-    #[test]
-    fn expiry_is_retained_without_allowing_an_old_run_to_start() {
-        let measurer = Measurer::new("one".into());
-        let expired = reserve(&measurer, "roomcal");
-        measurer
-            .inner
-            .lock()
-            .unwrap()
-            .reservation
-            .as_mut()
-            .unwrap()
-            .expires = Instant::now();
-        let registry = measurer.registry();
-        assert!(!registry.matches_reservation(&expired));
-        assert_eq!(
-            registry.known(&expired).unwrap().error_code,
-            Some(Code::ReservationExpired)
-        );
-        drop(registry);
-        for _ in 0..HISTORY {
-            let id = reserve(&measurer, "cal");
-            measurer.stop_id(&id);
-        }
-        assert!(matches!(
-            measurer.stop_id(&expired),
-            Outcome::Error {
-                code: Code::UnknownId,
-                reason: Some(Reason::Evicted),
-                ..
-            }
-        ));
-        let restarted = Measurer::new("two".into());
-        let new = reserve(&restarted, "cal");
-        assert_ne!(expired, new);
-        assert!(matches!(
-            restarted.stop_id(&expired),
-            Outcome::Error {
-                code: Code::UnknownId,
-                reason: Some(Reason::NeverIssued),
-                ..
-            }
-        ));
-        assert!(restarted.registry().matches_reservation(&new));
-        for id in ["two-0", "two-01", "two-+1", "two-2"] {
-            assert!(matches!(
-                restarted.stop_id(id),
-                Outcome::Error {
-                    code: Code::UnknownId,
-                    reason: Some(Reason::NeverIssued),
-                    ..
-                }
-            ));
-        }
-    }
-
-    #[test]
-    fn concurrent_stops_keep_the_selected_run_through_handoff() {
-        let measurer = Measurer::new("daemon".into());
-        let (id, state) = {
-            let mut registry = measurer.registry();
-            let mut status = registry.new_status(&measurer.instance, None);
-            status.state = MeasureState::Preparing;
-            let id = status.run_id.clone().unwrap();
-            let state = Arc::new(RunState::new(status));
-            registry.active = Some(Arc::clone(&state));
-            (id, state)
-        };
-        std::thread::scope(|scope| {
-            let stop_a = scope.spawn(|| measurer.stop_id(&id));
-            let stop_b = scope.spawn(|| measurer.stop_id(&id));
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while !state.stop.load(Ordering::Acquire) {
-                assert!(Instant::now() < deadline, "no stop attempted");
-                std::thread::yield_now();
-            }
-            assert!(matches!(
-                measurer.reserve(None, None),
-                Outcome::Error {
-                    code: Code::Busy,
-                    ..
-                }
-            ));
-            state.finish(MeasureState::Stopped, None);
-            let next = reserve(&measurer, "other");
-            for result in [stop_a.join().unwrap(), stop_b.join().unwrap()] {
-                let status = match result {
-                    Outcome::Stopped { status } | Outcome::AlreadyEnded { status } => status,
-                    other => panic!("unexpected result {other:?}"),
-                };
-                assert_eq!(status.run_id.as_deref(), Some(id.as_str()));
-                assert_eq!(status.output_ended, Some(true));
-            }
-            assert!(measurer.registry().matches_reservation(&next));
-        });
-    }
-
-    #[test]
-    fn a_terminal_fault_with_unconfirmed_drain_does_not_acknowledge_stop() {
-        let state = RunState::new(MeasureStatus {
-            output_ended: Some(false),
-            ..MeasureStatus::default()
-        });
-        state.fail(RunFailure::new(Code::DeviceLost, "lost"));
-        assert!(matches!(state.stop(), Outcome::Error {
-            code: Code::StopUnconfirmed,
-            status: Some(status),
-            ..
-        } if status.error_code == Some(Code::DeviceLost) && status.output_ended == Some(false)));
-    }
-}
+mod tests;

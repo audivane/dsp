@@ -3,20 +3,22 @@
 
 import { B, DEVICES, MOCK_APP_VERSION, ROOM, clone, mockMeasurement, newInstance } from "./fixtures";
 import { DaemonError, ErrorCode } from "../transport";
-import { FLAT_PATCH } from "../../lib/abPatch";
+import { DEFAULT_MAX_FOLLOWERS, liveFollowers } from "../../lib/device/followers";
+import { FLAT_PATCH } from "../../lib/ab/abPatch";
 import { abMethods, type AbSlice } from "./ab";
 import { eventsMethods, type EventsSlice } from "./events";
 import { handleMethods, type HandleSlice } from "./handle";
 import { MockHarmonicsFits } from "./harmonicsFit";
 import { metersMethods, type MetersSlice } from "./meters";
+import { outputEqMethods, type OutputEqMockSlice } from "./outputEq";
 import { presetsMethods, type PresetsSlice } from "./presets";
-import { profileAutoPreampDb } from "../../lib/eqmath";
+import { profileAutoPreampDb } from "../../lib/eq/eqmath";
 import { ratesMethods, type RatesSlice } from "./rates";
 import { statusMethods, type StatusSlice } from "./status";
 import { streamsMethods, type StreamsSlice } from "./streams";
-import { type AbSide, type ChainConfig, type DaemonEvent, type EngineConfig, type NowPlaying, type OverloadReport, type SinkChoice, type StreamInfo, type VolumeStatus, VOLUME_MIN_DB } from "../types";
+import { type AbSide, type ChainConfig, type DaemonEvent, type EngineConfig, type FollowerConfig, type NowPlaying, type OverloadReport, type SinkChoice, type StreamInfo, type VolumeStatus, VOLUME_MIN_DB } from "../types";
 import { type MockPreset, baseChain, chainB, eqProfile, flatChain, presetKey, sameDevice } from "./model";
-import { type OverlayData, BUILTIN_TARGETS, OVERLAY_COLOURS } from "../../lib/overlays";
+import { type OverlayData, BUILTIN_TARGETS, OVERLAY_COLOURS } from "../../lib/plot/overlays";
 import { upsamplerMethods, type UpsamplerSlice } from "./upsampler";
 import { validationMethods, type ValidationSlice } from "./validation";
 import { volumeMethods, type VolumeSlice } from "./volume";
@@ -87,16 +89,21 @@ export class MockDaemon {
   lostFollowers = new Set<string>();
   /** The clock the follower walk reads (tests replace it). */
   followerClock: () => number = () => Date.now();
+  /** No follower IDs, no `get_output_eq`/`set_output_eq`, and a follower
+   *  added unmuted at 0 dB on its own volume, like a daemon that predates them. */
+  legacyFollowers = false;
+  /** The last follower ID issued (IDs are never reused). */
+  outputSeq = 0;
+  /** Counts config changes: the output EQ revision. */
+  configRev = 0;
   /** `Status.error`: a recoverable engine error while the streams keep playing. */
   engineError: string | null = null;
   /** `Status.xruns`: dropouts since the engine started. */
   xruns = 0;
 
-  /** Behave like an engine before fractional rates (0.9.4): no `rate_ratio`, integer targets only. */
-  legacyRatio = false;
-  constructor(opts: { running?: boolean; apps?: boolean; split?: boolean; overlays?: boolean | "none"; device?: string; engineVersion?: string; playRate?: number; legacyRatio?: boolean; legacyStreamVolume?: boolean; followers?: string[] } = {}) {
-    this.legacyRatio = opts.legacyRatio ?? false;
+  constructor(opts: { running?: boolean; apps?: boolean; split?: boolean; overlays?: boolean | "none"; device?: string; engineVersion?: string; playRate?: number; legacyStreamVolume?: boolean; followers?: string[]; legacyFollowers?: boolean } = {}) {
     this.legacyStreamVolume = opts.legacyStreamVolume ?? false;
+    this.legacyFollowers = opts.legacyFollowers ?? false;
     this.running = opts.running ?? true;
     this.engineVersion = opts.engineVersion ?? MOCK_APP_VERSION;
     if (opts.overlays !== "none") {
@@ -127,20 +134,25 @@ export class MockDaemon {
       },
       varispeed: { enabled: false, speed: 1, ramp_ms: 200, keep_pitch: false },
       device_lost: "pause",
-      outputs: { followers: [] },
+      outputs: { followers: [], keep_dac_awake: false, max_followers: DEFAULT_MAX_FOLLOWERS },
       channel_workers: true,
       active_preset: "HD650 AutoEQ",
       active_part_presets: { eq: "HD650 AutoEQ" },
     };
+    if (this.legacyFollowers) Reflect.deleteProperty(this.config.outputs, "max_followers");
     // Preloaded followers (`?followers=USB,SPK`): cards other than the main one.
+    const { followers } = this.config.outputs;
     for (const card of opts.followers ?? []) {
+      const enabled = followers.length < DEFAULT_MAX_FOLLOWERS;
+      if (!enabled && this.legacyFollowers) break;
       const d = DEVICES.find((x) => x.card === card || x.id === card);
-      if (d && d.id !== this.config.device && !this.config.outputs.followers.some((f) => f.device === d.id) && this.config.outputs.followers.length < 3) {
-        this.config.outputs.followers.push({ device: d.id, enabled: true, trim_ms: 0, volume_db: 0, follow_volume: false });
+      if (d && d.id !== this.config.device && !followers.some((f) => f.device === d.id)) {
+        followers.push({ device: d.id, enabled, trim_ms: 0, volume_db: 0, follow_volume: false } as FollowerConfig);
       }
     }
+    this.assignOutputIds(this.config.outputs.followers);
     // Already playing (and locked) when the preview opens.
-    for (const f of this.config.outputs.followers) this.followerSince.set(f.device, Date.now() - 60_000);
+    for (const f of liveFollowers(this.config.outputs)) this.followerSince.set(f.device, Date.now() - 60_000);
     const now = Math.floor(Date.now() / 1000);
     this.presets.set(presetKey(undefined, "HD650 AutoEQ"), { version: 1, name: "HD650 AutoEQ", chain: clone(chain), modified_unix: now - 86400 * 3 });
     const room = baseChain();
@@ -294,6 +306,13 @@ export interface MockDaemon {
   spectrum: MetersSlice["spectrum"];
 
   listPresets: PresetsSlice["listPresets"];
+  getPreset: PresetsSlice["getPreset"];
+  savePreset: PresetsSlice["savePreset"];
+  loadPreset: PresetsSlice["loadPreset"];
+  blankPreset: PresetsSlice["blankPreset"];
+  deletePreset: PresetsSlice["deletePreset"];
+  renamePreset: PresetsSlice["renamePreset"];
+  importApo: PresetsSlice["importApo"];
   info: PresetsSlice["info"];
   presetPart: PresetsSlice["presetPart"];
   activeName: PresetsSlice["activeName"];
@@ -306,13 +325,26 @@ export interface MockDaemon {
   setStreamVolume: StreamsSlice["setStreamVolume"];
 
   crossfeedAsStored: ValidationSlice["crossfeedAsStored"];
-  validateBands: ValidationSlice["validateBands"];
+  validateRate: ValidationSlice["validateRate"];
+  validateOutputChannels: ValidationSlice["validateOutputChannels"];
+  validateConvolutionSafety: ValidationSlice["validateConvolutionSafety"];
+  validateRouting: ValidationSlice["validateRouting"];
+  validateVarispeed: ValidationSlice["validateVarispeed"];
+  validateConvolution: ValidationSlice["validateConvolution"];
   validateChain: ValidationSlice["validateChain"];
+  validateAb: ValidationSlice["validateAb"];
   validateUpsampler: ValidationSlice["validateUpsampler"];
   validateVolume: ValidationSlice["validateVolume"];
   normalizeB: ValidationSlice["normalizeB"];
 
   handle: HandleSlice["handle"];
+
+  newOutputId: OutputEqMockSlice["newOutputId"];
+  newFollower: OutputEqMockSlice["newFollower"];
+  assignOutputIds: OutputEqMockSlice["assignOutputIds"];
+  outputEqRevision: OutputEqMockSlice["outputEqRevision"];
+  outputEqState: OutputEqMockSlice["outputEqState"];
+  setOutputEq: OutputEqMockSlice["setOutputEq"];
 }
 
 Object.assign(
@@ -328,4 +360,5 @@ Object.assign(
   streamsMethods,
   validationMethods,
   handleMethods,
+  outputEqMethods,
 );

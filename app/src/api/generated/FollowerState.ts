@@ -3,4 +3,4 @@
 /**
  * A follower's state.
  */
-export type FollowerState = "off" | "opening" | "locking" | "locked" | "muted" | "unaligned" | "lost";
+export type FollowerState = "off" | "parked" | "opening" | "locking" | "locked" | "muted" | "unaligned" | "lost";

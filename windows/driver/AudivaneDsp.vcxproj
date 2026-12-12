@@ -93,8 +93,8 @@
       <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
     </DriverSign>
   </ItemDefinitionGroup>
-  <!-- build.ps1 -DriverVersion pins the INF DriverVer version; otherwise
-       stampinf derives one from the build time. -->
+  <!-- build.ps1 always sets the INF DriverVer version (by default from the
+       UTC build time); a bare MSBuild run lets stampinf pick one. -->
   <ItemDefinitionGroup Condition="'$(AvDriverVersion)' != ''">
     <Inf>
       <TimeStamp>$(AvDriverVersion)</TimeStamp>

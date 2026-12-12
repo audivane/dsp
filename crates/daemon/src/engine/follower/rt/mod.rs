@@ -8,16 +8,16 @@ use super::status::{FollowerState, FollowerStatus};
 use super::swaps::{ChainSwaps, OfferedChain, PlaybackIdentity};
 use crate::engine::measure::FollowerMeasure;
 use crate::engine::processor::{
-    ActiveChain, MAX_METER_CHANNELS, OutFade, SerialFadeIn, VolumeTarget,
+    ActiveChain, MAX_METER_CHANNELS, OutFade, SerialFadeIn, VolumeTarget, warm_ring_cap,
 };
 use crate::engine::tee::{MAX_GRAPH_RATE, TeeReader, TeeShared, VsCommand, max_comp_frames};
 use crate::engine::workers::FollowerWorker;
-use audivane_dsp_core::drift::{
+use audivane_dsp_core::level::gain::StereoGainRamp;
+use audivane_dsp_core::time::drift::{
     BiasTracker, DriftLoop, FRAME, LoopConfig, PhaseDetector, PositionMap, RateEstimator, Reading,
     hermite,
 };
-use audivane_dsp_core::gain::StereoGainRamp;
-use audivane_dsp_core::varispeed::{MAX_SPEED, Varispeed, VarispeedSpec};
+use audivane_dsp_core::time::varispeed::{MAX_SPEED, Varispeed, VarispeedSpec};
 use audivane_protocol::RateRatio;
 use std::f64::consts::PI;
 
@@ -318,9 +318,9 @@ pub struct FollowerRt {
     stage: Box<Varispeed>,
     pub(super) chain: ActiveChain,
     /// This output's virtual DAC headroom
-    /// ([`audivane_dsp_core::dac_headroom`]): every chain it plays reads
+    /// ([`audivane_dsp_core::output::dac_headroom`]): every chain it plays reads
     /// and learns it; a follower is built per stream, so it starts fresh.
-    pub(super) dac_headroom: Arc<audivane_dsp_core::dac_headroom::DacHeadroom>,
+    pub(super) dac_headroom: Arc<audivane_dsp_core::output::dac_headroom::DacHeadroom>,
     /// Its volume and mute, ramped in the chain before its limiter (as the
     /// master's), at the device rate.
     gain: StereoGainRamp,
@@ -394,6 +394,8 @@ pub struct FollowerRt {
     log_cursor: Option<u64>,
     locked: bool,
     master_valid: bool,
+    /// Device frame after the last rendered frame of an idle tail.
+    idle_tail_end: Option<u64>,
     /// The master's position epoch last seen: a new one is a new stream
     /// (a pause, a reopen), and the loop places the follower anew.
     master_epoch: Option<u64>,
@@ -408,7 +410,7 @@ pub struct FollowerRt {
     bias_m_dev: f64,
     /// The master's last point on its line (position, time, epoch, known
     /// steps), and whether the newest is held back: off that line by more
-    /// than [`MASTER_ODD_S`] without a step, a new stream or a ramp (a late
+    /// than `MASTER_ODD_S` without a step, a new stream or a ramp (a late
     /// reading at its DAC). It counts once the next agrees with it.
     master_line: Option<(i128, i64, u64, i64)>,
     master_odd: bool,
@@ -473,6 +475,9 @@ pub struct FollowerRt {
     worker_window: Option<Instant>,
     period_deadline: Option<Instant>,
     render_period: u64,
+    /// Whether any chunk in the timed period took part in a swap.
+    period_swapping: bool,
+    recent_render_load: f64,
     worker_reopen_after: Option<u64>,
     render_missed: bool,
     retire_stash: Option<ActiveChain>,
@@ -512,7 +517,7 @@ impl FollowerRt {
         status: Arc<FollowerStatus>,
         controls: Arc<FollowerControls>,
     ) -> Result<Self, BuildError> {
-        let dac_headroom = audivane_dsp_core::dac_headroom::DacHeadroom::new_shared();
+        let dac_headroom = audivane_dsp_core::output::dac_headroom::DacHeadroom::new_shared();
         chain.attach_headroom(&dac_headroom);
         if p.channels == 0 || p.channels > MAX_METER_CHANNELS || p.channels != reader.channels() {
             return Err(format!("{} channels", p.channels));
@@ -597,6 +602,7 @@ impl FollowerRt {
             log_cursor: None,
             locked: false,
             master_valid: false,
+            idle_tail_end: None,
             master_epoch: None,
             master_ramping: false,
             bias_m: BiasTracker::new(),
@@ -635,6 +641,8 @@ impl FollowerRt {
             worker_window: None,
             period_deadline: None,
             render_period: 0,
+            period_swapping: false,
+            recent_render_load: 0.0,
             worker_reopen_after: None,
             render_missed: false,
             retire_stash: None,
@@ -715,9 +723,14 @@ impl FollowerRt {
         self.written
     }
 
+    pub(super) fn measurement_device_closing(&mut self) {
+        self.measure.poll();
+        self.measure.output_closed();
+    }
+
     /// The old output is closed, including its queued measurement samples.
     pub(in crate::engine::follower) fn measurement_device_closed(&mut self) {
-        self.measure.poll();
+        self.measurement_device_closing();
         if let Some(device) = self.measure.device()
             && !device.finished(false)
         {
@@ -725,6 +738,13 @@ impl FollowerRt {
                 .fault(crate::engine::measure::MeasureFault::Interrupted);
             device.output_gone.store(true, Ordering::Release);
         }
+    }
+
+    pub(super) fn set_measurement_output_pair(
+        &mut self,
+        pair: audivane_protocol::ipc::OutputChannels,
+    ) {
+        self.measure.output_pair = pair;
     }
 
     pub(in crate::engine::follower) fn set_pcm_bits(&mut self, bits: u32) {
@@ -827,12 +847,18 @@ impl FollowerRt {
     /// All chunks and both sides of a swap share one deadline. Leave
     /// the last twentieth of the period for padding and the PCM write.
     fn fill_period(&mut self, n: usize, dispatch_ready: bool) {
+        let ch = self.p.channels;
+        let n = n.min(self.fifo.len() / ch);
+        let previous = self.fifo_frames;
+        self.update_idle_tail();
+        if self.idle_tail_end.is_some_and(|end| self.rendered >= end) {
+            self.fill_idle_zeros(n);
+            return;
+        }
         self.begin_render_period(
             Some(Instant::now() + Duration::from_secs_f64(period_seconds(&self.p) * 0.95)),
             dispatch_ready,
         );
-        let ch = self.p.channels;
-        let n = n.min(self.fifo.len() / ch);
         let mut guard = 0;
         while self.fifo_frames < n && guard < 64 {
             guard += 1;
@@ -844,6 +870,99 @@ impl FollowerRt {
             };
             self.stage_call(m.clamp(1, STAGE_FRAMES));
         }
+        if let Some(end) = self.idle_tail_end {
+            let fade = self.idle_fade_frames();
+            for (frame, samples) in self.fifo[previous * ch..self.fifo_frames * ch]
+                .chunks_exact_mut(ch)
+                .enumerate()
+            {
+                let frame = self.written + (previous + frame) as u64;
+                let left = end.saturating_sub(frame + 1);
+                if left < fade {
+                    let gain = left as f64 / fade as f64;
+                    for sample in samples {
+                        *sample = (f64::from(*sample) * gain).round() as i32;
+                    }
+                }
+            }
+            if self.rendered >= end {
+                self.clear_idle_tail();
+            }
+        }
+    }
+
+    // The FIFO already contains the faded samples. Recursive filters and
+    // the pad may still hold signal, even after the estimated tail.
+    fn clear_idle_tail(&mut self) {
+        let pos = self.chain_in;
+        self.chain.reset_to(pos);
+        match &mut self.swap {
+            Swap::Warming {
+                next,
+                warmed,
+                target,
+                first_missed_period,
+            } => {
+                next.reset_to(pos);
+                *target = next.cold_warm_frames(warm_ring_cap(self.p.graph_rate, self.p.ratio));
+                *warmed = 0;
+                *first_missed_period = None;
+            }
+            Swap::FadeOut { next, .. } | Swap::SerialFadeOut { next, .. } => next.reset_to(pos),
+            Swap::Crossfade { old, .. } => old.reset_to(pos),
+            Swap::Idle | Swap::FadeIn { .. } | Swap::SerialFadeIn(_) => {}
+        }
+        self.pad.clear_history();
+    }
+
+    fn idle_fade_frames(&self) -> u64 {
+        ((f64::from(self.p.device_rate) * FADE_MS / 1_000.0) as u64).max(1)
+    }
+
+    fn update_idle_tail(&mut self) {
+        let keep_awake = self.controls.keep_dac_awake();
+        if !keep_awake && self.idle_tail_end.is_none() {
+            return;
+        }
+        self.measure.poll();
+        let measuring = self.measure.device().is_some_and(|d| !d.finished(false));
+        if !keep_awake || self.master_valid || measuring {
+            if self
+                .idle_tail_end
+                .take()
+                .is_some_and(|end| self.rendered >= end)
+            {
+                self.lp.realign();
+                self.locked = false;
+                self.fade.pos = 0;
+                self.starved = 0;
+            }
+        } else if self.idle_tail_end.is_none() {
+            let tail = if self.rendered == 0 {
+                0
+            } else {
+                let source_tail = self.fade.len + self.stage.latency_frames().ceil() as usize;
+                self.p.ratio.max_frames_out(source_tail) as u64
+                    + self.chain.tail_out_frames() as u64
+                    + self.pad.delay() as u64
+                    + self.idle_fade_frames()
+            };
+            self.idle_tail_end = Some(self.rendered + tail);
+        }
+    }
+
+    fn fill_idle_zeros(&mut self, n: usize) {
+        self.map.clear();
+        self.publish_audible(false);
+        self.render_missed = false;
+        let ch = self.p.channels;
+        if n > self.fifo_frames {
+            self.fifo[self.fifo_frames * ch..n * ch].fill(0);
+            self.rendered += (n - self.fifo_frames) as u64;
+            self.fifo_frames = n;
+        }
+        self.hold_until = self.rendered;
+        self.out_mute = 0;
     }
 
     /// The first `n` rendered frames (interleaved), for the device.

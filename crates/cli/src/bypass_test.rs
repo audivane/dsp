@@ -3,8 +3,8 @@
 use crate::BypassTestArgs;
 use crate::wavio;
 use anyhow::{Result, bail};
-use audivane_dsp_core::bypass::hash_i32;
 use audivane_dsp_core::chain::{Chain, ChainSpec};
+use audivane_dsp_core::output::bypass::hash_i32;
 use audivane_protocol::ChainConfig;
 
 pub fn run(args: BypassTestArgs) -> Result<i32> {

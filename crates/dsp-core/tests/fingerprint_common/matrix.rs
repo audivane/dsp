@@ -6,12 +6,12 @@
 
 #![allow(dead_code)] // each test binary uses part of it
 
-use audivane_dsp_core::design::{
+use audivane_dsp_core::upsampling::design::{
     Accept, ArithmeticPath, Cutoff, Decimation, FilterDesign, GridCutoff, KernelDesign, Length,
     Numerics, OddRule, OptimalMethod, Phase, PhaseMethod, Rates, Sampling, Shape, Stepped, Window,
     catalogue,
 };
-use audivane_dsp_core::presets::FilterPreset;
+use audivane_dsp_core::upsampling::presets::FilterPreset;
 use audivane_protocol::{
     ALLOWED_RATES, BandSpec, CutoffMode, DitherKind, FilterErrorBudget, FilterPhase,
     HIGH_OUTPUT_RATES, OutputConfig, RateRatio, TapsUnit, UpsamplerConfig, WindowKind,
@@ -234,7 +234,7 @@ pub fn tier_b() -> Vec<Case> {
 /// delay conventions, the DPSS window, the equiripple and least-squares
 /// designs).
 pub fn custom_designs() -> Vec<(&'static str, UpsamplerConfig, &'static [u32])> {
-    use audivane_dsp_core::resample::ManualConfig;
+    use audivane_dsp_core::upsampling::resample::ManualConfig;
     let base = ManualConfig {
         kaiser_beta: 14.0,
         cutoff: 1.0,

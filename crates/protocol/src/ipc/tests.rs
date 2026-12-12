@@ -197,3 +197,94 @@ fn design_rpc_wire_formats() {
     assert!(value["plans"][0]["plan"].get("cpu_load").is_none());
     assert_eq!(serde_json::from_value::<DesignCheck>(value).unwrap(), check);
 }
+
+#[test]
+fn output_eq_wire_format_distinguishes_absent_profile_and_partial_patch() {
+    use serde_json::json;
+
+    assert_eq!(
+        serde_json::to_value(Call::GetOutputEq).unwrap(),
+        json!({"method": "get_output_eq"})
+    );
+    let mut edit = json!({"method":"set_output_eq", "params":{
+        "output_id":"slot", "revision":"instance-5", "mode":"off"
+    }});
+    let call = serde_json::from_value::<Call>(edit.clone()).unwrap();
+    assert_eq!(serde_json::to_value(call).unwrap(), edit);
+    edit["params"]["mode"] = json!("own");
+    edit["params"]["profile"] = json!({"preamp_db": -4.0});
+    assert!(serde_json::from_value::<Call>(edit.clone()).is_err());
+    edit["params"]["profile"] = json!(EqProfile::default());
+    let call = serde_json::from_value::<Call>(edit.clone()).unwrap();
+    assert_eq!(serde_json::to_value(call).unwrap(), edit);
+    let entry = OutputEqEntry {
+        output_id: "slot".to_string(),
+        device: "hw:CARD=USB,DEV=0".to_string(),
+        mode: OutputEqMode::Off,
+        profile: None,
+    };
+    assert_eq!(json!(entry).get("profile"), Some(&serde_json::Value::Null));
+}
+
+#[test]
+fn follower_limit_wire_format() {
+    use serde_json::json;
+
+    assert_eq!(
+        json!(Call::GetFollowerLimit),
+        json!({"method": "get_follower_limit"})
+    );
+    let set = |n| json!({"method":"set_max_followers","params":{"max_followers":n}});
+    for n in [0, u32::MAX] {
+        let call = Call::SetMaxFollowers { max_followers: n };
+        assert_eq!(json!(call), set(json!(n)));
+        assert_eq!(serde_json::from_value::<Call>(set(json!(n))).unwrap(), call);
+    }
+    for n in [
+        json!(-1),
+        json!(1.5),
+        json!(4294967296_u64),
+        json!("3"),
+        json!(null),
+    ] {
+        assert!(serde_json::from_value::<Call>(set(n)).is_err());
+    }
+    let mut reply = FollowerLimit {
+        max_followers: 5,
+        suggested_max_followers: None,
+    };
+    assert_eq!(json!(reply), json!({"max_followers": 5}));
+    reply.suggested_max_followers = Some(0);
+    assert_eq!(
+        json!(reply),
+        json!({"max_followers": 5, "suggested_max_followers": 0})
+    );
+}
+
+#[test]
+fn follower_limit_counts_muted_slots_and_keeps_parked_devices_closed() {
+    use serde_json::json;
+
+    let mut cfg: OutputsConfig = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(cfg, OutputsConfig::default());
+    assert_eq!(json!(cfg)["max_followers"], 3);
+    cfg.followers = (1..=4)
+        .map(|i| FollowerConfig::new(format!("hw:{i},0")))
+        .collect();
+    cfg.playing_mut()[0].enabled = false;
+    assert_eq!(cfg.playing().len(), 3);
+    let status = OutputsStatus::from_config(&cfg);
+    assert_eq!(status.followers[0].state, FollowerState::Off);
+    let parked = &status.followers[3];
+    assert_eq!(json!(parked.state), "parked");
+    assert!(!parked.enabled);
+    assert_eq!(parked.device_rate, 0);
+    assert_eq!(parked.level_db, None);
+    cfg.max_followers = 0;
+    cfg.park_excess();
+    assert!(cfg.playing().is_empty());
+    assert_eq!(json!(cfg)["max_followers"], 0);
+    cfg.max_followers = u32::MAX;
+    assert_eq!(cfg.playing().len(), 4);
+    assert!(cfg.playing().iter().all(|f| !f.enabled));
+}

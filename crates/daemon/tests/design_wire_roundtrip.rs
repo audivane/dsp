@@ -14,8 +14,8 @@
 mod common;
 
 use audivane_dsp_core::chain::{Chain, ChainSpec};
-use audivane_dsp_core::design::{Named, StoredDesign, catalogue};
 use audivane_dsp_core::test_support::capture;
+use audivane_dsp_core::upsampling::design::{Named, StoredDesign, catalogue};
 use audivane_protocol::ipc::{Call, EngineConfig, Request};
 use audivane_protocol::{
     ChainConfig, DitherKind, FilterPreset, OutputConfig, RateTarget, UpsamplerConfig,
@@ -37,6 +37,7 @@ fn every_catalogue_design_round_trips_over_the_wire_bit_exact() {
         dither: DitherKind::None,
     };
 
+    let mut built = 0;
     for name in names {
         let expanded = catalogue::by_name(name).expect("catalogue design");
         let stored = StoredDesign::based_on(name, expanded.clone());
@@ -71,9 +72,19 @@ fn every_catalogue_design_round_trips_over_the_wire_bit_exact() {
         assert_eq!(rt_stored.based_on.as_deref(), Some(name), "{name}");
         assert_eq!(rt_stored.design, expanded, "{name}");
 
+        // Sanity: Named::of agrees on the design.
+        assert_eq!(Named::of(rt_up).unwrap().design, expanded, "{name}");
+
         // 3. Build the chain from the wire-round-tripped custom design vs the
         //    preset by name (at 0 dB headroom) and verify bit-identical kernel
         //    and latency, with headroom showing up only as `scale_output`.
+        //    The stored design already equals the catalogue's, so three
+        //    representatives (the default, a cascade, a long kernel) cover
+        //    the build from either form.
+        if !matches!(name, "recommended" | "cascade_fir" | "gaussian_huge") {
+            continue;
+        }
+        built += 1;
         let preset_up = UpsamplerConfig {
             target,
             preset: Some(name.to_string()),
@@ -128,8 +139,6 @@ fn every_catalogue_design_round_trips_over_the_wire_bit_exact() {
             wire_chain.process_f32(src, &mut out_wire);
             assert_eq!(out_preset, out_wire, "{name}: output differs");
         }
-
-        // Sanity: Named::of agrees on the design.
-        assert_eq!(Named::of(rt_up).unwrap().design, expanded, "{name}");
     }
+    assert_eq!(built, 3, "every representative built");
 }

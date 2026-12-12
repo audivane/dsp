@@ -9,53 +9,78 @@
 //! drag sends many). Every reply reads the card back, so it shows the
 //! card's step.
 
-pub use crate::platform::devices::{MixerError, MixerLevel};
-use audivane_protocol::ipc::HardwareVolume;
-use std::collections::HashMap;
+use crate::platform::devices::{self, CardFacts};
+pub use crate::platform::devices::{MixerChange, MixerError, MixerLevel};
+use audivane_protocol::ipc::{DeviceIdentity, EngineConfig, HardwareVolume};
+use std::collections::{HashMap, hash_map::RandomState};
+use std::hash::BuildHasher;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// The cards' mixers, as the controller sees them (a fake in tests).
 pub trait HardwareMixer: Send + Sync {
-    /// What identifies the card of `device` (outputs on one card share
-    /// one mixer); `None` when it cannot be told.
-    fn card(&self, device: &str) -> Option<String>;
-    fn read(&self, device: &str) -> Result<MixerLevel, MixerError>;
-    /// Set the level, rounded down to a card step, never a mute step.
-    fn write(&self, device: &str, level_db: f64) -> Result<(), MixerError>;
+    fn card(&self, device: &str) -> Result<CardFacts, MixerError>;
+    fn read(&self, device: &str, card: &CardFacts) -> Result<MixerLevel, MixerError>;
+    fn write(&self, device: &str, card: &CardFacts, change: MixerChange) -> Result<(), MixerError>;
 }
 
-/// The real mixers ([`crate::platform::devices`]).
-pub struct AlsaMixer;
+/// The configured DACs and their real mixers.
+pub struct AlsaMixer(pub Arc<Mutex<EngineConfig>>);
+
+/// Only devices that can be open have hardware controls. A write can
+/// outlive this snapshot, so the mixer checks membership again below.
+pub(super) fn hardware_outputs(cfg: &EngineConfig) -> Vec<String> {
+    std::iter::once(cfg.device.clone())
+        .chain(cfg.outputs.playing().iter().map(|f| f.device.clone()))
+        .collect()
+}
+
+fn output_identity<'a>(
+    cfg: &'a EngineConfig,
+    device: &str,
+) -> Result<Option<&'a DeviceIdentity>, MixerError> {
+    if device == cfg.device {
+        return Ok(cfg.device_identity.as_ref());
+    }
+    cfg.outputs
+        .playing()
+        .iter()
+        .find(|f| f.device == device)
+        .map(|f| f.identity.as_ref())
+        .ok_or(MixerError::NotAnOutput)
+}
 
 impl HardwareMixer for AlsaMixer {
-    fn card(&self, device: &str) -> Option<String> {
-        crate::platform::devices::mixer_card(device)
+    fn card(&self, device: &str) -> Result<CardFacts, MixerError> {
+        let identity = {
+            let cfg = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            output_identity(&cfg, device)?.cloned()
+        };
+        devices::mixer_card(device, identity.as_ref())
     }
-    fn read(&self, device: &str) -> Result<MixerLevel, MixerError> {
-        crate::platform::devices::hardware_volume(device)
+    fn read(&self, device: &str, card: &CardFacts) -> Result<MixerLevel, MixerError> {
+        devices::hardware_volume(device, card, || self.card(device).as_ref() == Ok(card))
     }
-    fn write(&self, device: &str, level_db: f64) -> Result<(), MixerError> {
-        crate::platform::devices::set_hardware_volume(device, level_db)
+    fn write(&self, device: &str, card: &CardFacts, change: MixerChange) -> Result<(), MixerError> {
+        devices::set_hardware_volume(device, card, change, || {
+            self.card(device).as_ref() == Ok(card)
+        })
     }
 }
 
 /// How long a call waits for the write before it, at most. A mixer write
-/// takes milliseconds; past this the call answers with what the card holds.
+/// takes milliseconds; past this the call returns a timeout.
 const WAIT_LIMIT: Duration = Duration::from_secs(2);
 
 /// One card's writes.
 #[derive(Default)]
 struct Writes {
     /// The newest level asked for and not yet taken by the writer.
-    pending: Option<(String, f64)>,
+    pending: Option<(String, MixerChange)>,
     /// A write is running.
     writing: bool,
-    /// Calls accepted so far; each takes the next number.
-    asked: u64,
-    /// Calls covered by a finished write, and that write's error.
-    done: u64,
-    error: Option<MixerError>,
+    /// Change actually applied, with its readback or error.
+    result: Option<(MixerChange, Result<MixerLevel, MixerError>)>,
 }
 
 #[derive(Default)]
@@ -66,23 +91,27 @@ struct Card {
 
 pub struct HardwareVolumeControl {
     mixer: Arc<dyn HardwareMixer>,
-    cards: Mutex<HashMap<String, Arc<Card>>>,
+    cards: Mutex<HashMap<CardFacts, Arc<Card>>>,
+    token_key: RandomState,
 }
 
 /// The outputs grouped by card, in the order given (the master first):
 /// each group's first output addresses it.
-fn group_by_card(mixer: &dyn HardwareMixer, outputs: &[String]) -> Vec<(String, Vec<String>)> {
-    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+fn group_by_card(
+    mixer: &dyn HardwareMixer,
+    outputs: &[String],
+) -> Vec<(Result<CardFacts, MixerError>, Vec<String>)> {
+    let mut groups: Vec<(Result<CardFacts, MixerError>, Vec<String>)> = Vec::new();
     for out in outputs {
-        // Unknown card: its own group, keyed by the device.
-        let key = mixer.card(out).unwrap_or_else(|| format!("device:{out}"));
-        match groups.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, g)) => {
-                if !g.contains(out) {
-                    g.push(out.clone());
-                }
-            }
-            None => groups.push((key, vec![out.clone()])),
+        let card = mixer.card(out);
+        let same_card = card
+            .as_ref()
+            .ok()
+            .and_then(|card| groups.iter_mut().find(|(key, _)| key.as_ref() == Ok(card)));
+        match same_card {
+            Some((_, group)) if !group.contains(out) => group.push(out.clone()),
+            Some(_) => {}
+            None => groups.push((card, vec![out.clone()])),
         }
     }
     groups
@@ -93,7 +122,12 @@ impl HardwareVolumeControl {
         Self {
             mixer,
             cards: Mutex::new(HashMap::new()),
+            token_key: RandomState::new(),
         }
+    }
+
+    fn token(&self, card: &CardFacts) -> String {
+        format!("{:016x}", self.token_key.hash_one(card))
     }
 
     /// Each card's level now, one entry per card of `outputs` (the master
@@ -101,74 +135,97 @@ impl HardwareVolumeControl {
     pub fn get_all(&self, outputs: &[String]) -> Vec<HardwareVolume> {
         group_by_card(&*self.mixer, outputs)
             .into_iter()
-            .map(|(_, group)| status(&group, self.mixer.read(&group[0])))
+            .map(|(card, group)| match card {
+                Ok(card) => status(
+                    &group,
+                    Some(self.token(&card)),
+                    self.mixer.read(&group[0], &card),
+                ),
+                Err(error) => status(&group, None, Err(error)),
+            })
             .collect()
     }
 
-    /// Write `level_db` to the card of `device`, one of `outputs` (coalesced
-    /// with the calls around it), then read it back. `Err` when the write
-    /// failed.
+    /// Change the card of `device`, one of `outputs`, and then read it
+    /// back. All calls in a coalesced batch receive the last write's result.
     pub fn set(
         &self,
         outputs: &[String],
         device: &str,
-        level_db: f64,
+        card_token: &str,
+        change: MixerChange,
     ) -> Result<HardwareVolume, MixerError> {
         let (key, group) = group_by_card(&*self.mixer, outputs)
             .into_iter()
             .find(|(_, g)| g.iter().any(|o| o == device))
             .ok_or(MixerError::NotAnOutput)?;
+        let key = key?;
+        if self.token(&key) != card_token {
+            return Err(MixerError::CardChanged);
+        }
         let card = Arc::clone(
             self.cards
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .entry(key)
+                .entry(key.clone())
                 .or_default(),
         );
-        let read = || status(&group, self.mixer.read(&group[0]));
+        let reply = |(last, result): (MixerChange, Result<MixerLevel, MixerError>)| {
+            result.map(|level| HardwareVolume {
+                superseded: last != change,
+                ..status(&group, Some(card_token.to_owned()), Ok(level))
+            })
+        };
         let mut w = card.writes.lock().unwrap_or_else(|e| e.into_inner());
-        w.asked += 1;
-        let mine = w.asked;
-        w.pending = Some((group[0].clone(), level_db));
+        w.pending = Some((device.to_string(), change));
         if w.writing {
-            // The writer takes ours (or a newer one) next.
-            let (w, _) = card
+            let (w, timeout) = card
                 .cv
-                .wait_timeout_while(w, WAIT_LIMIT, |w| w.done < mine)
+                .wait_timeout_while(w, WAIT_LIMIT, |w| w.writing)
                 .unwrap_or_else(|e| e.into_inner());
-            if w.done >= mine
-                && let Some(e) = w.error.clone()
-            {
-                return Err(e);
+            if timeout.timed_out() && w.writing {
+                return Err(MixerError::Failed("The mixer write timed out.".into()));
             }
-            drop(w);
-            return Ok(read());
+            return reply(w.result.clone().expect("the writer records its result"));
         }
         w.writing = true;
-        let mut result = Ok(());
-        while let Some((dev, db)) = w.pending.take() {
-            let covers = w.asked;
+        let mut result;
+        loop {
+            let (dev, change) = w
+                .pending
+                .take()
+                .expect("the batch starts with a pending write");
             drop(w);
-            let r = self.mixer.write(&dev, db);
+            let written = self.mixer.write(&dev, &key, change);
             w = card.writes.lock().unwrap_or_else(|e| e.into_inner());
-            w.done = covers;
-            w.error = r.clone().err();
-            result = r;
-            card.cv.notify_all();
+            if w.pending.is_some() {
+                continue;
+            }
+            drop(w);
+            result = (change, written.and_then(|()| self.mixer.read(&dev, &key)));
+            w = card.writes.lock().unwrap_or_else(|e| e.into_inner());
+            if w.pending.is_none() {
+                break;
+            }
         }
+        w.result = Some(result.clone());
         w.writing = false;
-        drop(w);
-        // The last write is the one that answers for this call too.
-        result.map(|()| read())
+        card.cv.notify_all();
+        reply(result)
     }
 }
 
 /// The reply for a card, read on the first of `outputs`.
-pub fn status(outputs: &[String], read: Result<MixerLevel, MixerError>) -> HardwareVolume {
+fn status(
+    outputs: &[String],
+    card_token: Option<String>,
+    read: Result<MixerLevel, MixerError>,
+) -> HardwareVolume {
     let device = outputs.first().cloned().unwrap_or_default();
     let base = HardwareVolume {
         device: device.clone(),
         outputs: outputs.to_vec(),
+        card_token,
         ..HardwareVolume::default()
     };
     match read {
@@ -193,8 +250,14 @@ pub fn reason(device: &str, e: &MixerError) -> String {
         MixerError::NoControl => "This DAC has no volume control Audivane can set.".into(),
         MixerError::NotACard if device.is_empty() => "No output device is set.".into(),
         MixerError::NotACard => "This output has no hardware mixer.".into(),
+        MixerError::CardChanged => {
+            "This output's DAC changed. Read its current mixer level before adjusting it.".into()
+        }
         MixerError::NotAnOutput => format!("{device:?} is not one of Audivane's outputs."),
         MixerError::Absent => "The DAC is not connected.".into(),
+        MixerError::Unresolved => {
+            "Audivane cannot identify this DAC. Assign the output to its device.".into()
+        }
         MixerError::Failed(e) => format!("Could not reach the DAC's mixer: {e}"),
     }
 }
@@ -202,7 +265,7 @@ pub fn reason(device: &str, e: &MixerError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
 
     /// `-60..=0` dB cards in 0.5 dB steps, keyed by the `CARD=` part of
@@ -213,6 +276,8 @@ mod tests {
         writes: Mutex<Vec<(String, f64)>>,
         gate: Option<Mutex<mpsc::Receiver<()>>>,
         entered: AtomicUsize,
+        held: AtomicBool,
+        swapped: AtomicBool,
         /// Cards without a usable volume element.
         no_control: Vec<&'static str>,
     }
@@ -224,6 +289,8 @@ mod tests {
                 writes: Mutex::new(Vec::new()),
                 gate: gate.map(Mutex::new),
                 entered: AtomicUsize::new(0),
+                held: AtomicBool::new(false),
+                swapped: AtomicBool::new(false),
                 no_control: Vec::new(),
             }
         }
@@ -235,11 +302,26 @@ mod tests {
     }
 
     impl HardwareMixer for FakeMixer {
-        fn card(&self, device: &str) -> Option<String> {
-            card_of(device)
+        fn card(&self, device: &str) -> Result<CardFacts, MixerError> {
+            if self.held.load(Ordering::Acquire) {
+                return Err(MixerError::Unresolved);
+            }
+            let id = card_of(device).ok_or(MixerError::NotACard)?;
+            let first = (id == "USB") ^ self.swapped.load(Ordering::Acquire);
+            Ok(CardFacts {
+                index: 0,
+                id,
+                usb_id: None,
+                serial: Some(if first { "first" } else { "second" }.into()),
+                port: None,
+            })
         }
-        fn read(&self, device: &str) -> Result<MixerLevel, MixerError> {
-            let card = card_of(device).ok_or(MixerError::NotACard)?;
+        fn read(&self, device: &str, expected: &CardFacts) -> Result<MixerLevel, MixerError> {
+            let card = self.card(device)?;
+            if &card != expected {
+                return Err(MixerError::Unresolved);
+            }
+            let card = card.id;
             if self.no_control.contains(&card.as_str()) {
                 return Err(MixerError::NoControl);
             }
@@ -250,14 +332,26 @@ mod tests {
                 max_db: 0.0,
             })
         }
-        fn write(&self, device: &str, level_db: f64) -> Result<(), MixerError> {
-            let card = card_of(device).ok_or(MixerError::NotACard)?;
+        fn write(
+            &self,
+            device: &str,
+            expected: &CardFacts,
+            change: MixerChange,
+        ) -> Result<(), MixerError> {
+            let card = self.card(device)?;
+            if &card != expected {
+                return Err(MixerError::Unresolved);
+            }
+            let card = card.id;
+            let MixerChange::Level(level_db) = change else {
+                unreachable!("fake mixer tests use absolute volume changes");
+            };
             if self.no_control.contains(&card.as_str()) {
                 return Err(MixerError::NoControl);
             }
             self.entered.fetch_add(1, Ordering::SeqCst);
             if let Some(gate) = &self.gate {
-                gate.lock().unwrap().recv().unwrap();
+                gate.lock().unwrap().recv_timeout(WAIT_LIMIT).unwrap();
             }
             self.writes
                 .lock()
@@ -288,7 +382,14 @@ mod tests {
         assert_eq!(v.level_db, Some(-30.0));
         assert_eq!((v.min_db, v.max_db), (Some(-60.0), Some(0.0)));
         assert_eq!(v.control.as_deref(), Some("PCM"));
-        let v = hw.set(&outs, MASTER, -20.3).unwrap();
+        let v = hw
+            .set(
+                &outs,
+                MASTER,
+                v.card_token.as_deref().unwrap(),
+                MixerChange::Level(-20.3),
+            )
+            .unwrap();
         assert_eq!(v.level_db, Some(-20.5), "rounded down, never up");
     }
 
@@ -304,7 +405,14 @@ mod tests {
         assert_eq!(all[0].outputs, outputs(&[MASTER, "hw:CARD=USB,DEV=1"]));
         assert_eq!(all[1].outputs, outputs(&[FOLLOWER]));
 
-        let v = hw.set(&outs, FOLLOWER, -12.0).unwrap();
+        let v = hw
+            .set(
+                &outs,
+                FOLLOWER,
+                all[1].card_token.as_deref().unwrap(),
+                MixerChange::Level(-12.0),
+            )
+            .unwrap();
         assert_eq!((v.device.as_str(), v.level_db), (FOLLOWER, Some(-12.0)));
         let all = hw.get_all(&outs);
         assert_eq!(
@@ -315,11 +423,78 @@ mod tests {
         assert_eq!(all[1].level_db, Some(-12.0));
 
         // The second output on the master's card addresses that card.
-        let v = hw.set(&outs, "hw:CARD=USB,DEV=1", -6.0).unwrap();
+        let v = hw
+            .set(
+                &outs,
+                "hw:CARD=USB,DEV=1",
+                all[0].card_token.as_deref().unwrap(),
+                MixerChange::Level(-6.0),
+            )
+            .unwrap();
         assert_eq!((v.device.as_str(), v.level_db), (MASTER, Some(-6.0)));
         assert_eq!(
             *fake.writes.lock().unwrap(),
-            vec![(FOLLOWER.to_string(), -12.0), (MASTER.to_string(), -6.0)]
+            vec![
+                (FOLLOWER.to_string(), -12.0),
+                ("hw:CARD=USB,DEV=1".to_string(), -6.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_write_with_the_previous_cards_token_is_refused() {
+        let fake = Arc::new(FakeMixer::new(None));
+        let hw = HardwareVolumeControl::new(fake.clone());
+        let outs = outputs(&[MASTER, FOLLOWER]);
+        let old = hw.get_all(&outs);
+        fake.swapped.store(true, Ordering::Release);
+        let reassigned = hw.get_all(&outs);
+        for (before, now) in old.iter().zip(reassigned) {
+            assert_eq!(before.device, now.device);
+            assert_ne!(before.card_token, now.card_token);
+            assert_eq!(
+                hw.set(
+                    &outs,
+                    &before.device,
+                    before.card_token.as_deref().unwrap(),
+                    MixerChange::Level(-10.0)
+                ),
+                Err(MixerError::CardChanged)
+            );
+        }
+        assert!(fake.writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn parking_removes_the_mixer_and_invalidates_a_previous_selection() {
+        let mut cfg = EngineConfig {
+            device: MASTER.into(),
+            ..Default::default()
+        };
+        cfg.outputs
+            .followers
+            .push(audivane_protocol::ipc::FollowerConfig::new(FOLLOWER));
+        let fake = Arc::new(FakeMixer::new(None));
+        let hw = HardwareVolumeControl::new(fake.clone());
+        let token = hw
+            .get_all(&hardware_outputs(&cfg))
+            .remove(1)
+            .card_token
+            .unwrap();
+        assert!(output_identity(&cfg, FOLLOWER).is_ok());
+
+        cfg.outputs.max_followers = 0;
+        let live = hardware_outputs(&cfg);
+        assert_eq!(live, outputs(&[MASTER]));
+        assert_eq!(hw.get_all(&live).len(), 1);
+        assert_eq!(
+            hw.set(&live, FOLLOWER, &token, MixerChange::Level(-10.0)),
+            Err(MixerError::NotAnOutput)
+        );
+        assert!(fake.writes.lock().unwrap().is_empty());
+        assert_eq!(
+            output_identity(&cfg, FOLLOWER),
+            Err(MixerError::NotAnOutput)
         );
     }
 
@@ -328,7 +503,7 @@ mod tests {
         let fake = Arc::new(FakeMixer::new(None));
         let hw = HardwareVolumeControl::new(fake.clone());
         assert_eq!(
-            hw.set(&outputs(&[MASTER]), FOLLOWER, -10.0),
+            hw.set(&outputs(&[MASTER]), FOLLOWER, "", MixerChange::Level(-10.0)),
             Err(MixerError::NotAnOutput)
         );
         assert!(fake.writes.lock().unwrap().is_empty());
@@ -349,13 +524,68 @@ mod tests {
             v.reason.as_deref(),
             Some("This DAC has no volume control Audivane can set.")
         );
-        assert_eq!(hw.set(&outs, FOLLOWER, -10.0), Err(MixerError::NoControl));
         assert_eq!(
-            status(&outputs(&[""]), Err(MixerError::NotACard))
+            hw.set(
+                &outs,
+                FOLLOWER,
+                v.card_token.as_deref().unwrap(),
+                MixerChange::Level(-10.0)
+            ),
+            Err(MixerError::NoControl)
+        );
+        assert_eq!(
+            status(&outputs(&[""]), None, Err(MixerError::NotACard))
                 .reason
                 .as_deref(),
             Some("No output device is set.")
         );
+    }
+
+    fn wait_for(mut ready: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + WAIT_LIMIT;
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "mixer test timed out");
+            std::thread::yield_now();
+        }
+    }
+
+    fn waiting(control: &HardwareVolumeControl) -> Option<MixerChange> {
+        let cards = control.cards.lock().unwrap();
+        cards.values().next().and_then(|c| {
+            c.writes
+                .lock()
+                .unwrap()
+                .pending
+                .as_ref()
+                .map(|(_, change)| *change)
+        })
+    }
+
+    #[test]
+    fn a_queued_write_rechecks_an_output_that_became_unresolved() {
+        let (tx, rx) = mpsc::channel();
+        let fake = Arc::new(FakeMixer::new(Some(rx)));
+        let hw = Arc::new(HardwareVolumeControl::new(fake.clone()));
+        let outs = outputs(&[MASTER]);
+        let token = hw.get_all(&outs).remove(0).card_token.unwrap();
+        let spawn = |db| {
+            let hw = Arc::clone(&hw);
+            let outs = outs.clone();
+            let token = token.clone();
+            std::thread::spawn(move || hw.set(&outs, MASTER, &token, MixerChange::Level(db)))
+        };
+        let first = spawn(-40.0);
+        wait_for(|| fake.entered.load(Ordering::SeqCst) == 1);
+        let next = spawn(-20.0);
+        wait_for(|| waiting(&hw) == Some(MixerChange::Level(-20.0)));
+        fake.held.store(true, Ordering::Release);
+        tx.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), Err(MixerError::Unresolved));
+        assert_eq!(next.join().unwrap(), Err(MixerError::Unresolved));
+        assert_eq!(fake.writes.lock().unwrap().len(), 1);
+        let level = hw.get_all(&outputs(&[MASTER])).remove(0);
+        assert!(!level.available);
+        assert!(level.reason.unwrap().contains("cannot identify"));
     }
 
     /// While one write runs, three more calls arrive: only the newest is
@@ -367,42 +597,36 @@ mod tests {
         let fake = Arc::new(FakeMixer::new(Some(rx)));
         let hw = Arc::new(HardwareVolumeControl::new(fake.clone()));
         let outs = outputs(&[MASTER]);
+        let token = hw.get_all(&outs).remove(0).card_token.unwrap();
         let spawn = |db: f64| {
             let hw = Arc::clone(&hw);
             let outs = outs.clone();
-            std::thread::spawn(move || hw.set(&outs, MASTER, db).unwrap())
-        };
-        let asked = || {
-            let cards = hw.cards.lock().unwrap();
-            cards
-                .values()
-                .next()
-                .map_or(0, |c| c.writes.lock().unwrap().asked)
+            let token = token.clone();
+            std::thread::spawn(move || {
+                hw.set(&outs, MASTER, &token, MixerChange::Level(db))
+                    .unwrap()
+            })
         };
         let first = spawn(-40.0);
-        while fake.entered.load(Ordering::SeqCst) < 1 {
-            std::thread::yield_now();
-        }
+        wait_for(|| fake.entered.load(Ordering::SeqCst) == 1);
         let mut later = Vec::new();
         for db in [-35.0, -30.0, -25.0] {
             later.push(spawn(db));
             // Each is queued before the next one starts.
-            while asked() < later.len() as u64 + 1 {
-                std::thread::yield_now();
-            }
+            wait_for(|| waiting(&hw) == Some(MixerChange::Level(db)));
         }
         tx.send(()).unwrap(); // the first write finishes
-        while fake.entered.load(Ordering::SeqCst) < 2 {
-            std::thread::yield_now();
-        }
+        wait_for(|| fake.entered.load(Ordering::SeqCst) == 2);
         tx.send(()).unwrap(); // the coalesced one finishes
         let first = first.join().unwrap();
         let later: Vec<_> = later.into_iter().map(|t| t.join().unwrap()).collect();
         let written: Vec<f64> = fake.writes.lock().unwrap().iter().map(|w| w.1).collect();
         assert_eq!(written, vec![-40.0, -25.0]);
         assert_eq!(first.level_db, Some(-25.0));
-        for v in later {
+        assert!(first.superseded);
+        for (index, v) in later.into_iter().enumerate() {
             assert_eq!(v.level_db, Some(-25.0));
+            assert_eq!(v.superseded, index != 2);
         }
     }
 }

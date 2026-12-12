@@ -7,9 +7,20 @@ pub(crate) fn load_conv_items(
     convs: &[audivane_protocol::ConvolutionConfig],
     ir_cache: &mut IrCache,
     rate: u32,
-) -> Result<Vec<audivane_dsp_core::matrix::LoadedConv>, EngineError> {
-    audivane_dsp_core::matrix::load_conv(convs, DEFAULT_CHANNELS, &mut |path| {
-        ir_cache.load_for_rate(path, rate).map_err(|e| e.message)
+) -> Result<Vec<audivane_dsp_core::convolution::matrix::LoadedConv>, EngineError> {
+    audivane_dsp_core::convolution::matrix::load_conv_with(convs, DEFAULT_CHANNELS, |item, path| {
+        ir_cache
+            .load_with_lead(
+                path,
+                rate,
+                item.ir_lead.filter(|_| item.calibration),
+                item.matrix
+                    .iter()
+                    .flatten()
+                    .find(|entry| entry.ir_path == path)
+                    .and_then(|entry| entry.ir_digest.as_deref()),
+            )
+            .map_err(|e| e.message)
     })
     .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e))
 }
@@ -20,15 +31,15 @@ pub(crate) fn validate_chain_irs(
     convs: &[audivane_protocol::ConvolutionConfig],
     ir_cache: &mut IrCache,
     rate: u32,
-) -> Result<Option<audivane_dsp_core::matrix::ConvIrs>, EngineError> {
+) -> Result<Option<audivane_dsp_core::convolution::matrix::ConvIrs>, EngineError> {
     let loaded = load_conv_items(convs, ir_cache, rate)?;
     if loaded.is_empty() {
         return Ok(None);
     }
     let items: Vec<_> = loaded.iter().map(|l| l.as_item()).collect();
-    audivane_dsp_core::matrix::check_conv(&items, DEFAULT_CHANNELS)
+    audivane_dsp_core::convolution::matrix::check_conv(&items, DEFAULT_CHANNELS)
         .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e.to_string()))?;
-    let combined = audivane_dsp_core::matrix::combine_conv(&items, DEFAULT_CHANNELS)
+    let combined = audivane_dsp_core::convolution::matrix::combine_conv(&items, DEFAULT_CHANNELS)
         .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e.to_string()))?;
     Ok(Some(combined))
 }
@@ -48,7 +59,7 @@ pub(crate) fn conv_row_name(output: usize) -> String {
     }
 }
 
-/// The boost cap a [`conv_guard`] run applies: a room filter's rows, or a
+/// The boost cap a [`fn@conv_guard`] run applies: a room filter's rows, or a
 /// measured binaural crossfeed's (its own, higher, default).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ConvBoostCap {
@@ -82,7 +93,7 @@ pub(crate) fn conv_guard(
     chain: &ChainConfig,
     side: AbSide,
     safety: &audivane_protocol::ipc::ConvolutionSafety,
-    gains: &[audivane_dsp_core::conv_safety::RowGain],
+    gains: &[audivane_dsp_core::convolution::safety::RowGain],
     what: &str,
     cap: ConvBoostCap,
 ) -> Result<Vec<audivane_protocol::ipc::ConvWarning>, EngineError> {
@@ -97,7 +108,7 @@ pub(crate) fn conv_guard(
         .filter(|g| g.peak_db > cap.db(safety) + CONV_GUARD_SLACK_DB)
         .fold(
             None,
-            |best: Option<&audivane_dsp_core::conv_safety::RowGain>, g| match best {
+            |best: Option<&audivane_dsp_core::convolution::safety::RowGain>, g| match best {
                 Some(b) if b.peak_db >= g.peak_db => Some(b),
                 _ => Some(g),
             },
@@ -176,7 +187,7 @@ pub(crate) fn binaural_guard(
     side: AbSide,
     safety: &audivane_protocol::ipc::ConvolutionSafety,
     cfg: &audivane_protocol::CrossfeedConfig,
-    set: &audivane_dsp_core::binaural::BinauralSet,
+    set: &audivane_dsp_core::stereo::binaural::BinauralSet,
     rate: u32,
     ir_cache: &mut IrCache,
 ) -> Result<Vec<audivane_protocol::ipc::ConvWarning>, EngineError> {
@@ -185,7 +196,8 @@ pub(crate) fn binaural_guard(
         AbSide::A => "",
         AbSide::B => "A/B side B: ",
     };
-    let balance = audivane_dsp_core::binaural::ear_balance_db(&set.irs, f64::from(set.sample_rate));
+    let balance =
+        audivane_dsp_core::stereo::binaural::ear_balance_db(&set.irs, f64::from(set.sample_rate));
     let louder = if balance >= 0.0 { "left" } else { "right" };
     if balance.abs() > audivane_protocol::BINAURAL_BALANCE_MAX_DB {
         let what = if balance.is_finite() {
@@ -222,7 +234,7 @@ pub(crate) fn binaural_guard(
             ),
         });
     }
-    let cf = audivane_dsp_core::crossfeed::Crossfeed::try_new_with(
+    let cf = audivane_dsp_core::stereo::crossfeed::Crossfeed::try_new_with(
         cfg,
         f64::from(rate),
         2,
@@ -249,7 +261,7 @@ pub(crate) fn binaural_guard(
 }
 
 /// Validate one chain's convolution and hold it to the guards
-/// ([`conv_guard`]).
+/// ([`fn@conv_guard`]).
 pub(crate) fn check_chain_conv(
     chain: &ChainConfig,
     side: AbSide,
@@ -297,13 +309,13 @@ pub(crate) fn load_and_combine_irs(
     convs: &[audivane_protocol::ConvolutionConfig],
     ir_cache: &mut IrCache,
     rate: u32,
-) -> Result<Option<audivane_dsp_core::matrix::ConvIrs>, EngineError> {
+) -> Result<Option<audivane_dsp_core::convolution::matrix::ConvIrs>, EngineError> {
     let loaded = load_conv_items(convs, ir_cache, rate)?;
     if loaded.is_empty() {
         return Ok(None);
     }
     let items: Vec<_> = loaded.iter().map(|l| l.as_item()).collect();
-    let combined = audivane_dsp_core::matrix::combine_conv(&items, DEFAULT_CHANNELS)
+    let combined = audivane_dsp_core::convolution::matrix::combine_conv(&items, DEFAULT_CHANNELS)
         .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e.to_string()))?;
     Ok(Some(combined))
 }

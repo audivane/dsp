@@ -7,11 +7,15 @@ use super::*;
 pub enum UnsupportedFollowerPcm {}
 
 impl UnsupportedFollowerPcm {
-    pub(in crate::engine::follower) fn probe(_device: &str) -> Option<Arc<DeviceCapabilities>> {
+    pub(in crate::engine::follower) fn probe(
+        _device: &str,
+        _controls: &Arc<FollowerControls>,
+    ) -> Option<Arc<DeviceCapabilities>> {
         None
     }
 
     /// Same signature as the ALSA follower's open.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         device: &str,
         _graph_rate: u32,
@@ -20,6 +24,7 @@ impl UnsupportedFollowerPcm {
         _buffer_periods: u32,
         _output_channels: Option<audivane_protocol::ipc::OutputChannels>,
         _caps: &mut Option<Arc<DeviceCapabilities>>,
+        _controls: &Arc<FollowerControls>,
     ) -> Result<FollowerPcmOpen, String> {
         Err(format!(
             "{device}: follower outputs are not available on this platform yet"

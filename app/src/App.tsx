@@ -5,22 +5,25 @@ import { TopBar } from "./components/TopBar";
 import { Brand, Close } from "./components/Icons";
 import { useMainViewMemory } from "./store/mainView";
 import { store, useApp } from "./store/store";
-import { AbView } from "./views/AbView";
-import { ConvolutionView } from "./views/ConvolutionView";
-import { DeviceView } from "./views/DeviceView";
+import { AbView } from "./views/ab/AbView";
+import { ConvolutionView } from "./views/effects/ConvolutionView";
+import { DeviceView } from "./views/device/DeviceView";
 import { EngineDown } from "./views/EngineDown";
-import { EqView } from "./views/EqView";
-import { OutputView } from "./views/OutputView";
-import { RoutingView } from "./views/RoutingView";
-import { UpsamplingView } from "./views/UpsamplingView";
-import { CrossfeedView } from "./views/CrossfeedView";
-import { DcBlockView } from "./views/DcBlockView";
-import { HarmonicsView } from "./views/HarmonicsView";
-import { LimiterView } from "./views/LimiterView";
-import { PitchView } from "./views/PitchView";
+import { EqView } from "./views/eq/EqView";
+import { OutputView } from "./views/device/OutputView";
+import { RoutingView } from "./views/device/RoutingView";
+import { UpsamplingView } from "./views/upsampling/UpsamplingView";
+import { CrossfeedView } from "./views/effects/CrossfeedView";
+import { DcBlockView } from "./views/effects/DcBlockView";
+import { HarmonicsView } from "./views/harmonics/HarmonicsView";
+import { LimiterView } from "./views/effects/LimiterView";
+import { PitchView } from "./views/effects/PitchView";
+import { PathBackLink } from "./views/signalPath/PathBackLink";
+import { SignalPathView } from "./views/signalPath/SignalPathView";
 import { versionSkew } from "./lib/versions";
-import { assignments, deviceLabel, heldOutputName, heldWas, initialPicks } from "./lib/devices";
+import { assignments, deviceLabel, heldOutputName, heldWas, initialPicks } from "./lib/device/devices";
 import type { ChainConfig, UnresolvedDevice } from "./api/types";
+import { useAppZoom } from "./store/appZoom";
 
 function Toast() {
   const t = useApp((s) => s.toast);
@@ -194,7 +197,7 @@ function useShortcuts() {
         }
       } else if ((k === "delete" || k === "backspace") && st.getState().view === "eq") {
         const i = st.getState().selectedBand;
-        if (st.editedSet().bands[i]) {
+        if (st.eqEditable() && st.editedSet().bands[i]) {
           e.preventDefault();
           st.deleteBand(i);
         }
@@ -243,6 +246,8 @@ function MainView() {
       return <HarmonicsView />;
     case "limiter":
       return <LimiterView />;
+    case "chain":
+      return <SignalPathView />;
     default:
       return <EqView />;
   }
@@ -255,6 +260,7 @@ function MainArea() {
   useMainViewMemory(ref, view);
   return (
     <main className="main" id="main" ref={ref}>
+      <PathBackLink />
       <MainView />
     </main>
   );
@@ -309,6 +315,8 @@ export function App() {
     needsHarmonicsUpgrade(s.config?.chain) || needsHarmonicsUpgrade(s.config?.ab?.chain_b),
   );
   const [grace, setGrace] = useState(true);
+  // On every screen, the engine-down one too.
+  useAppZoom();
   useEffect(() => {
     store().connect();
     const t = setTimeout(() => setGrace(false), 1200);

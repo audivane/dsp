@@ -32,10 +32,9 @@ pub struct NegotiatedChain {
     /// generation (or newer) clears a previously recorded fallback warning,
     /// while a stale success can never clear a newer failure.
     pub generation: u64,
-    /// The engine's config has moved to another device since this open
-    /// began (its config change is queued behind it): the engine did not
-    /// take the card (no mixer write, nothing built), so the driver closes
-    /// it without resuming and lets the queued change reopen.
+    /// A newer output request is queued. The engine declined this open
+    /// before writing the mixer or building a chain. The driver closes it
+    /// before resuming and lets the queued request reopen.
     pub superseded: bool,
     /// Direct or DSP off opened away from x1 (the engine bypass
     /// resampler), and its chain could not be built: the driver drops the
@@ -73,28 +72,35 @@ impl NegotiatedChain {
 }
 
 /// Callback invoked off the RT thread right after ALSA opens/reopens
-/// `device` at `(graph_rate, actual_ratio, sink, negotiated format, the
-/// open's key)` and before `Resume` is sent to the RT thread. The device is
-/// the one actually opened: the engine's config may have moved on in the
-/// meantime (see [`NegotiatedChain::superseded`]). The key is what the RT
-/// thread predicts later opens from ([`DesiredDspConfig::open_landing`]).
+/// an output at `(graph_rate, actual_ratio, sink, negotiated format, the
+/// open's key)` and before `Resume` is sent to the RT thread. The driver's
+/// config identifies the device and output request that produced this open
+/// (see [`NegotiatedChain::superseded`]). The key is what the RT thread
+/// predicts later opens from ([`DesiredDspConfig::open_landing`]).
 ///
 /// Returns the swap sequence the resume gate must wait for (when the engine
 /// queued a chain swap) plus any rebuild failure that was recovered from with a
 /// fallback chain.
 pub type RatioNegotiator = Arc<
-    dyn Fn(&str, u32, RateRatio, SinkChoice, SampleFormat, &NegotiatedKey) -> NegotiatedChain
+    dyn Fn(
+            &EngineDriverConfig,
+            u32,
+            RateRatio,
+            SinkChoice,
+            SampleFormat,
+            &NegotiatedKey,
+        ) -> NegotiatedChain
         + Send
         + Sync,
 >;
 
-/// Run on the control thread whenever the driver stops holding a card,
-/// with that card's device. The engine uses it to leave the card's hardware
+/// Run on the control thread at a device ownership transition, with
+/// that card's device. The engine uses it to leave the card's hardware
 /// volume at a safe level for the program that gets the DAC next, and to
 /// stop writing the mixer; a device it does not hold is no business of it.
 pub type ReleaseHook = Arc<dyn Fn(ReleaseKind, &str) + Send + Sync>;
 
-/// How the DAC is let go (see [`ReleaseHook`]).
+/// A device ownership transition (see [`ReleaseHook`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReleaseKind {
     /// Playback has stopped and the card is still ours (reservation held):
@@ -104,6 +110,10 @@ pub enum ReleaseKind {
     /// The card was already let go (a failed open or reopen released the
     /// reservation): the hook must not write it.
     Lost,
+    /// The Linux driver is yielding the configured output group on request.
+    YieldGroup,
+    /// An explicit acquire succeeded and the output group can run again.
+    RearmGroup,
 }
 
 /// DAC rates worth probing: every engine graph rate times every ratio up to
@@ -236,6 +246,8 @@ pub fn compute_effective_policy(
 #[derive(Clone, Debug)]
 pub struct EngineDriverConfig {
     pub device: String,
+    /// The engine's generation for the latest forced output reopen.
+    pub output_request: u64,
     pub formats: Vec<SampleFormat>,
     pub channels: u32,
     /// The device channels the engine's channels play on (`None`: the
@@ -244,6 +256,8 @@ pub struct EngineDriverConfig {
     /// Target buffer duration in frames at 48 kHz.
     pub quantum: u32,
     pub buffer_periods: u32,
+    /// Keep writing PCM silence while no graph is playing (Linux).
+    pub keep_dac_awake: bool,
     /// Whether DSP processing (including upsampling) is enabled.
     pub dsp_enabled: bool,
     /// Upsampling target resolved against the actual PipeWire graph rate on
@@ -306,6 +320,7 @@ impl Default for EngineDriverConfig {
     fn default() -> Self {
         Self {
             device: "hw:Loopback,0,0".to_string(),
+            output_request: 0,
             formats: vec![
                 SampleFormat::S32,
                 SampleFormat::S24,
@@ -316,6 +331,7 @@ impl Default for EngineDriverConfig {
             output_channels: None,
             quantum: 1024,
             buffer_periods: 3,
+            keep_dac_awake: false,
             dsp_enabled: true,
             dsp_rate_target: RateTarget::Off,
             max_dsp_ratio: 16,

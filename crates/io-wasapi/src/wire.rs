@@ -399,5 +399,4 @@ pub fn walk_ladder<T, E>(
 }
 
 #[cfg(test)]
-#[path = "wire_tests.rs"]
 mod tests;

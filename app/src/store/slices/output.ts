@@ -5,9 +5,9 @@ import { isUnknownMethod } from "../../api/transport";
 import type { BypassResampler, ConvolutionSafety, DeviceLostAction, EngineConfig, OutputConfig, RateConflict, SampleFormat } from "../../api/types";
 import { convSafety } from "../../lib/chain";
 import { fmtInt, fmtRate } from "../../lib/format";
-import { validQuantum } from "../../lib/bufferSize";
-import { toggleRate, withDefaultRate } from "../../lib/rates";
-import { validStageOverlapFrames } from "../../lib/stageOverlap";
+import { validQuantum } from "../../lib/device/bufferSize";
+import { toggleRate, withDefaultRate } from "../../lib/device/rates";
+import { validStageOverlapFrames } from "../../lib/harmonics/stageOverlap";
 
 export const outputMethods = {
   /**
@@ -46,6 +46,13 @@ export const outputMethods = {
       (formats) => [f, ...formats.filter((x) => x !== f)],
       (c, formats) => ({ ...c, formats }),
     );
+  },
+
+  setKeepDacAwake(enabled: boolean) {
+    if (!this.state.config) return Promise.resolve(false);
+    return this.mutate(async () => {
+      await this.call("set_keep_dac_awake", { enabled });
+    });
   },
 
   editRate(fn: (r: EngineConfig["rate"]) => EngineConfig["rate"], okText?: string) {

@@ -10,8 +10,8 @@ use super::*;
 /// `output` (chain A's, dither bits capped at the negotiated format) resolves
 /// `match_output`; the rate policy's rates (or only `source_rate`); the A/B
 /// pipeline count; the engine block at each rate. `target` defaults to chain
-/// A's. Plans are priced with `rates`. With `landings` (the device was
-/// probed: [`crate::engine::preview_landings`]), each rate's plan is for
+/// A's. Plans are priced with `rates`. After acceptance, `preview` can supply
+/// device landings ([`crate::engine::preview_landings`]), so each plan is for
 /// the ratio the engine would open the device at, and a rate it does not
 /// offer there gets none; the refusals stay at the target's own ratio.
 /// `notes` holds one entry per played rate where a band's passband end in
@@ -23,8 +23,8 @@ pub fn check_design(
     source_rate: Option<u32>,
     cfg: &EngineConfig,
     output: &OutputConfig,
-    rates: &audivane_dsp_core::cpu_bench::KernelRates,
-    landings: Option<&[(u32, RateRatio)]>,
+    rates: &audivane_dsp_core::upsampling::cpu_bench::KernelRates,
+    preview: impl FnOnce(&UpsamplerConfig) -> Option<Vec<(u32, RateRatio)>>,
 ) -> audivane_protocol::ipc::DesignCheck {
     use audivane_protocol::design::FieldError;
     use audivane_protocol::ipc::{
@@ -136,9 +136,10 @@ pub fn check_design(
         }
     };
     let push_plan = |out: &mut DesignCheck, rate: u32, ratio: RateRatio, plan: design::Plan| {
+        let period = crate::control::cpu_budget::callback_period(cfg, rate, ratio, None);
         let load = plan
             .callback
-            .seconds(rates, rate, context(rate, ratio).max_block)
+            .seconds_for_period(rates, rate, context(rate, ratio).max_block, period)
             .ok()
             .map(|secs| crate::control::cpu_budget::thread_load(secs, cfg));
         out.plans.push(RatePlan {
@@ -147,18 +148,13 @@ pub fn check_design(
             plan: plan.wire(load, None),
         });
     };
-    // Each rate where the engine opens it (on a probed device, `landings`;
-    // `None` there: it does not offer the rate, PipeWire converts it; else
-    // where the ladder lands it): the design's plan, or its substitute's
-    // where it does not build there ([`crate::control::cpu_budget::played_at`], the
-    // per-rate plan's choice).
+    // A device preview replaces the whole ladder. Missing rates are
+    // converted by PipeWire, so only a missing preview uses the ladder.
+    let landings = preview(&up).unwrap_or(ladder);
     let mut played: Vec<design::explain::Case> = Vec::new();
     let mut plays: Vec<(u32, &'static str)> = Vec::new();
     for &rate in &planned {
-        let landing = match landings {
-            Some(l) => l.iter().find(|x| x.0 == rate).map(|x| x.1),
-            None => ladder.iter().find(|x| x.0 == rate).map(|x| x.1),
-        };
+        let landing = landings.iter().find(|x| x.0 == rate).map(|x| x.1);
         let Some(q) = landing.filter(|q| !q.is_unity()) else {
             continue;
         };
@@ -307,7 +303,7 @@ pub fn check_varispeed_budget_for(
 
 /// [`check_varispeed_budget_for`] for the stage that runs: with
 /// `keep_pitch`, the key-locked stretch's cost
-/// ([`audivane_dsp_core::tempo::macs_per_second`]) in place of
+/// ([`audivane_dsp_core::time::tempo::macs_per_second`]) in place of
 /// varispeed's.
 pub fn check_stage_budget_for(
     cfg: &EngineConfig,
@@ -319,9 +315,10 @@ pub fn check_stage_budget_for(
 ) -> Result<(), String> {
     use design::budget::MAX_RATIONAL_MACS_PER_SECOND;
     let stage = if keep_pitch {
-        audivane_dsp_core::tempo::macs_per_second(graph_rate).map_err(|e| format!("tempo: {e}"))?
+        audivane_dsp_core::time::tempo::macs_per_second(graph_rate)
+            .map_err(|e| format!("tempo: {e}"))?
     } else {
-        audivane_dsp_core::varispeed::worst_case_macs_per_second(graph_rate)
+        audivane_dsp_core::time::varispeed::worst_case_macs_per_second(graph_rate)
             .map_err(|e| format!("varispeed: {e}"))?
     };
     let (what, at) = if keep_pitch {

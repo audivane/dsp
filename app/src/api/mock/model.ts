@@ -1,19 +1,19 @@
 // The mock's model of the daemon's data: base chains, chain and A/B normalisation
 // (Serde defaults), and the rate plans its device ladders try.
 
-import { DEFAULT_CUSTOM_FIELDS, RECOMMENDED_PRESET, legacyToDesign } from "../../lib/upsamplerAdapter";
+import { DEFAULT_CUSTOM_FIELDS, RECOMMENDED_PRESET, legacyToDesign, type LegacyCustomFields } from "./upsamplerAdapter";
 import { DEVICES, HD650, IR_DIR, MOCK_LIMITS, RATES_44, RATES_48, RATES_HIGH, clone } from "./fixtures";
 import { DaemonError, ErrorCode } from "../transport";
-import { MAX_INTEGER_RATIO, pastTermLimit, rateRatioOf, resolveRateRatio } from "../../lib/upsamplerRate";
-import { autoPreampDb } from "../../lib/eqmath";
+import { MAX_INTEGER_RATIO, pastTermLimit, rateRatioOf, resolveRateRatio } from "../../lib/upsampling/upsamplerRate";
+import { autoPreampDb } from "../../lib/eq/eqmath";
 import { bandCount, convList, deepEqual, emptyEq, eqIsActive, normalizeEq } from "../../lib/chain";
-import { catalogueDesign } from "../mockCatalogue";
+import { catalogueDesign } from "./mockCatalogue";
 import { crossfeedActive, defaultCrossfeed, defaultHarmonics } from "../../lib/effects";
-import { isSameDevice } from "../../lib/devices";
-import { materializeB, patchError, chainB as rawChainB } from "../../lib/abPatch";
-import { normalizeTilt } from "../../lib/tilt";
-import { presetRatioNeed } from "../../lib/filterPresets";
-import { sameDesign } from "../../lib/filterDesign";
+import { isSameDevice } from "../../lib/device/devices";
+import { materializeB, patchError, chainB as rawChainB } from "../../lib/ab/abPatch";
+import { normalizeTilt } from "../../lib/eq/tilt";
+import { presetRatioNeed } from "../../lib/upsampling/filterPresets";
+import { sameDesign } from "../../lib/upsampling/filterDesign";
 import type { AbB, AbConfig, Band, ChainConfig, DcBlockConfig, DeviceCapabilities, DeviceInfo, FilterDesign, FilterPreset, Preset, PresetPart, RateRatio, SampleFormat } from "../types";
 
 export function eqProfile(name: string, bands: Band[]) {
@@ -31,19 +31,23 @@ export function modelPreset(d: FilterDesign | null): string | null {
   return base && sameDesign(base, d) ? d.based_on : null;
 }
 
+/** The demo's initial Custom upsampler: 4x Kaiser, cut off to stop at the Nyquist. */
+export const DEMO_CUSTOM_FIELDS: LegacyCustomFields = { ...DEFAULT_CUSTOM_FIELDS, cutoff_mode: "nyquist_stop" };
+
+/** The demo's initial chain: the crossfeed impulse response listed but off. */
 export function baseChain(): ChainConfig {
   return {
     eq: eqProfile("HD650 AutoEQ", HD650),
     limiter: { mode: "off", ceiling_dbfs: -0.5, lookahead_ms: 5, release_ms: 100 },
     convolution: [
       { enabled: true, ir_path: IR_DIR + "Living room correction.wav", gain_db: 0, name: null },
-      { enabled: true, ir_path: IR_DIR + "HD650 crossfeed.wav", gain_db: -1, name: null },
+      { enabled: false, ir_path: IR_DIR + "HD650 crossfeed.wav", gain_db: -1, name: null },
     ],
     pitch: { enabled: true, cents: 0, quality: "high" },
     upsampler: {
       target: { ratio: 4 },
       preset: null,
-      design: legacyToDesign(DEFAULT_CUSTOM_FIELDS),
+      design: legacyToDesign(DEMO_CUSTOM_FIELDS),
     },
     output: { bits: 24, dither: "tpdf" },
   };

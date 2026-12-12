@@ -2,7 +2,7 @@
 // (linked vs split EQ) and an older daemon's single-IR convolution shape.
 
 import type { Band, ChainConfig, ChannelEq, ConvolutionConfig, ConvolutionSafety, EngineConfig, EqProfile } from "../api/types";
-import { toneOn } from "./tone";
+import { toneOn } from "./eq/tone";
 
 export type EqSection = "linked" | "left" | "right";
 

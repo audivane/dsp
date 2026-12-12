@@ -2,12 +2,13 @@
 //! the keepalive after the chain and the drain.
 
 use super::MAX_BLOCK;
+use super::OutputPairState;
 use super::inject::{Injector, PostKeepalive};
 use super::job::{MeasureDevice, MeasureFault, MeasureJob};
 use super::params::{MUTE_RAMP_MS, rc};
 use super::slot::MeasureSlot;
 use audivane_protocol::RateRatio;
-use audivane_protocol::ipc::{MeasureChain, SinkChoice};
+use audivane_protocol::ipc::{MeasureChain, OutputChannels, SinkChoice};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -74,6 +75,7 @@ pub struct MasterMeasure {
     pub mute_buf: Vec<f32>,
     pub planar: Vec<Vec<f64>>,
     armed: bool,
+    output_pair_matches: Option<bool>,
     /// An active measurement may have entered the DSP history. Keep this
     /// after an unpost until the samples drain or a fresh stream resets it.
     reset_on_restart: bool,
@@ -108,6 +110,7 @@ impl MasterMeasure {
             mute_buf: vec![0.0; MAX_BLOCK * ch],
             planar: vec![vec![0.0; MAX_BLOCK]; ch],
             armed: false,
+            output_pair_matches: None,
             reset_on_restart: false,
             ratio: RateRatio::ONE,
             graph_rate: 0,
@@ -138,8 +141,18 @@ impl MasterMeasure {
     pub fn poll(&mut self) {
         if self.inj.poll() {
             self.armed = false;
+            self.output_pair_matches = None;
             self.post.reset();
         }
+    }
+
+    pub fn note_output_route(&mut self, device: &str, pair: OutputChannels) {
+        self.output_pair_matches = self
+            .inj
+            .job()
+            .and_then(|job| job.output_pairs.as_ref())
+            .and_then(|pairs| pairs.master.as_ref())
+            .map(|(want_device, want_pair)| want_device == device && *want_pair == pair);
     }
 
     /// The master's device and the frames after its injection point
@@ -161,6 +174,7 @@ impl MasterMeasure {
         let dev = job.devices.get(di);
         let rate = b.graph_rate.max(1);
         let out_rate = b.ratio.output_rate(b.graph_rate).unwrap_or(b.graph_rate);
+        let pairs = job.output_pairs.as_ref();
         if !self.armed {
             if let Some(guard) = job.arm_guard.get()
                 && !job.ending()
@@ -200,12 +214,41 @@ impl MasterMeasure {
                 job.set_fault(MeasureFault::Varispeed);
                 return false;
             }
+            if let Some(pairs) = pairs {
+                let accepted = job.accepted_output_pairs();
+                if accepted == OutputPairState::Waiting {
+                    return false;
+                }
+                let mut waiting = false;
+                let states = job
+                    .devices
+                    .iter()
+                    .filter(|d| d.follower.is_some())
+                    .map(|d| OutputPairState::load(&d.output_pair_state));
+                for state in std::iter::once(accepted).chain(states) {
+                    match state {
+                        OutputPairState::Mismatch => {
+                            job.set_fault(MeasureFault::OutputPair);
+                            return false;
+                        }
+                        OutputPairState::Waiting => waiting = true,
+                        OutputPairState::Matching => {}
+                    }
+                }
+                if self.output_pair_matches == Some(false) {
+                    job.set_fault(MeasureFault::OutputPair);
+                    return false;
+                }
+                if waiting || (pairs.has_master() && self.output_pair_matches.is_none()) {
+                    return false;
+                }
+            }
             // The rates the job was built for.
             if b.graph_rate != job.graph_rate || dev.is_some_and(|d| d.device_rate != out_rate) {
                 job.set_fault(MeasureFault::Rate);
                 return false;
             }
-            if !job.try_arm() {
+            if job.ending() || !job.try_arm() {
                 return false;
             }
             self.armed = true;
@@ -234,7 +277,9 @@ impl MasterMeasure {
                     .store(self.tail(job).to_bits(), Ordering::Release);
             }
         } else {
-            let fault = if job.arm_guard.get().is_some_and(|g| g.current() != g.epoch) {
+            let fault = if job.accepted_output_pairs() == OutputPairState::Mismatch {
+                MeasureFault::OutputPair
+            } else if job.arm_guard.get().is_some_and(|g| g.current() != g.epoch) {
                 MeasureFault::Precondition
             } else if !b.full || b.sink != SinkChoice::Dsp {
                 MeasureFault::Path
@@ -513,6 +558,7 @@ impl MasterMeasure {
     pub fn output_restarted(&mut self) {
         self.interrupted();
         let was_armed = std::mem::take(&mut self.armed);
+        self.output_pair_matches = None;
         self.post.reset();
         if was_armed
             && let Some(d) = self.inj.device()

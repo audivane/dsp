@@ -1,6 +1,7 @@
 //! Validating an engine config and the chain helpers the builders share
 //! (A/B gains, dither cap, the negotiated ratio).
 use super::*;
+use audivane_dsp_core::harmonics::circuit::policy::reduced_solver_rate;
 use audivane_protocol::CircuitSolverRate;
 
 /// Preflight ordered circuit paths and explicit solver tiers at the
@@ -17,8 +18,61 @@ pub(crate) fn validate_fixed_circuit_at(
     let rate = ratio
         .output_rate(graph_rate)
         .ok_or_else(|| format!("{graph_rate} Hz x {ratio} is not a whole output rate"))?;
-    audivane_dsp_core::harmonics::validate_wiring_at(harmonics, f64::from(rate))
+    // Match the actual build. New saved settings are checked separately
+    // against the previous config, including on deferred opens.
+    audivane_dsp_core::harmonics::Harmonics::try_new(harmonics, f64::from(rate), 1)
+        .map(drop)
         .map_err(|error| error.to_string())
+}
+
+/// The build checks the playing model. Also enforce the solver
+/// floor when an edit changes a circuit behind a playing approximation.
+pub(crate) fn validate_saved_circuit_edits(
+    old: &EngineConfig,
+    cfg: &EngineConfig,
+    rate: u32,
+) -> Result<(), String> {
+    use audivane_dsp_core::harmonics::circuit::policy::CircuitPolicy;
+    use audivane_protocol::HarmonicsDeviceKind;
+
+    let a = ("A", Some(&old.chain), &cfg.chain);
+    let b = cfg.ab.as_ref().map(|ab| {
+        // A first patch inherits A's saved devices. Compare against the
+        // pre-edit A, so changing a circuit in the same edit still counts.
+        // A full preset brings its own devices, and an existing B has its
+        // own history regardless of how it was materialized.
+        let before = match &old.ab {
+            Some(prior) => Some(&prior.chain_b),
+            None if matches!(ab.b, audivane_protocol::ipc::AbB::Patch(_)) => Some(&old.chain),
+            None => None,
+        };
+        ("B", before, &ab.chain_b)
+    });
+    for (side, before, chain) in std::iter::once(a).chain(b) {
+        let Some(graph) = &chain.harmonics else {
+            continue;
+        };
+        let previous = before.and_then(|c| c.harmonics.as_ref());
+        for device in &graph.devices {
+            if let HarmonicsDeviceKind::Amplifier(amp) = &device.kind
+                && let Some(circuit) = &amp.circuit
+                && circuit.solver_rate == CircuitSolverRate::Output
+                && device.active_approximation().is_some()
+                && let Err(error) =
+                    CircuitPolicy::of(&circuit.model, circuit.solver_rate, f64::from(rate))
+            {
+                if let Some(prior) =
+                    previous.and_then(|h| h.devices.iter().find(|d| d.id == device.id))
+                    && let HarmonicsDeviceKind::Amplifier(old_amp) = &prior.kind
+                    && old_amp.circuit == amp.circuit
+                {
+                    continue;
+                }
+                return Err(format!("chain {side}: device {:?}: {error}", device.id));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validate `cfg` for the engine at `rate`; the convolution guards'
@@ -98,7 +152,7 @@ pub(crate) fn validate_engine_config(
     }
     // Each follower's own chain, where its convolution differs from A's
     // (chain A's is checked above).
-    for f in &cfg.outputs.followers {
+    for f in cfg.outputs.playing() {
         if f.chain_patch.is_none() {
             continue;
         }
@@ -145,7 +199,7 @@ pub(crate) fn validate_tilt_at_rate(c: &ChainConfig, rate: u32) -> Result<(), En
     if let Some(eq) = c.eq.as_ref()
         && (eq.tilt.is_some_and(|t| t.enabled) || eq.tilt_high.is_some_and(|t| t.enabled))
     {
-        audivane_dsp_core::tilt::TiltFilter::design_stage(
+        audivane_dsp_core::eq::tilt::TiltFilter::design_stage(
             eq.tilt.as_ref(),
             eq.tilt_high.as_ref(),
             f64::from(rate),
@@ -166,10 +220,10 @@ pub(crate) fn validate_chain_params(c: &ChainConfig) -> Result<(), EngineError> 
         ));
     }
     if !matches!(c.upsampler.target, RateTarget::Off) {
-        let named = audivane_dsp_core::design::Named::of(&c.upsampler)
+        let named = audivane_dsp_core::upsampling::design::Named::of(&c.upsampler)
             .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, format!("upsampler: {e}")))?;
         if named.preset.is_none()
-            && let Err(e) = audivane_dsp_core::design::check::check(&named.design)
+            && let Err(e) = audivane_dsp_core::upsampling::design::check::check(&named.design)
         {
             return Err(EngineError::new(
                 RpcError::INVALID_PARAMS,
@@ -259,15 +313,6 @@ pub(crate) fn with_actual_ratio(
     cfg
 }
 
-/// DAC landings measured with a solver running at twice the graph rate.
-pub(crate) fn reduced_solver_rate(graph_rate: u32, output_rate: u32) -> Option<u32> {
-    match (graph_rate, output_rate) {
-        (44_100, 44_100 | 88_200 | 176_400 | 352_800 | 705_600) => Some(88_200),
-        (48_000, 48_000 | 96_000 | 192_000 | 384_000 | 768_000) => Some(96_000),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 #[test]
 fn circuit_fallback_rechecks_source_when_the_dac_rate_is_unchanged() {
@@ -296,6 +341,45 @@ fn circuit_fallback_rechecks_source_when_the_dac_rate_is_unchanged() {
     assert_eq!(solver(96_000, 2), CircuitSolverRate::Auto);
     assert_eq!(solver(44_100, 4), CircuitSolverRate::Auto);
     assert_eq!(solver(48_000, 16), CircuitSolverRate::Auto);
+}
+
+#[cfg(test)]
+pub(super) fn match_output_amp(active: bool) -> audivane_protocol::HarmonicsConfig {
+    let mut graph = audivane_protocol::harmonics_system("class_ab_ss_amp")
+        .unwrap()
+        .to_config();
+    graph.enabled = true;
+    crate::harmonics_test_wiring::set_circuit(&mut graph, active);
+    crate::harmonics_test_wiring::amplifier(&mut graph)
+        .circuit
+        .as_mut()
+        .unwrap()
+        .solver_rate = audivane_protocol::CircuitSolverRate::Output;
+    graph
+}
+
+#[cfg(test)]
+#[test]
+fn saved_match_output_is_checked_on_edit_but_not_on_rebuild() {
+    let mut graph = audivane_protocol::harmonics_system("class_ab_ss_amp")
+        .unwrap()
+        .to_config();
+    crate::harmonics_test_wiring::set_circuit(&mut graph, false);
+    let mut cfg = EngineConfig::default();
+    cfg.chain.harmonics = Some(graph);
+    let old = cfg.clone();
+    crate::harmonics_test_wiring::amplifier(cfg.chain.harmonics.as_mut().unwrap())
+        .circuit
+        .as_mut()
+        .unwrap()
+        .solver_rate = CircuitSolverRate::Output;
+
+    assert!(validate_saved_circuit_edits(&old, &cfg, 48_000).is_err());
+    validate_saved_circuit_edits(&old, &cfg, 192_000).unwrap();
+    validate_saved_circuit_edits(&cfg, &cfg, 48_000).unwrap();
+    validate_fixed_circuit_at(&cfg.chain, 48_000, RateRatio::ONE).unwrap();
+    crate::harmonics_test_wiring::set_circuit(cfg.chain.harmonics.as_mut().unwrap(), true);
+    assert!(validate_fixed_circuit_at(&cfg.chain, 48_000, RateRatio::ONE).is_err());
 }
 
 #[cfg(test)]

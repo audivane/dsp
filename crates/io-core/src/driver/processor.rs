@@ -1,12 +1,15 @@
 //! The engine's real-time processing hook.
 
-use crate::varispeed_rt::VarispeedPort;
+use crate::varispeed::rt::VarispeedPort;
 use audivane_protocol::RateRatio;
-use audivane_protocol::ipc::SinkChoice;
+use audivane_protocol::ipc::{OutputChannels, SinkChoice};
 
 /// Real-time audio processing hook invoked on the ALSA RT thread for every
 /// DAC period. Implementations must be strictly allocation-free and lock-free.
 pub trait EngineAudioProcessor: Send + 'static {
+    /// The device and physical stereo mapping of the PCM taking this block.
+    fn note_output_route(&mut self, _device: &str, _pair: OutputChannels) {}
+
     /// Process one period block from whichever sink currently owns the DAC.
     ///
     /// - `active_sink`: `SinkChoice::Direct` (ratio guaranteed 1) or `SinkChoice::Dsp`.
@@ -97,7 +100,7 @@ pub trait EngineAudioProcessor: Send + 'static {
     /// handed to [`Self::process_block`] then holds the planned source
     /// frames, and the processor knows the nominal count from its plan) and
     /// schedules graph cycles by watermark
-    /// ([`crate::varispeed_sched::VarispeedScheduler`]). `None`: no stage,
+    /// ([`crate::varispeed::sched::VarispeedScheduler`]). `None`: no stage,
     /// so the driver plays raw blocks.
     fn varispeed(
         &mut self,
@@ -108,6 +111,9 @@ pub trait EngineAudioProcessor: Send + 'static {
     ) -> Option<&mut dyn VarispeedPort> {
         None
     }
+
+    /// The PCM period in output frames, set when the device opens.
+    fn set_device_period(&mut self, _period_out: u32) {}
 
     /// Processing time as a fraction of the period, measured by the driver.
     fn note_processing_load(&mut self, _load: f64) {}
@@ -154,6 +160,10 @@ pub trait EngineAudioProcessor: Send + 'static {
     /// The PCM was prepared for a new stream (a start, a reopen, a
     /// recovery): nothing the processor delayed before belongs to it.
     fn stream_prepared(&mut self) {}
+
+    /// The old PCM queue was discarded and the processor's history cleared.
+    /// A stream may be parked with no new PCM preparation to report.
+    fn output_queue_discarded(&mut self) {}
 
     /// The device was reopened (at the same rate or another): a new stream
     /// on the device, unlike an xrun recovery. What the processor learnt

@@ -1,7 +1,7 @@
 //! The engine's handle on the Windows driver ([`DriverHandle`]): start-up,
 //! snapshots, requests to the control thread, and shutdown.
 
-use crate::control::{Control, CtrlMsg};
+use crate::control::{Control, CtrlMsg, ReleaseIntent};
 use crate::endpoint::EndpointBackend;
 use crate::rt::{Rt, RtCmd, RtEvent};
 use crate::shared::Shared;
@@ -13,7 +13,7 @@ use audivane_io_core::driver::{
 };
 use audivane_io_core::lifecycle::BypassNote;
 use audivane_io_core::sink_volume::{SinkVolumeRequest, SinkVolumeView};
-use audivane_io_core::varispeed_rt::VarispeedHold;
+use audivane_io_core::varispeed::rt::VarispeedHold;
 use audivane_protocol::ipc::EngineState;
 use audivane_protocol::scaled_quantum;
 use std::sync::atomic::Ordering;
@@ -90,6 +90,8 @@ pub struct SinkVolumePort {
     endpoint_status: Arc<Mutex<Option<audivane_protocol::ipc::WindowsEndpointStatus>>>,
     pub(crate) view: Arc<Mutex<(bool, SinkVolumeView, u64)>>,
     pub(crate) requests: Arc<Mutex<Option<mpsc::Sender<SinkVolumeRequest>>>>,
+    /// Which sources play and the user's choice ([`crate::composite`]).
+    pub(crate) inputs: Arc<crate::composite::InputsPort>,
 }
 
 impl Default for SinkVolumePort {
@@ -98,16 +100,23 @@ impl Default for SinkVolumePort {
             endpoint_status: Arc::default(),
             view: Arc::new(Mutex::new((false, SinkVolumeView::UNITY, 0))),
             requests: Arc::new(Mutex::new(None)),
+            inputs: Arc::default(),
         }
     }
 }
 
 #[cfg(windows)]
 impl SinkVolumePort {
-    pub(crate) fn endpoint_connection(&self, attached: bool, error: Option<String>) {
+    pub(crate) fn endpoint_connection(
+        &self,
+        attached: bool,
+        error: Option<String>,
+        driver: audivane_protocol::ipc::WindowsDriverState,
+    ) {
         if let Ok(mut status) = self.endpoint_status.lock() {
             let status = status.get_or_insert_with(Default::default);
             status.attached = attached;
+            status.driver = driver;
             if error.is_some() {
                 status.last_error = error;
             }
@@ -124,6 +133,11 @@ impl DriverSinkVolume for SinkVolumePort {
 }
 
 impl<S: DacSystem> Driver<S> {
+    #[cfg(test)]
+    pub(crate) fn player_rates(&self) -> crate::endpoint::PublishedRates {
+        self.shared.endpoint_rates.lock().unwrap().clone()
+    }
+
     /// Start with `eps` as the endpoints.
     pub fn spawn_with<P: EngineAudioProcessor>(
         config: EngineDriverConfig,
@@ -149,6 +163,18 @@ impl<S: DacSystem> Driver<S> {
             None => (None, None),
         };
         let desired = config.desired_dsp(0);
+        shared.direct_native_only.store(
+            eps.direct_native_only(),
+            std::sync::atomic::Ordering::Release,
+        );
+        let rates = Arc::clone(&shared);
+        eps.set_rate_source(Arc::new(move || {
+            rates
+                .endpoint_rates
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default()
+        }));
         let sink_volume = SinkVolumePort::default();
         eps.set_volume_port(sink_volume.clone());
 
@@ -280,7 +306,34 @@ impl<S: DacSystem> DriverHandle for Driver<S> {
     }
 
     fn windows_endpoint_status(&self) -> Option<audivane_protocol::ipc::WindowsEndpointStatus> {
-        self.sink_volume.endpoint_status.lock().ok()?.clone()
+        use audivane_protocol::ipc::{WindowsInput, WindowsInputSource};
+        let mut status = self.sink_volume.endpoint_status.lock().ok()?.clone()?;
+        let inputs = &self.sink_volume.inputs;
+        status.player_outputs = inputs.player_outputs();
+        status.inputs = inputs
+            .inputs()
+            .map(|(slot, player, heard)| WindowsInput {
+                sink: crate::endpoint::sink_of(slot),
+                source: if player {
+                    WindowsInputSource::Player
+                } else {
+                    WindowsInputSource::Windows
+                },
+                heard,
+            })
+            .collect();
+        Some(status)
+    }
+
+    fn play_windows_input(
+        &self,
+        sink: audivane_protocol::ipc::SinkChoice,
+        source: audivane_protocol::ipc::WindowsInputSource,
+    ) {
+        let player = source == audivane_protocol::ipc::WindowsInputSource::Player;
+        let src = crate::composite::InputsPort::source(crate::endpoint::ep_of(sink), player);
+        self.sink_volume.inputs.request(src);
+        self.cmd_event.set();
     }
 
     fn direct_precision_limited(&self) -> bool {
@@ -291,6 +344,10 @@ impl<S: DacSystem> DriverHandle for Driver<S> {
         self.shared.snapshot()
     }
 
+    fn open_endpoint_id(&self) -> Option<Arc<str>> {
+        self.shared.open_endpoint_id.lock().ok()?.clone()
+    }
+
     fn update_config(&self, config: EngineDriverConfig, force_reopen: bool) {
         let _ = self.send(CtrlMsg::Update {
             config: Box::new(config),
@@ -299,7 +356,12 @@ impl<S: DacSystem> DriverHandle for Driver<S> {
     }
 
     fn release_device(&self) -> Result<(), String> {
-        self.request(CtrlMsg::Release, Duration::from_secs(5), "release_device")
+        let intent = ReleaseIntent::new(&self.shared.reopen_inhibit);
+        self.request(
+            |reply| CtrlMsg::Release(reply, intent),
+            Duration::from_secs(5),
+            "release_device",
+        )
     }
 
     fn acquire_device(&self) -> Result<(), String> {
@@ -399,6 +461,7 @@ impl<S: DacSystem> DriverHandle for Driver<S> {
         if self.shared.stop.load(Ordering::Acquire) {
             return;
         }
+        self.shared.reopen_inhibit.fetch_add(1, Ordering::AcqRel);
         // The control thread closes the device (on the audio thread, which
         // owns it) and runs the release hook, then the audio thread ends.
         let _ = self.send(CtrlMsg::Stop);

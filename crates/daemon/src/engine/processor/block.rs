@@ -1,7 +1,7 @@
 //! A block through the processor: the DSP path, its staged and stretched
 //! paths, and a self-test.
 
-use super::chain::{DspIn, handover_budget, warm_ring_cap};
+use super::chain::{DspIn, SerialHandover, warm_ring_cap};
 use super::cmd::SelfTestJob;
 use super::swap::{SerialFadeIn, SwapPhase};
 use super::{ActiveChain, DaemonProcessor, PlayMode};
@@ -9,9 +9,9 @@ use crate::control::overload::class_ab::CapLanding;
 use crate::engine::harmonics_live::HarmonicsLiveRt;
 use crate::engine::spectrum::SpectrumRt;
 use crate::engine::varispeed::StopKind;
-use audivane_dsp_core::bypass::{f32_to_i32, hash_i32};
-use audivane_dsp_core::dither::ClipStats;
-use audivane_dsp_core::drift::FRAME;
+use audivane_dsp_core::output::bypass::{f32_to_i32, hash_i32};
+use audivane_dsp_core::output::dither::ClipStats;
+use audivane_dsp_core::time::drift::FRAME;
 use audivane_protocol::RateRatio;
 use audivane_protocol::SampleFormat;
 use audivane_protocol::ipc::SinkChoice;
@@ -483,15 +483,15 @@ impl DaemonProcessor {
                 if pending_new.ratio() != ratio {
                     self.push_recycle(pending_new);
                 } else if fade.apply_out(out, channels) {
-                    // The old chain processed the whole block. Align and
-                    // transfer its latest state for the next block.
-                    pending_new.align_to(self.next_pos);
-                    let warm_frames = pending_new.serial_handover_warm_frames(
-                        &mut self.active_chain,
-                        handover_budget(self.period_frames, self.active_rate),
-                        warm_ring_cap(self.active_rate, ratio),
-                        out_rate(self.active_rate, ratio),
-                    );
+                    let warm_frames = pending_new.prepare_serial_handover(self.next_pos, |_| {
+                        let copy_budget = self.copy_budget(ratio, self.outgoing_render_load());
+                        SerialHandover {
+                            outgoing: &mut self.active_chain,
+                            copy_budget,
+                            ring_cap: warm_ring_cap(self.active_rate, ratio),
+                            out_rate: out_rate(self.active_rate, ratio),
+                        }
+                    });
                     let old = self.install_chain(pending_new);
                     self.set_active_swap(generation, swap_seq);
                     self.push_recycle(old);

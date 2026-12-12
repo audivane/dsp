@@ -9,7 +9,7 @@ use std::sync::mpsc;
 
 /// A default-endpoint role we set (`eConsole`, `eMultimedia`). The
 /// communications role stays the user's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     Console,
@@ -35,6 +35,31 @@ pub struct EndpointInfo {
     pub rate: Option<u32>,
     /// `F32LE`, `S16LE`, ... as the Linux facts name formats.
     pub format: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct MixFormat {
+    pub rate: Option<u32>,
+    pub channels: Option<u32>,
+    pub format: Option<String>,
+}
+
+impl MixFormat {
+    pub fn matches(&self, rate: u32) -> bool {
+        self.rate == Some(rate)
+            && self.channels == Some(2)
+            && self.format.as_deref() == Some("F32LE")
+    }
+}
+
+impl From<&EndpointInfo> for MixFormat {
+    fn from(endpoint: &EndpointInfo) -> Self {
+        Self {
+            rate: endpoint.rate,
+            channels: endpoint.channels,
+            format: endpoint.format.clone(),
+        }
+    }
 }
 
 /// One audio session (an app's stream group on one endpoint).
@@ -90,6 +115,8 @@ impl Defaults {
 pub trait SessionBackend {
     /// Active render endpoints.
     fn endpoints(&mut self) -> Vec<EndpointInfo>;
+    /// Apply a stereo float32 mix format and read it back.
+    fn set_shared_format(&mut self, endpoint: &str, rate: u32) -> Result<MixFormat, String>;
     /// Sessions on the active render endpoints, expired ones left out.
     fn sessions(&mut self) -> Vec<SessionInfo>;
     fn defaults(&mut self) -> Defaults;
@@ -98,12 +125,16 @@ pub trait SessionBackend {
     fn set_default(&mut self, role: Role, endpoint: &str) -> Result<(), String>;
     /// `Err` with the reason when per-app routing is not available here.
     fn app_routing(&self) -> Result<(), String>;
-    /// The endpoint an app's process is persisted to, if any (Windows
-    /// keeps it per executable; the call takes a running process).
-    fn app_endpoint(&mut self, pid: u32) -> Result<Option<String>, String>;
-    /// Persist (or with `None` clear) an app's endpoint for the roles we
-    /// route.
-    fn set_app_endpoint(&mut self, pid: u32, endpoint: Option<&str>) -> Result<(), String>;
+    /// The endpoint for an app and role (Windows keeps it per executable;
+    /// the call takes a running process).
+    fn app_endpoint(&mut self, pid: u32, role: Role) -> Result<Option<String>, String>;
+    /// Persist (or with `None` clear) one role's endpoint for an app.
+    fn set_app_endpoint(
+        &mut self,
+        pid: u32,
+        role: Role,
+        endpoint: Option<&str>,
+    ) -> Result<(), String>;
     /// Set a session's simple volume and/or mute.
     fn set_session_volume(
         &mut self,

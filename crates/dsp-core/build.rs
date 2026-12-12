@@ -1,5 +1,5 @@
 fn main() {
-    println!("cargo:rerun-if-changed=src/pitch_bridge.cpp");
+    println!("cargo:rerun-if-changed=src/time/pitch_bridge.cpp");
     println!("cargo:rerun-if-changed=third_party/signalsmith-stretch/signalsmith-stretch.h");
     println!("cargo:rerun-if-changed=third_party/signalsmith-linear/stft.h");
     println!("cargo:rerun-if-changed=third_party/signalsmith-linear/fft.h");
@@ -8,7 +8,7 @@ fn main() {
         .cpp(true)
         .std("c++14")
         .include("third_party")
-        .file("src/pitch_bridge.cpp")
+        .file("src/time/pitch_bridge.cpp")
         .compile("audivane_pitch_bridge");
 
     build_environment();

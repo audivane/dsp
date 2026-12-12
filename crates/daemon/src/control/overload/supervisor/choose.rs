@@ -8,7 +8,7 @@ use super::super::circuit::{
     MIN_STAGE_LOAD, circuit_at_floor, independent_auto_outputs, same_rate_steps,
 };
 use super::super::ladder::{HeavyPart, Level};
-use super::super::landing::{Landing, cheapest_upsampler};
+use super::super::landing::{Landing, reactive_upsampler};
 use super::super::sample::SETTLE;
 use super::super::step::{Step, Transition, Trip};
 use super::Supervisor;
@@ -55,7 +55,13 @@ impl Supervisor {
         {
             return self.floor_notice(trip, (output_rate, source_rate), requested, &model);
         }
-        if let Some((level, landing)) = self.choose(from, from_failed, trip, requested, plays) {
+        if let Some((level, landing)) = self.choose(
+            from,
+            from_failed,
+            (trip, output_rate, source_rate),
+            requested,
+            plays,
+        ) {
             return Step::Try(Transition {
                 level,
                 landing,
@@ -136,7 +142,7 @@ impl Supervisor {
         &self,
         from: Option<&Level>,
         from_failed: bool,
-        trip: Trip,
+        (trip, output_rate, source_rate): (Trip, u32, u32),
         requested: &EngineConfig,
         plays: &dyn Fn(&EngineConfig) -> Landing,
     ) -> Option<(Level, Landing)> {
@@ -174,7 +180,8 @@ impl Supervisor {
         }
         // A local Auto overload may change only this output's chain.
         // The legacy rate/DSP fallbacks would also alter the followers.
-        if !independent_auto_outputs(requested) {
+        let independent = independent_auto_outputs(requested);
+        if !independent {
             if let Some(good) = &self.last_good
                 && *good != wanted
             {
@@ -185,27 +192,33 @@ impl Supervisor {
             }
             if requested.dsp_enabled {
                 ladder.push(Level::Bypass);
-                if upsampling
-                    && cheapest_upsampler(&requested.chain.upsampler) != requested.chain.upsampler
-                {
-                    ladder.push(Level::LightUpsampler);
-                }
             }
         }
         let start = from.map_or(0, |l| {
             l.rank() + u8::from(!(from_failed && matches!(l, Level::SameRate { .. })))
         });
         let lighter_ran = matches!(from, Some(Level::UpsamplerOff | Level::Bypass)) && !from_failed;
-        ladder
-            .into_iter()
-            .filter(|l| {
-                l.rank() >= start
-                    && !(lighter_ran && *l == Level::LightUpsampler)
-                    && !self.failed.contains(l)
-            })
-            .find_map(|l| match plays(&l.apply(requested)) {
+        let playable = |l: Level| {
+            if l.rank() < start || self.failed.contains(&l) {
+                return None;
+            }
+            match plays(&l.apply(requested)) {
                 Landing::None => None,
                 landing => Some((l, landing)),
-            })
+            }
+        };
+        ladder.into_iter().find_map(playable).or_else(|| {
+            // Only price the last resort when no earlier step plays.
+            if independent || !requested.dsp_enabled || !upsampling || lighter_ran {
+                return None;
+            }
+            let up = reactive_upsampler(
+                requested,
+                source_rate,
+                output_rate,
+                crate::control::cpu_budget::measured(),
+            )?;
+            playable(Level::LightUpsampler(Box::new(up)))
+        })
     }
 }

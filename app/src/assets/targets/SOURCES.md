@@ -26,7 +26,7 @@ npm run gen:targets   # needs network access
 ```
 
 Generated in code, no data file: the **Tilt** target (a straight line of
-dB/octave through 0 dB at 1 kHz, in `lib/overlays.ts::tiltTarget`) and the
+dB/octave through 0 dB at 1 kHz, in `lib/plot/overlays.ts::tiltTarget`) and the
 **Flat** target.
 
 ## Preference bounds

@@ -1,7 +1,7 @@
 //! The machine: its kernel rates, its RAM and the budgets they set.
 
-use audivane_dsp_core::cpu_bench::KernelRates;
-use audivane_dsp_core::design;
+use audivane_dsp_core::upsampling::cpu_bench::KernelRates;
+use audivane_dsp_core::upsampling::design;
 use std::sync::OnceLock;
 
 /// The share of one core the upsampler may take: 90 %.
@@ -16,10 +16,11 @@ static MACHINE: OnceLock<KernelRates> = OnceLock::new();
 /// the audio thread) and kept for the daemon's lifetime.
 pub fn machine() -> &'static KernelRates {
     MACHINE.get_or_init(|| {
-        let (rates, floored) = settle_rates(audivane_dsp_core::cpu_bench::measure(), || {
-            std::thread::sleep(REMEASURE_AFTER);
-            audivane_dsp_core::cpu_bench::measure()
-        });
+        let (rates, floored) =
+            settle_rates(audivane_dsp_core::upsampling::cpu_bench::measure(), || {
+                std::thread::sleep(REMEASURE_AFTER);
+                audivane_dsp_core::upsampling::cpu_bench::measure()
+            });
         log::info!(
             "CPU benchmark: {:.1} G multiply-adds/s in cache, {:.1} G streamed, FFT \
              2048 points {:.1} us ({:.0} ms); upsampler budget {:.1} G multiply-adds/s; \
@@ -140,9 +141,7 @@ pub fn engine_limits() -> audivane_protocol::ipc::EngineLimits {
 pub fn warm() {
     let _ = std::thread::Builder::new()
         .name("avdsp-cpu-bench".into())
-        .spawn(|| {
-            machine();
-        });
+        .spawn(machine);
 }
 
 /// Equivalent multiply-adds per second (both channels) the upsampler may

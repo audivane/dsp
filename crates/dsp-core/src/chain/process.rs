@@ -5,9 +5,9 @@ use super::block::{BlockIn, planar_peaks, planar_to_i32, silence};
 use super::pipeline::{KnobPlace, Readiness};
 use super::{Chain, MAX_CHANNELS};
 use crate::Stage;
-use crate::dither::ClipStats;
-use crate::gain::StereoGainRamp;
-use crate::limiter::Limiter;
+use crate::level::gain::StereoGainRamp;
+use crate::output::dither::ClipStats;
+use crate::output::limiter::Limiter;
 
 impl Chain {
     /// `input`: interleaved f32 at the source rate (as PipeWire delivers).
@@ -100,7 +100,7 @@ impl Chain {
                         let n = input.len().min(tap.len());
                         tap[..n].copy_from_slice(&input[..n]);
                     }
-                    crate::bypass::f32_to_i32(input, &mut out[..frames * channels]);
+                    crate::output::bypass::f32_to_i32(input, &mut out[..frames * channels]);
                 }
                 BlockIn::Planar { input, .. } => {
                     planar_to_i32(input, &mut out[..frames * channels], frames, tap);
@@ -161,7 +161,7 @@ impl Chain {
             Some((end, primed)) => {
                 let inside = pipeline.source.is_none_or(|s| s.place != KnobPlace::After);
                 let knob = if inside {
-                    crate::db_to_lin(pipeline.harm_volume)
+                    crate::math::db::db_to_lin(pipeline.harm_volume)
                 } else {
                     1.0
                 };

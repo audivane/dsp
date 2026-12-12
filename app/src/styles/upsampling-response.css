@@ -1,0 +1,56 @@
+/* ---------- upsampling response view ---------- */
+.ups-plots { display: flex; flex-direction: column; gap: 10px; }
+.ups-plot-card {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px;
+  display: flex; flex-direction: column; gap: 8px; min-width: 0;
+}
+.ups-plot-card.resizable { padding-bottom: 0; }
+.ups-card-handle { margin: 0 -12px; border-radius: 0 0 9px 9px; }
+/* Both plot heads: title, badge and subtitle from the left on one centre line, the same height with or without the plot tools. */
+.ups-plot-head { display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; min-height: 26px; }
+.ups-plot-title { font-size: 13px; font-weight: 600; }
+.ups-plot-sub { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+.ups-canvas-wrap {
+  position: relative; width: 100%; height: 192px; background: var(--graph-bg);
+  border: 1px solid var(--line); border-radius: 8px; overflow: hidden;
+}
+.ups-canvas-wrap canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.ups-loading { font-size: 12px; color: var(--muted); }
+.ups-canvas-wrap .zoom-canvas { cursor: crosshair; touch-action: none; }
+.plot-tools { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.plot-tools .seg button { padding: 0 8px; height: 24px; font-size: 12px; }
+.plot-tools .btn.small { height: 26px; }
+/* The crossings in equal cells: levels on the left, frequencies right-aligned, so the columns line up across rows. */
+.crossings { display: flex; align-items: flex-start; gap: 8px; }
+.crossings-title { flex: none; line-height: 22px; font-size: 11px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); cursor: help; }
+.crossings-list { flex: 1 1 auto; min-width: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(146px, 1fr)); gap: 4px 6px; }
+.crossing {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 5px; height: 22px; padding: 0 7px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--panel-2); color: var(--fg); font-family: var(--mono); font-size: 11px;
+  font-variant-numeric: tabular-nums; cursor: pointer;
+}
+.crossing:hover { border-color: var(--line-strong); }
+.crossing[aria-pressed="true"] { border-color: var(--warn); }
+.crossing .lvl { color: var(--muted); }
+.crossing .hz { text-align: right; }
+/* The measured statistics share the row's width. */
+.ups-facts { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+.ups-err { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+/* Upsampling: why the previewed rate does not upsample on this device. */
+.ups-device-note { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 12.5px; }
+.ups-device-note .hint { color: var(--muted); }
+/* The engine does not measure this ratio: a plain note, not an error. */
+.ups-unmeasured { margin: 6px 2px 0; color: var(--muted); font-size: 12px; }
+.ups-caption { font-size: 12px; color: var(--muted); margin: 0; }
+.ups-adv { border-top: 1px solid var(--line); padding-top: 10px; display: flex; flex-direction: column; gap: 10px; }
+.ups-adv-toggle {
+  align-self: flex-start; border: 0; background: transparent; padding: 2px 8px 2px 2px; border-radius: 6px;
+  display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-weight: 500;
+}
+.ups-adv-toggle:hover { color: var(--fg); background: var(--panel-2); }
+.ups-adv-body { display: flex; flex-direction: column; gap: 8px; }
+/* Advanced pairs: the second label of each pair starts at the same place. */
+.ups-adv-body .row-pair > .row:first-child { min-width: 340px; }
+.ups-adv-readout { padding-left: 152px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+/* Five "β 14 · Standard" labels: compact so they stay beside the label down to the minimum window width. */
+.beta-seg button { padding: 0 8px; font-size: 12px; }

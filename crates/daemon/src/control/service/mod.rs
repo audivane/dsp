@@ -10,6 +10,7 @@
 
 mod ab;
 mod bundle;
+mod chain_edit;
 mod dispatch;
 mod edits;
 mod fallback;
@@ -28,6 +29,7 @@ mod volume;
 #[cfg(test)]
 mod tests;
 
+use super::id::fresh as new_instance_id;
 use crate::api::{ApplyKind, Engine, EngineError};
 use crate::control::ab_measure::{Measurement, Outcome};
 use crate::control::config::{self, ConfigStore};
@@ -145,7 +147,11 @@ pub struct Service {
     /// apply, routing updates, persistence queuing, and preset files stay in
     /// commit order.
     mutation: Mutex<()>,
-    config: Mutex<EngineConfig>,
+    /// Targeted filter edits enter in series, before taking the mutation lock.
+    chain_edit: Mutex<()>,
+    /// Config commits other than master level changes, under the mutation lock.
+    structural_revision: AtomicU64,
+    config: Arc<Mutex<EngineConfig>>,
     store: Option<Arc<ConfigStore>>,
     /// Coalesced writer for `config.json` (None when there is no store).
     persister: Option<Arc<Persister>>,
@@ -299,8 +305,8 @@ type AbOffsetCacheEntry = (
     Result<AbGains, String>,
 );
 
-use audivane_dsp_core::ab_level::{AbGains, AbLevel};
-use audivane_dsp_core::resample::MeasuredUpsampler;
+use audivane_dsp_core::level::ab_level::{AbGains, AbLevel};
+use audivane_dsp_core::upsampling::resample::MeasuredUpsampler;
 
 /// Keyed by design, source rate and the engine's largest input block there
 /// (the latency it reports counts that block).
@@ -309,7 +315,7 @@ type UpsamplerCacheKey = (
     u32,
     usize,
     usize,
-    Option<audivane_dsp_core::design::fractional::Bridge>,
+    Option<audivane_dsp_core::upsampling::design::fractional::Bridge>,
 );
 type UpsamplerCacheEntry = (UpsamplerCacheKey, Arc<MeasuredUpsampler>);
 
@@ -344,51 +350,17 @@ fn levels_of(cfg: &EngineConfig) -> Levels {
     }
 }
 
-/// A [`VolumeStatus::instance`] id: 128 bits from the OS's random source,
-/// in hex. Unique per daemon process (and per [`Service`] within one).
-fn new_instance_id() -> String {
-    let mut bytes = [0u8; 16];
-    if !read_urandom(&mut bytes) {
-        // std's hasher keys come from the OS's random source too
-        // (getrandom, or ProcessPrng on Windows), freshly per RandomState.
-        use std::hash::{BuildHasher, Hasher};
-        for half in bytes.chunks_mut(8) {
-            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-            h.write_u8(0);
-            half.copy_from_slice(&h.finish().to_le_bytes());
-        }
-    }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Fill `bytes` from `/dev/urandom`; false where there is none.
-#[cfg(unix)]
-fn read_urandom(bytes: &mut [u8]) -> bool {
-    use std::io::Read;
-    match std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(bytes)) {
-        Ok(()) => true,
-        Err(err) => {
-            // Never expected on Linux.
-            log::warn!("cannot read /dev/urandom ({err}); using the hasher's random keys");
-            false
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn read_urandom(_bytes: &mut [u8]) -> bool {
-    false
-}
-
 impl Service {
     pub fn new(
         engine: Arc<dyn Engine>,
-        config: EngineConfig,
+        mut config: EngineConfig,
         store: Option<Arc<ConfigStore>>,
         graph: Option<Arc<GraphWatcher>>,
         mpris: Option<Arc<MprisWatcher>>,
         shutdown: Arc<ShutdownFlag>,
     ) -> Arc<Self> {
+        config.outputs.park_excess();
+        super::id::ensure_outputs(&mut config.outputs.followers);
         let persister = store
             .as_ref()
             .map(|store| Persister::new(Arc::clone(store)));
@@ -404,6 +376,7 @@ impl Service {
             );
         let startup_cfg = seed_upsampler.then(|| config.clone());
         let instance = new_instance_id();
+        let config_slot = Arc::new(Mutex::new(config.clone()));
         let service = Arc::new(Self {
             engine,
             instance: instance.clone(),
@@ -413,7 +386,9 @@ impl Service {
                 revision: 1,
             }),
             mutation: Mutex::new(()),
-            config: Mutex::new(config),
+            chain_edit: Mutex::new(()),
+            structural_revision: AtomicU64::new(0),
+            config: Arc::clone(&config_slot),
             store,
             persister,
             preset_cache: Mutex::new(preset_cache),
@@ -443,7 +418,7 @@ impl Service {
             ab_measure_error: Mutex::new(None),
             identity: Mutex::new(IdentityState::default()),
             hw_volume: crate::control::hardware_volume::HardwareVolumeControl::new(Arc::new(
-                crate::control::hardware_volume::AlsaMixer,
+                crate::control::hardware_volume::AlsaMixer(config_slot),
             )),
         });
         if let Some(cfg) = startup_cfg {
@@ -532,6 +507,8 @@ impl Service {
     /// commit order.
     fn apply_routing_locked(&self, cfg: &EngineConfig) {
         let Some(graph) = &self.graph else { return };
+        #[cfg(windows)]
+        graph.set_shared_rate(cfg.rate.default_rate);
         graph.set_volume_guard(cfg.volume.guard, Arc::clone(&self.volume_log));
         match &cfg.routing {
             RoutingMode::System => {

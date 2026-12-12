@@ -29,6 +29,32 @@ pub struct ConvolutionConfig {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
     pub calibration: bool,
+    /// Shared start removed from the native WAVs of a calibration item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub ir_lead: Option<CalibrationIrLead>,
+}
+
+/// A bundle's common IR advance, in frames on the common native grid.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct CalibrationIrLead {
+    pub frames: u32,
+    pub rate: u32,
+}
+
+impl CalibrationIrLead {
+    pub fn frames_exact(self, rate: u32) -> Option<usize> {
+        let num = u64::from(self.frames) * u64::from(rate);
+        let den = u64::from(self.rate);
+        (den != 0 && num.is_multiple_of(den))
+            .then(|| usize::try_from(num / den).ok())
+            .flatten()
+    }
+
+    pub fn seconds(self) -> f64 {
+        f64::from(self.frames) / f64::from(self.rate.max(1))
+    }
 }
 
 /// One filter of a convolution matrix: `ir_path` from input channel `in`
@@ -48,6 +74,10 @@ pub struct MatrixEntry {
     pub channel: Option<usize>,
     #[serde(default)]
     pub gain_db: f64,
+    /// Digest of the decoded WAV used to calculate a calibration IR lead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub ir_digest: Option<String>,
 }
 
 // ---------------------------------------------------------------- DC block

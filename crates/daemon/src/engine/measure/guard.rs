@@ -1,8 +1,10 @@
 //! The accepted output identity checked at measurement arming.
 
-use audivane_protocol::ipc::EngineConfig;
-use std::sync::Arc;
+use super::MeasureJob;
+use audivane_protocol::ipc::{EngineConfig, OutputChannels};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RevisionChange {
@@ -59,9 +61,40 @@ pub(crate) struct Revision {
     /// The last explicit reload's build generation. Ordinary edits can
     /// advance the config generation without building a master chain.
     main_generation: AtomicU64,
+    /// Only the control thread upgrades this reference, under the builder lock.
+    output_pair_job: Mutex<Weak<MeasureJob>>,
 }
 
 impl Revision {
+    pub(crate) fn track_output_pairs(&self, job: Option<&Arc<MeasureJob>>) {
+        *self.output_pair_job.lock().unwrap() = job
+            .filter(|job| job.output_pairs.is_some())
+            .map_or_else(Weak::new, Arc::downgrade);
+    }
+
+    pub(crate) fn begin_output_pair_edit(&self, cfg: &EngineConfig) -> Option<OutputPairEdit> {
+        let job = self.output_pair_job.lock().unwrap().upgrade()?;
+        let pairs = job.output_pairs.as_ref()?;
+        let before = job.accepted_output_pairs();
+        let after = if pairs
+            .check_config(cfg, job.master_device.as_deref())
+            .is_ok()
+        {
+            OutputPairState::Matching
+        } else {
+            OutputPairState::Mismatch
+        };
+        if after == before {
+            return None;
+        }
+        job.set_accepted_output_pairs(OutputPairState::Waiting);
+        Some(OutputPairEdit {
+            job,
+            outcome: before,
+            after,
+        })
+    }
+
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
     }
@@ -98,6 +131,117 @@ impl Revision {
             5 => "the main device changed",
             _ => "the calibration revision changed",
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum OutputPairState {
+    Waiting,
+    Matching,
+    Mismatch,
+}
+
+impl OutputPairState {
+    pub(super) fn load(state: &AtomicU8) -> Self {
+        Self::from_bits(state.load(Ordering::Acquire))
+    }
+
+    pub(super) fn from_bits(bits: u8) -> Self {
+        match bits {
+            0 => Self::Waiting,
+            1 => Self::Matching,
+            _ => Self::Mismatch,
+        }
+    }
+
+    pub(super) fn store(self, state: &AtomicU8) {
+        state.store(self as u8, Ordering::Release);
+    }
+}
+
+/// The physical destination required for each routed output. Control checks the
+/// accepted configuration. The audio threads check the mapping of their own PCM.
+#[derive(Debug)]
+pub(crate) struct OutputPairGuard {
+    pub(super) master: Option<(String, OutputChannels)>,
+    pub(super) followers: BTreeMap<String, OutputChannels>,
+}
+
+impl OutputPairGuard {
+    pub(crate) fn has_master(&self) -> bool {
+        self.master.is_some()
+    }
+
+    pub(crate) fn new(
+        master: Option<(String, OutputChannels)>,
+        followers: BTreeMap<String, OutputChannels>,
+    ) -> Self {
+        Self { master, followers }
+    }
+
+    pub(crate) fn check_config(
+        &self,
+        cfg: &EngineConfig,
+        master_selector: Option<&str>,
+    ) -> Result<(), String> {
+        let check = |name: &str, expected, actual: OutputChannels| {
+            if expected == actual {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{name}: confirmed physical output pair {expected}, configured pair {actual}"
+                ))
+            }
+        };
+        if let Some((name, pair)) = &self.master {
+            if master_selector != Some(cfg.device.as_str()) {
+                return Err(format!(
+                    "the confirmed main output {name} changed to {}",
+                    cfg.device
+                ));
+            }
+            check(
+                name,
+                *pair,
+                cfg.output_channels.unwrap_or(OutputChannels::DEFAULT),
+            )?;
+        }
+        for (name, pair) in &self.followers {
+            let output = cfg
+                .outputs
+                .playing()
+                .iter()
+                .find(|f| f.device == *name)
+                .ok_or_else(|| {
+                    format!("the confirmed output {name} is no longer an active follower")
+                })?;
+            check(
+                name,
+                *pair,
+                output.output_channels.unwrap_or(OutputChannels::DEFAULT),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Settle the routing check when an edit commits or roll it back on error.
+pub(crate) struct OutputPairEdit {
+    job: Arc<MeasureJob>,
+    outcome: OutputPairState,
+    after: OutputPairState,
+}
+
+impl OutputPairEdit {
+    pub(crate) fn accept(mut self) {
+        self.outcome = self.after;
+    }
+}
+
+impl Drop for OutputPairEdit {
+    fn drop(&mut self) {
+        self.job.set_accepted_output_pairs(self.outcome);
     }
 }
 

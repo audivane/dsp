@@ -1,21 +1,21 @@
 //! WASAPI exclusive-mode output for Audivane DSP on Windows: what
 //! `audivane-io-alsa` is on Linux.
 //!
-//! - [`endpoint`]: active render endpoints with a stable identity (the
+//! - `endpoint`: active render endpoints with a stable identity (the
 //!   endpoint id, which survives reboots, plus the friendly name as a
 //!   fallback and for display).
-//! - [`probe`]: [`audivane_protocol::ipc::DeviceCapabilities`] from
+//! - `probe`: [`audivane_protocol::ipc::DeviceCapabilities`] from
 //!   `IsFormatSupported` in exclusive mode.
-//! - [`output`]: an event-driven exclusive stream ([`WasapiOutput`],
+//! - `output`: an event-driven exclusive stream (`WasapiOutput`,
 //!   opened, played and dropped on the render thread) with the
 //!   ratio-ladder open, the period alignment retry, allocation-free
 //!   writes, DAC readings (delay and QPC time from `IAudioClock`) and
 //!   device loss detection.
-//! - [`thread`]: MMCSS "Pro Audio" for the render thread and the 1 ms
+//! - `thread`: MMCSS "Pro Audio" for the render thread and the 1 ms
 //!   system timer for the process.
-//! - [`render`]: a small reference render loop over [`WasapiOutput`],
+//! - `render`: a small reference render loop over `WasapiOutput`,
 //!   used by the examples and as the model for the engine's loop.
-//! - [`time`]: QPC in nanoseconds, the clock DAC readings use.
+//! - `time`: QPC in nanoseconds, the clock DAC readings use.
 //!
 //! The wire formats, period arithmetic, ladder walk, DAC tracking and
 //! error classes ([`wire`], [`tracker`], [`error`]) are pure and build on

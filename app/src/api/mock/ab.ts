@@ -3,7 +3,7 @@
 
 import { chainB } from "./model";
 import { clone } from "./fixtures";
-import { profileChannelResponseDb } from "../../lib/eqmath";
+import { profileChannelResponseDb } from "../../lib/eq/eqmath";
 import type { AbStatus, ChainConfig, OverloadReport } from "../types";
 import type { MockDaemon } from "./daemon";
 

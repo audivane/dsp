@@ -16,8 +16,8 @@
 //! 48 kHz, 2048 at 96 kHz, 4096 at 192 kHz). Load is time over the
 //! callback's duration: mean, 99th percentile, 99.9th and max.
 
-use audivane_dsp_core::resample::{Upsampler, UpsamplerDesign, design_kernel};
-use audivane_dsp_core::workers::{Lane, LanePool, LaneWork};
+use audivane_dsp_core::chain::workers::{Lane, LanePool, LaneWork};
+use audivane_dsp_core::upsampling::resample::{Upsampler, UpsamplerDesign, design_kernel};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 

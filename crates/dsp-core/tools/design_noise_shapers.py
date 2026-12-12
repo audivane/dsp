@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Derive the error-feedback noise-shaping filters used by dither.rs.
+"""Derive the error-feedback noise-shaping filters used by output/dither.rs.
 
 An error-feedback quantizer y = Q(x - H(e) + d), e = y - v has the noise
 transfer function NTF(z) = 1 - H(z) = 1 - sum_k h[k] z^-(k+1). For a

@@ -9,12 +9,14 @@
 //! cargo run --release -p audivane-dsp-core --example bench_harmonics_circuit
 //! ```
 
-#[path = "../tests/common/harmonics_wiring.rs"]
-mod wiring;
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+use common::harmonics_wiring as wiring;
 
 use audivane_dsp_core::Stage;
+use audivane_dsp_core::harmonics::circuit::load_ref;
 use audivane_dsp_core::harmonics::{Harmonics, ReadoutSweeps, wiring_readout};
-use audivane_dsp_core::harmonics_circuit::load_ref;
 use audivane_protocol::CircuitModel;
 use audivane_protocol::circuit::{LINE_STAGE_REFERENCE, OTL_REFERENCE, SE_TRIODE_REFERENCE};
 use std::hint::black_box;
@@ -102,7 +104,7 @@ fn bench(name: &str, system: &str, model: CircuitModel) {
     ] {
         let circuit =
             wiring::native_reference_graph(model.clone(), Default::default(), load.clone(), rate);
-        audivane_dsp_core::harmonics_circuit::readout::clear_caches();
+        audivane_dsp_core::harmonics::circuit::readout::clear_caches();
         let t = Instant::now();
         let c = Harmonics::try_new(&circuit, rate, 1).expect("circuit stage");
         let build = t.elapsed().as_secs_f64();

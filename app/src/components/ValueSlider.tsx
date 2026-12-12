@@ -12,6 +12,7 @@ import {
   WHEEL_IDLE_MS,
   WheelAccumulator,
   attachSliderWheelGate,
+  wheelNotchPx,
   wheelDirection,
 } from "./sliderWheel";
 import { keyStepValue, stepValue } from "./valueSliderKeys";
@@ -101,7 +102,7 @@ export function ValueSlider(p: ValueSliderProps) {
     const onWheel = (e: WheelEvent) => {
       const curP = now.current;
       if (e.ctrlKey || curP.disabled) return;
-      const dir = wheelDirection(e.deltaY, e.deltaX);
+      const dir = wheelDirection(wheelNotchPx(e));
       if (dir === 0) return;
       const ts = performance.now();
       if (!gate.canTakeWheel(ts)) {
@@ -114,7 +115,7 @@ export function ValueSlider(p: ValueSliderProps) {
         wheelAcc.current.reset();
         return;
       }
-      const { steps } = wheelAcc.current.push(e.deltaY, e.deltaMode, ts, e.deltaX);
+      const { steps } = wheelAcc.current.pushPx(wheelNotchPx(e), ts);
       if (steps === 0) return;
       const next = stepValue(steps, cur, curP);
       if (next === cur) return;

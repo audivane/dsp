@@ -4,6 +4,9 @@ export function minus(s: string): string {
   return s.replace(/^-/, "−");
 }
 
+export const fmtSignedFixed = (v: number, digits = 1) => (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v).toFixed(digits);
+export const fmtTrimmedFixed = (v: number, digits = 1) => Number(v.toFixed(digits)).toString();
+
 export function fmtDb(db: number, digits = 1, signed = true): string {
   if (!Number.isFinite(db)) return db < 0 ? "−∞" : "∞";
   const v = Math.abs(db) < 0.5 * Math.pow(10, -digits) ? 0 : db;

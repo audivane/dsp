@@ -47,8 +47,14 @@
 //!   upsampler's response must equal, bit for bit, the same runtime built
 //!   alone.
 //!
-//! Tier A runs by default in six shards. Capture, RSS measurement and
-//! environment filters use the whole Tier A matrix in `tier_a_fingerprints`.
+//! Tier A runs in six shards under the nextest profile `fingerprints`,
+//! outside the default suite (which keeps this binary's quick self-tests).
+//! `tools/fingerprints-if-needed [BASE]` runs it when the diff from BASE
+//! (default `engine-features`) touches the filter builders, this test, its
+//! fixtures, `Cargo.lock` or the toolchain; `--force` runs it regardless.
+//! Directly: `cargo nextest run -p audivane-dsp-core --profile fingerprints
+//! --test filter_fingerprints`. Capture, RSS measurement and environment
+//! filters use the whole Tier A matrix in `tier_a_fingerprints`.
 //! Tier B (`--ignored`) covers every preset at every
 //! integer ratio and every rational pair, and runs the post-build safety gate
 //! over every distinct construction (`taps_hash`), compared against the
@@ -100,14 +106,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
-use audivane_dsp_core::bypass::hash_u64;
 use audivane_dsp_core::chain::{Chain, ChainSpec};
-use audivane_dsp_core::design::upsampler::{Stage, preset_error};
-use audivane_dsp_core::design::{
+use audivane_dsp_core::output::bypass::hash_u64;
+use audivane_dsp_core::test_support::{Record, capture};
+use audivane_dsp_core::upsampling::design::upsampler::{Stage, preset_error};
+use audivane_dsp_core::upsampling::design::{
     self, BuildContext, DesignError, FilterDesign, Named, Refusal, catalogue,
 };
-use audivane_dsp_core::presets::{FilterPreset, PresetError, UpsamplerRuntime};
-use audivane_dsp_core::test_support::{Record, capture};
+use audivane_dsp_core::upsampling::presets::{FilterPreset, PresetError, UpsamplerRuntime};
 use audivane_protocol::{ChainConfig, FilterPhase, RateRatio, RateTarget, UpsamplerConfig};
 use matrix::{COST4_PICKS, Case, Design};
 use realfft::RealFftPlanner;
@@ -2111,7 +2117,7 @@ fn uncovered(gates: &BTreeMap<u64, (Gate, String)>) -> Vec<String> {
 /// rational kernel changes the runtime hash.
 #[test]
 fn rational_probe_reaches_every_tap() {
-    use audivane_dsp_core::rational::RationalResampler;
+    use audivane_dsp_core::upsampling::rational::RationalResampler;
     for (l, m) in [(5u32, 3u32), (3, 8), (160, 147)] {
         let ratio = RateRatio::new(l, m);
         let n = 4 * l.max(m) as usize + 3;

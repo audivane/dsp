@@ -6,14 +6,31 @@ use super::block::{chunk_in_cap, out_rate};
 use super::chain::{ActiveChain, DspIn, handover_budget, warm_ring_cap};
 use super::{DaemonProcessor, PlayMode};
 use crate::control::cpu_budget::RT_BUDGET;
-use audivane_dsp_core::gain::StereoGainRamp;
+use audivane_dsp_core::level::gain::StereoGainRamp;
 use audivane_protocol::RateRatio;
 use audivane_protocol::ipc::{AbSide, SinkChoice};
 use std::f64::consts::PI;
 use std::sync::atomic::Ordering;
 
-const SWAP_CROSSFADE_MS: usize = 10;
-const SWAP_FADE_HALF_MS: usize = 5;
+pub(crate) const SWAP_CROSSFADE_MS: usize = 10;
+pub(crate) const SWAP_FADE_HALF_MS: usize = 5;
+
+/// The transition between two warmed chains.
+pub(crate) enum SwapFade {
+    Crossfade,
+    ThroughSilence,
+}
+
+impl SwapFade {
+    #[inline]
+    pub(crate) fn for_latencies(first: usize, second: usize) -> Self {
+        if first == second {
+            Self::Crossfade
+        } else {
+            Self::ThroughSilence
+        }
+    }
+}
 
 /// Active chain-swap state machine. At most two chains render a block on
 /// the RT thread:
@@ -194,7 +211,7 @@ fn scale_frame(frame: &mut [i32], w: f64) {
 }
 
 /// The DSP sink's transition between what it plays: one at a time, driven
-/// by [`DaemonProcessor::poll_updates`] and `process_block`, and ended in
+/// by [`DaemonProcessor::poll_updates`](audivane_io_core::driver::EngineAudioProcessor::poll_updates) and `process_block`, and ended in
 /// one place ([`DaemonProcessor::complete_transition`]), also by a reset
 /// or a stop that cuts it short.
 #[derive(Debug)]
@@ -525,8 +542,10 @@ impl DaemonProcessor {
         // copy is over the period's budget.
         let load_edit = new_chain.load_edit_from(&self.active_chain);
         let seeded = new_chain.seed_load_from(&self.active_chain);
-        let budget = handover_budget(self.period_frames, self.active_rate);
-        if !seeded && new_chain.take_over_upstream(&mut self.active_chain, budget) {
+        let outgoing_load = self.outgoing_render_load();
+        let incoming_load = new_chain.swap_load();
+        let takeover_budget = self.copy_budget(actual_ratio, outgoing_load.max(incoming_load));
+        if !seeded && new_chain.take_over_upstream(&mut self.active_chain, takeover_budget) {
             if new_chain.is_resample() != self.dsp_enabled {
                 self.hold_outgoing = false;
             }
@@ -552,7 +571,8 @@ impl DaemonProcessor {
             .is_some_and(|load| 2.0 * load <= RT_BUDGET)
             && !self.active_chain.uses_stage_overlap()
             && !new_chain.uses_stage_overlap();
-        if self.active_chain.staged_swap_exceeds_budget(&new_chain)
+        let combined = outgoing_load + incoming_load;
+        if combined > RT_BUDGET
             || same_kind
                 && if load_edit {
                     !can_overlap
@@ -566,6 +586,7 @@ impl DaemonProcessor {
 
         // A chain of the other kind always warms up: a short rational
         // minimum-phase kernel can have a latency rounded to zero.
+        let budget = self.copy_budget(actual_ratio, combined);
         let target_frames = new_chain.handover_warm_frames(
             &mut self.active_chain,
             budget,
@@ -589,6 +610,23 @@ impl DaemonProcessor {
         }
     }
 
+    pub(super) fn outgoing_render_load(&self) -> f64 {
+        self.active_chain
+            .swap_load()
+            .max(self.processing_load.unwrap_or(0.0))
+    }
+
+    pub(super) fn copy_budget(&self, ratio: RateRatio, render_load: f64) -> usize {
+        match self.device_period {
+            Some(period) => handover_budget(
+                period as usize,
+                out_rate(self.active_rate, ratio),
+                render_load,
+            ),
+            None => handover_budget(self.period_frames, self.active_rate, render_load),
+        }
+    }
+
     fn begin_serial_swap(
         &mut self,
         next: ActiveChain,
@@ -608,8 +646,7 @@ impl DaemonProcessor {
         if self
             .last_processing_load
             .is_none_or(|load| load <= RT_BUDGET)
-            || !matches!(&self.swap_phase, SwapPhase::Warming { new_chain, .. }
-                if new_chain.load_edit_from(&self.active_chain))
+            || !matches!(&self.swap_phase, SwapPhase::Warming { .. })
         {
             return;
         }
@@ -783,29 +820,30 @@ impl DaemonProcessor {
             self.set_active_swap(generation, swap_seq);
             self.push_recycle(old);
             self.swap_phase = SwapPhase::Idle;
-        } else if old_lat == new_lat {
-            let old = self.install_chain(new_chain);
-            self.set_active_swap(generation, swap_seq);
-            let fade_len = self.fade_len_for(SWAP_CROSSFADE_MS, ratio);
-            self.swap_phase = SwapPhase::Crossfading {
-                fading_old: old,
-                fade_pos: 0,
-                fade_len,
-            };
         } else {
-            // Latencies differ: fade through silence (`FadeOutOld` -> switch
-            // at zero -> `FadeInNew`) rather than delay-aligning the chains. A
-            // fixed internal latency cannot grow a delay line on RT, and
-            // delaying the lower-latency chain would inflate steady-state
-            // latency after the swap. Switching at zero avoids comb-filtering
-            // at no extra latency or RT allocation.
-            let fade_len = self.fade_len_for(SWAP_FADE_HALF_MS, ratio);
-            self.swap_phase = SwapPhase::FadeOutOld {
-                pending_new: new_chain,
-                generation,
-                swap_seq,
-                fade_pos: 0,
-                fade_len,
+            self.swap_phase = match SwapFade::for_latencies(old_lat, new_lat) {
+                SwapFade::Crossfade => {
+                    let old = self.install_chain(new_chain);
+                    self.set_active_swap(generation, swap_seq);
+                    let fade_len = self.fade_len_for(SWAP_CROSSFADE_MS, ratio);
+                    SwapPhase::Crossfading {
+                        fading_old: old,
+                        fade_pos: 0,
+                        fade_len,
+                    }
+                }
+                SwapFade::ThroughSilence => {
+                    // Switching at zero avoids comb-filtering with no extra
+                    // latency or RT allocation for a delay line.
+                    let fade_len = self.fade_len_for(SWAP_FADE_HALF_MS, ratio);
+                    SwapPhase::FadeOutOld {
+                        pending_new: new_chain,
+                        generation,
+                        swap_seq,
+                        fade_pos: 0,
+                        fade_len,
+                    }
+                }
             };
         }
         self.publish_swap_state();
@@ -828,9 +866,9 @@ impl DaemonProcessor {
             let out_frames = chain.output_frames(take_in);
             let out_samples = out_frames * channels;
             let in_slice = dsp_in.slice(channels, done_in, take_in);
-            chain.process_in_with_gain(
-                in_slice,
-                &mut scratch[..out_samples],
+            let out_slice = &mut scratch[..out_samples];
+            chain.render_swap_block(
+                move || (in_slice, out_slice),
                 channels,
                 max_block,
                 gain,

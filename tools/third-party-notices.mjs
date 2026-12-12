@@ -30,7 +30,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const WINDOWS = process.argv.includes("--windows");
 const TARGET = WINDOWS ? "x86_64-pc-windows-msvc" : "x86_64-unknown-linux-gnu";
 const OUT = path.join(ROOT, WINDOWS ? "packaging/windows/THIRD_PARTY_LICENSES.txt" : "packaging/THIRD_PARTY_LICENSES.txt");
-const SHIPPED = ["audivane-dsp-daemon", "audivane-dsp-cli", "audivane-dsp-ui"];
+const SHIPPED = ["audivane-dsp-daemon", "audivane-dsp-cli", "audivane-dsp-ui", ...(WINDOWS ? ["audivane-player-out"] : [])];
 const LICENSE_FILE = /^(licen[cs]e|copying|notice|copyright|unlicense)([-._].*)?$/i;
 
 function licenseFiles(dir) {
@@ -173,6 +173,21 @@ function npmPackages() {
 
 function vendoredPackages() {
   return [
+    ...(WINDOWS ? [{
+      eco: "sdk",
+      name: "Steinberg ASIO SDK interface headers (player output driver interface)",
+      version: "2.3",
+      license: "GPL-3.0 (dual-licensed SDK, used under GPLv3)",
+      url: "https://github.com/audiosdk/asio",
+      files: licenseFiles(path.join(ROOT, "third_party/asio-sdk")),
+    }, {
+      eco: "sdk",
+      name: "Microsoft WebView2 loader",
+      version: "1.0.3800.47",
+      license: "Microsoft Software License Terms",
+      url: "https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3800.47",
+      files: licenseFiles(path.join(ROOT, "packaging/windows/webview2")),
+    }] : []),
     {
       eco: "c++",
       name: "signalsmith-stretch",
@@ -210,14 +225,14 @@ let doc = `Audivane DSP: third-party software notices
 
 Audivane DSP is licensed under the GNU Affero General Public License v3.0 only.
 ${WINDOWS ? `Its Windows binaries (audivane-dsp, audivane-dsp-supervisor, avdsp,
-audivane-dsp-ui) include the third-party software listed below, each under its
-own license.` : `Its binaries (audivane-dsp, avdsp, audivane-dsp-ui) include the third-party
+audivane-dsp-ui, audivane-driver-setup with its player output DLL) include the third-party software
+listed below, each under its own license.` : `Its binaries (audivane-dsp, avdsp, audivane-dsp-ui) include the third-party
 software listed below, each under its own license.`} The fonts and target-curve
 data bundled in the app have their own notices: OFL-Geist.txt,
 OFL-IBM-Plex.txt, font-licensing.md and the targets SOURCES.md files installed
 beside this file.
 
-The source code of every package is available from crates.io or npmjs.com at
+${WINDOWS ? "The open-source packages are available" : "The source code of every package is available"} from crates.io or npmjs.com at
 the version listed, and from the repository shown; this includes the Source
 Code Form of the MPL-2.0 packages.
 

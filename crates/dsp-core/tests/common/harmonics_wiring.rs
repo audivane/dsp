@@ -3,8 +3,7 @@
 use audivane_dsp_core::harmonics::HarmonicsAnalysisConfig;
 use audivane_protocol::*;
 
-#[path = "harmonics_reference.rs"]
-mod reference;
+use super::harmonics_reference as reference;
 
 pub use reference::{fitted_system, reference_model};
 

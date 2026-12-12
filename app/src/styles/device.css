@@ -1,0 +1,13 @@
+/* Wide windows: the Device page's panels in two columns; sliders on the stage pages grow with the window. */
+.dev-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 760px), 1fr)); gap: 12px; align-items: start; }
+.dev-cols > .panel, .dev-col > .panel { margin: 0; }
+.dev-col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+@media (min-width: 1600px) {
+  .view > .panel .row > .vslider:not(.wide) input[type="range"], .lim-cols > .panel .row > .vslider:not(.wide) input[type="range"] { width: clamp(200px, 18vw, 460px); }
+  .view > .panel .row > .vslider.wide input[type="range"] { width: clamp(420px, 26vw, 640px); }
+}
+/* Device: the Advanced disclosure. */
+.dev-adv .dev-limit { width: 16ch; }
+.dev-adv .notice { overflow-wrap: anywhere; }
+.dev-adv .ups-adv-toggle .hint { color: var(--faint); font-size: 12px; font-weight: 400; }
+.dev-buffer-note { margin: 4px 0 0; }

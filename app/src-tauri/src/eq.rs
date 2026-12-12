@@ -1,9 +1,9 @@
 //! EQ response maths for the UI, straight from `audivane-dsp-core` so the
 //! curve is the one the engine runs. The webview draws with an identical TS
-//! port (app/src/lib/eqmath.ts); `examples/eq_fixture.rs` emits reference
+//! port (app/src/lib/eq/eqmath.ts); `examples/eq_fixture.rs` emits reference
 //! values from this module and a vitest test compares the two.
 
-use audivane_dsp_core::biquad::{Coeffs, Eq};
+use audivane_dsp_core::eq::biquad::{Coeffs, Eq};
 use audivane_protocol::Band;
 
 /// Magnitude in dB of the whole band list (preamp included) at each frequency.

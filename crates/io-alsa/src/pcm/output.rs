@@ -3,7 +3,7 @@
 
 use alsa::pcm::{PCM, State};
 use alsa::poll::Descriptors;
-use audivane_protocol::ipc::DeviceCapabilities;
+use audivane_protocol::ipc::{DeviceCapabilities, OutputChannels};
 use audivane_protocol::{RateRatio, SampleFormat};
 
 use crate::error::{AlsaError, Result};
@@ -19,6 +19,7 @@ const MAX_ZERO_PROGRESS_WAITS: usize = 10;
 /// Direct ALSA PCM playback handle with pre-allocated packing scratch buffer.
 pub struct AlsaOutput {
     pcm: PCM,
+    device: String,
     params: NegotiatedParams,
     scratch: Vec<u8>,
     /// The device channel each written channel lands on; `None` when they
@@ -99,6 +100,7 @@ impl AlsaOutput {
 
         Ok(Self {
             pcm,
+            device: device.to_owned(),
             params,
             scratch,
             map,
@@ -111,6 +113,15 @@ impl AlsaOutput {
     /// Negotiated hardware parameters.
     pub fn params(&self) -> NegotiatedParams {
         self.params
+    }
+
+    /// The device and physical stereo mapping of this open PCM.
+    pub fn output_route(&self) -> (&str, OutputChannels) {
+        let pair = match self.map.as_deref() {
+            Some([left, right, ..]) => OutputChannels([*left as u32, *right as u32]),
+            _ => OutputChannels::DEFAULT,
+        };
+        (&self.device, pair)
     }
 
     /// Total xrun count recovered on this handle.

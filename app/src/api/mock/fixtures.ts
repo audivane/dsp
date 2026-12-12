@@ -1,8 +1,8 @@
 // The mock's fixed data: cards, formats and impulse-response facts, the starting
 // EQ curves, the mock machine's limits and the demo measurement.
 
-import { HIGH_OUTPUT_RATES } from "../../lib/upsamplerRate";
-import { type OverlayData, DRAW_FREQS, OVERLAY_COLOURS } from "../../lib/overlays";
+import { HIGH_OUTPUT_RATES } from "../../lib/upsampling/upsamplerRate";
+import { type OverlayData, DRAW_FREQS, OVERLAY_COLOURS } from "../../lib/plot/overlays";
 import type { Band, DeviceInfo, EngineLimits, PathLatency } from "../types";
 import type { IrInfo } from "../transport";
 

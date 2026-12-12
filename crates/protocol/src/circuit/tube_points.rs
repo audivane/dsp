@@ -40,7 +40,7 @@ struct Table {
 fn table() -> &'static Table {
     static TABLE: std::sync::OnceLock<Table> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
-        serde_json::from_str(include_str!("../harmonics_tube_points.json"))
+        serde_json::from_str(include_str!("../../catalog/harmonics_tube_points.json"))
             .expect("tube operating points parse")
     })
 }

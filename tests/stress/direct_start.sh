@@ -12,8 +12,8 @@
 #   --keep      keep the temp dir and print it on failure
 #
 # Env knobs for diagnosis: PLAY_VOL (default 1.0, empty drops --volume),
-# SET_VOL=0 skips `wpctl set-volume`, AUDIVANE_TEST_STALL_* are honoured by
-# engine_rig as usual.
+# SET_VOL=0 skips `wpctl set-volume`, AUDIVANE_TEST_STALL_MS opts the rig build
+# into fault injection.
 #
 # Exits non-zero on the first failure and dumps the engine counters and rig log.
 set -euo pipefail
@@ -53,9 +53,14 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+FAULT_FEATURE=()
+if [[ -n "${AUDIVANE_TEST_STALL_MS:-}" || -n "${AUDIVANE_TEST_UNPLUG:-}" ]]; then
+  FAULT_FEATURE=(--features pipewire-test-faults)
+fi
+
 echo "Building engine_rig (fastrel)..."
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-12}" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" \
-  --profile fastrel -p audivane-dsp-daemon --example engine_rig
+  --profile fastrel -p audivane-dsp-daemon --example engine_rig "${FAULT_FEATURE[@]}"
 BIN="$ROOT_DIR/target/fastrel/examples/engine_rig"
 
 python3 "$SCRIPT_DIR/../daemon/analyze_rig.py" gen_bitperfect "$TMPDIR/noise44.wav" 44100 2.2

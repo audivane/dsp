@@ -115,7 +115,7 @@ cat > "$T/config.json" <<'EOF'
   "routing": { "mode": "apps", "rules": [] },
   "rate": { "follow_source": false, "allowed_rates": [48000], "default_rate": 48000 },
   "chain": { "output": { "bits": 24, "dither": "none" } },
-  "volume": { "volume_db": 0, "mode": "software", "sink_volume": "follow", "max_volume_db": -3 }
+  "volume": { "volume_db": 0, "sink_volume": "follow", "max_volume_db": -3 }
 }
 EOF
 start_daemon

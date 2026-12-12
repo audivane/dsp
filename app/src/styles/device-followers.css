@@ -1,0 +1,41 @@
+/* Device page: "Also play on" (multi-device followers). */
+.followers .followers-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.followers .followers-head h2 { cursor: help; }
+.followers .followers-head .hint { color: var(--faint); font-size: 12px; }
+.followers-note { margin: 0; font-size: 12px; color: var(--muted); }
+.follower-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.follower-card { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-2); }
+.follower-head { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto auto; gap: 10px; align-items: center; }
+.follower-name { min-width: 0; }
+.follower-name .n { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.follower-name .m { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.follower-card.off .follower-name, .follower-card.off .follower-ctl { opacity: .6; }
+.follower-own { font-size: 12px; color: var(--muted); padding-left: 2px; cursor: help; }
+.follower-fresh { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; font-size: 12px; color: var(--muted); padding-left: 38px; }
+.follower-eq { display: flex; align-items: center; gap: 8px; padding-left: 38px; }
+.follower-note { margin: 0; font-size: 12px; color: var(--muted); padding-left: 2px; max-width: 80ch; }
+.follower-ctl { display: flex; align-items: center; gap: 10px 12px; flex-wrap: wrap; padding-left: 38px; }
+.follower-ctl > .k { color: var(--muted); cursor: help; text-decoration: underline dotted var(--line-strong); text-underline-offset: 3px; }
+.follower-chip { font-size: 11.5px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; cursor: help; }
+.follower-chip.ok { border-color: var(--ok); color: var(--ok); background: var(--ok-soft); }
+.follower-chip.warn { border-color: var(--warn); color: var(--fg); background: var(--warn-soft); }
+.follower-chip.bad { border-color: var(--bad); color: var(--bad); background: var(--bad-soft); }
+.device-conflict { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--warn); background: var(--warn-soft); }
+/* A row's controls: they wrap under each other, beside the label column. */
+.row:has(> .row-ctl) { align-items: flex-start; }
+.row:has(> .row-ctl) > .k { min-height: 32px; display: flex; align-items: center; }
+.row > .row-ctl { flex: 1 1 0; min-width: 0; min-height: 32px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+/* Two short rows on one line when both fit (RowPair measures), stacked otherwise. */
+.row-pair { display: flex; flex-direction: column; gap: 12px; column-gap: 28px; }
+.row-pair.measure, .row-pair.paired { flex-direction: row; flex-wrap: nowrap; align-items: center; }
+.row-pair.measure > .row { flex: none; width: max-content; flex-wrap: nowrap; }
+.row-pair.measure .row-ctl, .row-pair.paired .row-ctl { flex: none; flex-wrap: nowrap; }
+.row-pair.paired > .row { flex: none; }
+.row-pair.measure > .row + .row > .k, .row-pair.paired > .row + .row > .k { width: auto; }
+.ups-derived { font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; cursor: help; }
+.ups-taps-menu { height: 28px; font-size: 12.5px; }
+.keys-missing { display: inline-flex; align-items: flex-start; gap: 8px; }
+.followers-scope { margin: 0; font-size: 12px; color: var(--muted); max-width: 80ch; overflow-wrap: anywhere; cursor: help; }
+.followers-scope.muted { color: var(--fg); }
+.follower-state { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; min-width: 0; flex-wrap: wrap; }
+.follower-pending { font-size: 11.5px; color: var(--faint); white-space: nowrap; }

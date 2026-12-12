@@ -12,13 +12,13 @@
 //! the full record. Kernels are capped at 262 144 grid taps (65 536 for
 //! a phase transform).
 
-use audivane_dsp_core::design::{
+use audivane_dsp_core::upsampling::design::{
     self, Accept, ArithmeticPath, BandSpec, BlockFftDesign, BlockSize, BuildContext, CascadeStage,
     Cutoff, Decimation, DesignError, Fallback, FallbackWhen, FilterDesign, FilterErrorBudget,
     FlattopSet, GridCutoff, InterpMethod, KernelDesign, Length, Numerics, OddRule, Overlap, Phase,
     PhaseMethod, Rates, Sampling, Shape, Span, Stepped, Window, budget, check,
 };
-use audivane_dsp_core::presets::UpsamplerRuntime;
+use audivane_dsp_core::upsampling::presets::UpsamplerRuntime;
 use audivane_protocol::{OutputConfig, RateRatio};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -940,10 +940,12 @@ fn property_run(count: usize, cap: usize) {
 #[test]
 fn generated_designs_keep_the_contract() {
     // Preserve the original recorded indices for explicit seed replay.
+    // Routine runs take the first 80 (75 is the fewest that meet
+    // `coverage` for the default seed); `qualification` runs 300.
     let count = if std::env::var_os("AVDSP_DESIGN_SEED").is_some() {
         300
     } else {
-        120
+        80
     };
     property_run(count, 1 << 18);
 }

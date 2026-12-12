@@ -219,6 +219,7 @@ pub(crate) fn diff_requires_reopen(
     key: Option<&NegotiatedKey>,
     running: RateRatio,
     sink: Option<SinkChoice>,
+    defer_fixed_rate: bool,
 ) -> bool {
     if old.device != new.device
         || old.output_channels != new.output_channels
@@ -249,7 +250,11 @@ pub(crate) fn diff_requires_reopen(
         return true;
     }
     // A fixed graph rate moved: PipeWire runs the graph at the new rate.
-    if old.rate != new.rate && !new.rate.follow_source && new.rate.default_rate != current_rate {
+    if !defer_fixed_rate
+        && old.rate != new.rate
+        && !new.rate.follow_source
+        && new.rate.default_rate != current_rate
+    {
         return true;
     }
     false
@@ -386,11 +391,13 @@ pub fn source_landings(
 pub(crate) fn to_driver_config(cfg: &EngineConfig) -> EngineDriverConfig {
     EngineDriverConfig {
         device: cfg.device.clone(),
+        output_request: 0,
         formats: cfg.formats.clone(),
         channels: DEFAULT_CHANNELS as u32,
         output_channels: cfg.output_channels,
         quantum: cfg.quantum.max(MIN_QUANTUM),
         buffer_periods: DEFAULT_BUFFER_PERIODS,
+        keep_dac_awake: cfg!(target_os = "linux") && cfg.outputs.keep_dac_awake,
         dsp_enabled: cfg.dsp_enabled,
         dsp_rate_target: cfg.chain.upsampler.target,
         max_dsp_ratio: MAX_DSP_RATIO as u32,

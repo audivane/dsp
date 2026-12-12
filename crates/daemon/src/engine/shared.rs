@@ -13,6 +13,8 @@ pub(crate) struct SharedMirror {
     /// Configured `chain.output.bits` ("Dither to"), before the format cap.
     pub(crate) output_bits: AtomicU32,
     pub(crate) ab_enabled: AtomicBool,
+    /// A/B is configured, but the published fallback runs chain A alone.
+    pub(crate) ab_unavailable: AtomicBool,
     /// Swap sequence of the latest requested chain, including held builds.
     pub(crate) requested_swap_seq: Arc<AtomicU64>,
     pub(crate) ab_side: AtomicU8,
@@ -71,6 +73,7 @@ impl SharedMirror {
             output_bits: AtomicU32::new(cfg.chain.output.bits),
             requested_swap_seq: Arc::default(),
             ab_enabled: AtomicBool::new(cfg.ab.is_some()),
+            ab_unavailable: AtomicBool::new(false),
             ab_side: AtomicU8::new(0),
             ab_gains: Mutex::new(None),
             volume_status: Mutex::new((VolumeStatus::from_config(&cfg.volume), 0)),
@@ -209,7 +212,8 @@ impl SharedMirror {
     /// `None` without one, or at or above `max_db` (the slider never gets
     /// past it there).
     fn clip_on_volume(&self, max_db: f64) -> Option<f64> {
-        let ab = self.ab_enabled.load(Ordering::Acquire);
+        let ab =
+            self.ab_enabled.load(Ordering::Acquire) && !self.ab_unavailable.load(Ordering::Acquire);
         let b = ab && u8_to_side(self.ab_side.load(Ordering::Acquire)) == AbSide::B;
         let clip = self
             .amp_clips
@@ -253,6 +257,13 @@ impl SharedMirror {
     pub(crate) fn ab_status(&self) -> Option<AbStatus> {
         if !self.ab_enabled.load(Ordering::Acquire) {
             return None;
+        }
+        if self.ab_unavailable.load(Ordering::Acquire) {
+            return Some(AbStatus {
+                enabled: false,
+                current: Some(AbSide::A),
+                ..Default::default()
+            });
         }
         let gains = (*self.ab_gains.lock().unwrap_or_else(|e| e.into_inner()))?;
         Some(ab_status(

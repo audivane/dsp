@@ -4,7 +4,7 @@
 use crate::RenderArgs;
 use crate::wavio;
 use anyhow::{Context, Result, bail};
-use audivane_dsp_core::varispeed::{
+use audivane_dsp_core::time::varispeed::{
     MAX_FRAMES, MAX_RAMP_MS, MAX_SPEED, MIN_SPEED, Varispeed, VarispeedSpec,
 };
 use std::time::Instant;

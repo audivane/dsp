@@ -73,6 +73,8 @@ impl SessionWatcher {
                 SinkChoice::Direct,
             ),
             rules: opts.rules,
+            shared_rate: Some(opts.shared_rate),
+            shared_format_path: opts.shared_format_path,
             system_default: opts.system_default,
             apps_path: apps_restore_path(opts.restore_path.as_ref()),
             restore_path: opts.restore_path,

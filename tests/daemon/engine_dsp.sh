@@ -39,7 +39,7 @@ BIN="$ROOT_DIR/target/fastrel/examples/engine_rig"
 
 # EQ: preamp -4.0 dB + +3.0 dB peaking @ 1 kHz (net -1.0 dB at 1 kHz).
 # Input tone: -6.0 dBFS 1 kHz -> expected output: -7.00 dBFS.
-# Real 4x 65536-tap linear-phase upsampler (48000 -> 192000 Hz).
+# Real 4x 65,535-tap linear-phase upsampler (lanczos65535) (48000 -> 192000 Hz).
 cat > "$TMPDIR/cfg.json" <<'EOF'
 {
   "device": "hw:Loopback,0,0",
@@ -54,10 +54,7 @@ cat > "$TMPDIR/cfg.json" <<'EOF'
     },
     "upsampler": {
       "target": { "ratio": 4 },
-      "taps": 65536,
-      "phase": "linear",
-      "kaiser_beta": 14.0,
-      "cutoff": 1.0
+      "preset": "lanczos65535"
     }
   },
   "rate": {

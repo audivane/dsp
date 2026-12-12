@@ -1,5 +1,5 @@
-// One queue for every UI mutation: jobs run one at a time, in the order they
-// were queued, so each job reads the daemon state its predecessors left.
+// Jobs in a queue run one at a time in the order they were queued, so each
+// job reads the daemon state its predecessors left.
 //
 // `latest(key, …)` is for live edits (EQ drags, the volume slider): while the
 // queue's last job is a not-yet-started job with the same key, a new value is
@@ -43,6 +43,13 @@ export class MutationQueue {
   /** Jobs with this key that are queued but have not started. */
   waiting(key: string): number {
     return this.waitingByKey.get(key) ?? 0;
+  }
+
+  /** Jobs whose key starts with `prefix` that are queued but have not started. */
+  waitingWith(prefix: string): number {
+    let n = 0;
+    for (const [key, count] of this.waitingByKey) if (key.startsWith(prefix)) n += count;
+    return n;
   }
 
   /** True when nothing is queued or running. */

@@ -3,17 +3,16 @@
 use super::super::heard_level;
 use super::super::num::fixed;
 use super::super::status::PeriodTiming;
-use super::super::swaps::{
-    CHAIN_QUEUE, OfferedChain, PlaybackIdentity, SWAP_CROSSFADE_MS, SWAP_FADE_HALF_MS, rise,
-};
+use super::super::swaps::{CHAIN_QUEUE, OfferedChain, PlaybackIdentity, rise};
 use super::{FollowerRt, STAGE_FRAMES, Swap};
 use crate::engine::measure::MeasureFault;
 use crate::engine::processor::{
-    ActiveChain, DspIn, OutFade, SerialFadeIn, handover_budget, warm_ring_cap,
+    ActiveChain, DspIn, FollowerSwapWindow, OutFade, SWAP_CROSSFADE_MS, SWAP_FADE_HALF_MS,
+    SerialFadeIn, SerialHandover, SwapFade, SwapRender, handover_budget, warm_ring_cap,
 };
 use audivane_dsp_core::chain::StageTiming;
-use audivane_dsp_core::drift::{FRAME, Reading};
-use audivane_dsp_core::gain::StereoGainRamp;
+use audivane_dsp_core::level::gain::StereoGainRamp;
+use audivane_dsp_core::time::drift::{FRAME, Reading};
 use audivane_protocol::ipc::MeasureChain;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -24,16 +23,25 @@ const CHAIN_HOLD_S: f64 = 3.0;
 /// Let an outstanding incoming job finish for at most two PCM periods.
 const SERIAL_LANE_HOLD_PERIODS: u64 = 2;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SwapRender {
-    Ready,
-    Late,
-    Unavailable,
+fn fade_in_block(pcm: &mut [i32], channels: usize, pos: usize, len: usize) -> Swap {
+    for (f, frame) in pcm.chunks_exact_mut(channels).enumerate() {
+        let gain = rise(pos + f, len);
+        for x in frame {
+            *x = (f64::from(*x) * gain).round() as i32;
+        }
+    }
+    let pos = pos + pcm.len() / channels;
+    if pos >= len {
+        Swap::Idle
+    } else {
+        Swap::FadeIn { pos, len }
+    }
 }
 
 pub(in crate::engine::follower) struct PeriodStart {
     start: Instant,
-    stages: StageTiming,
+    stages: Option<StageTiming>,
+    rendered: u64,
     swaps: u64,
     cap: Option<(
         crate::control::overload::class_ab::CapLanding,
@@ -78,28 +86,33 @@ impl FollowerRt {
 
     pub(in crate::engine::follower) fn start_period_timing(&mut self) -> Option<PeriodStart> {
         self.cap_write = None;
+        self.period_swapping = !matches!(self.swap, Swap::Idle) || self.chain.upstream_fading();
         let stages = self.timed_chain().and_then(|chain| chain.stage_timing());
-        let Some(stages) = stages else {
+        if !self.master_valid || !self.controls.enabled() {
             self.status.class_ab_cap.inactive();
             return None;
-        };
+        }
         let ActiveChain::Single(chain) = &mut self.chain else {
+            self.status.class_ab_cap.inactive();
             return None;
         };
         let landing =
             crate::control::overload::class_ab::CapLanding::follower(self.identity.bits());
         let mode = self.status.class_ab_cap.desired(landing);
-        let cap = chain.set_class_ab_work_cap(mode).then_some((landing, mode));
+        let cap = stages
+            .is_some_and(|_| chain.set_class_ab_work_cap(mode))
+            .then_some((landing, mode));
         if cap.is_none() {
             self.status.class_ab_cap.inactive();
         }
         Some(PeriodStart {
             stages,
+            rendered: self.rendered,
             start: Instant::now(),
             swaps: self.swaps_done,
             cap,
-            cap_denials: chain
-                .circuit_totals()
+            cap_denials: cap
+                .and_then(|_| chain.circuit_totals())
                 .map_or(0, |totals| totals.cap_denials),
             late_blocks: chain.worker_late_blocks(),
         })
@@ -115,29 +128,41 @@ impl FollowerRt {
             self.note_pcm_miss();
             self.status.class_ab_cap.missed_deadline();
         }
-        let Some(before) = before.filter(|t| t.swaps == self.swaps_done) else {
-            return false;
-        };
+        let scale = f64::from(self.p.device_rate) / self.p.period as f64;
+        let before = before.filter(|t| t.swaps == self.swaps_done);
+        let load = before
+            .as_ref()
+            .map_or(0.0, |t| t.start.elapsed().as_secs_f64() * scale);
+        let steady =
+            !self.period_swapping && before.as_ref().is_some_and(|t| t.rendered < self.rendered);
+        if steady {
+            self.recent_render_load = load.max(self.recent_render_load * 0.98);
+        }
+        self.status.cpu_projection.publish(
+            self.identity.bits(),
+            self.chain
+                .callback_projection(if steady { self.recent_render_load } else { 0.0 }),
+        );
+        let Some(before) = before else { return false };
         let Some(chain) = self.timed_chain() else {
             return false;
         };
-        let after = chain
-            .stage_timing()
-            .filter(|t| t.frames > before.stages.frames);
+        let Some(previous) = before.stages else {
+            return false;
+        };
+        let after = chain.stage_timing().filter(|t| t.frames > previous.frames);
         let late = chain.worker_late_blocks() != before.late_blocks;
         let late = late || self.render_missed;
         let Some(after) = after else { return false };
-        let scale = f64::from(self.p.device_rate) / self.p.period as f64;
         let reduced = chain
             .config()
             .harmonics
             .as_ref()
             .and_then(|h| h.active_circuit())
             .is_some_and(|c| c.solver_rate == audivane_protocol::CircuitSolverRate::Reduced);
-        let load = before.start.elapsed().as_secs_f64() * scale;
         if let Some((landing, mode)) = before.cap
             && !late
-            && after.class_ab > before.stages.class_ab
+            && after.class_ab > previous.class_ab
         {
             let denied = chain
                 .circuit_totals()
@@ -150,9 +175,9 @@ impl FollowerRt {
             PeriodTiming {
                 load,
                 stages: crate::api::StageLoad {
-                    upsampler: (after.upsampler - before.stages.upsampler).as_secs_f64() * scale,
-                    circuit: (after.circuit - before.stages.circuit).as_secs_f64() * scale,
-                    class_ab: (after.class_ab - before.stages.class_ab).as_secs_f64() * scale,
+                    upsampler: (after.upsampler - previous.upsampler).as_secs_f64() * scale,
+                    circuit: (after.circuit - previous.circuit).as_secs_f64() * scale,
+                    class_ab: (after.class_ab - previous.class_ab).as_secs_f64() * scale,
                 },
                 reduced,
             },
@@ -268,6 +293,7 @@ impl FollowerRt {
     ) {
         let ch = self.p.channels;
         let phase = std::mem::replace(&mut self.swap, Swap::Idle);
+        self.period_swapping |= !matches!(phase, Swap::Idle);
         let grid = self.chain_in;
         let knob = self.level.map_or(f64::NAN, |l| l.0);
         let deadline = self.period_deadline;
@@ -279,29 +305,20 @@ impl FollowerRt {
                 if c.output_frames(m) != n_out || n_out * ch > buf.len() {
                     return SwapRender::Unavailable;
                 }
-                if !required && deadline.is_some_and(|limit| Instant::now() >= limit) {
-                    other_missed = true;
-                    return SwapRender::Late;
-                }
-                c.set_harmonics_master_volume(knob);
                 let mut g = gain;
-                let rendered = c.process_follower(
-                    DspIn::planar(stage_out, m),
-                    &mut buf[..n_out * ch],
+                let block = c.render_swap_block(
+                    move || (DspIn::planar(stage_out, m), &mut buf[..n_out * ch]),
                     ch,
                     STAGE_FRAMES,
                     &mut g,
-                    worker_window.filter(|_| !required),
+                    Some(FollowerSwapWindow {
+                        deadline: deadline.filter(|_| !required),
+                        worker_window: worker_window.filter(|_| !required),
+                        master_volume: knob,
+                    }),
                 );
-                other_missed |= rendered.late
-                    || (!required && deadline.is_some_and(|limit| Instant::now() >= limit));
-                if rendered.complete {
-                    SwapRender::Ready
-                } else if c.follower_worker_poisoned() {
-                    SwapRender::Unavailable
-                } else {
-                    SwapRender::Late
-                }
+                other_missed |= block.missed_deadline;
+                block.render
             };
         let out = at..at + n_out * ch;
         let ring_cap = warm_ring_cap(self.p.graph_rate, self.p.ratio);
@@ -323,6 +340,7 @@ impl FollowerRt {
                     Swap::Idle
                 }
                 Some(offer) => {
+                    self.period_swapping = true;
                     self.incoming_config = offer.identity.config;
                     let mut next = offer.chain;
                     next.attach_headroom(&self.dac_headroom);
@@ -331,7 +349,10 @@ impl FollowerRt {
                     // (on the grid first: a chain that has not run clears
                     // nothing there) and plays at once.
                     next.align_to(grid + m as u64);
-                    let budget = handover_budget(self.p.period, self.p.device_rate);
+                    let combined = self
+                        .chain
+                        .combined_swap_load(&next, self.recent_render_load);
+                    let budget = handover_budget(self.p.period, self.p.device_rate, combined);
                     if playing_ok && next.take_over_upstream(&mut self.chain, budget) {
                         // A swap all the same: a run through this chain
                         // faults (the file would cross the fade).
@@ -346,7 +367,7 @@ impl FollowerRt {
                         return;
                     }
                     if !playing_ok
-                        || self.chain.swap_exceeds_budget(&next)
+                        || combined > crate::control::cpu_budget::RT_BUDGET
                         || self.chain.needs_serial_circuit_handover()
                         || next.needs_serial_circuit_handover()
                     {
@@ -426,22 +447,30 @@ impl FollowerRt {
                                 target,
                                 first_missed_period,
                             }
-                        } else if next.latency_out_frames() == self.chain.latency_out_frames() {
-                            self.measure.chain_swapped(false);
-                            let old_identity = self.identity;
-                            let old = self.install(next);
-                            Swap::Crossfade {
-                                old,
-                                old_identity,
-                                pos: 0,
-                                len: self.out_ms(SWAP_CROSSFADE_MS),
-                            }
                         } else {
-                            self.measure.chain_swapped(true);
-                            Swap::FadeOut {
-                                next,
-                                pos: 0,
-                                len: self.out_ms(SWAP_FADE_HALF_MS),
+                            match SwapFade::for_latencies(
+                                next.latency_out_frames(),
+                                self.chain.latency_out_frames(),
+                            ) {
+                                SwapFade::Crossfade => {
+                                    self.measure.chain_swapped(false);
+                                    let old_identity = self.identity;
+                                    let old = self.install(next);
+                                    Swap::Crossfade {
+                                        old,
+                                        old_identity,
+                                        pos: 0,
+                                        len: self.out_ms(SWAP_CROSSFADE_MS),
+                                    }
+                                }
+                                SwapFade::ThroughSilence => {
+                                    self.measure.chain_swapped(true);
+                                    Swap::FadeOut {
+                                        next,
+                                        pos: 0,
+                                        len: self.out_ms(SWAP_FADE_HALF_MS),
+                                    }
+                                }
                             }
                         }
                     }
@@ -490,7 +519,13 @@ impl FollowerRt {
                     }
                 } else if old_result != SwapRender::Ready {
                     self.retire_chain(old);
-                    Swap::Idle
+                    if playing_ok {
+                        // The missing side is silent. Finish the incoming
+                        // side's rise on the original crossfade curve.
+                        fade_in_block(&mut self.fifo[out], ch, pos, len)
+                    } else {
+                        Swap::Idle
+                    }
                 } else {
                     let (fifo, buf) = (&mut self.fifo[out], &self.swap_buf[..n_out * ch]);
                     for f in 0..n_out {
@@ -603,13 +638,17 @@ impl FollowerRt {
                         Swap::SerialFadeIn(recovery)
                     }
                 } else if fade.apply_out(&mut self.fifo[out], ch) {
-                    next.align_to(grid + m as u64);
-                    let warm_frames = next.serial_handover_warm_frames(
-                        &mut self.chain,
-                        handover_budget(self.p.period, self.p.device_rate),
-                        ring_cap,
-                        self.p.device_rate,
-                    );
+                    let warm_frames = next.prepare_serial_handover(grid + m as u64, |_| {
+                        let outgoing_load = self.chain.swap_load().max(self.recent_render_load);
+                        let copy_budget =
+                            handover_budget(self.p.period, self.p.device_rate, outgoing_load);
+                        SerialHandover {
+                            outgoing: &mut self.chain,
+                            copy_budget,
+                            ring_cap,
+                            out_rate: self.p.device_rate,
+                        }
+                    });
                     let old = self.install(next);
                     self.retire_chain(old);
                     self.swaps_done += 1;
@@ -642,22 +681,7 @@ impl FollowerRt {
                     Swap::SerialFadeIn(fade)
                 }
             }
-            Swap::FadeIn { pos, len } => {
-                for f in 0..n_out {
-                    let w = rise(pos + f, len);
-                    for x in &mut self.fifo[at + f * ch..at + (f + 1) * ch] {
-                        *x = (f64::from(*x) * w).round() as i32;
-                    }
-                }
-                if pos + n_out >= len {
-                    Swap::Idle
-                } else {
-                    Swap::FadeIn {
-                        pos: pos + n_out,
-                        len,
-                    }
-                }
-            }
+            Swap::FadeIn { pos, len } => fade_in_block(&mut self.fifo[out], ch, pos, len),
         };
         self.render_missed |= other_missed;
     }
@@ -676,8 +700,8 @@ impl FollowerRt {
     }
 
     /// Device frames of `ms`.
-    pub(super) fn out_ms(&self, ms: f64) -> usize {
-        ((ms * 1e-3 * f64::from(self.p.device_rate)).round() as usize).max(1)
+    pub(super) fn out_ms(&self, ms: usize) -> usize {
+        ((ms as f64 * 1e-3 * f64::from(self.p.device_rate)).round() as usize).max(1)
     }
 
     /// A chain latency changed (here or on the master): hold the readings
@@ -693,7 +717,7 @@ impl FollowerRt {
 
 impl FollowerRt {
     /// The level it plays at: when it follows, the master's
-    /// ([`TeeShared::master_level`], read without blocking) plus its offset
+    /// ([`TeeShared::master_level`](crate::engine::tee::TeeShared::master_level), read without blocking) plus its offset
     /// to it (at most 0 dB), with the master's balance and mute; its own
     /// volume alone otherwise. Set on the ramps when it changes (the first
     /// block snaps: nothing has played yet). Never allocates.
@@ -708,7 +732,7 @@ impl FollowerRt {
         // One load: its own volume and its following together.
         let (own, offset) = self.controls.level();
         let level = heard_level(own, offset, &self.master_level);
-        self.own_lin = audivane_dsp_core::db_to_lin(own);
+        self.own_lin = audivane_dsp_core::math::db::db_to_lin(own);
         // Its knob reaches a Harmonics stage's volume point from this same
         // read as the gain (the chain divides it out of that gain).
         self.chain.set_harmonics_master_volume(level.0);
@@ -967,927 +991,4 @@ impl FollowerRt {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::engine::follower::{
-        ChainSwapHost, FollowerControls, FollowerParams, FollowerStatus, chain_swaps,
-    };
-    use crate::engine::pp_swap_tests::{
-        CHANNELS, PERIOD, RATE, SWAP_BLOCK, chain, check_transition,
-    };
-    use crate::engine::tee::TeeHost;
-    use audivane_protocol::{RateRatio, ipc::EngineConfig};
-    use std::sync::Arc;
-
-    fn test_follower(chain: ActiveChain, graph_rate: u32) -> (FollowerRt, ChainSwapHost) {
-        use crate::engine::follower::FollowerParams;
-        let (mut tee, _rt) = TeeHost::pair(2);
-        let key = "hw:CARD=USB,DEV=0";
-        tee.add_follower(key, &EngineConfig::default()).unwrap();
-        let reader = tee.slots_mut().get_mut(key).unwrap().reader.take().unwrap();
-        let ratio = chain.ratio();
-        let period = ratio.frames_out(0, 512);
-        let mut rt = FollowerRt::new(
-            FollowerParams {
-                graph_rate,
-                channels: 2,
-                device_rate: ratio.output_rate(graph_rate).unwrap(),
-                period,
-                buffer: 3 * period,
-                ratio,
-            },
-            reader,
-            tee.shared().clone(),
-            chain,
-            Arc::new(FollowerStatus::default()),
-            Arc::new(FollowerControls::new(0.0, 0.0)),
-        )
-        .unwrap();
-        let (host, swaps) = chain_swaps();
-        rt.set_swaps(Some(swaps));
-        (rt, host)
-    }
-
-    fn worker_chain(target: audivane_protocol::RateTarget, preamp_db: f64) -> ActiveChain {
-        use audivane_dsp_core::chain::{Chain, ChainSpec};
-        use audivane_dsp_core::resample::ManualConfig;
-        use audivane_protocol::{ChainConfig, DitherKind, EqProfile, OutputConfig, RateTarget};
-        ActiveChain::Single(Box::new(Chain::with_seed(
-            ChainSpec {
-                config: ChainConfig {
-                    eq: Some(EqProfile {
-                        preamp_db,
-                        ..Default::default()
-                    }),
-                    upsampler: if target == RateTarget::Off {
-                        Default::default()
-                    } else {
-                        ManualConfig {
-                            target,
-                            taps: if target == RateTarget::Ratio(64) {
-                                160_000
-                            } else {
-                                4096
-                            },
-                            ..Default::default()
-                        }
-                        .into_upsampler_config()
-                        .unwrap()
-                    },
-                    output: OutputConfig {
-                        bits: 24,
-                        dither: DitherKind::Shaped,
-                    },
-                    ..ChainConfig::neutral()
-                },
-                sample_rate: 44_100,
-                channels: 2,
-                max_block: 512,
-                irs: None,
-            },
-            0x8abf,
-        )))
-    }
-
-    fn pool() -> Arc<audivane_dsp_core::workers::LanePool> {
-        use std::time::Duration;
-        let pool = audivane_dsp_core::workers::LanePool::spawn(1, |_| ()).unwrap();
-        assert!(pool.wait_started(Duration::from_secs(2)));
-        pool.set_min_wait(Duration::from_secs(2));
-        pool
-    }
-
-    fn attach(chain: &mut ActiveChain, pool: &Arc<audivane_dsp_core::workers::LanePool>) {
-        let ActiveChain::Single(chain) = chain else {
-            panic!("single follower chain")
-        };
-        assert!(
-            chain
-                .attach_follower_workers(pool, &Arc::new(std::sync::atomic::AtomicBool::new(true)))
-        );
-    }
-
-    fn render_block(rt: &mut FollowerRt, n: usize, deadline: Option<Instant>) -> usize {
-        rt.begin_render_period(
-            deadline.or_else(|| Some(Instant::now() + std::time::Duration::from_secs(2))),
-            true,
-        );
-        render_chunk(rt, n)
-    }
-
-    fn render_chunk(rt: &mut FollowerRt, n: usize) -> usize {
-        let start = rt.chain_in as usize;
-        for (ch, input) in rt.stage_out.iter_mut().enumerate() {
-            for (i, sample) in input[..n].iter_mut().enumerate() {
-                *sample = 0.3 * ((i + start) as f64 * (0.031 + ch as f64 * 0.021)).sin();
-            }
-        }
-        rt.chain_out(n, Some(start as i128 * FRAME));
-        rt.fifo_frames
-    }
-
-    #[test]
-    fn follower_worker_preserves_pcm_and_phase_across_a_live_edit() {
-        use audivane_protocol::RateTarget;
-
-        for target in [RateTarget::Ratio(64), RateTarget::Rate(96_000)] {
-            let pool = pool();
-            let initial = || worker_chain(target, -1.0);
-            let mut split = initial();
-            attach(&mut split, &pool);
-            let (mut multi, mut multi_host) = test_follower(split, 44_100);
-            let (mut single, mut single_host) = test_follower(initial(), 44_100);
-            let mut audible = false;
-            for block in 0..84 {
-                if block == 56 {
-                    let next = worker_chain(target, -3.0);
-                    let mut split_next = worker_chain(target, -3.0);
-                    attach(&mut split_next, &pool);
-                    single_host.offer(next, PlaybackIdentity::default());
-                    multi_host.offer(split_next, PlaybackIdentity::default());
-                }
-                let frames = [229, 512, 113][block % 3];
-                let n = render_block(&mut multi, frames, None);
-                assert_eq!(n, render_block(&mut single, frames, None));
-                assert_eq!(
-                    multi.pending(n),
-                    single.pending(n),
-                    "target {target:?}, block {block}"
-                );
-                assert_eq!(multi.chain.input_pos(), single.chain.input_pos());
-                audible |= single.pending(n).iter().any(|v| v.abs() > 1 << 20);
-                single.advance(n);
-                multi.advance(n);
-                single_host.reap();
-                multi_host.reap();
-            }
-            assert!(audible);
-            assert_eq!(multi.swaps_done, 1);
-            assert_eq!(pool.stats().inline_runs.load(Ordering::Relaxed), 0);
-            assert_eq!(pool.stats().late_blocks.load(Ordering::Relaxed), 0);
-        }
-    }
-
-    #[test]
-    fn follower_misses_do_not_advance_warmup_or_drop_the_playing_chain() {
-        use audivane_protocol::RateTarget;
-        use std::time::Duration;
-
-        let pool = pool();
-        let playing = || worker_chain(RateTarget::Rate(96_000), -1.0);
-        let (mut active, mut swaps) = test_follower(playing(), 44_100);
-        let (mut reference, _swaps) = test_follower(playing(), 44_100);
-        let mut incoming = worker_chain(RateTarget::Rate(96_000), -3.0);
-        attach(&mut incoming, &pool);
-        swaps.offer(incoming, PlaybackIdentity::default());
-        let n = render_block(&mut active, 229, None);
-        render_block(&mut reference, 229, None);
-        assert!(matches!(active.swap, Swap::Warming { .. }));
-        active.advance(n);
-        reference.advance(n);
-
-        let n = render_block(
-            &mut active,
-            113,
-            Some(Instant::now() - Duration::from_millis(1)),
-        );
-        render_block(&mut reference, 113, None);
-        assert!(active.render_missed);
-        assert_eq!(active.pending(n), reference.pending(n));
-        assert_eq!(active.chain.input_pos(), reference.chain.input_pos());
-        assert!(matches!(active.swap, Swap::Warming { warmed: 0, .. }));
-        assert!(swaps.retired.pop().is_err());
-        assert_eq!(active.swaps_done, 0);
-    }
-
-    #[test]
-    fn follower_crossfade_keeps_blending_when_the_playing_block_finishes_late() {
-        use audivane_protocol::RateTarget;
-        use std::time::Duration;
-
-        let pool = pool();
-        let playing = || worker_chain(RateTarget::Rate(96_000), -1.0);
-        let mut outgoing = playing();
-        attach(&mut outgoing, &pool);
-        let (mut late, mut late_swaps) = test_follower(outgoing, 44_100);
-        let (mut on_time, mut on_time_swaps) = test_follower(playing(), 44_100);
-        for swaps in [&mut late_swaps, &mut on_time_swaps] {
-            swaps.offer(
-                worker_chain(RateTarget::Rate(96_000), -10.0),
-                PlaybackIdentity::default(),
-            );
-        }
-        for _ in 0..40 {
-            let n = render_block(&mut late, 113, None);
-            assert_eq!(n, render_block(&mut on_time, 113, None));
-            assert_eq!(late.pending(n), on_time.pending(n));
-            late.advance(n);
-            on_time.advance(n);
-            if matches!(late.swap, Swap::Crossfade { .. }) {
-                break;
-            }
-        }
-        assert!(matches!(late.swap, Swap::Crossfade { .. }));
-        assert!(matches!(on_time.swap, Swap::Crossfade { .. }));
-
-        // Enter the blend with a complete playing block and an expired
-        // period. Keep the outgoing worker available to catch any dispatch.
-        late.begin_render_period(Some(Instant::now() + Duration::from_secs(2)), true);
-        late.period_deadline = Some(Instant::now() - Duration::from_millis(1));
-        pool.panic_next(0);
-        let n = render_chunk(&mut late, 113);
-        assert_eq!(n, render_block(&mut on_time, 113, None));
-        assert!(matches!(late.swap, Swap::Crossfade { pos, .. } if pos == n));
-        assert_eq!(late.pending(n), on_time.pending(n));
-        assert!(late.render_missed);
-        assert!(late_swaps.retired.is_empty());
-        assert_eq!(pool.stats().panics.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn follower_crossfade_panic_restores_the_playing_chain_and_identity() {
-        test_crossfade_rollback(false);
-    }
-
-    #[test]
-    fn follower_crossfade_timeout_recovers_inline_before_the_lane_returns() {
-        test_crossfade_rollback(true);
-    }
-
-    fn test_crossfade_rollback(timeout: bool) {
-        use audivane_protocol::RateTarget;
-        use std::time::Duration;
-
-        let pool = pool();
-        let playing = || worker_chain(RateTarget::Rate(96_000), -1.0);
-        let (mut active, mut swaps) = test_follower(playing(), 44_100);
-        let (mut reference, _swaps) = test_follower(playing(), 44_100);
-        let old_identity = PlaybackIdentity { open: 3, config: 1 };
-        let next_identity = PlaybackIdentity {
-            config: 2,
-            ..old_identity
-        };
-        active.set_playback_identity(old_identity);
-        active
-            .status
-            .config_generation
-            .store(next_identity.config, Ordering::Release);
-        let mut incoming = worker_chain(RateTarget::Rate(96_000), -10.0);
-        attach(&mut incoming, &pool);
-        swaps.offer(incoming, next_identity);
-        for _ in 0..40 {
-            let n = render_block(&mut active, 229, None);
-            assert_eq!(n, render_block(&mut reference, 229, None));
-            active.advance(n);
-            reference.advance(n);
-            if matches!(active.swap, Swap::Crossfade { .. }) {
-                break;
-            }
-        }
-        assert!(matches!(active.swap, Swap::Crossfade { .. }));
-
-        let deadline = if timeout {
-            pool.stall_next(0, Duration::from_millis(500));
-            Some(Instant::now() + Duration::from_millis(50))
-        } else {
-            pool.panic_next(0);
-            None
-        };
-        for deadline in [deadline, None, None] {
-            let n = render_block(&mut active, 229, deadline);
-            assert_eq!(n, render_block(&mut reference, 229, None));
-            assert_eq!(active.pending(n), reference.pending(n));
-            assert!(active.pending(n).iter().any(|&v| v != 0));
-            assert_eq!(active.identity, old_identity);
-            active.advance(n);
-            reference.advance(n);
-        }
-        assert!(matches!(active.swap, Swap::Idle));
-        assert_eq!(active.swaps_done, 0);
-        assert_eq!(active.status.playing(), old_identity);
-        assert!(active.status.rejected(next_identity));
-        let failed = swaps.retired.pop().unwrap();
-        if timeout {
-            assert!(failed.follower_worker_pending());
-            return;
-        }
-        assert!(failed.follower_worker_poisoned());
-        active.master_valid = true;
-        assert!(active.timed_chain().is_some());
-
-        // The route was posted before control saw the rejection.
-        use crate::engine::measure::{ArmGuard, MeasureDevice, MeasureJob, Revision};
-        let revision = Arc::new(Revision::default());
-        let job = Arc::new(MeasureJob::new(
-            MeasureChain::Active,
-            true,
-            0.0,
-            0,
-            44_100,
-            vec![MeasureDevice::new(
-                Some("hw:CARD=USB,DEV=0".into()),
-                44_100,
-                96_000,
-                vec![],
-                0,
-            )],
-        ));
-        job.arm_guard
-            .set(ArmGuard {
-                epoch: revision.epoch(),
-                revision,
-                pending_main_swap: Arc::default(),
-                calibration: true,
-            })
-            .unwrap();
-        active
-            .controls
-            .measure_slot()
-            .post(Some((Arc::clone(&job), 0)));
-        active.measure.poll();
-        active.check_measurement_chain();
-        assert!(job.s0().is_none());
-        assert_eq!(job.any_fault(), MeasureFault::Precondition);
-    }
-
-    #[test]
-    fn follower_repeated_warmup_misses_land_the_edit_via_serial_fade() {
-        use audivane_protocol::RateTarget;
-        use std::time::Duration;
-
-        let pool = pool();
-        let playing = worker_chain(RateTarget::Rate(96_000), -1.0);
-        let (mut active, mut swaps) = test_follower(playing, 44_100);
-        let mut incoming = worker_chain(RateTarget::Rate(96_000), -3.0);
-        attach(&mut incoming, &pool);
-        swaps.offer(incoming, PlaybackIdentity::default());
-        let n = render_block(&mut active, 512, None);
-        active.advance(n);
-        for _ in 0..2 {
-            // The inline playing side succeeds. The incoming side reaches
-            // the tail of the two-render period without any time left.
-            let expired = Instant::now() - Duration::from_millis(1);
-            let n = render_block(&mut active, 512, Some(expired));
-            assert!(active.render_missed);
-            assert!(active.pending(n).iter().any(|&v| v != 0));
-            active.advance(n);
-        }
-        assert!(matches!(active.swap, Swap::SerialFadeOut { .. }));
-        for _ in 0..40 {
-            let n = render_block(&mut active, 512, None);
-            assert!(!active.render_missed, "either chain fits on its own");
-            active.advance(n);
-            if matches!(active.swap, Swap::Idle) {
-                break;
-            }
-        }
-        assert_eq!(active.swaps_done, 1);
-        assert!(matches!(active.swap, Swap::Idle));
-    }
-
-    #[test]
-    fn follower_split_period_retries_warmup_only_after_a_fresh_deadline() {
-        use audivane_protocol::RateTarget;
-        use std::time::Duration;
-
-        let pool = pool();
-        let (mut rt, mut swaps) =
-            test_follower(worker_chain(RateTarget::Rate(96_000), -1.0), 44_100);
-        let mut incoming = worker_chain(RateTarget::Rate(96_000), -3.0);
-        attach(&mut incoming, &pool);
-        swaps.offer(incoming, PlaybackIdentity::default());
-        let n = render_block(&mut rt, 229, None);
-        rt.advance(n);
-
-        let expired = Some(Instant::now() - Duration::from_millis(1));
-        rt.begin_render_period(expired, true);
-        for _ in 0..2 {
-            let n = render_chunk(&mut rt, 113);
-            rt.advance(n);
-        }
-        assert!(rt.render_missed);
-        assert!(matches!(
-            rt.swap,
-            Swap::Warming { warmed: 0, first_missed_period: Some(period), .. }
-                if period == rt.render_period
-        ));
-        let n = render_block(&mut rt, 113, None);
-        rt.advance(n);
-        assert!(matches!(rt.swap, Swap::Warming { warmed: 1.., .. }));
-        let n = render_block(&mut rt, 113, expired);
-        rt.advance(n);
-        assert!(matches!(rt.swap, Swap::SerialFadeOut { .. }));
-    }
-
-    #[test]
-    fn follower_serial_handover_keeps_the_old_chain_if_the_pending_lane_panics() {
-        use audivane_protocol::RateTarget;
-        use std::time::Duration;
-
-        let pool = pool();
-        let (mut rt, mut swaps) =
-            test_follower(worker_chain(RateTarget::Rate(96_000), -1.0), 44_100);
-        let old_identity = PlaybackIdentity { open: 1, config: 2 };
-        let next_identity = PlaybackIdentity {
-            config: 3,
-            ..old_identity
-        };
-        rt.set_playback_identity(old_identity);
-        rt.status
-            .config_generation
-            .store(next_identity.config, Ordering::Release);
-        let mut next = worker_chain(RateTarget::Rate(96_000), -3.0);
-        attach(&mut next, &pool);
-        swaps.offer(next, next_identity);
-        let n = render_block(&mut rt, 512, None);
-        rt.advance(n);
-
-        pool.stall_next(0, Duration::from_millis(200));
-        pool.panic_next(0);
-        let n = render_block(
-            &mut rt,
-            512,
-            Some(Instant::now() + Duration::from_millis(20)),
-        );
-        rt.advance(n);
-        let n = render_block(
-            &mut rt,
-            512,
-            Some(Instant::now() - Duration::from_millis(1)),
-        );
-        rt.advance(n);
-        assert!(matches!(rt.swap, Swap::SerialFadeOut { .. }));
-
-        let n = render_block(&mut rt, 512, None);
-        rt.advance(n);
-        assert_eq!(
-            rt.identity, old_identity,
-            "an outstanding lane must not be installed"
-        );
-        let limit = Instant::now() + Duration::from_secs(2);
-        while matches!(&rt.swap, Swap::SerialFadeOut { next, .. } if next.follower_worker_pending())
-        {
-            assert!(Instant::now() < limit);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let n = render_block(&mut rt, 512, None);
-        assert!(rt.pending(n).iter().any(|&sample| sample != 0));
-        assert_eq!(rt.identity, old_identity);
-        assert_eq!(rt.swaps_done, 0);
-        assert!(rt.status.rejected(next_identity));
-        assert!(swaps.retired.pop().unwrap().follower_worker_poisoned());
-    }
-
-    #[test]
-    fn follower_rejects_stuck_serial_handover_and_lands_newer_offer() {
-        use audivane_dsp_core::workers::{LanePool, WorkerHook};
-        use audivane_protocol::RateTarget;
-        use std::sync::mpsc;
-        use std::time::Duration;
-
-        struct HoldFirstJob(Option<mpsc::Receiver<()>>);
-
-        impl WorkerHook for HoldFirstJob {
-            fn between_jobs(&mut self) {
-                if let Some(release) = self.0.take() {
-                    let _ = release.recv_timeout(Duration::from_secs(5));
-                }
-            }
-        }
-
-        let (release, held) = mpsc::channel();
-        let held = std::sync::Mutex::new(Some(held));
-        let pool = LanePool::spawn(1, move |_| HoldFirstJob(held.lock().unwrap().take())).unwrap();
-        assert!(pool.wait_started(Duration::from_secs(2)));
-
-        let mut playing = worker_chain(RateTarget::Rate(96_000), -1.0);
-        let ActiveChain::Single(c) = &mut playing else {
-            unreachable!();
-        };
-        let playing_assigned = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        assert!(c.attach_follower_workers(&pool, &playing_assigned));
-        let (mut rt, mut swaps) = test_follower(playing, 44_100);
-        let old = PlaybackIdentity { open: 1, config: 2 };
-        let stuck = PlaybackIdentity { config: 3, ..old };
-        let newest = PlaybackIdentity { config: 4, ..old };
-        rt.set_playback_identity(old);
-        rt.status
-            .config_generation
-            .store(stuck.config, Ordering::Release);
-
-        let mut next = worker_chain(RateTarget::Rate(96_000), -3.0);
-        attach(&mut next, &pool);
-        swaps.offer(next, stuck);
-        let n = render_block(&mut rt, 512, None);
-        rt.advance(n);
-        let n = render_block(
-            &mut rt,
-            512,
-            Some(Instant::now() + Duration::from_millis(50)),
-        );
-        assert!(matches!(&rt.swap, Swap::Warming { next, .. }
-            if next.follower_worker_pending()));
-        assert!(rt.render_missed);
-        rt.advance(n);
-
-        // The playing chain can still run both lanes even once it is
-        // eligible to dispatch to the same busy worker.
-        playing_assigned.store(true, Ordering::Release);
-        let n = render_block(&mut rt, 512, None);
-        assert!(rt.render_missed);
-        assert!(rt.pending(n).iter().any(|&v| v != 0));
-        rt.advance(n);
-        let Swap::SerialFadeOut { fade, .. } = &mut rt.swap else {
-            panic!("two missed periods should select serial handover");
-        };
-        // Exercise a hold that began at the end of a latency-changing fade.
-        *fade = OutFade::new(fade.frames(), 0.0);
-
-        rt.status
-            .config_generation
-            .store(newest.config, Ordering::Release);
-        swaps.offer(worker_chain(RateTarget::Rate(96_000), -6.0), newest);
-        for _ in 0..SERIAL_LANE_HOLD_PERIODS {
-            let n = render_block(&mut rt, 512, None);
-            assert!(matches!(&rt.swap, Swap::SerialFadeOut { next, .. }
-                if next.follower_worker_pending()));
-            assert!(rt.pending(n).iter().all(|&v| v == 0));
-            rt.advance(n);
-        }
-        let n = render_block(&mut rt, 512, None);
-        assert!(rt.pending(n).iter().any(|&v| v != 0));
-        assert_eq!(rt.identity, old);
-        assert!(rt.status.rejected(stuck));
-        rt.advance(n);
-
-        for _ in 0..40 {
-            swaps.reap();
-            assert!(swaps.retired.is_empty());
-            let n = render_block(&mut rt, 512, None);
-            rt.advance(n);
-            if rt.identity == newest && matches!(rt.swap, Swap::Idle) {
-                break;
-            }
-        }
-        assert_eq!(rt.identity, newest);
-        assert_eq!(rt.swaps_done, 1);
-        swaps.reap();
-        assert!(swaps.retired.is_empty());
-        assert!(!pool.is_idle(0));
-        release.send(()).unwrap();
-    }
-
-    #[test]
-    fn follower_primes_inline_and_skips_a_demoted_worker_during_playback() {
-        use crate::engine::follower::{FollowerPcm, PcmFault, prime_device};
-        use crate::engine::workers::FollowerWorker;
-        use audivane_protocol::RateTarget;
-
-        #[derive(Default)]
-        struct Pcm {
-            frames: usize,
-            started: bool,
-        }
-        impl FollowerPcm for Pcm {
-            fn status(&mut self) -> Result<(i64, i64), PcmFault> {
-                unreachable!()
-            }
-            fn avail(&mut self) -> Result<usize, PcmFault> {
-                unreachable!()
-            }
-            fn wait(&mut self, _: u32) -> Result<bool, PcmFault> {
-                unreachable!()
-            }
-            fn write(&mut self, samples: &[i32]) -> Result<usize, PcmFault> {
-                self.frames += samples.len() / 2;
-                Ok(samples.len() / 2)
-            }
-            fn start(&mut self) -> Result<(), PcmFault> {
-                self.started = true;
-                Ok(())
-            }
-            fn needs_restart(&self) -> bool {
-                false
-            }
-        }
-
-        let pool = pool();
-        let worker = FollowerWorker::with_test_pool(Arc::clone(&pool));
-        let mut chain = worker_chain(RateTarget::Rate(96_000), -1.0);
-        let ActiveChain::Single(c) = &mut chain else {
-            unreachable!()
-        };
-        assert!(worker.attach(c));
-        let (mut rt, _swaps) = test_follower(chain, 44_100);
-        let worker = Arc::new(worker);
-        rt.set_worker(Some(Arc::clone(&worker)));
-        pool.panic_next(0);
-        let mut pcm = Pcm::default();
-        prime_device(&mut pcm, &mut rt).unwrap();
-        assert!(pcm.started && pcm.frames >= rt.p.buffer);
-        assert_eq!(pool.stats().panics.load(Ordering::Relaxed), 0);
-        assert!(!rt.chain.follower_worker_pending());
-        assert!(!rt.render_missed);
-        assert!(!rt.status.worker_can_reopen.load(Ordering::Acquire));
-
-        // The worker was ready during prime but lost priority by the next
-        // period. Neither path may hand it a lane.
-        worker.set_test_realtime(false);
-        rt.fill(rt.p.period);
-        assert_eq!(pool.stats().panics.load(Ordering::Relaxed), 0);
-        assert!(!rt.render_missed);
-    }
-
-    #[test]
-    fn follower_worker_deadline_survives_an_in_flight_lane_and_recovers() {
-        use audivane_protocol::RateTarget;
-        use std::time::Duration;
-
-        let pool = pool();
-        let mut chain = worker_chain(RateTarget::Rate(96_000), -1.0);
-        attach(&mut chain, &pool);
-        let (mut rt, _swaps) = test_follower(chain, 44_100);
-        pool.stall_next(0, Duration::from_millis(200));
-        let deadline = Instant::now() + Duration::from_millis(50);
-        let n = render_block(&mut rt, 113, Some(deadline));
-        assert!(rt.render_missed);
-        assert!(rt.pending(n).iter().all(|&v| v == 0));
-        rt.advance(n);
-
-        // Let the worker finish off the audio path, then check recovery
-        // starts at the phase the lost block left on its rational grid.
-        let limit = Instant::now() + Duration::from_secs(2);
-        while rt.chain.follower_worker_pending() {
-            assert!(Instant::now() < limit, "worker still busy after its stall");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let want = rt.chain.output_frames(229);
-        pool.panic_next(0);
-        let n = render_block(&mut rt, 229, None);
-        assert_eq!(n, want);
-        assert!(!rt.render_missed);
-        assert_eq!(pool.stats().panics.load(Ordering::Relaxed), 0);
-        assert_eq!(
-            rt.chain.input_pos(),
-            (113 + 229) % u64::from(rt.p.ratio.down)
-        );
-    }
-
-    #[test]
-    fn follower_worker_panic_silences_both_channels_and_keeps_the_frame_grid() {
-        use audivane_protocol::RateTarget;
-
-        let pool = pool();
-        let mut chain = worker_chain(RateTarget::Rate(96_000), -1.0);
-        attach(&mut chain, &pool);
-        let (mut rt, _swaps) = test_follower(chain, 44_100);
-        pool.panic_next(0);
-        for frames in [113, 229, 137] {
-            let want = rt.chain.output_frames(frames);
-            let n = render_block(&mut rt, frames, None);
-            assert_eq!(n, want);
-            assert!(rt.render_missed);
-            assert!(rt.pending(n).iter().all(|&v| v == 0));
-            rt.advance(n);
-        }
-        assert_eq!(
-            rt.chain.input_pos(),
-            (113 + 229 + 137) % u64::from(rt.p.ratio.down)
-        );
-        assert_eq!(pool.stats().panics.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn enabling_pp_triode_renders_a_single_chain_per_follower_period() {
-        check_pp_triode_swap(false);
-    }
-
-    #[test]
-    fn pp_triode_swap_keeps_the_follower_room_history_over_the_copy_budget() {
-        check_pp_triode_swap(true);
-    }
-
-    #[test]
-    fn follower_auto_same_rate_serial_swap_keeps_room_history() {
-        use crate::engine::pp_swap_tests::RENDERED_FRAMES;
-        use audivane_dsp_core::chain::{Chain, ChainSpec};
-        use audivane_dsp_core::resample::ManualConfig;
-        use audivane_protocol::{
-            ChainConfig, CircuitSolverRate, ConvolutionConfig, RateTarget, harmonics_system,
-        };
-
-        for (source, factor) in [(44_100, 4), (48_000, 16)] {
-            let ratio = RateRatio::integer(factor);
-            let period = PERIOD * factor as usize;
-            let output = source * factor;
-            let build = |solver_rate| {
-                let mut h = harmonics_system("tube_output_stage").unwrap().to_config();
-                let circuit = h.active_circuits_mut().next().unwrap();
-                circuit.solver_rate = solver_rate;
-                let mut ir = vec![0.0; 131_072];
-                ir[0] = 0.8;
-                ir[131_071] = 0.05;
-                ActiveChain::Single(Box::new(Chain::new(ChainSpec {
-                    config: ChainConfig {
-                        harmonics: Some(h),
-                        convolution: vec![ConvolutionConfig {
-                            enabled: true,
-                            ir_path: "synthetic-calibration.wav".into(),
-                            gain_db: 0.0,
-                            name: None,
-                            matrix: None,
-                            calibration: true,
-                        }],
-                        upsampler: ManualConfig {
-                            target: RateTarget::Ratio(factor),
-                            taps: 16_384,
-                            ..Default::default()
-                        }
-                        .into_upsampler_config()
-                        .unwrap(),
-                        ..ChainConfig::neutral()
-                    },
-                    sample_rate: source,
-                    channels: CHANNELS,
-                    max_block: PERIOD,
-                    irs: Some(vec![ir.clone(), ir].into()),
-                })))
-            };
-
-            let (mut tee, _host) = TeeHost::pair(CHANNELS);
-            let key = "hw:CARD=USB,DEV=0";
-            tee.add_follower(key, &EngineConfig::default()).unwrap();
-            let reader = tee.slots_mut().get_mut(key).unwrap().reader.take().unwrap();
-            let status = Arc::new(FollowerStatus::default());
-            let mut rt = FollowerRt::new(
-                FollowerParams {
-                    graph_rate: source,
-                    channels: CHANNELS,
-                    device_rate: output,
-                    period,
-                    buffer: 3 * period,
-                    ratio,
-                },
-                reader,
-                tee.shared().clone(),
-                build(CircuitSolverRate::Auto),
-                status.clone(),
-                Arc::new(FollowerControls::new(0.0, 0.0)),
-            )
-            .unwrap();
-            status.set_state(crate::engine::follower::FollowerState::Locked);
-            rt.master_valid = true;
-            status.audible.store(true, Ordering::Relaxed);
-            let identity = PlaybackIdentity { open: 2, config: 1 };
-            status
-                .config_generation
-                .store(identity.config, Ordering::Release);
-            rt.set_playback_identity(identity);
-            let (mut host, swaps) = chain_swaps();
-            rt.set_swaps(Some(swaps));
-            let initial_latency = rt.chain.latency_out_frames();
-            let mut reduced = build(CircuitSolverRate::Reduced);
-            let new_latency = reduced.latency_out_frames();
-            // Same source and DAC rates can be reopened while the builder
-            // is still working. An offer from either old identity must
-            // retire even when its shape and timing otherwise fit.
-            for stale in [
-                PlaybackIdentity {
-                    open: 1,
-                    ..identity
-                },
-                PlaybackIdentity {
-                    config: 0,
-                    ..identity
-                },
-            ] {
-                status.record_period_timing(
-                    stale,
-                    PeriodTiming {
-                        load: 1.0,
-                        stages: crate::api::StageLoad {
-                            upsampler: 0.1,
-                            circuit: 0.8,
-                            class_ab: 0.0,
-                        },
-                        reduced: true,
-                    },
-                );
-                status.note_reduced_write(stale);
-                assert!(status.take_period_timing(identity).is_none());
-                assert!(!status.reduced_written(identity));
-                host.offer(reduced, stale);
-                assert!(rt.take_chain().is_none());
-                reduced = host.retired.pop().unwrap();
-            }
-            let mut reduced = Some(reduced);
-            let mut saw_reduced_timing = false;
-            let mut muted_periods = 0;
-            for block in 0..80 {
-                if block == SWAP_BLOCK {
-                    host.offer(reduced.take().unwrap(), identity);
-                }
-                let stable = matches!(rt.swap, Swap::Idle);
-                let timing = rt.start_period_timing();
-                for channel in &mut rt.stage_out {
-                    for (i, sample) in channel[..PERIOD].iter_mut().enumerate() {
-                        let at = (block * PERIOD + i) as f64 / f64::from(source);
-                        *sample = 0.1 * (std::f64::consts::TAU * 1000.0 * at).sin();
-                    }
-                }
-                RENDERED_FRAMES.set(Some(0));
-                rt.chain_out(PERIOD, Some((block * PERIOD) as i128 * FRAME));
-                assert_eq!(RENDERED_FRAMES.replace(None), Some(PERIOD));
-                let samples = rt.pending(period);
-                assert_eq!(samples.len(), period * CHANNELS);
-                if block > SWAP_BLOCK && samples.iter().all(|&x| x == 0) {
-                    muted_periods += 1;
-                }
-                let rendered_reduced = rt.finish_period_timing(timing);
-                let measured = status.take_period_timing(identity);
-                assert!(stable || measured.is_none());
-                if rendered_reduced && !saw_reduced_timing {
-                    // Reproduce a short/restarting PCM write: timing is
-                    // visible and pressure is recorded, but applying Auto
-                    // is confirmed only by a full audible write.
-                    assert!(measured.is_some_and(|m| m.reduced));
-                    rt.note_pcm_write(rendered_reduced, false);
-                    assert!(status.take_pcm_miss(identity));
-                    assert!(!status.reduced_written(identity));
-                    status.audible.store(false, Ordering::Relaxed);
-                    saw_reduced_timing = true;
-                } else if rendered_reduced && !status.audible.load(Ordering::Relaxed) {
-                    // Restart acquisition can remain muted while the governor
-                    // continues to see render timing from the installed chain.
-                    assert!(measured.is_some_and(|m| m.reduced));
-                    rt.note_pcm_write(rendered_reduced, true);
-                    assert!(!status.reduced_written(identity));
-                    status.audible.store(true, Ordering::Relaxed);
-                } else {
-                    rt.note_pcm_write(rendered_reduced, true);
-                }
-                rt.advance(period);
-            }
-            assert_eq!(rt.params().device_rate, output);
-            assert_eq!(rt.swaps_done, 1);
-            assert!(new_latency > initial_latency && saw_reduced_timing);
-            assert!(status.reduced_written(identity));
-            assert!(muted_periods <= new_latency.div_ceil(period) + 3);
-            assert!(host.retired.pop().is_ok());
-        }
-    }
-
-    fn check_pp_triode_swap(room: bool) {
-        let (mut host, _tee) = TeeHost::pair(CHANNELS);
-        let key = "hw:CARD=USB,DEV=0";
-        host.add_follower(key, &EngineConfig::default()).unwrap();
-        let reader = host
-            .slots_mut()
-            .get_mut(key)
-            .unwrap()
-            .reader
-            .take()
-            .unwrap();
-        let mut rt = FollowerRt::new(
-            FollowerParams {
-                graph_rate: RATE,
-                channels: CHANNELS,
-                device_rate: RATE,
-                period: PERIOD,
-                buffer: 3 * PERIOD,
-                ratio: RateRatio::ONE,
-            },
-            reader,
-            host.shared().clone(),
-            chain("pp_triode_amp", room, room),
-            Arc::new(FollowerStatus::default()),
-            Arc::new(FollowerControls::new(0.0, 0.0)),
-        )
-        .unwrap();
-        let (mut host, swaps) = chain_swaps();
-        rt.set_swaps(Some(swaps));
-        let next = chain("pp_triode_amp_mismatched", room, true);
-        let warm = next.latency_out_frames() + 1024;
-        let mut incoming = Some(next);
-        check_transition("follower", warm, SWAP_BLOCK + 1, |block, input, out| {
-            if block == SWAP_BLOCK {
-                host.offer(incoming.take().unwrap(), PlaybackIdentity::default());
-            }
-            for (c, stage) in rt.stage_out.iter_mut().enumerate() {
-                for (frame, sample) in stage[..PERIOD].iter_mut().enumerate() {
-                    *sample = f64::from(input[frame * CHANNELS + c]);
-                }
-            }
-            rt.chain_out(PERIOD, Some((block * PERIOD) as i128 * FRAME));
-            out.copy_from_slice(rt.pending(PERIOD));
-            rt.advance(PERIOD);
-        });
-        assert_eq!(rt.swaps_done, 1);
-        assert!(matches!(rt.swap, Swap::Idle));
-        assert_eq!(
-            host.retired.pop().unwrap().needs_serial_circuit_handover(),
-            room
-        );
-        assert!(host.retired.pop().is_err());
-    }
-}
+mod tests;

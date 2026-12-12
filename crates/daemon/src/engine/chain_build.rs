@@ -2,6 +2,9 @@
 //! chain and the reduced fallbacks.
 use super::*;
 
+mod fallback;
+pub(crate) use fallback::build_fallback_chain;
+
 /// What the engine bypass resampler's designer builds for a pair: the
 /// resample-only chain (its exact design check first).
 pub(crate) fn bypass_chain_builder() -> bypass_design::DesignBuild<ActiveChain> {
@@ -10,7 +13,7 @@ pub(crate) fn bypass_chain_builder() -> bypass_design::DesignBuild<ActiveChain> 
     })
 }
 
-/// [`build_resample_chain`] for an output section and quantum.
+/// Build a resampling chain for an output section and quantum.
 pub(crate) fn build_resample_chain_for(
     output: audivane_protocol::OutputConfig,
     quantum: u32,
@@ -37,12 +40,31 @@ pub(crate) fn build_resample_chain_for(
     Ok(ActiveChain::Resample(Box::new(chain)))
 }
 
+#[cfg(test)]
 pub(crate) fn build_active_chain(
     cfg: &EngineConfig,
     ir_cache: &mut IrCache,
     graph_rate: u32,
     actual_ratio: RateRatio,
     current_ab_side: AbSide,
+) -> Result<(ActiveChain, Option<AbGains>, bool), EngineError> {
+    build_active_chain_for_period(
+        cfg,
+        ir_cache,
+        graph_rate,
+        actual_ratio,
+        current_ab_side,
+        None,
+    )
+}
+
+pub(super) fn build_active_chain_for_period(
+    cfg: &EngineConfig,
+    ir_cache: &mut IrCache,
+    graph_rate: u32,
+    actual_ratio: RateRatio,
+    current_ab_side: AbSide,
+    period_out: Option<u32>,
 ) -> Result<(ActiveChain, Option<AbGains>, bool), EngineError> {
     build_chain(
         cfg,
@@ -51,6 +73,7 @@ pub(crate) fn build_active_chain(
         actual_ratio,
         current_ab_side,
         true,
+        period_out,
     )
     .map_err(ActiveChainError::into_engine)
 }
@@ -87,33 +110,109 @@ fn chain_error(error: audivane_dsp_core::chain::ChainError, context: &str) -> Ac
     EngineError::new(RpcError::INVALID_PARAMS, message).into()
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_KERNEL_RATES: std::cell::RefCell<Option<audivane_dsp_core::upsampling::cpu_bench::KernelRates>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Price the realized route after construction, with the same accounting
 /// as admission. Store its callback share for the audio-thread swap decision.
-fn price_built_chain(
+pub(super) fn price_built_chain(
     chain: &mut ActiveChain,
     cfg: &EngineConfig,
     rate: u32,
     ratio: RateRatio,
+    period_out: Option<u32>,
 ) -> Result<(), ActiveChainError> {
     use crate::control::cpu_budget as cpu;
-    if ratio.is_integer() {
-        return Ok(());
+    #[cfg(test)]
+    if let Some(result) = TEST_KERNEL_RATES.with_borrow(|rates| {
+        rates
+            .as_ref()
+            .map(|rates| price_built_chain_with_rates(chain, cfg, rate, ratio, period_out, rates))
+    }) {
+        return result;
     }
     let floor;
     let rates = match cpu::measured() {
         Some(rates) => rates,
         None => {
-            floor = audivane_dsp_core::cpu_bench::KernelRates::floor();
+            floor = audivane_dsp_core::upsampling::cpu_bench::KernelRates::floor();
             &floor
         }
     };
-    let worst = cpu::realized_landing_cost(rates, cfg, rate, ratio, &chain.upsampler_callbacks())
-        .map_err(upsampler_refused)?;
+    price_built_chain_with_rates(chain, cfg, rate, ratio, period_out, rates)
+}
+
+fn price_built_chain_with_rates(
+    chain: &mut ActiveChain,
+    cfg: &EngineConfig,
+    rate: u32,
+    ratio: RateRatio,
+    period_out: Option<u32>,
+    rates: &audivane_dsp_core::upsampling::cpu_bench::KernelRates,
+) -> Result<(), ActiveChainError> {
+    use crate::control::cpu_budget as cpu;
+    let worst = cpu::realized_landing_cost(
+        rates,
+        cfg,
+        rate,
+        ratio,
+        &chain.upsampler_callbacks(),
+        period_out,
+    )
+    .map_err(upsampler_refused)?;
     if worst.load > cpu::RT_BUDGET {
         return Err(upsampler_refused(cpu::refusal(rates, &worst)));
     }
-    chain.set_swap_load(worst.load);
+    set_callback_estimate(chain, cfg, rate, ratio, period_out, &worst, false);
     Ok(())
+}
+
+/// Report the price of the effective graph, including any Circuit fallback
+/// actually built for this landing. The estimate never participates in refusal.
+pub(super) fn set_callback_estimate(
+    chain: &mut ActiveChain,
+    cfg: &EngineConfig,
+    rate: u32,
+    ratio: RateRatio,
+    period_out: Option<u32>,
+    worst: &crate::control::cpu_budget::Worst,
+    follower: bool,
+) {
+    use crate::control::cpu_budget as cpu;
+    use audivane_dsp_core::chain::SwapLoad;
+
+    let (graphs, capacity) = match chain {
+        ActiveChain::Single(chain) | ActiveChain::Resample(chain) => {
+            ([chain.config().harmonics.as_ref(), None], chain.max_block())
+        }
+        ActiveChain::Ab(chain) => (
+            [0, 1].map(|side| chain.harmonics_tap_config(side).harmonics.as_ref()),
+            chain.max_block(),
+        ),
+        ActiveChain::Bypass => return,
+    };
+    let mut load = SwapLoad {
+        base: worst.load,
+        dominant_base: worst.dominant_stage,
+        ..Default::default()
+    };
+    cpu::add_harmonics_prices(
+        &mut load,
+        graphs,
+        rate,
+        ratio,
+        cpu::callback_period(cfg, rate, ratio, period_out),
+        capacity,
+        follower,
+    );
+    match chain {
+        ActiveChain::Single(chain) | ActiveChain::Resample(chain) => chain.set_callback_load(load),
+        ActiveChain::Ab(chain) => chain.set_callback_load(load),
+        ActiveChain::Bypass => {}
+    }
 }
 
 /// Build a follower before its channel layout is known. Its caller prices
@@ -124,12 +223,12 @@ pub(super) fn build_unpriced_follower_chain(
     graph_rate: u32,
     ratio: RateRatio,
 ) -> Result<ActiveChain, ActiveChainError> {
-    build_chain(cfg, ir_cache, graph_rate, ratio, AbSide::A, false).map(|(chain, _, _)| chain)
+    build_chain(cfg, ir_cache, graph_rate, ratio, AbSide::A, false, None).map(|(chain, _, _)| chain)
 }
 
 /// Each side's combined IRs (chain A
 /// and, with A/B, chain B), exactly as loaded for the build at this graph
-/// rate, are held to the convolution guards first ([`conv_guard`]): a rate
+/// rate, are held to the convolution guards first ([`fn@conv_guard`]): a rate
 /// change, or a file replaced at the same path since the config was
 /// checked, cannot play a filter over the cap (the master's rebuild then
 /// falls back to a chain without convolution, reported in status).
@@ -140,6 +239,7 @@ fn build_chain(
     actual_ratio: RateRatio,
     current_ab_side: AbSide,
     price: bool,
+    period_out: Option<u32>,
 ) -> Result<(ActiveChain, Option<AbGains>, bool), ActiveChainError> {
     let has_effect = chain_has_effect(cfg);
     if !cfg.dsp_enabled {
@@ -246,7 +346,7 @@ fn build_chain(
         let gains = ab_chain.gains();
         let mut chain = ActiveChain::Ab(Box::new(ab_chain));
         if price {
-            price_built_chain(&mut chain, cfg, graph_rate, actual_ratio)?;
+            price_built_chain(&mut chain, cfg, graph_rate, actual_ratio, period_out)?;
         }
         return Ok((chain, Some(gains), has_effect));
     }
@@ -261,7 +361,7 @@ fn build_chain(
     let chain = Chain::try_new_with_binaural(spec, brir_a).map_err(|e| chain_error(e, "chain"))?;
     let mut chain = ActiveChain::Single(Box::new(chain));
     if price {
-        price_built_chain(&mut chain, cfg, graph_rate, actual_ratio)?;
+        price_built_chain(&mut chain, cfg, graph_rate, actual_ratio, period_out)?;
     }
     Ok((chain, None, has_effect))
 }
@@ -331,241 +431,394 @@ pub(crate) fn side_fits(
     crate::control::config::check_rational_at(field, &up, graph_rate, ratio, pipelines)
 }
 
-/// Build a reduced chain that is still valid for `actual_ratio` after
-/// [`build_active_chain`] failed for the freshly negotiated format.
-///
-/// Policy: keep as much of the requested processing as possible, because the
-/// alternative is silent playback on a stale chain or being stuck in
-/// `Switching`/`Error`.
-///
-/// 1. At a fractional or decimating ratio an upsampler itself may not run there
-///    (a preset without a rule for it, or a design over the cost limit), on
-///    either A/B side ([`rational_upsamplers_fit`]): replace it on both sides by
-///    a short safe design ([`rational_fallback_upsampler`]) and keep EQ,
-///    convolution, A/B and the rest.
-/// 2. Disable convolution on both A/B sides and rebuild (with the safe upsampler
-///    when step 1 replaced it). A missing or invalid IR at the new rate is the
-///    common failure (the per-rate cache key changes when the file or its mtime
-///    disappears), and EQ/upsampling stay intact.
-/// 3. If that still fails, build chain A's upsampler (or the safe design) with
-///    its limiter, and pitch, crossfeed and harmonics when they build: no EQ, no
-///    convolution, no A/B, at the same ratio so the resume gate's ratio check
-///    matches.
-///
-/// Returns the chain with what was given up, for status.
-pub(crate) fn build_fallback_chain(
+/// Build and price the reduced single path selected by a negotiated fallback.
+fn build_reduced_chain(
     cfg: &EngineConfig,
+    config: &ChainConfig,
     ir_cache: &mut IrCache,
     graph_rate: u32,
     actual_ratio: RateRatio,
-    current_ab_side: AbSide,
-) -> Result<(ActiveChain, Option<AbGains>, bool, String), EngineError> {
-    const REPLACED: &str = "the upsampler replaced by a short safe design";
-    let mut base = cfg.clone();
-    let mut replaced = false;
-    if rational_upsamplers_fit(cfg, graph_rate, actual_ratio).is_err() {
-        let pipelines = crate::control::config::rational_pipelines(cfg.ab.is_some());
-        let safe = rational_fallback_upsampler(graph_rate, actual_ratio, pipelines);
-        let replace = |u: &mut UpsamplerConfig| {
-            *u = UpsamplerConfig {
-                target: u.target,
-                ..safe.clone()
-            };
-        };
-        let kept = if cfg.ab.is_some() {
-            "EQ, convolution and A/B kept"
-        } else {
-            "EQ and convolution kept"
-        };
-        replace(&mut base.chain.upsampler);
-        if let Some(ab) = &mut base.ab {
-            replace(&mut ab.chain_b.upsampler);
-        }
-        replaced = true;
-        if let Ok((chain, offset, effect)) =
-            build_active_chain(&base, ir_cache, graph_rate, actual_ratio, current_ab_side)
-        {
-            return Ok((chain, offset, effect, format!("{REPLACED} ({kept})")));
-        }
-    }
-
-    let mut stripped = base.clone();
-    stripped.chain.convolution.clear();
-    if let Some(ab) = &mut stripped.ab {
-        ab.chain_b.convolution.clear();
-    }
-    // Without convolution to drop, this would rebuild the chain that
-    // already failed.
-    if stripped != base
-        && let Ok((chain, offset, effect)) = build_active_chain(
-            &stripped,
-            ir_cache,
-            graph_rate,
-            actual_ratio,
-            current_ab_side,
-        )
-    {
-        let msg = if replaced {
-            format!("{REPLACED} and convolution disabled")
-        } else {
-            "convolution disabled".to_string()
-        };
-        return Ok((chain, offset, effect, msg));
-    }
-
-    // Last resort: chain A's upsampler and limiter (a safety stage, never
-    // dropped), with pitch, crossfeed and harmonics when they build, at
-    // exactly the negotiated ratio.
-    let full = with_actual_ratio(
-        ChainConfig {
-            upsampler: base.chain.upsampler.clone(),
-            limiter: limiting(cfg.chain.clone()).limiter,
-            output: cfg.chain.output,
-            pitch: cfg.chain.pitch.clone(),
-            crossfeed: cfg.chain.crossfeed.clone(),
-            harmonics: cfg.chain.harmonics.clone(),
-            ..ChainConfig::neutral()
+    period_out: Option<u32>,
+    max_block: usize,
+) -> Result<ActiveChain, EngineError> {
+    let brir = ir_cache.brir_for(config.crossfeed.as_ref())?;
+    let chain = Chain::try_new_with_binaural(
+        ChainSpec {
+            config: config.clone(),
+            sample_rate: graph_rate,
+            channels: DEFAULT_CHANNELS,
+            max_block,
+            irs: None,
         },
-        graph_rate,
-        actual_ratio,
-        cfg.auto_solver_landing,
-    );
-    let bare = ChainConfig {
-        pitch: Default::default(),
-        crossfeed: None,
-        harmonics: None,
-        ..full.clone()
-    };
-    let given_up = |replaced: bool, extras_dropped: bool| {
-        let mut dropped = vec!["EQ", "convolution"];
-        if extras_dropped {
-            if cfg.chain.pitch.is_active() {
-                dropped.push("pitch");
-            }
-            if cfg.chain.crossfeed.as_ref().is_some_and(|c| c.is_active()) {
-                dropped.push("crossfeed");
-            }
-            if cfg.chain.harmonics.as_ref().is_some_and(|h| h.is_active()) {
-                dropped.push("harmonics");
-            }
-        }
-        let last = dropped.pop().unwrap_or_default();
-        let mut msg = if dropped.is_empty() {
-            format!("{last} disabled")
-        } else {
-            format!("{} and {last} disabled", dropped.join(", "))
-        };
-        if cfg.ab.is_some() {
-            msg.push_str(", A/B off (chain A only)");
-        }
-        if replaced {
-            msg.push_str(&format!(", {REPLACED}"));
-        }
-        msg
-    };
-    if full.is_passthrough() {
-        return Ok((ActiveChain::Bypass, None, false, given_up(replaced, false)));
-    }
-    let max_block = audivane_protocol::chain_max_block(cfg.quantum, graph_rate);
-    let build = |config: &ChainConfig, ir_cache: &mut IrCache| {
-        let brir = ir_cache.brir_for(config.crossfeed.as_ref())?;
-        Chain::try_new_with_binaural(
-            ChainSpec {
-                config: config.clone(),
-                sample_rate: graph_rate,
-                channels: DEFAULT_CHANNELS,
-                max_block,
-                irs: None,
-            },
-            brir,
-        )
-        .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, format!("invalid chain: {e}")))
-    };
-    let build_and_price =
-        |config: &ChainConfig, ir_cache: &mut IrCache| -> Result<ActiveChain, EngineError> {
-            let chain = build(config, ir_cache)?;
-            let mut chain = ActiveChain::Single(Box::new(chain));
-            let mut effective = cfg.clone();
-            effective.ab = None;
-            effective.chain = config.clone();
-            price_built_chain(&mut chain, &effective, graph_rate, actual_ratio)
-                .map_err(ActiveChainError::into_engine)?;
-            Ok(chain)
-        };
-    let mut attempts = vec![(full.clone(), replaced, false)];
-    if bare != full {
-        attempts.push((bare.clone(), replaced, true));
-    }
-    // A rational ratio the configured filter cannot run at (too long, or a
-    // preset without a rule for it): a short safe design instead, so the
-    // ratio the device was opened at still plays.
-    if !actual_ratio.is_integer() && !replaced {
-        let safe = |mut c: ChainConfig| {
-            c.upsampler = UpsamplerConfig {
-                target: c.upsampler.target,
-                ..rational_fallback_upsampler(
-                    graph_rate,
-                    actual_ratio,
-                    crate::control::config::rational_pipelines(false),
-                )
-            };
-            c
-        };
-        attempts.push((safe(full.clone()), true, false));
-        if bare != full {
-            attempts.push((safe(bare), true, true));
-        }
-    }
-    let mut last_err = None;
-    for (config, replaced, extras_dropped) in attempts {
-        match build_and_price(&config, ir_cache) {
-            Ok(chain) => {
-                return Ok((chain, None, true, given_up(replaced, extras_dropped)));
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-    Err(EngineError::new(
-        RpcError::INVALID_PARAMS,
-        format!(
-            "invalid fallback chain: {}",
-            last_err.map_or_else(String::new, |e| e.to_string())
-        ),
-    ))
+        brir,
+    )
+    .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, format!("invalid chain: {e}")))?;
+    let mut chain = ActiveChain::Single(Box::new(chain));
+    let mut effective = cfg.clone();
+    effective.ab = None;
+    effective.chain = config.clone();
+    price_built_chain(&mut chain, &effective, graph_rate, actual_ratio, period_out)
+        .map_err(ActiveChainError::into_engine)?;
+    Ok(chain)
 }
 
-/// Taps per sample at the lower of the two rates of the rational fallback
-/// design ([`rational_fallback_upsampler`]).
-pub(crate) const RATIONAL_FALLBACK_TAPS: u32 = 256;
+#[cfg(test)]
+mod callback_tests {
+    use super::*;
+    use audivane_dsp_core::convolution::conv::ROOM_CONVOLUTION_BLOCK;
+    use audivane_dsp_core::upsampling::{cpu_bench::KernelRates, design::budget::CallbackPeriod};
 
-/// The design a rational fallback chain runs from `graph_rate` at `ratio`
-/// with `pipelines` copies at once: Kaiser beta 14 with the stopband edge at
-/// the lower Nyquist (about 140 dB), [`RATIONAL_FALLBACK_TAPS`] taps per
-/// sample at the lower of the two rates (so a decimating ratio gets a kernel
-/// as sharp, relative to its output band, as an upsampling one), cut to what
-/// the rational cost limit allows. Flat (within 0.1 dB) to about 0.9 of the
-/// lower Nyquist.
-pub(crate) fn rational_fallback_upsampler(
-    graph_rate: u32,
-    ratio: RateRatio,
-    pipelines: usize,
-) -> UpsamplerConfig {
-    // Taps per input sample: scaled by in/out when decimating.
-    let per_input = (RATIONAL_FALLBACK_TAPS as u64 * u64::from(ratio.down))
-        .div_ceil(u64::from(ratio.up))
-        .max(u64::from(RATIONAL_FALLBACK_TAPS)) as usize;
-    let fits = if audivane_protocol::ratio::direct_rational_geometry(ratio) {
-        crate::control::config::max_rational_taps_per_input(graph_rate, ratio, pipelines, false)
-    } else {
-        per_input
-    };
-    audivane_dsp_core::resample::ManualConfig {
-        taps: per_input.min(fits).max(16),
-        taps_unit: audivane_protocol::TapsUnit::Input,
-        kaiser_beta: 14.0,
-        cutoff_mode: audivane_protocol::CutoffMode::NyquistStop,
-        ..audivane_dsp_core::resample::ManualConfig::default()
+    fn borderline_convolution(tag: &str) -> (std::path::PathBuf, EngineConfig, KernelRates) {
+        let path =
+            std::env::temp_dir().join(format!("avdsp-period-{tag}-{}.wav", std::process::id()));
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut wav = hound::WavWriter::create(&path, spec).unwrap();
+        wav.write_sample(0.5_f32).unwrap();
+        wav.finalize().unwrap();
+        let mut cfg = EngineConfig {
+            device: "hw:CARD=USB,DEV=0".into(),
+            quantum: 256,
+            dsp_enabled: true,
+            channel_workers: false,
+            chain: ChainConfig::neutral(),
+            ..EngineConfig::default()
+        };
+        cfg.chain
+            .convolution
+            .push(audivane_protocol::ConvolutionConfig {
+                enabled: true,
+                name: None,
+                ir_path: path.clone(),
+                gain_db: 0.0,
+                matrix: None,
+                calibration: false,
+                ir_lead: None,
+            });
+        let ratio = RateRatio::ONE;
+        let mut chain = build_unpriced_follower_chain(&cfg, &mut IrCache::new(), 48_000, ratio)
+            .ok()
+            .unwrap();
+        let period = CallbackPeriod::for_device(288, ratio);
+        assert_eq!(period.partitions(ROOM_CONVOLUTION_BLOCK), 3);
+        let mut rates = KernelRates::floor();
+        let worst = crate::control::cpu_budget::realized_landing_cost(
+            &rates,
+            &cfg,
+            48_000,
+            ratio,
+            &chain.upsampler_callbacks(),
+            Some(288),
+        )
+        .unwrap();
+        let factor = 1.0 / worst.load;
+        for (_, rate) in rates.dot.iter_mut().chain(&mut rates.spectral) {
+            *rate /= factor;
+        }
+        for (_, time) in &mut rates.fft {
+            *time *= factor;
+        }
+
+        assert!(
+            price_built_chain_with_rates(&mut chain, &cfg, 48_000, ratio, None, &rates).is_ok()
+        );
+        assert!(matches!(
+            price_built_chain_with_rates(&mut chain, &cfg, 48_000, ratio, Some(288), &rates),
+            Err(ActiveChainError::Landing(_)),
+        ));
+        (path, cfg, rates)
     }
-    .into_upsampler_config()
-    .expect("valid fallback design")
+
+    #[test]
+    fn reduced_fallback_reports_a_only_until_the_selected_pair_returns() {
+        use crate::engine::builder::tests::harness::{BuilderProcHarness, test_cfg};
+        use audivane_protocol::ipc::{AbConfig, AbHeadroom, LevelMatch};
+
+        let mut cfg = test_cfg();
+        cfg.channel_workers = false;
+        let filter = |taps| {
+            audivane_dsp_core::upsampling::resample::ManualConfig {
+                target: RateTarget::MaxRate(96_000),
+                taps,
+                ..Default::default()
+            }
+            .into_upsampler_config()
+            .unwrap()
+        };
+        cfg.chain.upsampler = filter(1024);
+        let mut b = cfg.chain.clone();
+        b.upsampler = filter(16_384);
+        cfg.chain.eq = Some(audivane_protocol::EqProfile {
+            preamp_db: 12.0,
+            ..Default::default()
+        });
+        cfg.ab = Some(AbConfig {
+            level: LevelMatch::Manual { offset_db: 12.0 },
+            headroom: AbHeadroom::Fixed { db: 3.0 },
+            ..AbConfig::chain(b)
+        });
+        let mut h = BuilderProcHarness::new(cfg);
+        h.state.ab_side = AbSide::B;
+        // At x2 B's upsampler alone exceeds the budget.
+        let mut rates = KernelRates::floor();
+        for (_, rate) in &mut rates.spectral {
+            *rate = 1.0e6;
+        }
+        TEST_KERNEL_RATES.set(Some(rates));
+        let open = h.negotiate(
+            48_000,
+            RateRatio::integer(2),
+            SinkChoice::Dsp,
+            SampleFormat::S32,
+        );
+        assert!(open.error.is_some() && !open.fatal, "{open:?}");
+        let status = h.mirror.ab_status().unwrap();
+        assert!(!status.enabled);
+        assert_eq!(status.current, Some(AbSide::A));
+        assert!(h.state.ab_gains.is_none());
+        // Reduced A must not retain the +12 dB EQ without the pair's cuts.
+        let peak = h.measure_1khz_peak_db(2);
+        assert!((peak + 6.0).abs() < 0.2, "{peak}");
+
+        // At 96 kHz neither side upsamples, so the same machine fits both.
+        let next = h.negotiate(96_000, RateRatio::ONE, SinkChoice::Dsp, SampleFormat::S32);
+        TEST_KERNEL_RATES.set(None);
+        assert!(next.error.is_none(), "{next:?}");
+        let status = h.mirror.ab_status().unwrap();
+        assert!(status.enabled);
+        assert_eq!(status.current, Some(AbSide::B));
+        assert_eq!(status.offset_db, 12.0);
+    }
+
+    #[test]
+    fn a_realized_288_frame_unity_callback_can_refuse_a_nominal_256_frame_chain() {
+        let (path, mut cfg, rates) = borderline_convolution("retained");
+        let ratio = RateRatio::ONE;
+        use crate::engine::builder::tests::harness::BuilderProcHarness;
+        use audivane_io_core::driver::EngineAudioProcessor;
+        use audivane_io_core::lifecycle::decide_rt_reopen;
+
+        cfg.outputs.keep_dac_awake = true;
+        let mut before = cfg.clone();
+        before.chain.convolution.clear();
+        let key = NegotiatedKey {
+            graph_rate: 48_000,
+            period_out: Some(288),
+            rates: None,
+            refused: Rungs::EMPTY,
+            transient: Rungs::EMPTY,
+            generation: 0,
+            session: 0,
+        };
+        TEST_KERNEL_RATES.set(Some(rates));
+        let mut edits = Vec::new();
+        for (open_sink, edit_state, edit_sink) in [
+            (SinkChoice::Dsp, EngineState::Ready, None),
+            (
+                SinkChoice::Direct,
+                EngineState::Playing,
+                Some(SinkChoice::Direct),
+            ),
+        ] {
+            let mut h = BuilderProcHarness::new(before.clone());
+            h.state.landing.key = Some(key);
+            let open = h.negotiate(48_000, ratio, open_sink, SampleFormat::S32);
+            assert!(open.error.is_none(), "{open:?}");
+            let generation = h.state.publication.config_generation();
+            let edit = h.state.apply_config_at_landing(
+                &cfg,
+                &h.mirror,
+                edit_state,
+                48_000,
+                edit_sink,
+                None,
+                None,
+                ApplyKind::CalibrationReload,
+            );
+
+            // As on the retained PCM, the idle processor takes queued edits
+            // and the handoff to DSP uses this chain without a negotiation.
+            h.proc.poll_updates(open_sink, 48_000, ratio, false);
+            assert_eq!(
+                decide_rt_reopen(
+                    to_driver_config(&cfg).desired_dsp(0),
+                    Some(key),
+                    open_sink,
+                    SinkChoice::Dsp,
+                    48_000,
+                    48_000,
+                    ratio,
+                ),
+                None
+            );
+            assert!(h.proc.has_chain_for(SinkChoice::Dsp, ratio));
+            h.proc.stream_prepared();
+            h.proc.poll_updates(SinkChoice::Dsp, 48_000, ratio, true);
+            let input = [0.0_f32; 288 * 2];
+            h.proc.process_block(
+                SinkChoice::Dsp,
+                &input,
+                &input,
+                &mut [0; 288 * 2],
+                2,
+                ratio,
+                48_000,
+                0,
+            );
+            edits.push((edit_sink, edit, h.proc.active_generation(), generation));
+        }
+        // A Direct open can build a DSP chain that the same PCM will play.
+        let mut direct = BuilderProcHarness::new(cfg.clone());
+        direct.state.landing.key = Some(key);
+        let open = direct.negotiate(48_000, ratio, SinkChoice::Direct, SampleFormat::S32);
+        let mut reopened = BuilderProcHarness::new(cfg);
+        reopened.state.landing.key = Some(key.with_period(256));
+        let nominal = reopened.negotiate(48_000, ratio, SinkChoice::Dsp, SampleFormat::S32);
+        assert!(nominal.error.is_none(), "{nominal:?}");
+        reopened.state.landing.key = Some(key);
+        let reopened = reopened.negotiate(48_000, ratio, SinkChoice::Direct, SampleFormat::S32);
+        TEST_KERNEL_RATES.set(None);
+        std::fs::remove_file(path).unwrap();
+
+        assert!(
+            edits.iter().all(|(_, edit, _, _)| edit.is_err()),
+            "calibration accepted on a retained PCM: {edits:?}; Direct opens: {open:?}, {reopened:?}"
+        );
+        for (_, edit, played, previous) in edits {
+            let error = edit.unwrap_err();
+            assert!(error.message.contains("convolution"), "{error:?}");
+            assert_eq!(played, previous);
+        }
+        for direct in [open, reopened] {
+            assert!(
+                direct
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("convolution")),
+                "{direct:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_calibration_edit_waits_for_the_pending_output_period() {
+        use crate::engine::builder::tests::harness::BuilderProcHarness;
+        use audivane_io_core::driver::EngineAudioProcessor;
+
+        const RATE: u32 = 48_000;
+        const SINK: SinkChoice = SinkChoice::Dsp;
+        let (path, cfg, rates) = borderline_convolution("new-output");
+        let ratio = RateRatio::ONE;
+        let mut before = cfg.clone();
+        before.chain.convolution.clear();
+        let old_output = to_driver_config(&before);
+        let negotiate = |h: &mut BuilderProcHarness, output: &EngineDriverConfig, period| {
+            let key = NegotiatedKey {
+                graph_rate: RATE,
+                period_out: Some(period),
+                rates: None,
+                refused: Rungs::EMPTY,
+                transient: Rungs::EMPTY,
+                generation: 0,
+                session: 0,
+            };
+            h.state.negotiated_on(
+                output,
+                key,
+                RATE,
+                ratio,
+                SINK,
+                SampleFormat::S32,
+                &h.mirror,
+                &h.ab_atomic,
+                None,
+            )
+        };
+        TEST_KERNEL_RATES.set(Some(rates));
+
+        // The driver can still report Playing before it reads the forced
+        // reopen request. A reopen of the same device also gets a new request.
+        for (change_device, pending_state) in [
+            (true, EngineState::Switching),
+            (false, EngineState::Playing),
+        ] {
+            let mut new_output = before.clone();
+            if change_device {
+                new_output.device = "hw:CARD=USB_1,DEV=0".into();
+            } else {
+                new_output.formats = vec![SampleFormat::S32];
+            }
+            let target = EngineConfig {
+                chain: cfg.chain.clone(),
+                ..new_output.clone()
+            };
+            for (old_period, new_period) in [(288, 256), (256, 288)] {
+                let mut h = BuilderProcHarness::new(before.clone());
+                let open = negotiate(&mut h, &old_output, old_period);
+                assert!(open.error.is_none(), "{open:?}");
+                h.proc.poll_updates(SINK, RATE, ratio, false);
+                let reopen = h
+                    .state
+                    .apply_config(
+                        &new_output,
+                        &h.mirror,
+                        EngineState::Playing,
+                        RATE,
+                        Some(SINK),
+                        None,
+                    )
+                    .unwrap();
+                assert!(reopen);
+
+                // An old open finishing now cannot clear the pending request.
+                let stale = negotiate(&mut h, &old_output, old_period);
+                assert!(stale.superseded, "{stale:?}");
+                let edit = h
+                    .state
+                    .apply_config_at_landing(
+                        &target,
+                        &h.mirror,
+                        pending_state,
+                        RATE,
+                        Some(SINK),
+                        None,
+                        None,
+                        ApplyKind::CalibrationReload,
+                    )
+                    .unwrap();
+                assert!(!edit.force_reopen);
+                assert_eq!(h.mirror.requested_swap_seq.load(Ordering::Acquire), 0);
+                h.proc.poll_updates(SINK, RATE, ratio, false);
+                assert_eq!(h.proc.active_generation(), 0);
+                let mut output = to_driver_config(&new_output);
+                output.output_request = h.state.output_request;
+                let open = negotiate(&mut h, &output, new_period);
+                assert!(!open.superseded, "{open:?}");
+                h.proc.poll_updates(SINK, RATE, ratio, false);
+                assert!(h.proc.is_chain_ready(SINK, ratio, open.required_chain_seq));
+                assert_eq!(Some(h.proc.active_generation()), edit.master_generation);
+
+                let latency = h.proc.conv_latency_frames(SINK);
+                if new_period == 288 {
+                    assert!(
+                        open.error
+                            .as_deref()
+                            .is_some_and(|error| error.contains("convolution")),
+                        "{open:?}"
+                    );
+                    assert_eq!(latency, 0);
+                } else {
+                    assert!(open.error.is_none(), "{open:?}");
+                    assert!(latency > 0);
+                }
+            }
+        }
+
+        TEST_KERNEL_RATES.set(None);
+        std::fs::remove_file(path).unwrap();
+    }
 }

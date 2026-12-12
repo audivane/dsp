@@ -4,6 +4,11 @@ use super::*;
 
 impl Service {
     pub(super) fn note_config_change(&self) {
+        self.structural_revision.fetch_add(1, Ordering::Relaxed);
+        self.note_level_change();
+    }
+
+    pub(super) fn note_level_change(&self) {
         self.config_gen.fetch_add(1, Ordering::Relaxed);
     }
 

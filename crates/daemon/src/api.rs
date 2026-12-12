@@ -6,7 +6,7 @@
 
 use audivane_io_core::driver::DriverGapCounters;
 use audivane_io_core::sink_volume::SinkVolumeRequest;
-pub use audivane_io_core::varispeed_rt::VarispeedHold;
+pub use audivane_io_core::varispeed::rt::VarispeedHold;
 use audivane_protocol::SampleFormat;
 use audivane_protocol::ipc::{
     AbSide, AbStatus, BypassResamplerStatus, DeviceCapabilities, EngineConfig, EngineState, Meters,
@@ -159,6 +159,21 @@ pub enum ApplyKind {
     Internal,
 }
 
+pub trait StagedChainEdit {
+    /// Build privately. False sends an edit that requires the normal apply path
+    /// (for example, an output reopen) back to the caller.
+    fn build(&mut self, plan: &RatePlan) -> Result<bool, EngineError>;
+
+    /// Check a declined replacement before returning to serialized apply.
+    fn check_fallback(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    /// Recheck the landing and publish, with the latest master levels.
+    /// On refusal the candidate remains owned by the caller.
+    fn commit(&mut self, cfg: &EngineConfig, plan: &RatePlan) -> Result<(), EngineError>;
+}
+
 /// Implemented by `engine::RealEngine`; all methods are called from
 /// non-real-time threads and may block briefly (never for audio-cycle work).
 pub trait Engine: Send + Sync + 'static {
@@ -166,6 +181,25 @@ pub trait Engine: Send + Sync + 'static {
     /// swap it in without a gap (EQ/A-B changes) or with a short mute ramp
     /// (device/rate/ratio changes). A user edit ([`ApplyKind::Edit`]).
     fn apply(&self, cfg: &EngineConfig) -> Result<(), EngineError>;
+    /// Can this fixed offset use the normal apply path without a build?
+    /// Engines with queued swaps check that every pair can receive the ramp.
+    fn can_ramp_ab_offset(&self, _cfg: &EngineConfig) -> bool {
+        true
+    }
+
+    /// Capture a filter edit for a live DSP landing, if one is available.
+    fn stage_chain_edit(
+        &self,
+        _cfg: &EngineConfig,
+    ) -> Result<Option<Box<dyn StagedChainEdit + '_>>, EngineError> {
+        Ok(None)
+    }
+
+    /// Update only the master volume, balance and mute.
+    fn apply_levels(&self, cfg: &EngineConfig) -> Result<(), EngineError> {
+        self.apply(cfg)
+    }
+
     fn apply_calibration_reload(&self, cfg: &EngineConfig) -> Result<(), EngineError> {
         self.apply(cfg)
     }
@@ -204,13 +238,21 @@ pub trait Engine: Send + Sync + 'static {
     fn set_ab_measure(&self, _epoch: u32) {}
     /// Append the measurement hops the audio thread completed since the
     /// last call to `out`. Nothing by default.
-    fn take_ab_hops(&self, _out: &mut Vec<(u64, audivane_dsp_core::ab_measure::AbHop)>) {}
+    fn take_ab_hops(&self, _out: &mut Vec<(u64, audivane_dsp_core::level::ab_measure::AbHop)>) {}
     fn snapshot(&self) -> EngineSnapshot;
     fn direct_precision_limited(&self) -> bool {
         false
     }
     fn windows_endpoint_status(&self) -> Option<audivane_protocol::ipc::WindowsEndpointStatus> {
         None
+    }
+    /// Windows: hear this input instead of the one playing. No-op by
+    /// default.
+    fn play_windows_input(
+        &self,
+        _sink: audivane_protocol::ipc::SinkChoice,
+        _source: audivane_protocol::ipc::WindowsInputSource,
+    ) {
     }
     /// Consume the latest stage timing for this installed chain.
     fn take_stage_load(&self, _chain_swap_seq: u64) -> Option<StageLoad> {
@@ -267,7 +309,7 @@ pub trait Engine: Send + Sync + 'static {
         &self,
         convs: &[audivane_protocol::ConvolutionConfig],
         rate: u32,
-    ) -> Result<Vec<audivane_dsp_core::matrix::LoadedConv>, EngineError> {
+    ) -> Result<Vec<audivane_dsp_core::convolution::matrix::LoadedConv>, EngineError> {
         crate::engine::load_conv_items(convs, &mut crate::engine::ir::IrCache::new(), rate)
     }
     /// Meters since the previous call (peak window resets on read).
@@ -281,6 +323,10 @@ pub trait Engine: Send + Sync + 'static {
     /// in output frames. 0 when that route uses the ordinary path.
     fn stage_overlap_delay_out_frames(&self) -> u32 {
         0
+    }
+    /// Advisory price for the DSP route that is playing.
+    fn cpu_projection(&self, _swap_seq: u64) -> Option<audivane_protocol::ipc::CpuProjection> {
+        None
     }
     /// Latest live spectrum frame, if any has been analysed.
     fn spectrum(&self) -> Option<Spectrum> {
@@ -337,7 +383,7 @@ pub trait Engine: Send + Sync + 'static {
     /// This machine's measured kernel rates, for the CPU admission of new
     /// upsampler settings (`control::cpu_budget`). `None` (the default, and an
     /// engine that is not running) admits everything.
-    fn cpu_rates(&self) -> Option<&'static audivane_dsp_core::cpu_bench::KernelRates> {
+    fn cpu_rates(&self) -> Option<&'static audivane_dsp_core::upsampling::cpu_bench::KernelRates> {
         None
     }
 
@@ -369,6 +415,10 @@ pub trait Engine: Send + Sync + 'static {
     /// fallback. Default: not requested.
     fn varispeed_request(&self) -> VarispeedRequest {
         VarispeedRequest::default()
+    }
+
+    fn open_endpoint_id(&self) -> Option<std::sync::Arc<str>> {
+        None
     }
 
     fn calibration_revision(&self) -> u64 {

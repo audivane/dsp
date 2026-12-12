@@ -1,24 +1,26 @@
 //! Impulse response WAV loader (`hound`) with offline arbitrary-rate
-//! resampling (`audivane_dsp_core::resample::resample_ir`, the filter kept) and per-rate cache.
+//! resampling (`audivane_dsp_core::upsampling::resample::resample_ir`, the filter kept) and per-rate cache.
 
 use crate::api::EngineError;
 use audivane_dsp_brir::Angles;
-use audivane_dsp_core::binaural::BinauralSet;
-use audivane_dsp_core::conv_safety::RowGain;
-use audivane_dsp_core::matrix::ConvIrs;
-use audivane_dsp_core::resample::resample_ir;
-use audivane_protocol::CrossfeedConfig;
+use audivane_dsp_core::convolution::matrix::ConvIrs;
+use audivane_dsp_core::convolution::safety::RowGain;
+use audivane_dsp_core::stereo::binaural::BinauralSet;
+use audivane_dsp_core::upsampling::resample::resample_ir;
 use audivane_protocol::ipc::RpcError;
+use audivane_protocol::{CalibrationIrLead, CrossfeedConfig};
 use hound::{SampleFormat, WavReader};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 #[derive(Debug, PartialEq)]
-struct DecodedIr {
-    native_rate: u32,
-    channels: Vec<Vec<f64>>,
+pub(crate) struct DecodedIr {
+    pub native_rate: u32,
+    pub channels: Vec<Vec<f64>>,
+    pub digest: String,
 }
 
 /// The decoded WAV inputs used by a chain build. Keep these independently
@@ -43,19 +45,21 @@ struct CacheKey {
     path: PathBuf,
     mtime: Option<SystemTime>,
     target_rate: u32,
+    lead: Option<CalibrationIrLead>,
 }
 
 /// Off-RT impulse response loader and per-rate resampled cache.
 #[derive(Debug, Default)]
 pub struct IrCache {
     decoded: HashMap<(PathBuf, Option<SystemTime>), Arc<DecodedIr>>,
-    resampled: HashMap<CacheKey, Vec<Vec<f64>>>,
+    resampled: HashMap<CacheKey, Arc<Vec<Vec<f64>>>>,
     build_sources: Option<ConvolutionSources>,
     /// Measured binaural sets, at the file's own rate (the stage resamples).
-    brir: Vec<BrirEntry>,
+    brir: Vec<Arc<BrirEntry>>,
+    pub(super) failed_brir: Option<BrirFile>,
     /// The convolution guards' row gains of recent combined convolutions
     /// (chain A's and B's): an edit elsewhere does not redo them.
-    row_gains: Vec<RowGainsEntry>,
+    row_gains: Vec<Arc<RowGainsEntry>>,
 }
 
 /// A memo of one loaded binaural set.
@@ -68,10 +72,31 @@ struct BrirEntry {
     set: BinauralSet,
 }
 
+/// The file as it was just before a failed load. Watching the metadata lets
+/// startup retry after a restore or completed copy without polling the decoder.
+#[derive(Debug)]
+pub(super) struct BrirFile {
+    path: PathBuf,
+    stamp: Option<(u64, Option<SystemTime>)>,
+}
+
+impl BrirFile {
+    fn stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+        let metadata = std::fs::metadata(path).ok()?;
+        metadata
+            .is_file()
+            .then(|| (metadata.len(), metadata.modified().ok()))
+    }
+
+    pub(super) fn changed(&self) -> bool {
+        Self::stamp(&self.path).is_some_and(|stamp| Some(stamp) != self.stamp)
+    }
+}
+
 /// How many binaural sets [`IrCache`] keeps.
 const BRIR_KEPT: usize = 4;
 
-/// A memo of [`audivane_dsp_core::conv_safety::row_gains`].
+/// A memo of [`audivane_dsp_core::convolution::safety::row_gains`].
 #[derive(Debug)]
 struct RowGainsEntry {
     irs: ConvIrs,
@@ -86,6 +111,18 @@ const ROW_GAINS_KEPT: usize = 4;
 impl IrCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A private cache for an edit. The audio data is shared until a new
+    /// file is loaded, so capturing it copies no impulse responses.
+    pub(super) fn for_edit(&self) -> Self {
+        Self {
+            decoded: self.decoded.clone(),
+            resampled: self.resampled.clone(),
+            brir: self.brir.clone(),
+            row_gains: self.row_gains.clone(),
+            ..Self::default()
+        }
     }
 
     /// Clear all cached IRs (e.g. if path or gain/convolution settings are reset).
@@ -115,7 +152,7 @@ impl IrCache {
     }
 
     /// The guards' gains of each output row of `irs` at `rate`
-    /// ([`audivane_dsp_core::conv_safety::row_gains`]), memoised.
+    /// ([`audivane_dsp_core::convolution::safety::row_gains`]), memoised.
     pub fn row_gains(
         &mut self,
         irs: &ConvIrs,
@@ -130,17 +167,21 @@ impl IrCache {
         {
             return hit.gains.clone();
         }
-        let gains =
-            audivane_dsp_core::conv_safety::row_gains(irs, f64::from(rate), channels, below_hz);
+        let gains = audivane_dsp_core::convolution::safety::row_gains(
+            irs,
+            f64::from(rate),
+            channels,
+            below_hz,
+        );
         if self.row_gains.len() >= ROW_GAINS_KEPT {
             self.row_gains.remove(0);
         }
-        self.row_gains.push(RowGainsEntry {
+        self.row_gains.push(Arc::new(RowGainsEntry {
             irs: irs.clone(),
             rate,
             below_hz,
             gains: gains.clone(),
-        });
+        }));
         gains
     }
 
@@ -161,9 +202,8 @@ impl IrCache {
                 "the binaural crossfeed mode needs a file (binaural_path)",
             ));
         }
-        let mtime = std::fs::metadata(&cfg.binaural_path)
-            .ok()
-            .and_then(|m| m.modified().ok());
+        let stamp = BrirFile::stamp(&cfg.binaural_path);
+        let mtime = stamp.and_then(|(_, modified)| modified);
         let (az, el) = (
             cfg.speaker_azimuth_deg.to_bits(),
             cfg.speaker_elevation_deg.to_bits(),
@@ -183,17 +223,23 @@ impl IrCache {
                 elevation_deg: cfg.speaker_elevation_deg,
             },
         )
-        .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e.to_string()))?;
+        .map_err(|e| {
+            self.failed_brir = Some(BrirFile {
+                path: cfg.binaural_path.clone(),
+                stamp,
+            });
+            EngineError::new(RpcError::INVALID_PARAMS, e.to_string())
+        })?;
         if self.brir.len() >= BRIR_KEPT {
             self.brir.remove(0);
         }
-        self.brir.push(BrirEntry {
+        self.brir.push(Arc::new(BrirEntry {
             path: cfg.binaural_path.clone(),
             mtime,
             azimuth_bits: az,
             elevation_bits: el,
             set: set.clone(),
-        });
+        }));
         Ok(Some(set))
     }
 
@@ -204,13 +250,27 @@ impl IrCache {
         path: &Path,
         target_rate: u32,
     ) -> Result<Vec<Vec<f64>>, EngineError> {
+        self.load_with_lead(path, target_rate, None, None)
+    }
+
+    pub(crate) fn load_with_lead(
+        &mut self,
+        path: &Path,
+        target_rate: u32,
+        lead: Option<CalibrationIrLead>,
+        digest: Option<&str>,
+    ) -> Result<Vec<Vec<f64>>, EngineError> {
         let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
         let rate_key = CacheKey {
             path: path.to_path_buf(),
             mtime,
             target_rate,
+            lead,
         };
         let raw = self.decoded_ir(path, mtime)?;
+        if lead.is_some_and(|lead| lead.frames > 0) {
+            check_lead_source(path, &raw, digest)?;
+        }
         if let Some(sources) = &mut self.build_sources
             && !sources
                 .0
@@ -220,19 +280,31 @@ impl IrCache {
             sources.0.push((path.to_path_buf(), Arc::clone(&raw)));
         }
         if let Some(hit) = self.resampled.get(&rate_key) {
-            return Ok(hit.clone());
+            return Ok((**hit).clone());
         }
 
-        let out_chans: Vec<Vec<f64>> = if raw.native_rate == target_rate {
-            raw.channels.clone()
-        } else {
-            raw.channels
-                .iter()
-                .map(|ch| resample_ir(ch, raw.native_rate, target_rate))
-                .collect()
+        let start = match lead {
+            Some(lead) => lead
+                .frames_exact(raw.native_rate)
+                .filter(|&start| raw.channels.iter().all(|ch| start < ch.len()))
+                .ok_or_else(|| {
+                    EngineError::new(
+                        RpcError::INVALID_PARAMS,
+                        format!(
+                            "IR '{}' no longer fits the calibration lead. Reload the bundle.",
+                            path.display()
+                        ),
+                    )
+                })?,
+            None => 0,
         };
+        let out_chans = raw
+            .channels
+            .iter()
+            .map(|ch| resample_ir(&ch[start..], raw.native_rate, target_rate))
+            .collect::<Vec<_>>();
 
-        self.resampled.insert(rate_key, out_chans.clone());
+        self.resampled.insert(rate_key, Arc::new(out_chans.clone()));
         Ok(out_chans)
     }
 
@@ -251,7 +323,24 @@ impl IrCache {
     }
 }
 
-fn decode_wav_ir(path: &Path) -> Result<DecodedIr, EngineError> {
+pub(crate) fn check_lead_source(
+    path: &Path,
+    raw: &DecodedIr,
+    digest: Option<&str>,
+) -> Result<(), EngineError> {
+    if digest != Some(raw.digest.as_str()) {
+        return Err(EngineError::new(
+            RpcError::INVALID_PARAMS,
+            format!(
+                "IR '{}' differs from the source of the calibration lead. Reload the bundle.",
+                path.display(),
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_wav_ir(path: &Path) -> Result<DecodedIr, EngineError> {
     let mut reader = WavReader::open(path).map_err(|e| {
         EngineError::new(
             RpcError::INVALID_PARAMS,
@@ -312,9 +401,19 @@ fn decode_wav_ir(path: &Path) -> Result<DecodedIr, EngineError> {
         ));
     }
 
+    let mut hash = Sha256::new();
+    hash.update(spec.sample_rate.to_le_bytes());
+    hash.update(spec.channels.to_le_bytes());
+    for channel in &channels {
+        hash.update((channel.len() as u64).to_le_bytes());
+        for sample in channel {
+            hash.update(sample.to_bits().to_le_bytes());
+        }
+    }
     Ok(DecodedIr {
         native_rate: spec.sample_rate,
         channels,
+        digest: format!("{:x}", hash.finalize()),
     })
 }
 

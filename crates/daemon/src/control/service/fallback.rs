@@ -34,33 +34,38 @@ impl Service {
         // Before the CPU is measured, the design's own fallbacks only, made
         // again once it is (the key is kept only then).
         let rates = self.engine.cpu_rates();
-        let caps = self.caps_for(requested);
-        let (last_good, tripped) = {
-            let sup = self.lock_overload();
-            (
-                sup.last_good_upsampler().cloned(),
-                sup.tripped_rates(requested).to_vec(),
-            )
-        };
-        let key = RatePlanKey::of(requested, caps.clone(), last_good.clone(), tripped.clone());
+        let key = self.rate_plan_key(requested, self.caps_for(requested));
         if rates.is_some() && self.lock_rate_plan().key.as_ref() == Some(&key) {
             return false;
         }
-        let (plan, rows) = crate::control::cpu_budget::plan_rates(
-            rates,
-            requested,
-            caps.as_ref(),
-            last_good.as_ref(),
-            &tripped,
-        );
-        let mut st = self.lock_rate_plan();
-        let changed = st.plan != plan;
-        if changed {
-            self.engine.set_rate_plan(plan.clone());
+        let candidate = RatePlanState::build(requested, rates, key);
+        if self.lock_rate_plan().plan != candidate.plan {
+            self.engine.set_rate_plan(candidate.plan.clone());
         }
-        let rows_changed = st.rows != rows;
+        self.commit_rate_plan(candidate)
+    }
+
+    pub(super) fn rate_plan_key(
+        &self,
+        requested: &EngineConfig,
+        caps: Option<audivane_protocol::ipc::DeviceCapabilities>,
+    ) -> RatePlanKey {
+        let sup = self.lock_overload();
+        RatePlanKey::of(
+            requested,
+            caps,
+            sup.last_good_upsampler().cloned(),
+            sup.tripped_rates(requested).to_vec(),
+        )
+    }
+
+    /// Expose the rows only once the engine has accepted their plan.
+    pub(super) fn commit_rate_plan(&self, candidate: RatePlanState) -> bool {
+        let mut st = self.lock_rate_plan();
+        let changed = st.plan != candidate.plan;
+        let rows_changed = st.rows != candidate.rows;
         if rows_changed {
-            for row in &rows {
+            for row in &candidate.rows {
                 if let Some(f) = &row.fallback {
                     log::info!(
                         "per-rate plan: {} falls back ({:?}, {:?}{}): the request takes {:.0}% of \
@@ -77,11 +82,7 @@ impl Service {
                 }
             }
         }
-        *st = RatePlanState {
-            key: rates.is_some().then_some(key),
-            plan,
-            rows,
-        };
+        *st = candidate;
         drop(st);
         if rows_changed {
             // Status carries the rows.
@@ -126,18 +127,6 @@ impl Service {
     /// a refused edit leaves a fallback and its notice in place. Called
     /// under the mutation lock; `kind` says whether a user edit asks.
     pub(super) fn engine_apply(&self, cfg: &EngineConfig, kind: ApplyKind) -> Result<(), RpcError> {
-        // A measurement is of one pair: a change to either side ends it
-        // before the engine rebuilds (a level change does not).
-        {
-            let run = self.lock_ab_measure();
-            if run
-                .as_ref()
-                .is_some_and(|r| Some(&r.pair) != measured_pair(cfg).as_ref())
-            {
-                drop(run);
-                self.ab_measure_end(Some("cancelled: the compared chains changed".into()));
-            }
-        }
         let effective = self.lock_overload().plan(cfg);
         let kept = self.lock_rate_plan().clone();
         self.sync_rate_plan(cfg);
@@ -152,13 +141,33 @@ impl Service {
             *self.lock_rate_plan() = kept;
             return Err(engine_error(e));
         }
+        // The measurement tick is serialized with this edit. A refusal must
+        // leave the outgoing pair and its measurement intact.
+        self.cancel_replaced_ab_measure(cfg);
+        self.commit_overload_request(cfg);
+        Ok(())
+    }
+
+    pub(super) fn cancel_replaced_ab_measure(&self, cfg: &EngineConfig) {
+        {
+            let run = self.lock_ab_measure();
+            if run
+                .as_ref()
+                .is_some_and(|r| Some(&r.pair) != measured_pair(cfg).as_ref())
+            {
+                drop(run);
+                self.ab_measure_end(Some("cancelled: the compared chains changed".into()));
+            }
+        }
+    }
+
+    pub(super) fn commit_overload_request(&self, cfg: &EngineConfig) {
         let generation = self.engine.applied_generation();
         if self.lock_overload().commit_request(cfg, generation) {
             log::info!("overload fallback ended: the engine runs the requested setting again");
             self.overload_gen.fetch_add(1, Ordering::Relaxed);
         }
         self.sync_varispeed_hold();
-        Ok(())
     }
 
     /// Give the engine the fallback's hold on varispeed (idempotent); the
@@ -255,7 +264,7 @@ impl Service {
             substituted: false,
             source_rate: snap.graph_rate,
         };
-        if sample.running && !requested.outputs.followers.is_empty() {
+        if sample.running && !requested.outputs.playing().is_empty() {
             self.engine.govern_follower_solver_rates(sample.source_rate);
         }
         let mut sample = sample;
@@ -437,6 +446,27 @@ pub(super) struct RatePlanState {
     pub(super) rows: Vec<audivane_protocol::ipc::RateAdmission>,
 }
 
+impl RatePlanState {
+    pub(super) fn build(
+        cfg: &EngineConfig,
+        rates: Option<&audivane_dsp_core::upsampling::cpu_bench::KernelRates>,
+        key: RatePlanKey,
+    ) -> Self {
+        let (plan, rows) = crate::control::cpu_budget::plan_rates(
+            rates,
+            cfg,
+            key.caps.as_ref(),
+            key.last_good.as_ref(),
+            &key.tripped,
+        );
+        Self {
+            key: rates.is_some().then_some(key),
+            plan,
+            rows,
+        }
+    }
+}
+
 /// What the per-rate plan is made from: the parts of the request it prices,
 /// the device probe, the last upsampler that ran and the rates that
 /// overloaded.
@@ -448,7 +478,7 @@ pub(super) struct RatePlanKey {
     pub(super) ab: Option<ChainConfig>,
     /// Chain A's convolution and, with a filter matrix enabled (it runs on
     /// the audio thread with the EQ before it,
-    /// [`crate::control::cpu_budget::matrix_load`]), its EQ: both price into the
+    /// [`crate::control::cpu_budget::room_convolution_load`]), its EQ: both price into the
     /// plan.
     pub(super) convolution: Vec<audivane_protocol::ConvolutionConfig>,
     pub(super) matrix_eq: Option<audivane_protocol::EqProfile>,

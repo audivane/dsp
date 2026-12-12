@@ -7,11 +7,12 @@
 
 import { useEffect, useRef, useState } from "react";
 import { parseNumber } from "../lib/format";
-import { keyStepDb, quantiseDb, stepDb, wheelStepDb, type Taper } from "../lib/taper";
+import { keyStepDb, quantiseDb, stepDb, wheelStepDb, type Taper } from "../lib/volume/taper";
 import {
   WHEEL_IDLE_MS,
   WheelAccumulator,
   attachSliderWheelGate,
+  wheelNotchPx,
   wheelDirection,
 } from "./sliderWheel";
 
@@ -39,6 +40,8 @@ export interface FineSliderProps {
   onChange: (db: number, mode: "drag" | "commit", gesture: unknown) => boolean | void;
   /** Double-click on the slider (balance: centre). */
   onReset?: () => void;
+  /** Let a discrete device choose the next available step for arrow keys. */
+  onArrowStep?: (up: boolean) => void;
   /** When the slider goes away mid-gesture (a wheel burst still waiting
    *  for its pause, a held drag), commit the gesture's last value instead
    *  of dropping it, so the caller's draft ends. Off for sliders whose
@@ -85,7 +88,7 @@ export function FineSlider(props: FineSliderProps) {
     const onWheel = (e: WheelEvent) => {
       const p = now.current;
       if (e.ctrlKey || p.disabled || p.value === null) return;
-      const dir = wheelDirection(e.deltaY, e.deltaX);
+      const dir = wheelDirection(wheelNotchPx(e));
       if (dir === 0) return;
       const ts = performance.now();
       if (!gate.canTakeWheel(ts)) {
@@ -100,7 +103,7 @@ export function FineSlider(props: FineSliderProps) {
         wheelAcc.current.reset();
         return;
       }
-      const { steps } = wheelAcc.current.push(e.deltaY, e.deltaMode, ts, e.deltaX);
+      const { steps } = wheelAcc.current.pushPx(wheelNotchPx(e), ts);
       if (steps === 0) return;
       let next = cur;
       const stepDeltaY = steps > 0 ? -1 : 1;
@@ -202,6 +205,15 @@ export function FineSlider(props: FineSliderProps) {
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (disabled) return;
+    if (props.onArrowStep) {
+      const up = e.key === "ArrowRight" || e.key === "ArrowUp";
+      const down = e.key === "ArrowLeft" || e.key === "ArrowDown";
+      if (up || down) {
+        e.preventDefault();
+        props.onArrowStep(up);
+        return;
+      }
+    }
     // A step down never ends higher, even below the reported range.
     const db = keyStepDb(e.key, e.shiftKey, value, taper, e.altKey);
     if (db === null) return;

@@ -25,6 +25,58 @@ pub struct WindowsEndpointStatus {
     pub attached: bool,
     /// Most recent connection failure, if any, during this engine's lifetime.
     pub last_error: Option<String>,
+    /// Whether the Audivane driver is installed and running. Engines that
+    /// predate this field read as `installed`.
+    #[serde(default)]
+    pub driver: WindowsDriverState,
+    /// The player outputs ("Audivane DSP", "Audivane Direct") are up.
+    #[serde(default)]
+    pub player_outputs: bool,
+    /// The sources with audio now. One is heard; the others are muted
+    /// until it stops (first come, first served) or the user plays one of
+    /// them instead ([`Call::PlayWindowsInput`]).
+    #[serde(default)]
+    pub inputs: Vec<WindowsInput>,
+}
+
+/// A source of audio on Windows.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct WindowsInput {
+    /// `dsp` or `direct`.
+    pub sink: SinkChoice,
+    pub source: WindowsInputSource,
+    /// This source plays; the others are muted.
+    pub heard: bool,
+}
+
+/// Where a Windows input comes from.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum WindowsInputSource {
+    /// The Windows outputs "DSP (Audivane)" and "Direct (Audivane)".
+    Windows,
+    /// The player outputs "Audivane DSP" and "Audivane Direct".
+    Player,
+}
+
+/// The Audivane virtual audio driver, from setup's record
+/// (`HKLM\SOFTWARE\Audivane\DriverSetup`) and the engine's attach result.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WindowsDriverState {
+    /// Running: the engine can own the Windows endpoints.
+    #[default]
+    Installed,
+    /// Setup installed the limited version (no driver). Windows outputs,
+    /// routing and endpoint volume are unavailable.
+    NotInstalled,
+    /// Setup installed the driver, but Windows does not run it now.
+    NotLoaded { reason: String },
+    /// A driver install, update or removal finishes after a restart.
+    Pending,
 }
 
 /// Stage overlap on the output route currently playing.
@@ -83,6 +135,51 @@ pub struct LoadCalibrationStatus {
     pub load_calibration_pending: bool,
 }
 
+/// The largest estimated contributor to one output's callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum CpuStage {
+    Harmonics,
+    Upsampling,
+    RoomCorrection,
+    Binaural,
+    Output,
+}
+
+/// Advisory CPU projection for the chain playing at this output's landing.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct CpuProjection {
+    /// Fraction of the callback deadline. Absent while Harmonics is being probed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub load: Option<f64>,
+    pub dominant_stage: CpuStage,
+    /// A High or Highest pin is playing and recent render load exceeded the budget.
+    pub pinned_solver_overload: bool,
+}
+
+/// Windows' shared-mode mix format on the two Audivane render endpoints.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct WindowsSharedFormat {
+    pub requested_rate: u32,
+    pub dsp: WindowsSharedEndpointFormat,
+    pub direct: WindowsSharedEndpointFormat,
+}
+
+/// The format Windows reported after the last check of this endpoint.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct WindowsSharedEndpointFormat {
+    pub rate: Option<u32>,
+    pub format: Option<String>,
+    /// Windows changed a format that Audivane had already applied.
+    pub overridden: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct Status {
@@ -91,6 +188,14 @@ pub struct Status {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub measure_run: Option<bool>,
+    /// Scoped measurement playback enforces `expect.output_pairs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub measure_output_pairs: Option<bool>,
+    /// On Windows, the open main output's endpoint ID for `expect.output_pairs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub measure_output_device: Option<String>,
     pub state: EngineState,
     pub device: String,
     /// Last error, if `state == Error` (or a recent recoverable one).
@@ -143,6 +248,10 @@ pub struct Status {
     pub xruns: u64,
     /// DSP time per cycle / cycle period, 0..1.
     pub dsp_load: f64,
+    /// Advisory CPU price for the active DSP landing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub cpu_projection: Option<CpuProjection>,
     pub dsp_enabled: bool,
     /// Enabled tilt stage in chain A (both sections of a two-section tilt),
     /// interpreted at graph_rate.
@@ -154,6 +263,12 @@ pub struct Status {
     /// Which sink currently feeds the DAC.
     pub active_sink: Option<SinkChoice>,
     pub passthrough: Passthrough,
+    /// The playing source's integer bit depth, when one stream feeds the
+    /// active sink and it is known (the player's MPRIS `native_bits`, or an
+    /// integer stream format of at most 24 bits). Omitted when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub source_bits: Option<u32>,
     pub ab: Option<AbStatus>,
     /// Each Harmonics side's output calibration for the load in use: chain
     /// A first, then chain B with A/B on (`null` for a side without an
@@ -244,6 +359,10 @@ pub struct Status {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub windows_endpoints: Option<WindowsEndpointStatus>,
+    /// Shared-mode format readback, available on Windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub windows_shared_format: Option<WindowsSharedFormat>,
     /// The fallback in effect after a DSP overload (see [`OverloadReport`]);
     /// `None` when the engine runs the config as saved.
     #[serde(default)]

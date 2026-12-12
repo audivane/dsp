@@ -234,5 +234,4 @@ impl OutCarry {
 }
 
 #[cfg(test)]
-#[path = "pcm_tests.rs"]
 mod tests;

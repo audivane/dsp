@@ -21,7 +21,7 @@ pub fn show(_display: &Display) -> bool {
     false
 }
 
-/// Knee of the perceptual volume taper (matches `app/src/lib/taper.ts::volumeTaper`):
+/// Knee of the perceptual volume taper (matches `app/src/lib/volume/taper.ts::volumeTaper`):
 /// `-40 dB..ceiling` takes the upper 80 % of the bar, `min_db..-40 dB` the lower 20 %.
 const KNEE_DB: f64 = -40.0;
 const KNEE_POS: f64 = 0.2;
@@ -33,7 +33,7 @@ pub fn is_plasma(current_desktop: Option<&str>) -> bool {
 
 /// Map a volume level in dB onto `0.0..=1.0` with the exact two-segment
 /// perceptual taper and range bounds used by the app's volume sliders
-/// (`lib/taper.ts::volumeSliderTaper`, used by TopBar, TrayPopup and Osd):
+/// (`lib/volume/taper.ts::volumeSliderTaper`, used by TopBar, TrayPopup and Osd):
 /// `min_db` (clamped to `[VOLUME_MIN_DB, ..]` and `-inf`) maps to `0.0`,
 /// `max_db` (the ceiling, capped at `VOLUME_MAX_DB`) maps to `1.0`, and when
 /// `-40 dB` lies strictly between them, `-40..ceiling` takes the top 80 %.
@@ -88,7 +88,7 @@ fn format_db(db: f64) -> String {
 }
 
 /// Plasma's icon, label and bar percent for a level: dB with a real minus
-/// sign (`"Audivane DSP · −3.0 dB"`), `"Audivane DSP · muted"` when muted, or
+/// sign (`"Audivane DSP: −3.0 dB"`), `"Audivane DSP: muted"` when muted, or
 /// the note instead of a level.
 pub fn format(
     volume_db: Option<f64>,
@@ -110,28 +110,28 @@ pub fn format(
     if let Some(n) = note.filter(|n| !n.is_empty()) {
         return Display {
             icon,
-            label: format!("Audivane DSP · {n}"),
+            label: format!("Audivane DSP: {n}"),
             percent: None,
         };
     }
     if muted {
         return Display {
             icon,
-            label: "Audivane DSP · muted".into(),
+            label: "Audivane DSP: muted".into(),
             percent: None,
         };
     }
     let Some(db) = volume_db else {
         return Display {
             icon,
-            label: "Audivane DSP · -".into(),
+            label: "Audivane DSP: -".into(),
             percent: None,
         };
     };
     let pct = (fraction * 100.0).round().clamp(0.0, 100.0) as i32;
     Display {
         icon,
-        label: format!("Audivane DSP · {}", format_db(db)),
+        label: format!("Audivane DSP: {}", format_db(db)),
         // Plasma 6's Osd::mediaPlayerVolumeChanged treats percent == 0 as muted
         // and rewrites the text to "<playerName> Muted", so 0 % goes through
         // showText directly.

@@ -1,6 +1,7 @@
 // Step rules for number fields nudged with the mouse wheel or arrow keys.
 //
-// A field with a fixed `step` moves by it (Shift: a tenth of it). A field
+// A field with a fixed `step` moves by it (Shift: `fineStep`, default a tenth
+// of it; set it to the field's displayed or stored resolution). A field
 // without one steps relative to its value: two significant digits (3000 moves
 // by 100, 0.47 by 0.01, 46 by 1), Shift one more digit. The step going down
 // is the one that lands on the same grid going up again (1000 down is 990,
@@ -10,6 +11,8 @@
 export interface NudgeRule {
   /** A fixed step (dB fields: 0.5, 0.1). Omitted: relative to the value. */
   step?: number;
+  /** The Shift step for a fixed `step` (default a tenth of it). */
+  fineStep?: number;
   min?: number;
   max?: number;
   /**
@@ -50,7 +53,9 @@ export function nudge(value: number, dir: 1 | -1, fine: boolean, rule: NudgeRule
     const next = dir > 0 ? rule.ladder.find((v) => v > value + tol) : [...rule.ladder].reverse().find((v) => v < value - tol);
     return Math.min(rule.max ?? Infinity, Math.max(rule.min ?? -Infinity, next ?? value));
   }
-  const step = rule.step !== undefined && rule.step > 0 ? (fine ? rule.step / 10 : rule.step) : relativeStep(value, dir, fine, rule);
+  const fixed = rule.step !== undefined && rule.step > 0 ? rule.step : 0;
+  const fineFixed = rule.fineStep !== undefined && rule.fineStep > 0 ? rule.fineStep : fixed / 10;
+  const step = fixed > 0 ? (fine ? fineFixed : fixed) : relativeStep(value, dir, fine, rule);
   // Off the grid (a typed 3.14 with step 0.5), the first nudge lands on the grid in its direction.
   const onGrid = Math.abs(snap(value, step) - value) < step * 1e-6;
   let next = onGrid ? snap(value + dir * step, step) : snap(dir > 0 ? Math.ceil(value / step) * step : Math.floor(value / step) * step, step);

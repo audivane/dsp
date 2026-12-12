@@ -1,0 +1,15 @@
+[package]
+name = "audivane-win-player-out-contract"
+description = "Shared-memory layout between the Audivane engine and its player output driver (Windows)"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+] }

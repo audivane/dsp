@@ -145,6 +145,8 @@ pub struct AlignControl {
     last_need_s: f64,
     /// The shrink sent, waiting for silence, ms.
     pub pending: Option<f64>,
+    /// A new master or the first follower can start from a saved alignment.
+    restore_pending: bool,
 }
 
 /// The play a need is measured over before a shrink goes to it, seconds.
@@ -160,6 +162,7 @@ impl Default for AlignControl {
             measured_s: 0.0,
             last_need_s: f64::NAN,
             pending: None,
+            restore_pending: true,
         }
     }
 }
@@ -211,12 +214,16 @@ impl AlignControl {
     /// [`expected_need_ms`]) plus [`SHRINK_MARGIN_MS`], when that is more
     /// than it has, so a follower is placed with the source it needs and
     /// never grows into it while heard. Only up: the shrink takes it down
-    /// to the measured need in silence.
+    /// to the measured need in silence. A positive estimate takes priority
+    /// over the saved alignment at startup.
     pub fn floor(&mut self, now_s: f64, expected_ms: Option<f64>) -> Option<f64> {
         if !self.need_ms.is_nan() {
             return None;
         }
         let want = shrunk_alignment_ms(expected_ms?)?;
+        if want > 0.0 {
+            self.restore_pending = false;
+        }
         if want <= self.ms {
             return None;
         }
@@ -287,13 +294,24 @@ impl AlignControl {
         *self = Self::default();
     }
 
-    /// Start from the alignment the master had with its followers before
-    /// (a restart): applied at once, grown from there as usual.
-    pub fn start_at(&mut self, now_s: f64, ms: f64) -> Option<f64> {
-        if self.ms > 0.0 || !ms.is_finite() || ms <= 0.0 {
+    /// Reconsider the saved alignment when a device starts a new path.
+    pub fn restart_restore(&mut self) {
+        self.forget_need();
+        self.restore_pending = true;
+    }
+
+    /// Use the saved alignment once per start if the estimate did not set
+    /// a floor. Any decrease from the current delay still waits for silence.
+    pub fn restore(&mut self, now_s: f64, remembered: impl FnOnce() -> Option<f64>) -> Option<f64> {
+        if !std::mem::take(&mut self.restore_pending) {
             return None;
         }
-        self.ms = ms.min(crate::engine::tee::MAX_ALIGN_MS);
+        let ms = remembered().filter(|ms| ms.is_finite())?;
+        let ms = ms.min(crate::engine::tee::MAX_ALIGN_MS);
+        if ms <= self.ms {
+            return None;
+        }
+        self.ms = ms;
         self.changed_s = now_s;
         self.next_s = now_s + 3.0;
         Some(self.ms)

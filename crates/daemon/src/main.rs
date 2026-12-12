@@ -9,7 +9,7 @@ use audivane_dsp_daemon::api::Engine;
 use audivane_dsp_daemon::control::config::{self, ConfigStore};
 use audivane_dsp_daemon::control::daemon::{Daemon, DaemonOptions};
 use audivane_dsp_daemon::control::ipc;
-use audivane_dsp_daemon::engine::waiting::{NO_ENGINE_TEXT, WaitingEngine, start_error_text};
+use audivane_dsp_daemon::engine::waiting::{NO_ENGINE_TEXT, WaitingEngine};
 use audivane_dsp_daemon::engine::{HAS_OUTPUT_DRIVER, RealEngine};
 use audivane_dsp_daemon::platform::{lifecycle, rt};
 use clap::Parser;
@@ -144,7 +144,7 @@ fn run(args: Args) -> anyhow::Result<()> {
     // plays, and there is no device to wait for.
     let mut waiting = None;
     let started = if HAS_OUTPUT_DRIVER {
-        RealEngine::start(&config).map(|engine| engine as Arc<dyn Engine>)
+        RealEngine::start_with_recovery(&config).map(|engine| engine as Arc<dyn Engine>)
     } else {
         log::warn!("waiting: {NO_ENGINE_TEXT}");
         Ok(Arc::new(WaitingEngine::new(config.clone(), NO_ENGINE_TEXT.into())) as Arc<dyn Engine>)
@@ -153,10 +153,15 @@ fn run(args: Args) -> anyhow::Result<()> {
         Ok(engine) => engine,
         Err(err) => {
             let present = config::device_present(&config.device);
-            let reason = start_error_text(&config.device, present, &err.message);
-            log::error!("cannot start the engine: {err}");
-            log::warn!("waiting: {reason}");
-            let engine = Arc::new(WaitingEngine::new(config.clone(), reason));
+            log::error!("cannot start the engine: {}", err.error);
+            let engine = Arc::new(WaitingEngine::after_start_failure(
+                config.clone(),
+                present,
+                err,
+            ));
+            if let Some(reason) = engine.snapshot().error {
+                log::warn!("waiting: {reason}");
+            }
             waiting = Some((Arc::clone(&engine), present));
             engine
         }
@@ -263,10 +268,9 @@ fn adopt_default_device(
 /// How often a waiting daemon looks for its device.
 const DEVICE_POLL: Duration = Duration::from_secs(1);
 
-/// While the engine waits for its device: once the device appears, or the
-/// user picks another one, stop the daemon and run it again so the real
-/// engine starts. A device that is present but fails to open is only retried
-/// after a device change (or a manual restart), never in a loop.
+/// Retry startup when the device becomes available or measured crossfeed
+/// can be retried. Reuse normal shutdown so a repairing edit reaches disk
+/// before startup reads the config again.
 fn watch_for_device(
     engine: Arc<WaitingEngine>,
     present_at_start: bool,
@@ -278,13 +282,12 @@ fn watch_for_device(
         .name("avdsp-device-wait".into())
         .spawn(move || {
             let mut was_present = present_at_start;
-            while !shutdown.is_requested() {
-                std::thread::sleep(DEVICE_POLL);
+            while !shutdown.wait_timeout(DEVICE_POLL) {
                 let device = engine.device();
                 let present = config::device_present(&device);
                 let changed = device != start_device;
-                if (changed && present) || (present && !was_present) {
-                    log::info!("output device {device} is available; restarting the engine");
+                if present && (changed || !was_present || engine.retry_crossfeed()) {
+                    log::info!("retrying engine startup on {device}");
                     restart.store(true, Ordering::Release);
                     shutdown.request();
                     return;

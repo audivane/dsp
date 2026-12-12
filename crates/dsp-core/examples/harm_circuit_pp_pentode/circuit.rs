@@ -152,7 +152,7 @@ impl Options {
 
 /// The core's material: a generalised Frohlich-Kennelly reversible curve
 /// with a Rayleigh irreversible part, the form of the production flux
-/// layer (`flux_transformer.rs`, its `material` table).
+/// layer (`harmonics/layer/flux/transformer.rs`, its `material` table).
 #[derive(Clone, Copy, Debug)]
 pub struct Material {
     /// Knee order `k`: `H(t) = t / (1 - |t|^k)^(1/k)` against flux over

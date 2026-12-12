@@ -10,7 +10,7 @@
 //!   runs with the user's own rights and needs no elevation.
 //!
 //! The pure parts (the task definition, the restart policy, reading the
-//! log) are built and tested on every OS; [`task`] drives Task Scheduler
+//! log) are built and tested on every OS; `task` drives Task Scheduler
 //! and exists on Windows only.
 
 use std::collections::VecDeque;

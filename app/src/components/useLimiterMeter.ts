@@ -3,8 +3,8 @@
 // in tenths of a dB so a render happens only when they change.
 
 import { useMemo, useEffect, useState } from "react";
-import { chainB } from "../lib/abPatch";
-import { headroomCovered } from "../lib/signalPath";
+import { chainB } from "../lib/ab/abPatch";
+import { headroomCovered } from "../lib/harmonics/signalPath";
 import { meterStore } from "../store/meters";
 import { useApp } from "../store/store";
 

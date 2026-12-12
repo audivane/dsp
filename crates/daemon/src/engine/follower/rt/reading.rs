@@ -6,7 +6,7 @@ use super::super::num::bits;
 use super::super::pad::{PAD_SETTLE_S, PadPlan, pad_plan};
 use super::{FollowerRt, Swap, period_seconds};
 use crate::engine::tee::{MAX_COMP_MS, decode_pos, max_comp_frames, step_frames};
-use audivane_dsp_core::drift::{BiasTracker, FRAME, Reading};
+use audivane_dsp_core::time::drift::{BiasTracker, FRAME, Reading};
 use std::sync::atomic::Ordering;
 
 /// The standard deviations of the devices' short-window reading bias a

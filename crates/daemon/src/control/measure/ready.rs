@@ -31,6 +31,7 @@ pub(super) struct Readiness {
 /// A follower's state, for an error.
 fn follower_state_text(s: &audivane_protocol::ipc::FollowerStatus) -> String {
     let what = match s.state {
+        FollowerState::Parked => "parked".to_string(),
         FollowerState::Off => "not running".to_string(),
         FollowerState::Opening => "opening its device".to_string(),
         FollowerState::Locking => "locking (muted until its drift loop locks)".to_string(),
@@ -53,7 +54,7 @@ fn follower_state_text(s: &audivane_protocol::ipc::FollowerStatus) -> String {
 
 /// Look at the engine and the routed followers: what is not ready yet,
 /// and the plan once the engine plays. An error ends the run at once
-/// (varispeed, a `bypass` route on a follower that is not at ×1).
+/// (varispeed, a parked follower or a `bypass` route on a follower that is not at ×1).
 pub(super) fn readiness(
     snap: &crate::api::EngineSnapshot,
     outputs: &audivane_protocol::ipc::OutputsStatus,
@@ -89,6 +90,9 @@ pub(super) fn readiness(
                         ));
                     }
                     devices.push(("follower".into(), f.clone(), s.device_rate));
+                }
+                Some(s) if s.state == FollowerState::Parked => {
+                    return Err(format!("follower {f} is parked"));
                 }
                 Some(s) => {
                     r.inaudible

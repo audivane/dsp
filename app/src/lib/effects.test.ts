@@ -6,7 +6,7 @@ import {
   removeLayer, withLayer,
 } from "./effects";
 import type { ChebyshevLayer, CrossfeedConfig, PitchConfig } from "../api/types";
-import { activeLayers, type LayerSettings } from "./harmonicsDevices";
+import { activeLayers, type LayerSettings } from "./harmonics/harmonicsDevices";
 
 const xf = (mode: CrossfeedConfig["mode"], cutoff_hz = 700, feed_db = 4.5): CrossfeedConfig => ({
   ...defaultCrossfeed(),
@@ -69,6 +69,10 @@ describe("harmonics", () => {
     expect(layerDiffers({ ...base, load_law: { exponent: 0.5 } }, { ...base, load_law: { exponent: 0.5, low_exponent: 0.5 } })).toBe(false);
     expect(layerDiffers({ ...base, load_law: { exponent: 0.45, low_exponent: 0.7 } }, { ...base, load_law: { exponent: 0.45 } })).toBe(true);
     expect(layerDiffers({ ...base, load_law: { exponent: 0 } }, base)).toBe(false);
+    expect(layerDiffers(
+      { ...base, load_law: { exponent: 0.5, reference: "flat_nominal" } },
+      { ...base, load_law: { exponent: 0.5 } },
+    )).toBe(true);
   });
   it("keeps a plate tap on the same donor through edits", () => {
     const base = custom([-30]).layers[0] as { kind: "chebyshev" } & ChebyshevLayer;

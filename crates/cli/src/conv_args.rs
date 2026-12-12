@@ -29,6 +29,7 @@ pub fn parse_matrix_entry(arg: &str) -> Option<MatrixEntry> {
         ir_path: PathBuf::from(path),
         channel,
         gain_db: 0.0,
+        ir_digest: None,
     })
 }
 
@@ -47,6 +48,7 @@ pub fn conv_items(
         gain_db,
         matrix,
         calibration: false,
+        ir_lead: None,
     };
     let check = |p: &Path| -> Result<()> {
         if !p.is_file() {

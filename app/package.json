@@ -1,6 +1,6 @@
 {
   "name": "audivane-dsp-ui",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "license": "AGPL-3.0-only",
   "private": true,
   "type": "module",
@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "gen:types": "node scripts/gen-types.mjs",
-    "gen:eq-fixture": "cargo run -q --manifest-path ../Cargo.toml -p audivane-dsp-ui --example eq_fixture > src/lib/__fixtures__/dsp-core-response.json",
+    "gen:eq-fixture": "cargo run -q --manifest-path ../Cargo.toml -p audivane-dsp-ui --example eq_fixture > src/lib/eq/__fixtures__/dsp-core-response.json",
     "gen:targets": "node scripts/gen-targets.mjs",
     "screenshots": "node scripts/screenshots.mjs",
     "screenshots:showcase": "node scripts/showcase.mjs",

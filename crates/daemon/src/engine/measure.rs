@@ -60,7 +60,7 @@ mod slot;
 pub const MAX_BLOCK: usize = super::tee::MAX_BLOCK_FRAMES;
 
 pub use follower::FollowerMeasure;
-pub(crate) use guard::{ArmGuard, Revision, RevisionChange};
+pub(crate) use guard::{ArmGuard, OutputPairGuard, OutputPairState, Revision, RevisionChange};
 pub use inject::{Injector, PostKeepalive};
 pub use job::{MeasureDevice, MeasureFault, MeasureJob, READING_INTERVAL_NS, Readings};
 pub use master::{BlockCtx, MasterMeasure};
@@ -68,5 +68,4 @@ pub use params::{CEILING, MUTE_RAMP_MS, STOP_FADE_MS, XFADE_MS};
 pub use slot::{MeasureSlot, NO_DEVICE};
 
 #[cfg(test)]
-#[path = "measure_tests.rs"]
-mod processor_tests;
+mod tests;

@@ -1,0 +1,36 @@
+/* ---------- sidebar ---------- */
+.side {
+  grid-area: side;
+  background: var(--panel);
+  border-right: 1px solid var(--line);
+  overflow: auto;
+  padding: 12px;
+  display: flex; flex-direction: column; gap: 2px;
+}
+.side-label { font-size: 11px; text-transform: uppercase; letter-spacing: .09em; color: var(--faint); padding: 10px 8px 6px; }
+.side-label:first-child { padding-top: 2px; }
+.nav-item { display: flex; align-items: center; gap: 4px; border-radius: 8px; padding: 2px; }
+.nav-item:hover { background: var(--panel-2); }
+.nav-item.active { background: var(--accent-soft); }
+.nav-main {
+  flex: 1; min-width: 0; text-align: left; border: 0; background: transparent; padding: 6px; border-radius: 6px;
+  display: flex; flex-direction: column;
+}
+.nav-name { font-weight: 500; }
+.nav-item.active .nav-name { color: var(--accent); }
+.nav-sub { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nav-item.off .nav-name, .nav-item.off .nav-sub { color: var(--faint); }
+.pwr-gap { width: 28px; flex: none; }
+.chev { transition: transform .15s; }
+.chev.open { transform: rotate(90deg); }
+.slots { margin: 2px 0 6px 18px; padding-left: 12px; border-left: 1px solid var(--line); display: flex; flex-direction: column; gap: 1px; }
+.slot { display: flex; align-items: center; gap: 4px; font-size: 12px; border-radius: 6px; padding-right: 6px; }
+.slot:hover { background: var(--panel-2); }
+.slot .pwr { width: 24px; height: 24px; }
+.slot-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.slot.off .slot-name { color: var(--faint); text-decoration: line-through; }
+.slot-len { color: var(--faint); font-size: 11px; }
+.link-btn { border: 0; background: transparent; color: var(--accent); text-align: left; padding: 5px 6px; font-size: 12px; border-radius: 6px; }
+.link-btn:hover { background: var(--accent-soft); }
+.side.bypassed .nav-item.stage, .side.bypassed .slots { opacity: .45; }
+.bypass-note { margin: 4px 6px 0; font-size: 12px; color: var(--ok); }

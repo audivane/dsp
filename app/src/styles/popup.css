@@ -1,0 +1,42 @@
+/* ---------- tray popup and on-screen display (their own small windows) ---------- */
+html[data-window="popup"], html[data-window="osd"] { overflow: hidden; }
+html[data-window="popup"] body, html[data-window="osd"] body { background: var(--panel); }
+.popup {
+  height: 100%; display: flex; flex-direction: column; gap: 10px; padding: 12px 14px;
+  border: 1px solid var(--line-strong); border-radius: 10px; background: var(--panel);
+}
+.popup-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 22px; }
+.popup-title { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .08em; }
+.popup-head .badge { font-size: 11px; padding: 1px 8px; }
+.popup-level { position: relative; }
+/* The slider's readout becomes the big level above it (double-click still types a value). */
+.popup-level .fine { display: flex; flex-direction: column-reverse; align-items: stretch; gap: 6px; width: 100%; }
+.popup-level .fine-slider { width: 100%; height: 26px; }
+.popup-level .fine-track { height: 6px; border-radius: 3px; }
+.popup-level .fine-knob { width: 16px; height: 16px; margin-left: -8px; }
+.popup-level .fine output { font-size: 28px; line-height: 34px; font-weight: 500; text-align: left; letter-spacing: -.01em; min-height: 34px; }
+.popup-level .fine-input { width: 120px; height: 34px; font-size: 20px; text-align: left; }
+.popup-level.muted .fine output { color: var(--muted); text-decoration: line-through; text-decoration-thickness: 1px; }
+.popup-side { position: absolute; top: 2px; right: 0; height: 32px; }
+.popup-side .icon-btn { width: 32px; height: 32px; }
+.popup-np { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 17px; }
+.popup-down { flex: 1; display: grid; place-items: center; color: var(--muted); }
+.popup-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: auto; }
+.popup-foot .link-btn { padding: 3px 6px; margin-left: -6px; }
+.popup-foot .hint { color: var(--faint); font-size: 11.5px; }
+
+/* The fallback OSD reuses .popup, .popup-head, .popup-level and .fine-track/.fine-fill. */
+.osd { gap: 8px; user-select: none; }
+.osd .popup-head { min-height: 18px; }
+.osd .fine output { cursor: default; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.osd.note .fine output { font-family: var(--font); font-size: 13.5px; line-height: 1.35; font-weight: 400; color: var(--muted); white-space: normal; min-height: 0; }
+.osd-bar { display: flex; align-items: center; height: 12px; }
+.osd-bar .fine-track { overflow: hidden; }
+.osd-bar .fine-fill { border-radius: 3px; }
+.osd .popup-level.muted .fine-fill { background: var(--faint); }
+.osd-icon { color: var(--muted); }
+.osd-icon svg.i { width: 18px; height: 18px; }
+.osd.muted .osd-icon { color: var(--bad); }
+.osd-muted-tag { font-size: 10.5px; text-transform: uppercase; letter-spacing: .07em; color: var(--bad); font-weight: 500; }
+
+.tray-panel .keys-status { display: inline-flex; flex-direction: column; gap: 6px; min-width: 0; }

@@ -16,9 +16,9 @@ use crate::engine::processor::{DaemonProcessor, MeterBank, PendingSwap, RtDspCmd
 use crate::engine::tee::TeeHost;
 use crate::engine::varispeed::VarispeedRtCmd;
 use audivane_dsp_core::chain::{Chain, ChainSpec};
-use audivane_dsp_core::drift::FRAME;
-use audivane_dsp_core::drift::sim::{DeviceModel, Rng};
-use audivane_dsp_core::varispeed::{Varispeed, VarispeedSpec};
+use audivane_dsp_core::time::drift::FRAME;
+use audivane_dsp_core::time::drift::sim::{DeviceModel, Rng};
+use audivane_dsp_core::time::varispeed::{Varispeed, VarispeedSpec};
 use audivane_io_core::driver::EngineAudioProcessor;
 use audivane_protocol::RateRatio;
 use audivane_protocol::ipc::SinkChoice;
@@ -111,7 +111,7 @@ struct Master {
         rtrb::Consumer<Box<Varispeed>>,
     ),
     /// Where its retired stretches go.
-    _stretch_recycle: rtrb::Consumer<Box<audivane_dsp_core::tempo::TempoStretch>>,
+    _stretch_recycle: rtrb::Consumer<Box<audivane_dsp_core::time::tempo::TempoStretch>>,
     /// Its measurement slot.
     measure: Arc<crate::engine::measure::MeasureSlot>,
 }
@@ -1100,6 +1100,7 @@ fn a_follower_xrun_or_unplug_never_disturbs_the_master() {
                     rig.reopen_at(back);
                 }
                 RunExit::Rebuild => panic!("rebuild"),
+                RunExit::Yielded => panic!("yielded"),
             }
         }
         rig
@@ -1187,6 +1188,28 @@ fn a_follower_follows_the_master_speed() {
     );
 }
 
+#[test]
+fn idle_zero_stream_rejoins_without_restarting_the_follower_pcm() {
+    let mut rig = Rig::new(DeviceModel::usb(0.0), follower_usb(60.0, 512, 3), 9.0);
+    rig.controls.set_keep_dac_awake(true);
+    rig.pcm.keep = true;
+    rig.start();
+    rig.run_until(3.0);
+    assert!(rig.status.snapshot().audible);
+    rig.pcm.master.pause();
+    rig.run_until(4.0);
+    let from = rig.pcm.written_audio.len();
+    let written = rig.rt().written();
+    rig.run_until(5.0);
+    assert!(rig.rt().written() > written);
+    assert!(!rig.status.snapshot().audible);
+    assert!(rig.pcm.written_audio[from..].iter().all(|&x| x == 0));
+    rig.pcm.master.resume(rig.pcm.now);
+    rig.run_until(8.0);
+    assert!(rig.status.snapshot().audible);
+    assert_eq!(rig.status.snapshot().xruns, 0);
+}
+
 /// A `bypass` job for the rig's follower (its channel 0), a second of
 /// lead-in, posted to the follower and the master.
 fn follower_job(
@@ -1233,6 +1256,7 @@ fn a_follower_step_stays_under_the_ceiling() {
     use crate::engine::measure::CEILING;
     let secs = 42.0;
     let mut rig = Rig::new(DeviceModel::usb(0.0), follower_usb(60.0, 512, 3), secs);
+    rig.controls.set_keep_dac_awake(true);
     rig.pcm.keep = true;
     rig.start();
     rig.run_until(35.0);
@@ -1464,6 +1488,7 @@ fn an_xrun_never_plays_the_convolution_tail_from_before_it() {
                 gain_db: 0.0,
                 matrix: None,
                 calibration: false,
+                ir_lead: None,
             }],
             output: OutputConfig {
                 bits: 32,
@@ -1550,6 +1575,7 @@ fn a_calibration_switched_off_mutes_its_followers() {
         master_manifest_gain_db: None,
         followers: vec![CalibrationFollower {
             device: sub.into(),
+            manifest_device: None,
             item: audivane_protocol::ConvolutionConfig {
                 name: None,
                 enabled: true,
@@ -1557,10 +1583,13 @@ fn a_calibration_switched_off_mutes_its_followers() {
                 gain_db: 0.0,
                 matrix: None,
                 calibration: true,
+                ir_lead: None,
             },
             trim_ms: 0.0,
             manifest_gain_db: None,
             restore: CalibrationRestore::default(),
+            removed: None,
+            follow_on_rejoin: false,
         }],
     });
     assert!(!muted_by_calibration(&cfg, sub));
@@ -1581,6 +1610,7 @@ fn a_probe_is_two_channels_and_survives_a_failed_open() {
     use audivane_protocol::ipc::OutputChannels;
 
     let mut caps = None;
+    let controls = Arc::new(FollowerControls::new(0.0, 0.0));
     let open = AlsaFollowerPcm::open(
         "null",
         48_000,
@@ -1589,6 +1619,7 @@ fn a_probe_is_two_channels_and_survives_a_failed_open() {
         3,
         Some(OutputChannels([2, 3])),
         &mut caps,
+        &controls,
     )
     .expect("the null PCM opens at 48 kHz");
     let probed = caps.as_ref().expect("probed");
@@ -1614,6 +1645,7 @@ fn a_probe_is_two_channels_and_survives_a_failed_open() {
         3,
         Some(OutputChannels([0, 0])),
         &mut kept,
+        &controls,
     );
     assert!(failed.is_err());
     assert!(

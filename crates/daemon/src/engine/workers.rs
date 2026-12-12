@@ -1,5 +1,5 @@
 //! The channel workers of the main output's chains
-//! ([`audivane_dsp_core::workers`]): one process-wide pool, spawned on the
+//! ([`audivane_dsp_core::chain::workers`]): one process-wide pool, spawned on the
 //! first chain that wants it, its threads made real-time at the audio
 //! thread's priority through rtkit, as the driver makes the audio thread.
 //!
@@ -18,7 +18,7 @@
 
 use super::processor::ActiveChain;
 use crate::platform::rt::{self as thread_rt, RunGuard};
-use audivane_dsp_core::workers::{LanePool, WorkerHook};
+use audivane_dsp_core::chain::workers::{LanePool, WorkerHook};
 use audivane_protocol::ipc::EngineConfig;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -49,8 +49,9 @@ static UPSAMPLER_POOL: OnceLock<Option<Arc<LanePool>>> = OnceLock::new();
 /// Most workers whose priority [`tick`] follows, including the two
 /// optional upsampling workers.
 const TRACKED: usize = 4;
-/// Kernel thread ids of the workers (0: not started, or untracked).
-static WORKER_TIDS: [AtomicI32; TRACKED] = [const { AtomicI32::new(0) }; TRACKED];
+/// Registered workers only. Serialize retry with teardown so a retry
+/// cannot outlive registration. Never locked in the worker's job loop.
+static WORKER_TIDS: [Mutex<Option<i32>>; TRACKED] = [const { Mutex::new(None) }; TRACKED];
 
 /// The pool (`None` on a single core, or when the threads cannot start).
 fn pool() -> Option<&'static Arc<LanePool>> {
@@ -116,10 +117,11 @@ impl WorkerHook for Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        if let Some(slot) = WORKER_TIDS.get(self.index) {
-            slot.store(0, Ordering::Release);
-        }
         if let Some(tid) = self.tid {
+            if let Some(slot) = WORKER_TIDS.get(self.index) {
+                *slot.lock().unwrap() = None;
+            }
+            let _ = thread_rt::demote_current_thread();
             thread_rt::unregister_helper_thread(tid);
         }
     }
@@ -129,26 +131,28 @@ impl Drop for Guard {
 /// (as the audio thread: without rtkit it runs at normal priority), and
 /// its overload guard.
 fn start(index: usize) -> Guard {
-    let tid = thread_rt::register_helper_thread();
-    if tid.is_none() {
-        log::warn!(
-            "channel worker {}: no room in the overload guard's registry",
-            index + 1
-        );
-    }
-    // Additional workers stay at normal priority if there is no slot in
-    // the signal handler's registry to demote them under overload.
-    if index == 0 || tid.is_some() {
-        if let Some(slot) = WORKER_TIDS.get(index) {
-            slot.store(thread_rt::current_tid(), Ordering::Release);
-        }
-        promote(index);
-    }
-    Guard {
+    start_worker(index, thread_rt::register_helper_thread(), promote)
+}
+
+fn start_worker(index: usize, tid: Option<i32>, promote: impl FnOnce(usize)) -> Guard {
+    let guard = Guard {
         run: RunGuard::default(),
         index,
         tid,
+    };
+    if let Some(tid) = tid {
+        debug_assert_eq!(tid, thread_rt::current_tid());
+        promote(index);
+        if let Some(slot) = WORKER_TIDS.get(index) {
+            *slot.lock().unwrap() = Some(tid);
+        }
+    } else {
+        log::warn!(
+            "channel worker {}: overload guard registry full, continuing at normal priority",
+            index + 1
+        );
     }
+    guard
 }
 
 fn promote(index: usize) {
@@ -232,10 +236,10 @@ fn tick_master_workers() {
     let audio_rt = thread_rt::thread_is_realtime(audio);
     static RETRY_AT: [AtomicU64; TRACKED] = [const { AtomicU64::new(0) }; TRACKED];
     for (i, slot) in WORKER_TIDS.iter().enumerate() {
-        let tid = slot.load(Ordering::Acquire);
-        if tid <= 0 {
+        let registered = slot.lock().unwrap();
+        let Some(tid) = *registered else {
             continue;
-        }
+        };
         let rt = thread_rt::thread_is_realtime(tid);
         if !audio_rt && rt {
             match thread_rt::demote_thread(tid) {
@@ -279,11 +283,12 @@ fn elapsed_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// Log pool counter deltas for late blocks, inline lanes and worker panics.
+/// Log pool counter deltas for late blocks, inline lanes, worker panics
+/// and split-chassis lanes not yet handed back.
 fn log_changes() {
     use std::sync::atomic::Ordering::Relaxed;
-    static SEEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-    let mut now = [0u64; 3];
+    static SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let mut now = [0u64; 4];
     for pool in [&POOL, &UPSAMPLER_POOL]
         .into_iter()
         .filter_map(|pool| pool.get().and_then(Option::as_ref))
@@ -292,8 +297,9 @@ fn log_changes() {
         now[0] = now[0].wrapping_add(s.late_blocks.load(Relaxed));
         now[1] = now[1].wrapping_add(s.inline_runs.load(Relaxed));
         now[2] = now[2].wrapping_add(s.panics.load(Relaxed));
+        now[3] = now[3].wrapping_add(s.pending_handbacks.load(Relaxed));
     }
-    let new: [u64; 3] = std::array::from_fn(|i| now[i].wrapping_sub(SEEN[i].swap(now[i], Relaxed)));
+    let new: [u64; 4] = std::array::from_fn(|i| now[i].wrapping_sub(SEEN[i].swap(now[i], Relaxed)));
     if new[0] > 0 {
         log::warn!(
             "channel workers: a deadline or inline fallback budget was missed in {} block(s)",
@@ -304,6 +310,13 @@ fn log_changes() {
         log::info!(
             "channel workers: {} lane(s) ran on the audio thread (worker still busy)",
             new[1]
+        );
+    }
+    if new[3] > 0 {
+        log::info!(
+            "channel workers: {} stereo amp callback(s) ran inline while the worker returned \
+             the previous one",
+            new[3]
         );
     }
     if new[2] > 0 {
@@ -333,14 +346,14 @@ pub(super) fn follower_worker_devices(
     cores: usize,
     master_workers: usize,
 ) -> impl Iterator<Item = &str> {
-    let reserved = 1 + master_workers + cfg.outputs.followers.len();
+    let playing = cfg.outputs.playing();
+    let reserved = 1 + master_workers + playing.len();
     let spare = if cfg.dsp_enabled && cfg.channel_workers {
         cores.saturating_sub(reserved)
     } else {
         0
     };
-    cfg.outputs
-        .followers
+    playing
         .iter()
         .filter(|f| f.enabled && f.device != cfg.device)
         .take(spare)
@@ -411,8 +424,8 @@ impl WorkerHook for FollowerGuard {
 
 impl Drop for FollowerGuard {
     fn drop(&mut self) {
-        let _ = thread_rt::demote_current_thread();
         let _state = self.priority.lock().unwrap();
+        let _ = thread_rt::demote_current_thread();
         self.worker_tid.store(0, Ordering::Release);
         if let Some(tid) = self.tid {
             thread_rt::unregister_helper_thread(tid);
@@ -436,6 +449,10 @@ impl FollowerWorker {
                 {
                     log::warn!("follower channel worker: no real-time priority: {e}");
                 }
+            } else {
+                log::warn!(
+                    "follower channel worker: overload guard registry full, continuing at normal priority"
+                );
             }
             FollowerGuard {
                 run: RunGuard::default(),
@@ -631,6 +648,12 @@ mod tests {
     }
 
     #[test]
+    fn full_helper_registry_keeps_even_the_first_worker_at_normal_priority() {
+        let guard = start_worker(0, None, |_| panic!("unregistered worker promoted"));
+        assert!(guard.tid.is_none());
+    }
+
+    #[test]
     fn follower_open_reservation_excludes_idle_demotion_through_playback() {
         let pool = LanePool::spawn(1, |_| ()).unwrap();
         assert!(pool.wait_started(Duration::from_secs(2)));
@@ -685,6 +708,12 @@ mod tests {
         );
         cfg.stage_overlap_frames = 0;
         assert!(follower_worker_devices(&cfg, 7, 3).next().is_none());
+        cfg.outputs.max_followers = 1;
+        assert!(follower_has_worker(&cfg, a, 4));
+        assert!(!follower_has_worker(&cfg, b, 10));
+        cfg.outputs.max_followers = 0;
+        assert!(follower_worker_devices(&cfg, 10, 1).next().is_none());
+        cfg.outputs.max_followers = u32::MAX;
         cfg.channel_workers = false;
         assert!(!follower_has_worker(&cfg, a, 10));
     }

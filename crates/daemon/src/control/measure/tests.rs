@@ -1,12 +1,12 @@
 //! Tests for the measurement control half.
 
-use super::check::{DeviceRoutes, check_request};
+use super::check::{DeviceRoutes, check_request, output_pair_guard};
 use super::ready::{ReadyGate, readiness};
 use super::*;
 use audivane_protocol::RateRatio;
 use audivane_protocol::ipc::{
     EngineConfig, EngineState, FollowerConfig, FollowerState, MeasureChain, MeasurePlayRequest,
-    MeasureRoute, SinkChoice,
+    MeasureRoute, OutputChannels, SinkChoice,
 };
 use std::time::{Duration, Instant};
 fn wav(channels: usize, peak: f64) -> Wav {
@@ -38,32 +38,24 @@ fn cfg() -> EngineConfig {
         device: "hw:CARD=USB,DEV=0".into(),
         ..EngineConfig::default()
     };
-    c.outputs.followers.push(FollowerConfig {
-        device: "hw:CARD=USB_1,DEV=0".into(),
-        identity: None,
-        enabled: true,
-        trim_ms: 0.0,
-        volume_db: 0.0,
-        output_channels: None,
-        follow_volume: false,
-        follow_ref_db: None,
-        chain_patch: None,
-        period_ms: None,
-    });
+    c.outputs
+        .followers
+        .push(FollowerConfig::new("hw:CARD=USB_1,DEV=0"));
     c
 }
 
 #[test]
 fn bad_requests_are_refused() {
     let c = cfg();
-    let err = |r: MeasurePlayRequest, w: Wav| check_request(&r, &c, 2, &w).unwrap_err().message;
+    let err =
+        |r: MeasurePlayRequest, w: Wav| check_request(&r, &c, None, 2, &w).unwrap_err().message;
     assert!(err(req(&[("master", 0)]), wav(1, 0.95)).contains("peaks at -0.45 dBFS"));
     // Bypass leaves 3 dB; active 1 dB.
     let x = 10f64.powf(-2.5 / 20.0);
     assert!(err(req(&[("master", 0)]), wav(1, x)).contains("above -3 dBFS"));
     let mut r = req(&[("master", 0)]);
     r.chain = MeasureChain::Active;
-    assert!(check_request(&r, &c, 2, &wav(1, x)).is_ok());
+    assert!(check_request(&r, &c, None, 2, &wav(1, x)).is_ok());
     assert!(err(req(&[("master", 2)]), wav(1, 0.5)).contains("channel 2"));
     assert!(err(req(&[("hw:CARD=X,DEV=0", 0)]), wav(1, 0.5)).contains("neither"));
     assert!(err(req(&[("master", 0), ("master", 0)]), wav(1, 0.5)).contains("twice"));
@@ -78,10 +70,103 @@ fn bad_requests_are_refused() {
     let mut c2 = cfg();
     c2.outputs.followers[0].enabled = false;
     assert!(
-        check_request(&req(&[("hw:CARD=USB_1,DEV=0", 0)]), &c2, 2, &wav(1, 0.5))
+        check_request(
+            &req(&[("hw:CARD=USB_1,DEV=0", 0)]),
+            &c2,
+            None,
+            2,
+            &wav(1, 0.5)
+        )
+        .unwrap_err()
+        .message
+        .contains("disabled")
+    );
+}
+
+#[test]
+fn a_parked_follower_cannot_be_measured_or_hold_up_the_main_output() {
+    let mut c = cfg();
+    c.outputs.max_followers = 0;
+    let file = wav(1, 0.5);
+    let r = req(&[(FOLLOWER, 0)]);
+    let error = check_request(&r, &c, None, 2, &file).unwrap_err();
+    assert_eq!(
+        error.code,
+        audivane_protocol::ipc::MeasureErrorCode::RouteInvalid
+    );
+    assert!(error.message.contains("parked"));
+    assert!(check_request(&req(&[("master", 0)]), &c, None, 2, &file).is_ok());
+
+    // The limit can change between request validation and arming.
+    let status = audivane_protocol::ipc::OutputsStatus::from_config(&c.outputs);
+    let gate = |follower| run_gate(1.0, |_| (status.clone(), routes_to(follower)));
+    assert!(gate(true).unwrap_err().contains("parked"));
+    assert!(gate(false).is_ok());
+}
+
+#[test]
+fn output_expectations_cover_every_resolved_device() {
+    let mut c = cfg();
+    let follower = c.outputs.followers[0].device.clone();
+    let routes = check_request(
+        &req(&[("master", 0), (&follower, 1)]),
+        &c,
+        None,
+        2,
+        &wav(1, 0.5),
+    )
+    .unwrap();
+    let pairs = [
+        (c.device.clone(), OutputChannels::DEFAULT),
+        (follower.clone(), OutputChannels([2, 3])),
+    ];
+    let err =
+        output_pair_guard(pairs[..1].iter().cloned().collect(), &c.device, &routes).unwrap_err();
+    assert_eq!(
+        err.code,
+        audivane_protocol::ipc::MeasureErrorCode::PreconditionFailed
+    );
+    assert!(err.message.contains(&follower));
+    let guard = output_pair_guard(pairs.into(), &c.device, &routes).unwrap();
+    assert!(
+        guard
+            .check_config(&c, Some(&c.device))
             .unwrap_err()
-            .message
-            .contains("disabled")
+            .contains(&follower)
+    );
+    c.outputs.followers[0].output_channels = Some(OutputChannels([2, 3]));
+    assert!(guard.check_config(&c, Some(&c.device)).is_ok());
+    c.output_channels = Some(OutputChannels([1, 0]));
+    assert!(
+        guard
+            .check_config(&c, Some(&c.device))
+            .unwrap_err()
+            .contains(&c.device)
+    );
+}
+
+#[test]
+fn confirmed_endpoint_id_is_distinct_from_the_configured_selector() {
+    let mut c = cfg();
+    c.device = "USB Audio".into();
+    let endpoint = "{endpoint-a}";
+    let req = req(&[(endpoint, 0)]);
+    let routes = check_request(&req, &c, Some(endpoint), 2, &wav(1, 0.5)).unwrap();
+    let guard = output_pair_guard(
+        [(endpoint.to_owned(), OutputChannels::DEFAULT)].into(),
+        endpoint,
+        &routes,
+    )
+    .unwrap();
+    assert!(guard.check_config(&c, Some("USB Audio")).is_ok());
+    assert!(guard.check_config(&c, Some("another selector")).is_err());
+    assert!(
+        output_pair_guard(
+            [("USB Audio".into(), OutputChannels::DEFAULT)].into(),
+            endpoint,
+            &routes,
+        )
+        .is_err()
     );
 }
 

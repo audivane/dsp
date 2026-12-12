@@ -15,6 +15,7 @@
 //! floor-bound circuit without a warning (an accepted gap); tests seed the
 //! timings instead.
 use super::*;
+use audivane_dsp_core::harmonics::circuit::policy::CircuitPolicy;
 use audivane_protocol::ipc::{OverloadAction, OverloadReport};
 use audivane_protocol::{CircuitSolverRate, HarmonicsCircuitModel, HarmonicsConfig};
 use std::collections::HashMap;
@@ -122,11 +123,12 @@ impl FloorOverrun {
             label: circuit.model.label(),
             tier: circuit.solver_rate.label(),
             floor: circuit.model.min_solver_rate().label(),
-            at_floor: audivane_dsp_core::harmonics_circuit::at_solver_floor(
+            at_floor: CircuitPolicy::of(
                 &circuit.model,
                 circuit.solver_rate,
                 f64::from(output_rate),
-            ),
+            )
+            .is_ok_and(|policy| policy.at_floor),
             output_rate,
             share,
         }

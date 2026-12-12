@@ -1,18 +1,21 @@
 //! Where a config plays and what it costs there: the landings, their
 //! prices, the substitutes and the fallbacks admission and the plan use.
 
-use audivane_dsp_core::cpu_bench::KernelRates;
-use audivane_dsp_core::design::{self, BuildContext, FilterDesign};
-use audivane_protocol::ipc::{DeviceCapabilities, EngineConfig, OverloadAction};
+use audivane_dsp_core::upsampling::cpu_bench::KernelRates;
+use audivane_dsp_core::upsampling::design::{self, BuildContext, FilterDesign};
+use audivane_protocol::ipc::{CpuStage, DeviceCapabilities, EngineConfig, OverloadAction};
 use audivane_protocol::{RateRatio, UpsamplerConfig};
 
 use crate::control::{ab_side, config};
 
 use super::load::{
-    Worst, binaural_load, candidate_formats, lanes, matrix_load, second_quantizer_load,
+    Worst, binaural_load, candidate_formats, lanes, room_convolution_load, second_quantizer_load,
     upsampler_load,
 };
 use super::machine::{CHANNELS, RT_BUDGET};
+
+/// Reserve five percent on estimated callback work for timing variation.
+pub(super) const CALLBACK_COST_MARGIN: f64 = 1.05;
 
 /// Every source rate of `cfg` where the engine would land it (its
 /// upsamplers, chain A and B together, priced at each): the graph rates the
@@ -154,7 +157,7 @@ pub(super) fn pick_at(
                 load: None,
             });
         };
-        let Ok(w) = landing_cost_at(k, &c, caps, rate, r, None, lanes) else {
+        let Ok(w) = landing_cost_at(k, &c, caps, rate, r, None, lanes, None) else {
             continue;
         };
         let s = Substitute {
@@ -241,8 +244,9 @@ pub(crate) fn follower_landing_cost(
     rate: u32,
     r: RateRatio,
     callbacks: Option<&[design::budget::Callback]>,
+    period_out: Option<u32>,
 ) -> Result<Worst, String> {
-    landing_cost_at(rates, cfg, None, rate, r, callbacks, 1)
+    landing_cost_at(rates, cfg, None, rate, r, callbacks, 1, period_out)
 }
 
 /// What `cfg` costs at the landing `(rate, r)`: its upsamplers (every budget
@@ -255,7 +259,7 @@ pub(super) fn landing_cost(
     rate: u32,
     r: RateRatio,
 ) -> Result<Worst, String> {
-    landing_cost_at(rates, cfg, caps, rate, r, None, lanes(cfg))
+    landing_cost_at(rates, cfg, caps, rate, r, None, lanes(cfg), None)
 }
 
 /// Price the exact callbacks that survived preparation and construction.
@@ -265,10 +269,21 @@ pub(crate) fn realized_landing_cost(
     rate: u32,
     r: RateRatio,
     callbacks: &[design::budget::Callback],
+    period_out: Option<u32>,
 ) -> Result<Worst, String> {
-    landing_cost_at(rates, cfg, None, rate, r, Some(callbacks), lanes(cfg))
+    landing_cost_at(
+        rates,
+        cfg,
+        None,
+        rate,
+        r,
+        Some(callbacks),
+        lanes(cfg),
+        period_out,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn landing_cost_at(
     rates: &KernelRates,
     cfg: &EngineConfig,
@@ -277,18 +292,21 @@ fn landing_cost_at(
     r: RateRatio,
     callbacks: Option<&[design::budget::Callback]>,
     lanes: usize,
+    period_out: Option<u32>,
 ) -> Result<Worst, String> {
     // B's filter as built: with A's bits and dither.
     let chains = ab_side::designed_chains(cfg);
     let max_block = audivane_protocol::chain_max_block(cfg.quantum, rate);
+    let callback = callback_period(cfg, rate, r, period_out);
     let mut load = 0.0;
     let mut load_b = None;
     let mut load_conv = 0.0;
+    let mut stages = [0.0; 4];
     let output_rate = r.output_rate(rate).unwrap_or(rate);
     for (i, chain) in chains.iter().enumerate() {
         let mut heaviest = if let Some(callbacks) = callbacks {
             callbacks[i]
-                .seconds(rates, rate, max_block)
+                .seconds_for_period(rates, rate, max_block, callback)
                 .map_err(|e| e.to_string())?
                 * CHANNELS as f64
         } else {
@@ -301,23 +319,26 @@ fn landing_cost_at(
                     r,
                     max_block,
                     config::rational_pipelines(cfg.ab.is_some()),
+                    callback,
                 )?);
             }
             load
         };
         heaviest /= lanes as f64;
-        // A filter matrix (and the EQ before it) runs whole on the audio
-        // thread, beside that thread's share of the upsamplers.
-        let conv = matrix_load(rates, chain, rate, max_block);
+        stages[0] += heaviest;
+        let conv = room_convolution_load(rates, chain, rate, callback, lanes);
         heaviest += conv;
-        load_conv += conv;
-        // The binaural crossfeed's four convolvers stay whole on the audio
+        load_conv += conv * CALLBACK_COST_MARGIN;
+        // The binaural crossfeed's 2x2 matrix stays whole on the audio
         // thread, like a filter matrix.
-        heaviest += binaural_load(rates, chain, rate, max_block);
+        let binaural = binaural_load(rates, chain, rate, max_block, callback);
+        stages[1] += conv;
+        stages[2] += binaural;
+        heaviest += binaural;
         if let (1, Some(ab)) = (i, &cfg.ab) {
             // An output compare's second quantizer runs with B, when
             // the format the device opens in leaves the two apart.
-            heaviest += candidate_formats(cfg, caps, output_rate)
+            let quantizer = candidate_formats(cfg, caps, output_rate)
                 .into_iter()
                 .map(|f| {
                     second_quantizer_load(
@@ -328,10 +349,13 @@ fn landing_cost_at(
                         Some(f),
                     )
                 })
-                .fold(0.0, f64::max);
-            load_b = Some(heaviest);
+                .fold(0.0, f64::max)
+                * callback.linear_factor();
+            stages[3] += quantizer;
+            heaviest += quantizer;
+            load_b = Some(heaviest * CALLBACK_COST_MARGIN);
         }
-        load += heaviest;
+        load += heaviest * CALLBACK_COST_MARGIN;
     }
     Ok(Worst {
         source_rate: rate,
@@ -340,7 +364,49 @@ fn landing_cost_at(
         lanes,
         load_b,
         load_conv,
+        dominant_stage: [
+            CpuStage::Upsampling,
+            CpuStage::RoomCorrection,
+            CpuStage::Binaural,
+            CpuStage::Output,
+        ]
+        .into_iter()
+        .zip(stages)
+        .filter(|&(_, share)| share > 0.0)
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(stage, share)| (stage, share * CALLBACK_COST_MARGIN)),
     })
+}
+
+/// Peak input work and the deadline on the graph clock. Before the PCM
+/// is open, use the period the driver will request.
+pub(crate) fn callback_period(
+    cfg: &EngineConfig,
+    rate: u32,
+    ratio: RateRatio,
+    period_out: Option<u32>,
+) -> design::budget::CallbackPeriod {
+    let follower = cfg
+        .outputs
+        .playing()
+        .iter()
+        .find(|f| f.device == cfg.device);
+    let period = period_out
+        .unwrap_or_else(|| {
+            let requested = follower.map_or_else(
+                || audivane_protocol::scaled_quantum(cfg.quantum, rate),
+                |f| {
+                    crate::engine::follower::period_graph_for(
+                        f.period_ms.unwrap_or_default(),
+                        rate,
+                        ratio,
+                    )
+                },
+            );
+            ratio.scale_to_output(requested)
+        })
+        .max(1);
+    design::budget::CallbackPeriod::for_device(period, ratio)
 }
 
 /// The heaviest landing of `cfg` ([`landing_costs`]).
@@ -368,7 +434,7 @@ pub(super) fn follower_worst_case(
     for (rate, ratio, format) in crate::engine::follower_landings(cfg, caps) {
         let capped = crate::engine::cap_dither_bits(cfg, format);
         let played = played_at_with_lanes(Some(rates), &capped, caps, rate, ratio, 1);
-        let candidate = landing_cost_at(rates, &played, caps, rate, ratio, None, 1)?;
+        let candidate = landing_cost_at(rates, &played, caps, rate, ratio, None, 1, None)?;
         if worst.as_ref().is_none_or(|w| w.load < candidate.load) {
             worst = Some(candidate);
         }

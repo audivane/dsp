@@ -4,7 +4,7 @@ use super::*;
 use crate::clock::SynchronizedIo;
 use crate::lifecycle::NegotiatedKey;
 use crate::sink_volume::SinkVolumeShared;
-use crate::varispeed_rt::{VarispeedCommandSlot, VarispeedDriverStatus};
+use audivane_io_core::varispeed::rt::{VarispeedCommandSlot, VarispeedDriverStatus};
 use audivane_protocol::ipc::{DeviceCapabilities, EngineState, RatePolicy, SinkChoice};
 use pipewire as pw;
 use std::ptr::NonNull;
@@ -23,6 +23,8 @@ unsafe impl Send for SendRawStream {}
 unsafe impl Sync for SendRawStream {}
 
 pub(crate) struct SharedEngineState {
+    #[cfg(feature = "pipewire-test-faults")]
+    pub(super) test_faults: super::test_faults::TestFaults,
     pub(crate) io: SynchronizedIo,
     pub(crate) state: AtomicU8,
     pub(crate) format: AtomicU8,
@@ -42,6 +44,7 @@ pub(crate) struct SharedEngineState {
     /// Native sample rate tracked for active Direct/DSP clients (0 = none).
     pub(crate) desired_client_rate: AtomicU32,
     pub(crate) stop: AtomicBool,
+    pub(crate) keep_dac_awake: AtomicBool,
     pub(crate) release_requested: AtomicBool,
     pub(crate) reopen_requested: AtomicBool,
     pub(crate) pipewire_loss: AtomicU64,
@@ -111,9 +114,9 @@ pub(crate) struct SharedEngineState {
     pub(crate) device_caps: Mutex<Option<DeviceCapabilities>>,
     pub(crate) open_key: Mutex<Option<NegotiatedKey>>,
     /// Opens whose graph the RT thread saw at the rate it opened for (once
-    /// per open): a pending graph move landed ([`MoveAttempts`]).
+    /// per open): a pending graph move landed ([`MoveAttempts`](audivane_io_core::rate_caps::MoveAttempts)).
     pub(crate) graph_landings: AtomicU64,
-    /// The playback session the RT thread is in ([`PlaybackSessions`]).
+    /// The playback session the RT thread is in ([`PlaybackSessions`](audivane_io_core::lifecycle::PlaybackSessions)).
     pub(crate) playback_session: AtomicU64,
     pub(crate) effective_policy: Mutex<Option<RatePolicy>>,
     /// Each sink's rates and native base on the open device
@@ -146,7 +149,7 @@ pub(crate) struct SharedEngineState {
     /// Bumped by the control thread to make the RT thread retry the open
     /// while it has no output (the device came back, or a retry is due).
     pub(crate) device_retry: AtomicU64,
-    /// The open device is no longer in the system ([`PresenceWatch`]): the
+    /// The open device is no longer in the system: the
     /// RT thread hands its output back for a reopen, also while nothing
     /// plays (when ALSA reports nothing). Written by the control thread.
     pub(crate) device_gone: AtomicBool,
@@ -168,6 +171,15 @@ pub(crate) struct ChainWarningState {
 }
 
 impl SharedEngineState {
+    /// The configured output's presence for driver startup and recovery.
+    pub(super) fn output_device_present(&self, device: &str) -> bool {
+        #[cfg(feature = "pipewire-test-faults")]
+        if self.test_faults.unplugged() {
+            return false;
+        }
+        device_present(device)
+    }
+
     pub(crate) fn pipewire_generation_lost(&self, generation: u64) -> bool {
         self.pipewire_loss.load(Ordering::Acquire) != generation
     }
@@ -198,7 +210,7 @@ impl SharedEngineState {
     }
 
     /// Whether each sink (DSP, Direct) has a stream for the playback
-    /// sessions ([`PlaybackSessions::observe`]): its node streams and a
+    /// sessions ([`PlaybackSessions::observe`](audivane_io_core::lifecycle::PlaybackSessions::observe)): its node streams and a
     /// running client feeds it. The node's flag alone is not enough (the
     /// driver group runs both nodes while either sink's stream drives it),
     /// and neither is a link (a paused client stays linked), so a paused
@@ -224,6 +236,8 @@ impl SharedEngineState {
             .desired_dsp(0)
             .resolve_ratio_for(SinkChoice::Dsp, init_rate);
         Self {
+            #[cfg(feature = "pipewire-test-faults")]
+            test_faults: super::test_faults::TestFaults::default(),
             io: SynchronizedIo::new(),
             state: AtomicU8::new(state_to_u8(EngineState::Ready)),
             format: AtomicU8::new(0),
@@ -237,6 +251,7 @@ impl SharedEngineState {
             dsp_client_running: AtomicBool::new(false),
             desired_client_rate: AtomicU32::new(0),
             stop: AtomicBool::new(false),
+            keep_dac_awake: AtomicBool::new(cfg.keep_dac_awake),
             release_requested: AtomicBool::new(false),
             reopen_requested: AtomicBool::new(false),
             pipewire_loss: AtomicU64::new(0),

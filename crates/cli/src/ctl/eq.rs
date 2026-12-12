@@ -750,7 +750,7 @@ pub(crate) fn eq_dispatch(client: &mut Client, command: EqCommand, json: bool) -
                 .unwrap_or(current.rate.default_rate);
                 // Crossfeed applies its own headroom inside the stage, so
                 // the EQ preamp covers the EQ alone.
-                audivane_dsp_core::biquad::Eq::auto_preamp_db(&profile, f64::from(rate))
+                audivane_dsp_core::eq::biquad::Eq::auto_preamp_db(&profile, f64::from(rate))
                     .map_err(anyhow::Error::msg)?
             } else {
                 db.trim()

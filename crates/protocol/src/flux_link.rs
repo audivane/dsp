@@ -537,7 +537,7 @@ mod tests {
         // flux ∝ 1/f, H3 falls about 12 dB per octave).
         let r = layer(Some(2.0)).resolved(Some(&stage(Some(1.0))));
         assert_eq!(r.calibration_hz, FLUX_MIN_CALIBRATION_HZ);
-        // The app's mirror (`app/src/lib/fluxLink.test.ts`) pins the same value.
+        // The app's mirror (`app/src/lib/harmonics/fluxLink.test.ts`) pins the same value.
         assert!(
             (r.target_h3_db - -54.78681666404873).abs() < 1e-9,
             "{}",

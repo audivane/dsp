@@ -1,7 +1,7 @@
 //! Driver snapshot telemetry and its encoding.
 
 use crate::lifecycle::NegotiatedKey;
-use crate::varispeed_rt::VarispeedDriverSnapshot;
+use crate::varispeed::rt::VarispeedDriverSnapshot;
 use audivane_protocol::ipc::{DeviceCapabilities, EngineState, RatePolicy, SinkChoice};
 use audivane_protocol::{RateRatio, SampleFormat};
 

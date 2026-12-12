@@ -3,20 +3,23 @@
 #
 #   .\build.ps1                  # Release: restore, build, sign, infverif
 #   .\build.ps1 -Configuration Debug
-#   .\build.ps1 -NoSign          # build and package without signing
-#   .\build.ps1 -DriverVersion 1.0.0.0   # pin the INF DriverVer version
+#   .\build.ps1 -NoSign          # build and package with an unsigned catalog
+#   .\build.ps1 -DriverVersion 2026.1211.930.0   # pin the INF DriverVer version
 #
 # Output: out\package\ (AudivaneDsp.sys, .inf, .cat), ready for
 # scripts\install.ps1. Signing uses the local test certificate from
-# scripts\test-cert.ps1 (needs an elevated shell the first time).
+# scripts\test-cert.ps1 (needs an elevated shell the first time). A -NoSign
+# package is what local test installers embed (setup signs its catalog on
+# each machine) and what new-submission-cab.ps1 packs.
 
 [CmdletBinding()]
 param(
     [ValidateSet('Release', 'Debug')]
     [string]$Configuration = 'Release',
     [switch]$NoSign,
-    # DriverVer version, for example 1.0.0.0. Default: derived from the
-    # build time.
+    # DriverVer version. Default: the UTC build time as
+    # <yyyy>.<MMdd>.<HHmm>.<ss>, so every later build of any signing mode
+    # outranks every earlier one and upgrades never need a manual step.
     [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')]
     [string]$DriverVersion
 )
@@ -67,7 +70,12 @@ $msbuild = & $vswhere -products * -latest -requires Microsoft.Component.MSBuild 
 if (-not $msbuild) { throw 'MSBuild not found' }
 $msbuildArgs = @('AudivaneDsp.sln', '/m', '/nologo', '/v:minimal',
     "/p:Configuration=$Configuration", '/p:Platform=x64')
-if ($DriverVersion) { $msbuildArgs += "/p:AvDriverVersion=$DriverVersion" }
+if (-not $DriverVersion) {
+    $now = [DateTime]::UtcNow
+    $DriverVersion = '{0}.{1}.{2}.{3}' -f $now.Year, ($now.Month * 100 + $now.Day), ($now.Hour * 100 + $now.Minute), $now.Second
+}
+Write-Host "DriverVer version $DriverVersion"
+$msbuildArgs += "/p:AvDriverVersion=$DriverVersion"
 Invoke-Checked $msbuild $msbuildArgs
 
 # 3. Package: the driver, the stamped INF and (after signing) the catalogue.
@@ -86,12 +94,15 @@ $signtool = Find-KitTool 'signtool.exe'
 $inf2cat = Find-KitTool 'Inf2Cat.exe'
 $infverif = Find-KitTool 'infverif.exe'
 
-# 4. Test-sign: the driver, then the catalogue built over the package.
+# 4. Test-sign the driver, build the catalogue over the package, then
+# test-sign the catalogue. -NoSign leaves both unsigned.
 if (-not $NoSign) {
     $thumbprint = & (Join-Path $PSScriptRoot 'scripts\test-cert.ps1')
     Invoke-Checked $signtool @('sign', '/q', '/fd', 'sha256', '/sm', '/s', 'My', '/sha1', $thumbprint,
         (Join-Path $pkg 'AudivaneDsp.sys'))
-    Invoke-Checked $inf2cat @("/driver:$pkg", '/os:10_NI_X64', '/uselocaltime')
+}
+Invoke-Checked $inf2cat @("/driver:$pkg", '/os:10_NI_X64', '/uselocaltime')
+if (-not $NoSign) {
     Invoke-Checked $signtool @('sign', '/q', '/fd', 'sha256', '/sm', '/s', 'My', '/sha1', $thumbprint,
         (Join-Path $pkg 'AudivaneDsp.cat'))
 }

@@ -131,6 +131,32 @@ impl Hub {
             .latest = None;
     }
 
+    /// Meter and spectrum frames (30 Hz and about 15 Hz): taken by value so
+    /// a frame is never copied on its way out. Any other message is handed
+    /// back for [`Hub::on_message`] and the tray.
+    pub(crate) fn take_frame(&self, msg: SubMsg) -> Option<SubMsg> {
+        let SubMsg::Event(v) = msg else {
+            return Some(msg);
+        };
+        let mailbox = match v.get("event").and_then(Value::as_str) {
+            Some("meters") => &self.meters,
+            Some("spectrum") => &self.spectrum,
+            _ => return Some(SubMsg::Event(v)),
+        };
+        if !self.meters_wanted() {
+            return None;
+        }
+        let Value::Object(mut obj) = v else {
+            return None;
+        };
+        obj.insert("kind".into(), json!("event"));
+        let mut mailbox = mailbox.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(frame) = mailbox.offer(Value::Object(obj)) {
+            self.send_main(frame);
+        }
+        None
+    }
+
     pub(crate) fn on_message(&self, msg: &SubMsg) {
         match msg {
             SubMsg::Event(v) => {
@@ -141,27 +167,7 @@ impl Hub {
                     .to_string();
                 let mut obj = v.as_object().cloned().unwrap_or_default();
                 obj.insert("kind".into(), json!("event"));
-                if name == "meters" {
-                    if !self.meters_wanted() {
-                        return;
-                    }
-                    let mut mailbox = self.meters.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(frame) = mailbox.offer(Value::Object(obj)) {
-                        self.send_main(frame);
-                    }
-                    return;
-                }
-                if name == "spectrum" {
-                    if !self.meters_wanted() {
-                        return;
-                    }
-                    let mut mailbox = self.spectrum.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(frame) = mailbox.offer(Value::Object(obj)) {
-                        self.send_main(frame);
-                    }
-                    return;
-                }
-                // Everything else always goes out, in order.
+                // Every other event goes out, in order, and is kept.
                 self.last
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())

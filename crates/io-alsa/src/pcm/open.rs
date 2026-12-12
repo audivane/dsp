@@ -66,7 +66,8 @@ impl OpenPcm {
     /// returning the ratio used. With `caps` the ratio and format are
     /// planned from the probe ([`crate::caps::plan_open`], which also says why there is
     /// never a "nearest rate"); without, each rate is tried. Ratios that
-    /// give no whole output rate are skipped.
+    /// give no whole output rate are skipped. If the requested buffer or
+    /// period rules out a probed rate, try the remaining probed choices.
     ///
     /// `period_frames` is scaled as `quantum * ratio` (rounded) whenever
     /// `quantum >= 32`.
@@ -79,6 +80,27 @@ impl OpenPcm {
         formats: &[SampleFormat],
         caps: Option<&DeviceCapabilities>,
     ) -> Result<(AlsaOutput, RateRatio)> {
+        // The follower can try another layout on this handle. The master
+        // uses configure_with_ratio_plan and owns its own retry policy.
+        if let Some(caps) = caps
+            && channel_map_error(config.channels, &config.channel_map).is_none()
+            && let Some(result) = walk_probed(
+                config,
+                source_rate,
+                ladder,
+                quantum,
+                formats,
+                caps,
+                |cfg, order, channels| {
+                    negotiate_params(&self.pcm, &self.device, cfg, order, channels)
+                },
+            )
+        {
+            let (params, ratio) = result?;
+            let out = AlsaOutput::from_pcm(self.pcm, &self.device, params, &config.channel_map)?;
+            return Ok((out, ratio));
+        }
+        // Keep the blind walk and the existing map and no-match errors.
         self.configure_with_ratio_plan(config, source_rate, ladder, quantum, formats, caps)
             .map(|(out, open)| (out, open.ratio))
     }
@@ -204,6 +226,70 @@ impl OpenPcm {
         }
     }
 }
+
+/// The probe checks rates and formats without installing a period or
+/// buffer. Exhaust each channel count in ladder order. None means no
+/// probed candidate was attempted.
+pub(super) fn walk_probed<T>(
+    config: &AlsaConfig,
+    source_rate: u32,
+    ladder: &[RateRatio],
+    quantum: u32,
+    formats: &[SampleFormat],
+    caps: &DeviceCapabilities,
+    mut attempt: impl FnMut(&AlsaConfig, &[SampleFormat], u32) -> Result<T>,
+) -> Option<Result<(T, RateRatio)>> {
+    let formats = if formats.is_empty() {
+        &FORMAT_PREFERENCE[..]
+    } else {
+        formats
+    };
+    let ladder = if ladder.is_empty() {
+        &[RateRatio::ONE][..]
+    } else {
+        ladder
+    };
+    let mut last = None;
+    let mut cfg = config.clone();
+    for mode in caps.modes_for(config.min_device_channels()) {
+        let view = DeviceCapabilities {
+            channels: mode.channels,
+            rates: mode.rates,
+            ..Default::default()
+        };
+        for &ratio in ladder {
+            let Some(rate) = ratio.output_rate(source_rate) else {
+                continue;
+            };
+            let order: Vec<_> = formats
+                .iter()
+                .copied()
+                .filter(|&f| view.supports(rate, f))
+                .collect();
+            if order.is_empty() {
+                continue;
+            }
+            cfg.rate = rate;
+            if quantum >= 32 {
+                cfg.period_frames = ratio.scale_to_output(quantum).max(32);
+            }
+            match attempt(&cfg, &order, view.channels) {
+                Ok(params) => return Some(Ok((params, ratio))),
+                Err(e) if e.is_capability() => {
+                    log::debug!(
+                        "ALSA '{}' rejected {rate} Hz at {} channels: {e}",
+                        cfg.device,
+                        view.channels
+                    );
+                    last = Some(Err(e));
+                }
+                Err(e) => return Some(Err(e)),
+            }
+        }
+    }
+    last
+}
+
 fn open_pcm_with_ebusy_retry(device: &str, nonblock: bool) -> Result<PCM> {
     let mut last_err = None;
     for attempt in 0..25 {

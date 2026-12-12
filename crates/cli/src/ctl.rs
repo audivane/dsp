@@ -5,7 +5,7 @@
 //! a missing daemon exits 3 with a hint.
 
 use anyhow::{Context, Result};
-use audivane_dsp_core::design::budget::MAX_KERNEL_TAPS;
+use audivane_dsp_core::upsampling::design::budget::MAX_KERNEL_TAPS;
 use audivane_platform::transport::Stream as UnixStream;
 use audivane_protocol::ipc::{
     AbB, AbConfig, AbSide, Call, EngineConfig, FollowerState, FollowerStatus, LevelMatch,
@@ -145,8 +145,7 @@ pub enum CtlCommand {
     Varispeed(VarispeedArgs),
     /// Multi-device: the master's alignment and every follower's state.
     Outputs,
-    /// Multi-device: add, edit or remove a follower (another DAC playing
-    /// the same source in sync).
+    /// Multi-device: manage followers, set the extra output limit or edit EQ by output ID.
     Follower(FollowerArgs),
     /// Configure harmonic distortion ("tube" / THD) after the upsampler.
     Harmonics {

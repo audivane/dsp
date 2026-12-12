@@ -2,10 +2,10 @@
 
 import type { AppStore } from "../store";
 import type { AbB, AbConfig, AbSide, ChainConfig, DitherKind, EqProfile, FilterDesign, LevelMatch, Preset, PresetPart, Status } from "../../api/types";
-import { type BPatch, type CompareMemory, type CompareStage, comparing, filterDesignPatch, filterPatch, outputPatch, stagePatch } from "../../lib/abCompare";
-import { type CustomSel, storeSaved, withSaved } from "../../lib/abCustom";
-import { MEASURE_MAX_DEFAULT } from "../../lib/abMeasure";
-import { FLAT_PATCH } from "../../lib/abPatch";
+import { type BPatch, type CompareMemory, type CompareStage, comparing, filterDesignPatch, filterPatch, outputPatch, stagePatch } from "../../lib/ab/abCompare";
+import { type CustomSel, storeSaved, withSaved } from "../../lib/ab/abCustom";
+import { MEASURE_MAX_DEFAULT } from "../../lib/ab/abMeasure";
+import { FLAT_PATCH } from "../../lib/ab/abPatch";
 import { convList, emptyEq } from "../../lib/chain";
 import { applyPreset } from "../../lib/presetParts";
 import { errorText, stash } from "../shared";
@@ -16,7 +16,7 @@ export const abMethods = {
       this.toast("Choose a side B preset in A/B compare first.");
       return;
     }
-    await this.queue.run(async () => {
+    await this.controlsQueue.run(async () => {
       try {
         const epoch = this.state.connEpoch;
         await this.call("ab_select", { side, crossfade_ms: 10 });

@@ -137,7 +137,7 @@ cat > "$run_dir/engine.json" <<EOF
   "quantum": 1024,
   "rate": {"follow_source": false, "allowed_rates": [48000], "default_rate": 48000},
   "routing": {"mode": "apps", "rules": []},
-  "volume": {"mode": "software", "volume_db": 0}
+  "volume": {"volume_db": 0}
 }
 EOF
 "$bin_dir/audivane-dsp" --config "$run_dir/engine.json" --socket "$AUDIVANE_DSP_SOCKET" \

@@ -3,9 +3,9 @@
 import type { AppStore } from "../store";
 import { isUnknownMethod } from "../../api/transport";
 import type { DeviceAssignment, DeviceInfo, OutputChannels, RoutingMode, SinkChoice, StreamInfo, StreamVolume } from "../../api/types";
-import { followerOn } from "../../lib/followers";
-import { DEFAULT_PAIR, isDefaultPair } from "../../lib/outputChannels";
-import { reportsStreamLevels, STREAM_VOLUME_NEEDS_UPDATE, type StreamLevelEdit, streamLimitNote, type StreamMessage } from "../../lib/streamVolume";
+import { followerOn } from "../../lib/device/followers";
+import { DEFAULT_PAIR, isDefaultPair } from "../../lib/device/outputChannels";
+import { reportsStreamLevels, STREAM_VOLUME_NEEDS_UPDATE, type StreamLevelEdit, streamLimitNote, type StreamMessage } from "../../lib/volume/streamVolume";
 import { throttleLatest } from "../../lib/throttle";
 import { errorText, VOLUME_INTERVAL_MS } from "../shared";
 import type { AppState } from "../types";
@@ -180,7 +180,7 @@ export const routingMethods = {
     // let the Device page offer to remove the follower first.
     if (followerOn(id, this.followers())) {
       this.set({ deviceConflict: id });
-      if (this.state.view !== "device") this.toast(`${id} already plays as another device. Remove it from "Also play on" on the Device page first.`, "error");
+      if (this.state.view !== "device") this.toast(`${id} is already saved under “Also play on”. Remove it there on the Device page first.`, "error");
       return;
     }
     if (this.state.deviceConflict !== null) this.set({ deviceConflict: null });

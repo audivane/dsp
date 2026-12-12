@@ -1,0 +1,32 @@
+[package]
+name = "audivane-player-out"
+description = "Audivane player output: the in-process playback drivers (Audivane DSP, Audivane Direct) that feed the engine on Windows"
+version.workspace = true
+edition.workspace = true
+# Our code is AGPL-3.0-only; `src/abi.rs` follows the Steinberg SDK
+# interface headers, used under GPL-3.0 (third_party/asio-sdk).
+license = "AGPL-3.0-only AND GPL-3.0-only"
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+audivane-win-player-out-contract = { path = "../win-player-out-contract" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Media",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+hound.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Com", "Win32_System_Performance"] }

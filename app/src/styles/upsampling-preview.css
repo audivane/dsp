@@ -1,0 +1,11 @@
+/* Upsampling: "Preview at" source-rate tabs (only a view). */
+.preview-at { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; min-width: 0; }
+.preview-label { color: var(--muted); font-size: 12px; cursor: help; }
+.preview-seg button { padding: 0 7px; font-size: 12px; }
+/* A source rate PipeWire converts before the engine on this device. */
+.preview-seg button.converted { color: var(--faint); text-decoration: underline dotted; text-underline-offset: 3px; }
+.preview-playing {
+  height: 24px; padding: 0 8px; border: 1px solid var(--line); border-radius: 6px; background: transparent;
+  color: var(--muted); font-size: 12px; white-space: nowrap;
+}
+.preview-playing:hover { color: var(--fg); border-color: var(--line-strong); }

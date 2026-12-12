@@ -46,8 +46,9 @@
 //! render thread to open and waits for the result, as `play_wav` does.
 
 use audivane_io_core::output_plan::{channel_map_error, min_device_channels};
-use audivane_protocol::ipc::DeviceCapabilities;
+use audivane_protocol::ipc::{DeviceCapabilities, OutputChannels};
 use audivane_protocol::{RateRatio, SampleFormat};
+use std::sync::Arc;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
@@ -215,7 +216,7 @@ pub struct WasapiOutput {
     event: Event,
     /// `IAudioClock` units per second.
     clock_freq: u64,
-    device: String,
+    device: Arc<str>,
     params: NegotiatedParams,
     /// Device channel per written channel; `None` for the plain pack.
     map: Option<Vec<usize>>,
@@ -350,6 +351,15 @@ impl WasapiOutput {
 
     pub fn device(&self) -> &str {
         &self.device
+    }
+
+    /// The endpoint ID and physical stereo mapping of this open stream.
+    pub fn output_route(&self) -> (&Arc<str>, OutputChannels) {
+        let pair = match self.map.as_deref() {
+            Some([left, right, ..]) => OutputChannels([*left as u32, *right as u32]),
+            _ => OutputChannels::DEFAULT,
+        };
+        (&self.device, pair)
     }
 
     pub fn is_running(&self) -> bool {
@@ -803,7 +813,7 @@ impl Opener {
             client,
             event,
             clock_freq,
-            device: self.device.clone(),
+            device: Arc::from(self.device.as_str()),
             params,
             map,
             frame_bytes: device_channels as usize * bytes_per_sample(fmt),

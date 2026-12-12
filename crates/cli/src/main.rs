@@ -5,6 +5,36 @@
 //! 2 bad usage (clap), 3 any other error, 10 `upgrade --check` found a newer
 //! release.
 
+// Rust's `println!` and `print!` panic when stdout is closed. Handle that case only on
+// Unix, where command-line tools commonly feed their output to another
+// process that may exit early (for example, `head`). Leave other write errors
+// with the standard panic behavior.
+#[cfg(unix)]
+macro_rules! println {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        if let Err(error) = writeln!(std::io::stdout().lock(), $($arg)*) {
+            if error.kind() == std::io::ErrorKind::BrokenPipe {
+                std::process::exit(0);
+            }
+            panic!("failed printing to stdout: {error}");
+        }
+    }};
+}
+
+#[cfg(unix)]
+macro_rules! print {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        if let Err(error) = write!(std::io::stdout().lock(), $($arg)*) {
+            if error.kind() == std::io::ErrorKind::BrokenPipe {
+                std::process::exit(0);
+            }
+            panic!("failed printing to stdout: {error}");
+        }
+    }};
+}
+
 mod bench;
 mod bypass_test;
 mod conv_args;

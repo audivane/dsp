@@ -10,8 +10,8 @@ import type { Transport } from "../api/transport";
 import { VOLUME_MAX_DB, VOLUME_MIN_DB } from "../api/types";
 import { Speaker } from "../components/Icons";
 import { fmtDb } from "../lib/format";
-import { volumeSliderTaper } from "../lib/taper";
-import { osdText } from "../lib/volumeKeys";
+import { volumeSliderTaper } from "../lib/volume/taper";
+import { osdText } from "../lib/volume/volumeKeys";
 
 export function Osd({ transport }: { transport: Transport }) {
   const [p, setP] = useState<OsdPayload | null>(null);

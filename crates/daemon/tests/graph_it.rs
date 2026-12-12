@@ -1,14 +1,16 @@
 //! PipeWire graph watcher + routing, against two temporary null sinks and a
 //! real `pw-play` stream.
 //!
-//! Ignored by default because it needs a live PipeWire session and the
+//! Built only with the `live-pipewire` feature, and ignored even then
+//! because it needs a live PipeWire session and the
 //! `pactl`/`pw-play`/`pw-dump`/`pw-metadata` tools. Run with:
 //!
 //! ```sh
-//! cargo nextest run -p audivane-dsp-daemon --run-ignored all -E 'test(graph_it)'
+//! cargo nextest run -p audivane-dsp-daemon --features live-pipewire \
+//!     --run-ignored all -E 'test(graph_it)'
 //! # including the session-default parts (restored exactly, f3_* sinks only):
 //! AUDIVANE_IT_DEFAULT_SINK=1 cargo nextest run -p audivane-dsp-daemon \
-//!     --run-ignored all -E 'test(graph_it)'
+//!     --features live-pipewire --run-ignored all -E 'test(graph_it)'
 //! ```
 //!
 //! Everything it creates is prefixed `f3_` and removed afterwards; the session

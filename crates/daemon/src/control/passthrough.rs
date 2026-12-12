@@ -80,10 +80,15 @@ fn is_int_format(format: &str) -> bool {
 /// * an integer format of at most 24 bits, whose first number *is* the
 ///   significant depth (`S16LE`, `S24_3LE`, ...).
 fn known_source_bits(stream: &StreamView, hint: Option<u32>) -> Option<u32> {
+    source_bits_of(stream.format.as_deref(), hint)
+}
+
+/// `known_source_bits` from a stream's format and the player's hint.
+pub fn source_bits_of(format: Option<&str>, hint: Option<u32>) -> Option<u32> {
     if let Some(bits) = hint.filter(|bits| *bits > 0) {
         return Some(bits);
     }
-    let format = stream.format.as_deref()?;
+    let format = format?;
     let bits = format_bits(format)?;
     (is_int_format(format) && bits <= 24).then_some(bits)
 }

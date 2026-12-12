@@ -4,6 +4,7 @@ import type { BypassResamplerStatus } from "./BypassResamplerStatus";
 import type { CalibrationStatus } from "./CalibrationStatus";
 import type { ClassAbWorkCap } from "./ClassAbWorkCap";
 import type { ConvWarning } from "./ConvWarning";
+import type { CpuProjection } from "./CpuProjection";
 import type { DeviceCapabilities } from "./DeviceCapabilities";
 import type { EngineLimits } from "./EngineLimits";
 import type { EngineState } from "./EngineState";
@@ -24,12 +25,21 @@ import type { UnresolvedDevice } from "./UnresolvedDevice";
 import type { VarispeedStatus } from "./VarispeedStatus";
 import type { VolumeStatus } from "./VolumeStatus";
 import type { WindowsEndpointStatus } from "./WindowsEndpointStatus";
+import type { WindowsSharedFormat } from "./WindowsSharedFormat";
 
 export type Status = { version: string, 
 /**
  * The reservation-based measurement API is available.
  */
-measure_run?: boolean, state: EngineState, device: string, 
+measure_run?: boolean, 
+/**
+ * Scoped measurement playback enforces `expect.output_pairs`.
+ */
+measure_output_pairs?: boolean, 
+/**
+ * On Windows, the open main output's endpoint ID for `expect.output_pairs`.
+ */
+measure_output_device?: string, state: EngineState, device: string, 
 /**
  * Last error, if `state == Error` (or a recent recoverable one).
  */
@@ -96,7 +106,11 @@ conv_latency_ms: number, xruns: number,
 /**
  * DSP time per cycle / cycle period, 0..1.
  */
-dsp_load: number, dsp_enabled: boolean, 
+dsp_load: number, 
+/**
+ * Advisory CPU price for the active DSP landing.
+ */
+cpu_projection?: CpuProjection, dsp_enabled: boolean, 
 /**
  * Enabled tilt stage in chain A (both sections of a two-section tilt),
  * interpreted at graph_rate.
@@ -109,7 +123,13 @@ eq_tilt_b: TiltStatus | null,
 /**
  * Which sink currently feeds the DAC.
  */
-active_sink: SinkChoice | null, passthrough: Passthrough, ab: AbStatus | null, 
+active_sink: SinkChoice | null, passthrough: Passthrough, 
+/**
+ * The playing source's integer bit depth, when one stream feeds the
+ * active sink and it is known (the player's MPRIS `native_bits`, or an
+ * integer stream format of at most 24 bits). Omitted when unknown.
+ */
+source_bits?: number, ab: AbStatus | null, 
 /**
  * Each Harmonics side's output calibration for the load in use: chain
  * A first, then chain B with A/B on (`null` for a side without an
@@ -204,6 +224,10 @@ direct_note?: string,
  */
 windows_endpoints?: WindowsEndpointStatus, 
 /**
+ * Shared-mode format readback, available on Windows.
+ */
+windows_shared_format?: WindowsSharedFormat, 
+/**
  * The fallback in effect after a DSP overload (see [`OverloadReport`]);
  * `None` when the engine runs the config as saved.
  */
@@ -266,7 +290,7 @@ waiting_for_device: boolean,
 /**
  * A PipeWire client is waiting to reconnect.
  */
-pipewire_reconnecting: boolean,
+pipewire_reconnecting: boolean, 
 /**
  * Multi-device: the master's alignment and each follower's state.
  */

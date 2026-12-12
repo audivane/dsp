@@ -3,7 +3,7 @@
 //! per-run record of what each thread actually had.
 
 use super::csv;
-use audivane_dsp_core::workers::{LanePool, WorkerHook};
+use audivane_dsp_core::chain::workers::{LanePool, WorkerHook};
 use audivane_io_alsa::{
     current_tid, helper_thread_demotions, overload_signals, silence_alsa_lib_on_this_thread,
     thread_is_realtime, thread_policy_name,

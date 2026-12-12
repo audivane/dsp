@@ -3,6 +3,12 @@
 //! open's key, the engine bypass resampler's landing included) never
 //! allocates.
 
+#[path = "../../../test-support/no_alloc.rs"]
+mod no_alloc;
+
+#[global_allocator]
+static ALLOCATOR: no_alloc::Counting = no_alloc::Counting::new(None);
+
 use audivane_io_core::driver::{CARRY_MAX_FRAMES, OutCarry, PcmSink};
 use audivane_io_core::lifecycle::{
     BypassLeg, DesiredDspConfig, DeviceRates, MASK_OUTPUT_RATES, RatePairMask, decide_rt_reopen,
@@ -10,45 +16,6 @@ use audivane_io_core::lifecycle::{
 };
 use audivane_protocol::ipc::SinkChoice;
 use audivane_protocol::{RateRatio, RateTarget};
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-
-struct Counting;
-
-thread_local! {
-    static ARMED: Cell<bool> = const { Cell::new(false) };
-    static COUNT: Cell<usize> = const { Cell::new(0) };
-}
-
-fn note() {
-    let _ = ARMED.try_with(|armed| {
-        if armed.get() {
-            COUNT.with(|c| c.set(c.get() + 1));
-        }
-    });
-}
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        note();
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        note();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        note();
-        unsafe { System.dealloc(ptr, layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        note();
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
 
 #[test]
 fn the_reopen_decision_never_allocates() {
@@ -104,8 +71,7 @@ fn the_reopen_decision_never_allocates() {
         RateRatio::integer(4),
     ];
 
-    COUNT.with(|c| c.set(0));
-    ARMED.with(|a| a.set(true));
+    no_alloc::arm();
     let mut reopens = 0usize;
     for key in &keys {
         for cfg in &cfgs {
@@ -119,8 +85,7 @@ fn the_reopen_decision_never_allocates() {
             }
         }
     }
-    ARMED.with(|a| a.set(false));
-    let count = COUNT.with(Cell::get);
+    let count = no_alloc::disarm();
     assert_eq!(count, 0, "{count} heap operations in decide_rt_reopen");
     assert!(reopens > 0);
 }
@@ -162,8 +127,7 @@ fn the_prefill_carry_never_allocates() {
         channels: 2,
     };
     let stop = || false;
-    COUNT.with(|c| c.set(0));
-    ARMED.with(|a| a.set(true));
+    no_alloc::arm();
     let mut written = 0;
     for _ in 0..3 {
         written += carry.prime_write(&mut sink, &out, 2, &stop).0;
@@ -175,8 +139,7 @@ fn the_prefill_carry_never_allocates() {
         written += carry.prime_write(&mut sink, &out, 2, &stop).0;
         carry.clear();
     }
-    ARMED.with(|a| a.set(false));
-    let count = COUNT.with(Cell::get);
+    let count = no_alloc::disarm();
     assert_eq!(count, 0, "{count} heap operations in the prefill carry");
     assert!(written > 1536);
 }

@@ -1,6 +1,7 @@
 //! Daemon socket connection and IPC calls.
 
 use super::*;
+use audivane_platform::paths::socket_path;
 
 // ---------------------------------------------------------------- errors
 
@@ -39,7 +40,7 @@ pub(crate) struct Client {
 
 impl Client {
     pub(crate) fn connect(explicit: Option<&Path>) -> Result<Self> {
-        let path = daemon_socket_path(explicit)?;
+        let path = socket_path(explicit);
         let stream = match UnixStream::connect(&path) {
             Ok(stream) => stream,
             // Windows reports a missing socket as a raw Winsock error
@@ -110,20 +111,10 @@ impl Client {
     }
 }
 
-pub(crate) fn daemon_socket_path(explicit: Option<&Path>) -> Result<PathBuf> {
-    if let Some(path) = explicit {
-        return Ok(path.to_path_buf());
-    }
-    if let Some(path) = std::env::var_os("AUDIVANE_DSP_SOCKET") {
-        return Ok(PathBuf::from(path));
-    }
-    Ok(audivane_platform::paths::default_socket_path())
-}
-
 /// The running engine's version from `status`, or None when nothing answers
 /// within `timeout` (used by `avdsp upgrade`).
 pub(crate) fn engine_version(timeout: Duration) -> Option<String> {
-    engine_version_at(&daemon_socket_path(None).ok()?, timeout)
+    engine_version_at(&socket_path(None), timeout)
 }
 
 pub(crate) fn engine_version_at(path: &Path, timeout: Duration) -> Option<String> {

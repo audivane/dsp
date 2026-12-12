@@ -1,13 +1,56 @@
 import { useEffect, useState } from "react";
 import { convList, irKey, irName, irPaths } from "../lib/chain";
-import { abStoppedByOverload, describeB } from "../lib/abCompare";
+import { abStoppedByOverload, describeB } from "../lib/ab/abCompare";
 import { fmtTaps } from "../lib/format";
 import { convSummary, irTaps, outputSummary, upsamplingSummary } from "../lib/summary";
 import { crossfeedSummary, dcBlockSummary, harmonicsSummary, limiterSummary, pitchPageOn, pitchPageSummary, stagesOn } from "../lib/effects";
-import { tiltStageSummary } from "../lib/tilt";
+import { tiltStageSummary } from "../lib/eq/tilt";
 import { STAGE_NAME, store, useApp, type StageId, type ViewId } from "../store/store";
 import { Chevron, Power } from "./Icons";
-import { deviceName } from "../lib/devices";
+import { liveFollowers } from "../lib/device/followers";
+import { deviceName } from "../lib/device/devices";
+import { windowsDriverMissing } from "../lib/device/windowsDriver";
+import { BLIND_ENTRY_TITLE, canEnterPath, enterPath } from "../lib/signalPath/navigation";
+import { SIDE_STAGES, sideReading } from "../lib/signalPath/route";
+import type { EngineConfig } from "../api/types";
+
+/**
+ * The read-only Main signal path. It cannot be opened during a blind test:
+ * leaving A/B compare would end the run.
+ */
+function PathItem() {
+  const view = useApp((s) => s.view);
+  const blocked = useApp((s) => !canEnterPath(s));
+  const sub = useApp((s) => pathSub(s));
+  const active = view === "chain";
+  return (
+    <div className={"nav-item" + (active ? " active" : "")}>
+      <span className="pwr-gap" />
+      <button
+        className="nav-main"
+        aria-current={active ? "page" : undefined}
+        aria-disabled={blocked || undefined}
+        title={blocked ? BLIND_ENTRY_TITLE : "Every stage in order, A and B, and what plays now"}
+        onClick={() => {
+          if (!blocked) enterPath(store());
+        }}
+      >
+        <span className="nav-name">Signal path</span>
+        <span className="nav-sub">{sub}</span>
+      </button>
+    </div>
+  );
+}
+
+/** The Signal path item's line, from the settings alone (no live claim). */
+function pathSub(s: { config: EngineConfig | null }): string {
+  const cfg = s.config;
+  if (!cfg) return "";
+  if (!cfg.dsp_enabled) return "Bypass is on";
+  if (cfg.ab) return `Main · A/B, B: ${describeB(cfg.ab).title}`;
+  const n = [...SIDE_STAGES].filter((id) => sideReading(id, cfg.chain, {}).on).length;
+  return `Main · ${n} of ${SIDE_STAGES.size} stages on`;
+}
 
 /** One of the effect stages: its power button turns it on/off and keeps its settings. */
 function StageItem({ id, sub, on }: { id: StageId; sub: string; on: boolean }) {
@@ -18,20 +61,51 @@ function StageItem({ id, sub, on }: { id: StageId; sub: string; on: boolean }) {
   return <Item id={id} stage name={name} sub={sub} power={on} onPower={() => st.setStageEnabled(id, !on)} />;
 }
 
-function Item({ id, name, sub, power, onPower, extra, stage, powerTitle }: { id: ViewId; name: string; sub: string; power?: boolean; onPower?: () => void; extra?: React.ReactNode; stage?: boolean; powerTitle?: string }) {
+function Item({
+  id,
+  name,
+  sub,
+  power,
+  onPower,
+  extra,
+  stage,
+  powerTitle,
+  powerLabel,
+  tag,
+}: {
+  id: ViewId;
+  name: string;
+  sub: string;
+  power?: boolean;
+  onPower?: () => void;
+  extra?: React.ReactNode;
+  stage?: boolean;
+  powerTitle?: string;
+  /** The power button's accessible name (default: "<name> on"). */
+  powerLabel?: string;
+  /** A short visible scope beside the name, e.g. whose stage the power button switches. */
+  tag?: string;
+}) {
   const view = useApp((s) => s.view);
   const st = store();
   return (
     <div className={"nav-item" + (stage ? " stage" : "") + (view === id ? " active" : "") + (power === false ? " off" : "")}>
       {onPower ? (
-        <button className="pwr" aria-pressed={!!power} aria-label={`${name} on`} title={powerTitle ?? (power ? `Turn ${name} off` : `Turn ${name} on`)} onClick={onPower}>
+        <button className="pwr" aria-pressed={!!power} aria-label={powerLabel ?? `${name} on`} title={powerTitle ?? (power ? `Turn ${name} off` : `Turn ${name} on`)} onClick={onPower}>
           <Power />
         </button>
       ) : (
         <span className="pwr-gap" />
       )}
       <button className="nav-main" aria-current={view === id ? "page" : undefined} onClick={() => st.setView(id)}>
-        <span className="nav-name">{name}</span>
+        <span className="nav-name">
+          {name}
+          {tag && (
+            <span className="nav-scope" aria-hidden="true">
+              {tag}
+            </span>
+          )}
+        </span>
         <span className="nav-sub" title={sub}>
           {sub}
         </span>
@@ -49,6 +123,7 @@ export function Sidebar() {
   const irInfo = useApp((s) => s.irInfo);
   const devices = useApp((s) => s.devices);
   const presetsCap = useApp((s) => s.caps.presets);
+  const eqTarget = useApp((s) => s.eqTarget);
   const [convOpen, setConvOpen] = useState(true);
   const harmonicsPresets = useApp((s) => s.harmonicsPresets);
   const harmonicsCircuitPresets = useApp((s) => s.harmonicsCircuitPresets);
@@ -109,16 +184,29 @@ export function Sidebar() {
     : abStoppedByOverload(ab, status?.overload)
       ? `B: ${describeB(ab).title} · stopped (overload)`
       : `B: ${describeB(ab).title} · ${ab.level.mode === "manual" ? "manual level" : ab.level.mode === "measured" ? "measured match" : ab.level.mode === "off" ? "no level match" : "analytic match"}`;
-  const followers = cfg.outputs?.followers?.length ?? 0;
+  const followers = liveFollowers(cfg.outputs).length;
+  // Once other devices exist, the EQ power button says it is the main output's.
+  const eqScoped = (cfg.outputs?.followers.length ?? 0) > 0 || eqTarget !== null;
   const devSub = `${dev ? deviceName(dev) : cfg.device}${status?.format ? " · " + status.format.toUpperCase().replace("_3", " 3-byte") : ""}${followers ? ` · +${followers} ${followers === 1 ? "device" : "devices"}` : ""}`;
 
   return (
     <nav className={"side" + (bypass ? " bypassed" : "")} aria-label="Signal path">
-      <div className="side-label">Signal path</div>
+      <PathItem />
+      <div className="side-label">Stages</div>
       <StageItem id="dc_block" sub={dcBlockSummary(cfg.chain.dc_block)} on={on.dc_block} />
       <StageItem id="pitch" sub={pitchPageSummary(cfg.chain.pitch, cfg.varispeed)} on={pitchPageOn(cfg.chain.pitch, cfg.varispeed)} />
       <StageItem id="crossfeed" sub={crossfeedSummary(cfg.chain.crossfeed)} on={on.crossfeed} />
-      <Item id="eq" stage name="Parametric EQ" sub={eqSubFull} power={!!eq} onPower={() => st.setEqEnabled(!eq)} />
+      <Item
+        id="eq"
+        stage
+        name="Parametric EQ"
+        sub={eqSubFull}
+        power={!!eq}
+        onPower={() => st.setEqEnabled(!eq)}
+        tag={eqScoped ? "Main" : undefined}
+        powerLabel={eqScoped ? "Main EQ on" : undefined}
+        powerTitle={eqScoped ? (eq ? "Turn the main output's EQ off. Devices set to Follow lose it too; Off and Own keep theirs." : "Turn the main output's EQ on. Devices set to Follow play it too.") : undefined}
+      />
       <Item
         id="conv"
         stage
@@ -169,7 +257,8 @@ export function Sidebar() {
       <Item id="out" name="Output" sub={outputSummary(cfg, status?.format)} />
       {bypass && <p className="bypass-note">Bypass is on: all stages are skipped.</p>}
       <div className="side-label">Setup</div>
-      <Item id="routing" name="Routing" sub={cfg.routing.mode === "system" ? "System-wide" : `Selected apps · ${cfg.routing.rules.length} ${cfg.routing.rules.length === 1 ? "rule" : "rules"}`} />
+      {/* Without the Windows driver there are no Audivane outputs to route to. */}
+      {!windowsDriverMissing(status) && <Item id="routing" name="Routing" sub={cfg.routing.mode === "system" ? "System-wide" : `Selected apps · ${cfg.routing.rules.length} ${cfg.routing.rules.length === 1 ? "rule" : "rules"}`} />}
       <Item id="ab" name="A/B compare" sub={presetsCap === false && !ab ? "Off" : abSub} />
       <Item id="device" name="Device" sub={devSub} />
     </nav>

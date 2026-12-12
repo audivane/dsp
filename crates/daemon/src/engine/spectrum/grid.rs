@@ -35,7 +35,7 @@ pub(super) const CROSSOVER_BINS: f64 = 4.0;
 pub(super) const RING_FRAMES: usize = 16_384;
 /// Ring capacity of the post tap, at the output rate: 42.7 ms at the
 /// highest output rate (3.072 MHz). A period larger than half of it (x64
-/// at a 2048, 4096 or 8192 quantum) is folded ([`PostFold`]) so it still
+/// at a 2048, 4096 or 8192 quantum) is folded (`PostFold`) so it still
 /// fits whole; what does not fit anyway is dropped and the next push
 /// starts a new epoch, so audio is never joined across a gap.
 pub(super) const POST_RING_FRAMES: usize =

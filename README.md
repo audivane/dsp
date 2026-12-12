@@ -5,15 +5,16 @@
   </picture>
 </p>
 
-<h3 align="center">Upsampling with inspectable filters, and harmonic distortion modelled on audio circuits.</h3>
+<h3 align="center">System-wide audio DSP, upsampling filters you can inspect, and real-time amp circuits.</h3>
 
 <p align="center">
-  System-wide EQ, room correction and measured headphone crossfeed in 64-bit float on Linux with PipeWire.
+  64-bit float processing on Linux with PipeWire. Version 0.14 adds experimental Windows 11 x64 support.
 </p>
 
 <p align="center">
   <a href="#install"><b>Install</b></a>&nbsp;&nbsp;&nbsp;
   <a href="https://audivane.app/dsp/">Website</a>&nbsp;&nbsp;&nbsp;
+  <a href="https://audivane.app/dsp/demo/">Try the demo</a>&nbsp;&nbsp;&nbsp;
   <a href="https://audivane.app/docs/dsp/">Setup guide</a>&nbsp;&nbsp;&nbsp;
   <a href="docs/architecture.md">Architecture</a>
 </p>
@@ -25,31 +26,31 @@
   </picture>
 </p>
 
-Audivane DSP 0.13.0 ships packages for Arch, Debian, Ubuntu and Fedora, plus an
-AppImage; see [CHANGELOG.md](CHANGELOG.md#0130) for release notes. Each public
-release lands here as one squashed commit from a private development repository
-(1,827 commits as of 0.13.0). Screenshots below are captured from the browser
-mock with simulated playback.
+Audivane DSP combines parametric EQ, FIR convolution, measured SOFA headphone
+crossfeed and loudness-matched blind tests. See [the 0.14 release notes](CHANGELOG.md#0140).
+Each public release
+lands here as one squashed commit from a private development repository
+(2,205 commits as of 0.14.0). Screenshots use simulated playback in the
+browser mock.
 
 ## Upsampling
 
-The upsampler supports integer ratios up to ×64, fractional conversions (such
-as 44.1 to 48 kHz) and decimation (such as 192 to 48 kHz), at output rates up
-to 3.072 MHz with filters of 1 to 8.4M taps. Long filters use partitioned FFTs
-to spread the work across playback blocks, and the app displays each filter's
-estimated CPU cost, memory and delay.
+Upsample by integer steps up to ×64, convert between rate families (such as
+44.1 to 48 kHz), or downsample (such as 192 to 48 kHz), at output rates up to
+3.072 MHz with FIR filters of 1 to 8.4M taps. Long filters use partitioned
+FFTs to spread the work across playback blocks, and the app shows each
+filter's estimated CPU cost, memory, and delay before you play audio.
 
-- **Recommended** selects the highest power-of-two multiple of the source rate
-  that the device supports, up to 768 kHz, flat to 20 kHz and stopped at
-  Nyquist.
-- **Presets** are available in linear, minimum or intermediate phase.
-- **Custom** lets you build a filter from scratch or from a preset using
-  windowed sinc, equiripple or least-squares designs, with changes applied
-  live during playback.
-- **Inspect** plots the frequency response, transition band, impulse response
-  and per-rate cost for each source rate.
-- **Per-rate fallback** substitutes a lighter filter at any source rate that
-  exceeds the CPU or build limits, and explains why.
+- **Recommended** upsamples to the highest power-of-two multiple of the source
+  rate your DAC supports, up to 768 kHz, with a passband flat to 20 kHz and a
+  stopband starting at Nyquist.
+- **Presets** come in linear, minimum, or intermediate phase.
+- **Custom** lets you build a filter from scratch or tweak any preset using
+  windowed sinc, equiripple, or least-squares designs, with changes heard live.
+- **Inspect** plots the frequency response, transition band, impulse response,
+  and CPU cost for each source rate.
+- **Per-rate fallback** switches to a lighter filter at any source rate that
+  exceeds the CPU or build limits, and tells you why.
 
 Preset families:
 
@@ -82,25 +83,27 @@ Preset families:
 
 ## Harmonics
 
-Harmonics models a series path from a virtual DAC through tape and amplifiers
-to a speaker or headphone load, starting from a stock system or Blank. Each
-device drives the input impedance of the next.
+Harmonics chains a virtual DAC, tape, amplifiers, and a speaker or headphone
+load, starting from one of 18 stock systems or from Blank. Each device drives
+the input impedance of the next.
 
-- **Circuit** solves the amplifier circuit in double precision during playback.
-  Models cover single-ended and push-pull triodes, a push-pull pentode, a tube
-  line stage and OTL headphone amp, a class A MOSFET follower and a class AB
-  feedback amp. Every component beside the schematic is editable.
+- **Circuit** solves the amplifier schematic in double precision while music
+  plays. Models cover single-ended and push-pull triodes, a push-pull pentode,
+  a tube line stage and OTL headphone amp, a class A MOSFET follower, and a
+  class AB feedback amp. Every component beside the schematic can be edited
+  live. At Standard rate, the class AB amp's small-signal gain stays within
+  0.0043 dB and its phase within 0.097° of ngspice across four reactive loads,
+  and its fourth harmonic at clipping stays within 0.4 dB with a 1.5x work cap.
 - **Approximation** is a lighter model fitted to the circuit, with editable
-  harmonic curves, power-supply sag, a transformer or tape core and an output
-  network. Stock approximations are fitted to each circuit on recorded music,
-  scored by how far the error rises above what the music masks at 75 to
-  105 dB SPL. After editing a circuit or changing the load, **Refit from
-  circuit** measures it with test tones and fits a new approximation in the
-  background.
+  harmonic curves, power-supply sag, a transformer or tape core, and an
+  output network. Stock approximations are fitted on recorded music across 75 to
+  105 dB SPL, focusing on differences above what the music masks. After editing
+  a circuit or changing the load, **Refit from circuit** measures it with test tones in the
+  background and updates the approximation.
 - **Solver rate** runs from 88.2 to 768 kHz, or in Auto mode, which steps down
-  under sustained CPU load. The class AB amp requires Standard or higher.
-- **Load** offers nine built-in speaker and headphone loads, a flat resistor,
-  or an imported impedance curve from REW, ZMA or CSV.
+  if CPU load stays high. The class AB amp requires Standard or higher.
+- **Load** includes nine built-in speaker and headphone loads, a flat resistor,
+  or an imported impedance curve from REW, ZMA, or CSV.
 
 <p align="center">
   <picture>
@@ -111,9 +114,10 @@ device drives the input impedance of the next.
 
 ### Volume and peak protection
 
-Master volume is always applied in software, leaving the DAC hardware mixer
-untouched. With Harmonics active, the volume control can sit at the virtual
-DAC, at a passive pot, at an amplifier's input pot or after the path, so
+Master volume is applied in software. On Linux, **Device → Volume** also
+offers independent hardware mixer sliders for supported sound cards. With
+Harmonics active, the volume control can sit at the virtual DAC, at a passive
+pot, at an amplifier's input pot or after the path, so
 raising the level drives subsequent devices harder. The volume slider marks
 where the playing amp begins to clip, and optional amp protection limits peaks
 before the amp.
@@ -124,11 +128,11 @@ attenuation applied ahead of the virtual DAC covers that cut.
 
 ### Analysis
 
-The live nonlinear residual isolates what the path adds to the music after
-removing its small-signal linear response. Test-signal analysis reports THD,
-THD+N, the GedLee metric, the harmonic spectrum, level and frequency sweeps,
-and loaded gain and impedance. Aliasing is measured and reported separately
-from harmonic distortion.
+The live nonlinear residual shows what the path adds to the music after
+removing its small-signal linear response. Test-tone analysis reports THD,
+THD+N, the GedLee metric, harmonic spectra, level and frequency sweeps, and
+loaded gain and impedance. Aliasing is measured and shown separately from
+harmonic distortion.
 
 <p align="center">
   <picture>
@@ -236,11 +240,11 @@ supply sag and tape hysteresis respond to a test signal.
 
 ## A/B and blind tests
 
-Compare any individual stage or build a custom side B with its own chain
-settings. Levels match analytically against a K-weighted reference, or **Match
-to this track** measures both sides on the current track. Blind ABX, A/B
-identification and preference runs compute a binomial p-value and include a
-SHA-256 commitment that can be verified after the run.
+Compare any individual stage or build a custom side B with its own settings.
+Levels match analytically against a K-weighted reference, or **Match to this
+track** measures both sides on the playing track. Blind ABX, A/B
+identification, and preference tests report a binomial p-value and include a
+SHA-256 commitment so results can be verified afterward.
 
 <p align="center">
   <picture>
@@ -251,45 +255,58 @@ SHA-256 commitment that can be verified after the run.
 
 ## System-wide processing
 
-The engine opens your DAC directly over ALSA and drives the PipeWire graph from
-the DAC clock, processing audio in 64-bit float. It follows the source sample
-rate whenever the hardware supports it, reports the active rate path in the
-status bar, and applies stage edits live.
+On Linux, the engine opens your DAC directly over ALSA and drives the PipeWire
+graph from the DAC clock, processing audio in 64-bit float. It follows the source sample rate
+whenever your hardware supports it, shows the active rate path in the status
+bar, and applies changes live.
 
 | Area | Capabilities |
 | --- | --- |
-| **Two outputs** | A DSP sink for the whole system or selected apps, plus Audivane Direct for bit-perfect playback at unity volume when format and rate match. |
-| **Parametric EQ** | L+R, L and R sections; peaking, shelf, pass, band-pass, notch and all-pass bands; bass, treble and tilt; AutoEQ and Equalizer APO import; target and measurement overlays. |
+| **Two outputs** | A system-wide DSP output for all audio or selected apps, plus Audivane Direct for bit-perfect playback at unity gain (0 dB) when format and rate match. |
+| **Parametric EQ** | L+R, L and R sections; peak, shelf, pass, band-pass, notch and all-pass bands; bass, treble and tilt; AutoEQ and Equalizer APO import; target and measurement overlays. |
 | **Convolution** | WAV impulse responses or FIR matrices for room correction and crossovers, with a response plot, boost cap and clip warnings. |
-| **Output** | True-peak limiting, TPDF and noise-shaped dither, and S16, S24 or S32 output. |
+| **Output** | True-peak limiting, TPDF and noise-shaped dither, and 16-, 24-, or 32-bit output. |
 | **Additional stages** | DC blocker, stereo image, pitch shift and varispeed. |
-| **Follower DACs** | Up to three additional DACs with clock-drift tracking and their own filters and volume settings. |
+| **Extra DACs** | On Linux, follower DACs (three by default, adjustable) with clock-drift tracking and their own filters and volume settings. |
 | **Presets** | Whole-chain presets and per-page presets. |
 | **Desktop integration** | System tray, global volume keys, on-screen display and start at login. |
-| **Overload protection** | Steps down to a lighter playback plan under sustained CPU load and reports the fallback. |
+| **Overload protection** | Switches to a lighter playback plan under sustained CPU load and reports the fallback. |
 | **Monitoring** | Peak meters, pre/post spectrum, active streams and DSP load in the status bar. |
 
 ### Room correction and followers
 
+On Linux, **Device > Advanced > Maximum extra outputs** controls how many
+saved followers can run alongside the main DAC. The default is three. Run
+`avdsp ctl follower limit` to check it or `avdsp ctl follower limit 0` for
+main only. The first N devices count, even when muted or unplugged. The rest
+are parked with their settings saved and return muted when space opens up.
+Check levels before enabling them. More devices use memory and CPU and can
+cause dropouts. The CLI may suggest a lower limit based on estimated CPU use.
+
 Load a WAV impulse response or a FIR matrix on the Convolution page. A room
 calibration bundle installs main-speaker and subwoofer filters together with
-their time alignment. Disabling the bundle plays the mains unfiltered and mutes
-the followers calibrated by that bundle. Loading a chain preset preserves the
-active room calibration, and A/B compares only the main output while followers
-keep playing their loaded calibration.
+their time alignment. Disabling the bundle bypasses the main calibration
+filters and mutes the followers calibrated by that bundle. Loading a chain
+preset preserves the active room calibration. A/B compares the main output
+while followers keep playing their loaded calibration. Bundles come from a
+room calibration tool that is still in development. FIR convolution with your
+own filters works today.
 
 ## Install
 
-Audivane DSP targets x86-64 Linux with PipeWire and WirePlumber. Release
-artifacts and `SHA256SUMS` are published on
+Audivane DSP targets x86-64 Linux with PipeWire and WirePlumber, with an
+experimental Windows 11 x64 build in 0.14. Release artifacts and `SHA256SUMS`
+are published on
 [GitHub Releases](https://github.com/audivane/dsp/releases/latest).
+
+### Linux
 
 The AppImage installs per user without root. It requires glibc 2.39 or newer
 and the host's GTK 3, WebKitGTK 4.1, ALSA, PipeWire and D-Bus libraries.
 
 ```sh
-curl -fLO https://github.com/audivane/dsp/releases/download/0.13.0/Audivane-DSP-0.13.0-x86_64.AppImage
-chmod +x Audivane-DSP-0.13.0-x86_64.AppImage && ./Audivane-DSP-0.13.0-x86_64.AppImage
+curl -fLO https://github.com/audivane/dsp/releases/download/0.14.0/Audivane-DSP-0.14.0-x86_64.AppImage
+chmod +x Audivane-DSP-0.14.0-x86_64.AppImage && ./Audivane-DSP-0.14.0-x86_64.AppImage
 ```
 
 Opening the AppImage offers **Set up and start**, which installs the engine,
@@ -301,15 +318,15 @@ Alternatively, install the distribution package:
 
 ```sh
 # Arch Linux
-curl -fLO https://github.com/audivane/dsp/releases/download/0.13.0/audivane-dsp-0.13.0-1-x86_64.pkg.tar.zst
-sudo pacman -U ./audivane-dsp-0.13.0-1-x86_64.pkg.tar.zst
+curl -fLO https://github.com/audivane/dsp/releases/download/0.14.0/audivane-dsp-0.14.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./audivane-dsp-0.14.0-1-x86_64.pkg.tar.zst
 
 # Ubuntu 24.04+ / Debian 13+
-curl -fLO https://github.com/audivane/dsp/releases/download/0.13.0/audivane-dsp_0.13.0-1_amd64.deb
-sudo apt install ./audivane-dsp_0.13.0-1_amd64.deb
+curl -fLO https://github.com/audivane/dsp/releases/download/0.14.0/audivane-dsp_0.14.0-1_amd64.deb
+sudo apt install ./audivane-dsp_0.14.0-1_amd64.deb
 
 # Fedora 40+
-sudo dnf install https://github.com/audivane/dsp/releases/download/0.13.0/audivane-dsp-0.13.0-1.x86_64.rpm
+sudo dnf install https://github.com/audivane/dsp/releases/download/0.14.0/audivane-dsp-0.14.0-1.x86_64.rpm
 ```
 
 After installing a package, start the user service and open **Audivane DSP**
@@ -325,7 +342,7 @@ While the engine runs, it holds your DAC exclusively. Run
 WirePlumber. See the [setup guide](https://audivane.app/docs/dsp/) for DAC
 selection, routing and troubleshooting.
 
-### Update
+### Update on Linux
 
 ```sh
 avdsp upgrade            # inspect the latest release, confirm, then update
@@ -342,10 +359,47 @@ app relaunches into the new version or shows a **Restart** button if it cannot.
 To update an AppImage install, run the newer AppImage file. Running an older
 AppImage opens the installed version unless `--install` is passed.
 
+### Windows (experimental)
+
+Download `Audivane-DSP-<version>-x64-setup.exe` for Windows 11 x64 from the
+release, check it against `SHA256SUMS`, and run it. Setup installs for your
+user account and asks for administrator access once, to register its audio
+outputs. It starts the engine at sign-in and the app in the tray. Open
+**Audivane DSP** and choose your DAC: the engine plays to it in WASAPI
+exclusive mode, with all DSP.
+
+Setup installs one of two modes:
+
+- **Player mode** (installed unless Windows Test Mode is on). 64-bit players that let you
+  pick an output driver list **Audivane DSP** (processed) and
+  **Audivane Direct** (bypass). 32-bit players do not see them. Windows
+  sounds and other apps keep using your normal Windows output.
+- **System-wide mode** (optional). Adds the Audivane test audio driver, with
+  Windows sound outputs and per-app routing. In this build it requires
+  Windows Test Mode, which lowers Windows driver protection. Setup never
+  turns it on; with Test Mode off it installs Player mode and lists the
+  steps in its installation details.
+
+Audivane plays one source at a time. Choose another active source on the
+Device page or stop the first source and wait 1.5 seconds for the switch.
+
+Unsigned builds can trigger SmartScreen or Microsoft Defender. Do not turn
+off Defender or other security features for Audivane. If Defender blocks or
+quarantines an Audivane file, stop and
+[report it](https://github.com/audivane/dsp/issues) with the Protection
+history entry.
+
+Run a newer setup to upgrade in place; settings, presets and your DAC choice
+are kept. Uninstall from Windows Settings, and check **Delete the application
+data** to remove settings as well.
+
 ## Build from source
 
 See [DEV.md](DEV.md#build-from-source) for build dependencies and commands to
-compile the engine, CLI and desktop app.
+compile the engine, CLI and desktop app. The source also supports a
+Windows 11 x64 build with WASAPI exclusive output and the Audivane DSP
+and Direct virtual endpoints. See the
+[Windows build and installer notes](packaging/windows/README.md).
 
 ## Repository
 

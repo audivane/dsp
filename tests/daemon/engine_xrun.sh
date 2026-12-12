@@ -34,7 +34,7 @@ trap cleanup EXIT INT TERM
 
 echo "Building engine_rig (fastrel)..."
 CARGO_BUILD_JOBS=16 cargo build --manifest-path "$ROOT_DIR/Cargo.toml" \
-  --profile fastrel -p audivane-dsp-daemon --example engine_rig
+  --profile fastrel -p audivane-dsp-daemon --example engine_rig --features pipewire-test-faults
 BIN="$ROOT_DIR/target/fastrel/examples/engine_rig"
 
 cat > "$TMPDIR/cfg.json" <<'EOF'

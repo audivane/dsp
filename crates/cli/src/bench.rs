@@ -24,7 +24,7 @@ pub fn run(args: BenchArgs) -> Result<i32> {
 
     let channels = 2usize;
     let mut config = ChainConfig {
-        upsampler: audivane_dsp_core::resample::ManualConfig {
+        upsampler: audivane_dsp_core::upsampling::resample::ManualConfig {
             target: RateTarget::Ratio(args.ratio as u32),
             taps: args.taps,
             ..Default::default()
@@ -51,6 +51,7 @@ pub fn run(args: BenchArgs) -> Result<i32> {
             gain_db: 0.0,
             matrix: None,
             calibration: false,
+            ir_lead: None,
         }];
         irs = Some(vec![synthetic_ir(taps)].into());
     }

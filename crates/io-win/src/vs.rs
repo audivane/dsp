@@ -16,9 +16,11 @@
 
 use crate::endpoint::EndpointBackend;
 use audivane_io_core::driver::EngineAudioProcessor;
-use audivane_io_core::varispeed_loop::{self as vsl, PeriodBufs, PeriodPlan, PeriodRun, VsDelay};
-use audivane_io_core::varispeed_rt::{VarispeedCommandSlot, VarispeedDriver};
-use audivane_io_core::varispeed_sched::{RING_ALLOC_FRAMES, Timing, pull_bound};
+use audivane_io_core::varispeed::r#loop::{
+    self as vsl, PeriodBufs, PeriodPlan, PeriodRun, VsDelay,
+};
+use audivane_io_core::varispeed::rt::{VarispeedCommandSlot, VarispeedDriver};
+use audivane_io_core::varispeed::sched::{RING_ALLOC_FRAMES, Timing, pull_bound};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 /// The carry's size, frames: Linux's DSP ring allocation, so every

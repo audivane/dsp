@@ -1,0 +1,34 @@
+/* ---------- Site surfaces ----------
+   audivane.app's look in the Dark and Light skins: the page's dot grid and
+   channel tints behind everything, chrome like the site header, and cards
+   with the site's accent-tinted gradient, edge and accent-tinted active
+   border. */
+:root:is([data-skin="dark"], [data-skin="light"]) body {
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(ellipse 75% 42% at 18% 28%, color-mix(in srgb, var(--ch-l) var(--tint-l), transparent), transparent 68%),
+    radial-gradient(ellipse 65% 38% at 86% 62%, color-mix(in srgb, var(--ch-r) var(--tint-r), transparent), transparent 66%),
+    radial-gradient(ellipse 70% 45% at 50% 95%, color-mix(in srgb, var(--ch-l) var(--tint-b), transparent), transparent 70%),
+    radial-gradient(color-mix(in srgb, var(--fg) 4.5%, transparent) 0.6px, transparent 0.6px);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 5px 5px;
+  background-attachment: fixed;
+}
+:root:is([data-skin="dark"], [data-skin="light"]) :is(.top, .side, .status) { background: var(--chrome); }
+:root:is([data-skin="dark"], [data-skin="light"]) :is(.panel, .sp-panel, .ups-plot-card) {
+  background: var(--card-fill);
+  box-shadow: var(--card-edge);
+}
+:root:is([data-skin="dark"], [data-skin="light"]) .sp-panel:focus-within { border-color: var(--card-active); }
+:root:is([data-skin="dark"], [data-skin="light"]) .graph-wrap { box-shadow: var(--card-edge); }
+:root:is([data-skin="dark"], [data-skin="light"]) .nav-item.active { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--card-active); }
+:root:is([data-skin="dark"], [data-skin="light"]) .side-label { font-family: var(--mono); font-weight: 500; }
+:root:is([data-skin="dark"], [data-skin="light"]) .sp-bracket > span { background: transparent; }
+/* One card layer, like the site: top-level surfaces share --card-fill, and
+   anything inside a card adds no fill of its own, so the backdrop shows at
+   one strength everywhere. Popovers, menus and canvas chips stay opaque. */
+:root:is([data-skin="dark"], [data-skin="light"]) :is(.graph-wrap, .bchip, .ab-switch, .sp-slot) {
+  background: var(--card-fill);
+  box-shadow: var(--card-edge);
+}
+:root:is([data-skin="dark"], [data-skin="light"]) :is(.graph-head, .ups-canvas-wrap, .ir-card, .harm-circuit-board) { background: transparent; }
+:root:is([data-skin="dark"], [data-skin="light"]) :is(.miniplot, .harm-live-chart) .mp-bg { fill: transparent; }

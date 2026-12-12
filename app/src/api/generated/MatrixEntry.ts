@@ -13,4 +13,8 @@ ir_path: string,
  * Which channel of the WAV to use (0-based); left out, the file must
  * be mono.
  */
-channel?: number | null, gain_db: number, };
+channel?: number | null, gain_db: number, 
+/**
+ * Digest of the decoded WAV used to calculate a calibration IR lead.
+ */
+ir_digest?: string, };

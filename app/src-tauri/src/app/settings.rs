@@ -53,6 +53,11 @@ pub(crate) fn set_ui_settings(app: AppHandle, settings: UiSettings) -> Result<Va
     if old.tray_click != new.tray_click {
         respawn_tray(&app);
     }
+    if old.zoom != new.zoom
+        && let Some(w) = app.get_webview_window(super::MAIN)
+    {
+        super::windows::apply_zoom(&w, new.zoom);
+    }
     if old.volume_keys != new.volume_keys {
         if new.volume_keys {
             start_keys(&app);

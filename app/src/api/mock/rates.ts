@@ -3,7 +3,7 @@
 
 import { MAX_RATIONAL_TERM, RATES_44, RATES_48 } from "./fixtures";
 import { ONE, capsFor, devicePlaysAt, planOpen, ratioCandidates } from "./model";
-import { rateRatioOf } from "../../lib/upsamplerRate";
+import { rateRatioOf } from "../../lib/upsampling/upsamplerRate";
 import type { MockDaemon } from "./daemon";
 import type { RateRatio, SampleFormat } from "../types";
 

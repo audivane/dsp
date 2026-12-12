@@ -15,7 +15,7 @@
 //!
 //! Run with `--nocapture` for the measured figures.
 
-use audivane_io_core::varispeed_sched::{
+use audivane_io_core::varispeed::sched::{
     MAX_SPEED, MIN_SPEED, PullKind, Timing, VarispeedScheduler, pull_bound,
 };
 

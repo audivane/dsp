@@ -12,11 +12,15 @@
 //! - [`soft`]: software endpoints (rings) for tests and development;
 //!   [`feed`] plays a client's audio into them over a
 //!   local socket (a test tool, not the control protocol).
+//! - `player_out`: the player output endpoints, fed by the player
+//!   output drivers through shared memory.
+//! - `composite`: the Windows endpoints and the player outputs behind
+//!   one backend (first come, first served).
 //! - [`hold`]: keeps the DSP endpoint playing for a measurement.
 //! - [`tap`]: copies the DAC's bytes to a file (bit-perfect checks).
 //! - [`Driver`]: the engine's [`audivane_io_core::driver::DriverHandle`],
 //!   generic over the platform ([`system::DacSystem`]);
-//!   [`WinDriverHandle`] is the WASAPI one.
+//!   `WinDriverHandle` is the WASAPI one.
 //! - `vs`: varispeed on the audio thread (a carry topped up by the
 //!   period's exchange, the stage pulling from it).
 //!
@@ -29,8 +33,14 @@ pub mod soft;
 pub mod system;
 pub mod tap;
 
+#[cfg_attr(not(windows), allow(dead_code))]
+mod composite;
 mod control;
 mod driver;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod driver_state;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod player_out;
 mod rt;
 mod shared;
 mod stats;
@@ -63,7 +73,7 @@ pub fn soft_endpoints_enabled() -> bool {
 
 #[cfg(windows)]
 pub fn set_endpoint_idle_rate(rate: u32) {
-    kernel::IDLE_RATE.store(rate, std::sync::atomic::Ordering::Relaxed);
+    endpoint::IDLE_RATE.store(rate, std::sync::atomic::Ordering::Relaxed);
     if soft_endpoints_enabled() {
         soft::SoftCore::global().set_idle_rate(rate);
     }

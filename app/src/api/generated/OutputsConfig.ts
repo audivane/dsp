@@ -8,7 +8,15 @@ import type { FollowerConfig } from "./FollowerConfig";
  */
 export type OutputsConfig = { 
 /**
- * At most [`MAX_FOLLOWERS`], each on its own device, never the
- * master's.
+ * Feed PCM zeros to the owned DACs after playback stops (Linux).
+ */
+keep_dac_awake: boolean, 
+/**
+ * How many saved followers may run, including muted slots.
+ * Zero keeps only the main output.
+ */
+max_followers: number, 
+/**
+ * All saved slots in priority order, including parked ones.
  */
 followers: Array<FollowerConfig>, };

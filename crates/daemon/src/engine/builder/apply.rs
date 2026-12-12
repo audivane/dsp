@@ -1,7 +1,100 @@
 //! Applying a config: what it validates, builds and publishes, or why it
 //! needs the device reopened.
 use super::*;
+use crate::engine::follower::host::build::FollowerBuilds;
 use crate::engine::ir::ConvolutionSources;
+
+mod staged;
+pub(in crate::engine) use staged::ChainBuild;
+#[cfg(test)]
+pub(in crate::engine) use staged::build_pause;
+
+impl BuilderState {
+    fn next_ab_side(&self, cfg: &EngineConfig) -> AbSide {
+        if self.cfg.ab.is_some() && cfg.ab.is_some() {
+            self.ab_side
+        } else {
+            AbSide::A
+        }
+    }
+
+    fn master_baseline(&self, cfg: &EngineConfig) -> EngineConfig {
+        let mut old = self.cfg.clone();
+        old.volume = cfg.volume;
+        old.varispeed = cfg.varispeed;
+        // The followers are their own threads: the master is untouched.
+        old.outputs = cfg.outputs.clone();
+        old
+    }
+
+    pub(in crate::engine) fn can_ramp_ab_offset(&self, cfg: &EngineConfig) -> bool {
+        matches!((&self.cfg.ab, &cfg.ab), (Some(old), Some(next)) if old.level != next.level)
+            && self.ramp_offset(&self.master_baseline(cfg), cfg).is_some()
+    }
+
+    fn ramp_offset(&self, baseline: &EngineConfig, cfg: &EngineConfig) -> Option<f64> {
+        ab_level_only_offset(baseline, cfg).filter(|_| self.publication.swaps_handed_off())
+    }
+
+    pub(crate) fn apply_levels(
+        &mut self,
+        cfg: &EngineConfig,
+        mirror: &SharedMirror,
+        waker: Option<&DriverWaker>,
+    ) {
+        self.cfg.volume.volume_db = cfg.volume.volume_db;
+        self.cfg.volume.balance_db = cfg.volume.balance_db;
+        self.cfg.volume.muted = cfg.volume.muted;
+        self.advance_unchanged_config(mirror);
+        self.sync_volume(mirror, waker);
+    }
+
+    /// Changing unused capacity cannot affect a running or pending chain.
+    /// In particular, do not retry failed opens or touch a pending shrink.
+    pub(in crate::engine) fn apply_unused_follower_limit(
+        &mut self,
+        cfg: &EngineConfig,
+        mirror: &SharedMirror,
+    ) -> bool {
+        if self.cfg.outputs.max_followers == cfg.outputs.max_followers
+            || self.cfg.outputs.playing().len() != cfg.outputs.playing().len()
+        {
+            return false;
+        }
+        let mut baseline = self.cfg.clone();
+        baseline.outputs.max_followers = cfg.outputs.max_followers;
+        if baseline != *cfg {
+            return false;
+        }
+        self.cfg.outputs.max_followers = cfg.outputs.max_followers;
+        self.advance_unchanged_config(mirror);
+        self.publication.structural_generation = self.publication.config_generation();
+        true
+    }
+
+    fn advance_unchanged_config(&mut self, mirror: &SharedMirror) {
+        let was = self.publication.config_generation();
+        let generation = was.saturating_add(1);
+        if let Some(pending) = &mut self.pending_resample
+            && pending.generation == was
+        {
+            pending.generation = generation;
+        }
+        self.publication.accept_config(generation, mirror);
+        self.publication.advance_unchanged_build(was, generation);
+    }
+
+    pub(crate) fn install_rate_plan(&mut self, plan: &crate::api::RatePlan) {
+        let old = {
+            let mut guard = self.rate_plan.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard == *plan {
+                return;
+            }
+            std::mem::replace(&mut *guard, plan.clone())
+        };
+        self.followers.rebuild_for_rate_plan(&self.cfg, &old, plan);
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct AppliedConfig {
@@ -17,14 +110,50 @@ struct BuiltEdit {
     convolution: Option<ConvolutionSources>,
 }
 
+impl BuiltEdit {
+    fn dsp(
+        cfg: &EngineConfig,
+        cache: &mut IrCache,
+        format: Option<SampleFormat>,
+        plan: &ApplyPlan,
+    ) -> Result<Self, EngineError> {
+        if cfg.dsp_enabled
+            && let Some(rate) = plan.target_ratio.output_rate(plan.current_rate)
+        {
+            super::super::validation::validate_saved_circuit_edits(&plan.old_cfg, cfg, rate)
+                .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e))?;
+        }
+        let built_cfg = cap_dither_bits(cfg, format);
+        let ((chain, ab_gains, effect), convolution) = cache.capture_convolution(|cache| {
+            chain_build::build_active_chain_for_period(
+                &built_cfg,
+                cache,
+                plan.current_rate,
+                plan.target_ratio,
+                plan.next_side,
+                plan.period_out,
+            )
+        })?;
+        Ok(Self {
+            chain,
+            ab_gains,
+            effect,
+            convolution: Some(convolution),
+        })
+    }
+}
+
 /// What one edit decided before it touched any state: the facts its phases
 /// share, and the chain a phase builds for the next one.
 struct ApplyPlan {
     /// The rate the chain is built for.
     current_rate: u32,
+    period_out: Option<u32>,
     old_cfg: EngineConfig,
     /// The new config cannot play without reopening the device.
     force_reopen: bool,
+    /// This edit's chain has to wait for an open already pending or requested here.
+    defer_build: bool,
     next_side: AbSide,
     prev_gen: u64,
     next_gen: u64,
@@ -49,6 +178,7 @@ struct ApplyPlan {
     negotiated: bool,
     playing_dsp: bool,
     conv_warnings: Vec<audivane_protocol::ipc::ConvWarning>,
+    follower_builds: Option<FollowerBuilds>,
     /// A resample request this edit made obsolete ended its hold.
     hold_ended: bool,
 }
@@ -94,25 +224,34 @@ impl BuilderState {
         // one (every check that refuses it is here).
         let mut plan =
             self.apply_plan(cfg, drv_state, drv_rate, drv_sink, driver, landing, kind)?;
-        // The edit is accepted: commit it, in this order.
-        let waker = self.apply_commit(cfg, &mut plan, mirror, driver)?;
+        self.apply_accepted(cfg, &mut plan, mirror, driver)
+    }
+
+    fn apply_accepted(
+        &mut self,
+        cfg: &EngineConfig,
+        plan: &mut ApplyPlan,
+        mirror: &SharedMirror,
+        driver: Option<&PlatformDriver>,
+    ) -> Result<AppliedConfig, EngineError> {
+        let waker = self.apply_commit(cfg, plan, mirror, driver)?;
         let applied = AppliedConfig {
             force_reopen: plan.force_reopen,
             master_generation: (!plan.volume_only).then_some(plan.next_gen),
         };
         if plan.volume_only {
-            self.apply_volume_only(cfg, &mut plan, mirror, waker.as_ref());
+            self.apply_volume_only(cfg, plan, mirror, waker.as_ref());
             return Ok(applied);
         }
         // The chain, or the reopen that builds it.
-        self.apply_publish(cfg, &mut plan, mirror, driver, waker.as_ref());
+        self.apply_publish(cfg, plan, mirror, driver, waker.as_ref());
         // A stage the budget kept off may fit the edited chains.
-        self.apply_varispeed_reinstall(cfg, &plan, mirror);
+        self.apply_varispeed_reinstall(cfg, plan, mirror);
         // Status reports the guards' warnings of the config applied.
         *mirror
             .conv_warnings
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = plan.conv_warnings;
+            .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut plan.conv_warnings);
         // A circuit too slow here that this did not refuse plays, warned of.
         mirror.circuit_floor.note(
             cfg,
@@ -138,9 +277,15 @@ impl BuilderState {
         // Build for the input rate the device was opened (negotiated) for,
         // not the graph rate observed now: during a rate change they differ
         // until the reopen, which rebuilds for the new rate anyway.
-        let negotiated = !matches!(drv_state, EngineState::Idle | EngineState::Error)
+        let negotiated = !self.awaiting_output
+            && !matches!(drv_state, EngineState::Idle | EngineState::Error)
             && self.out_format.is_some();
-        let current_rate = if negotiated { self.last_rate } else { drv_rate }.max(8_000);
+        let current_rate = if negotiated {
+            self.landing.graph_rate
+        } else {
+            drv_rate
+        }
+        .max(8_000);
         let reload_calibration = kind == ApplyKind::CalibrationReload;
         if reload_calibration {
             self.ir_cache.refresh_convolution();
@@ -149,17 +294,17 @@ impl BuilderState {
 
         let old_cfg = self.cfg.clone();
         let snapshot = driver.map(|d| d.snapshot());
-        // What the last open found, as it holds in this playback session
-        // (the RT thread predicts from the same).
-        // (Without a driver, what the builder recorded of the last open.)
-        let open_key = match &snapshot {
-            Some(d) => d.open_key.map(|k| k.in_session(d.playback_session)),
-            None => self.negotiated_key,
-        };
+        // The builder accepts the key before the driver publishes that open.
+        // Use those same facts, holding refusals only in their playback session.
+        let open_key = self.landing.key.map(|key| {
+            snapshot
+                .as_ref()
+                .map_or(key, |d| key.in_session(d.playback_session))
+        });
         // What the device runs at (the DSP chain's ratio without a driver).
         let running = match &snapshot {
             Some(d) if d.state != EngineState::Idle => d.ratio,
-            _ => self.last_dsp_ratio,
+            _ => self.publication.built_ratio(),
         };
         let force_reopen = drv_state == EngineState::Error
             || diff_requires_reopen(
@@ -169,36 +314,37 @@ impl BuilderState {
                 open_key.as_ref(),
                 running,
                 drv_sink,
+                cfg!(target_os = "linux")
+                    && cfg.outputs.keep_dac_awake
+                    && drv_state == EngineState::Ready
+                    && cfg.rate.allowed_rates.contains(&current_rate),
             );
-        let next_side = if cfg.ab.is_none() {
-            AbSide::A
-        } else {
-            self.ab_side
-        };
-        let prev_gen = self.config_generation;
+        let defer_build = force_reopen || self.awaiting_output;
+        let next_side = self.next_ab_side(cfg);
+        let prev_gen = self.publication.config_generation();
         let next_gen = prev_gen.saturating_add(1);
 
         // Direct or DSP off away from x1 plays the engine bypass
         // resampler's chain: an edit rebuilds it only when what it depends
         // on changed (the output section, DSP on or off).
-        let resample_only = !force_reopen
+        let resample_only = !defer_build
             && snapshot
                 .as_ref()
                 .is_none_or(|d| d.state != EngineState::Idle)
             && plays_resample_only(cfg, drv_sink, running);
         let resample_kept = resample_only
-            && self.last_built_resample
+            && self.publication.built_resample()
             && crate::control::config::bypass_output(old_cfg.chain.output)
                 == crate::control::config::bypass_output(cfg.chain.output)
             && old_cfg.dsp_enabled == cfg.dsp_enabled;
-        let target_ratio = if force_reopen {
+        let target_ratio = if defer_build {
             desired_ratio_for(cfg, current_rate)
         } else if resample_only {
             running
         } else if drv_sink == Some(SinkChoice::Direct) {
             warm_dsp_ratio(cfg, current_rate, open_key.as_ref())
         } else {
-            self.last_dsp_ratio
+            self.publication.built_ratio()
         };
 
         if let Some((source, output)) = landing {
@@ -215,7 +361,7 @@ impl BuilderState {
                     "playback left the observed DAC landing",
                 ));
             }
-            if force_reopen
+            if defer_build
                 || resample_only
                 || target_ratio.output_rate(current_rate) != Some(output)
             {
@@ -227,11 +373,7 @@ impl BuilderState {
         }
 
         let varispeed_changed = old_cfg.varispeed != cfg.varispeed;
-        let mut old_without_volume = old_cfg.clone();
-        old_without_volume.volume = cfg.volume;
-        old_without_volume.varispeed = cfg.varispeed;
-        // The followers are their own threads: the master is untouched.
-        old_without_volume.outputs = cfg.outputs.clone();
+        let mut old_without_volume = self.master_baseline(cfg);
         if reload_calibration {
             // Bundle bookkeeping can change without changing the DSP inputs.
             old_without_volume.calibration = cfg.calibration.clone();
@@ -267,13 +409,9 @@ impl BuilderState {
         // heard. The audio thread applies it to every pair it holds; a chain not
         // handed to it yet (still queued or deferred) would miss it, so that case
         // rebuilds.
-        let level_offset = (!master_ir_changed && !force_reopen && !volume_only)
-            .then(|| ab_level_only_offset(&old_without_volume, cfg))
-            .flatten()
-            .filter(|_| {
-                self.pending_publication.is_none()
-                    && self.swap_tx.slots() == self.swap_tx.buffer().capacity()
-            });
+        let level_offset = (!master_ir_changed && !defer_build && !volume_only)
+            .then(|| self.ramp_offset(&old_without_volume, cfg))
+            .flatten();
         let volume_only = volume_only || level_offset.is_some();
 
         // The resample-only chain an edit needs is built now when its
@@ -294,10 +432,19 @@ impl BuilderState {
             wanted_key.clone()
         };
         let resample_design = resample_key.as_ref().map(|k| self.designer.status_now(k));
+        // The builder records the PCM geometry as it accepts the open. It
+        // can precede the same update in the driver snapshot. Ready and
+        // Direct can both keep a PCM that the new DSP chain will use.
         let mut plan = ApplyPlan {
             current_rate,
+            period_out: if negotiated && !defer_build {
+                self.landing.period_for(current_rate, target_ratio)
+            } else {
+                None
+            },
             old_cfg,
             force_reopen,
+            defer_build,
             next_side,
             prev_gen,
             next_gen,
@@ -316,6 +463,7 @@ impl BuilderState {
             negotiated,
             playing_dsp: drv_state == EngineState::Playing && drv_sink == Some(SinkChoice::Dsp),
             conv_warnings,
+            follower_builds: None,
             hold_ended: false,
         };
         self.apply_check_budget(cfg, &plan)?;
@@ -349,16 +497,22 @@ impl BuilderState {
                 && plan.old_cfg.formats == cfg.formats
         });
         let dsp_ratio = || warm_dsp_ratio(cfg, current_rate, key);
-        if !plan.volume_only && (plan.force_reopen || plan.resample_key.is_some()) {
+        let preflight_dsp = !plan.volume_only && (plan.defer_build || plan.resample_key.is_some());
+        if preflight_dsp {
             let landing = cfg.dsp_enabled.then(dsp_ratio);
             estimate_ab_gains(cfg, current_rate, landing, &mut self.ir_cache)?;
         }
-        plan.built = self.apply_build(cfg, &plan, substitute)?;
         let circuit_edited = plan.old_cfg.chain.harmonics != cfg.chain.harmonics
             || plan.old_cfg.ab.as_ref().map(|ab| &ab.chain_b.harmonics)
                 != cfg.ab.as_ref().map(|ab| &ab.chain_b.harmonics);
-        if cfg.dsp_enabled && plan.built.is_none() && (!plan.volume_only || circuit_edited) {
+        // A ready bypass spare builds no DSP stages. Check the predicted
+        // DSP landing before taking it, just as for a pending design.
+        if cfg.dsp_enabled && (preflight_dsp || (plan.volume_only && circuit_edited)) {
             let ratio = dsp_ratio();
+            if let Some(rate) = ratio.output_rate(current_rate) {
+                super::super::validation::validate_saved_circuit_edits(&plan.old_cfg, cfg, rate)
+                    .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e))?;
+            }
             let validate = |chain, side| {
                 super::super::validation::validate_fixed_circuit_at(chain, current_rate, ratio)
                     .map_err(|e| {
@@ -370,6 +524,7 @@ impl BuilderState {
                 validate(&ab.chain_b, "B")?;
             }
         }
+        plan.built = self.apply_build(cfg, &plan, substitute)?;
         Ok(plan)
     }
 
@@ -424,30 +579,15 @@ impl BuilderState {
                 effect: chain_has_effect(cfg),
                 convolution: None,
             })
-        } else if !plan.volume_only && !plan.force_reopen {
+        } else if !plan.volume_only && !plan.defer_build {
             let planned = self
                 .rate_plan
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .apply(cfg, plan.current_rate);
-            let built_cfg = cap_dither_bits(&planned, self.out_format);
-            let ((chain, ab_gains, effect), convolution) =
-                self.ir_cache.capture_convolution(|cache| {
-                    build_active_chain(
-                        &built_cfg,
-                        cache,
-                        plan.current_rate,
-                        plan.target_ratio,
-                        plan.next_side,
-                    )
-                })?;
+            let built = BuiltEdit::dsp(&planned, &mut self.ir_cache, self.out_format, plan)?;
             self.built_substitute = substitute;
-            Some(BuiltEdit {
-                chain,
-                ab_gains,
-                effect,
-                convolution: Some(convolution),
-            })
+            Some(built)
         } else {
             None
         };
@@ -467,8 +607,13 @@ impl BuilderState {
     ) -> Result<Option<DriverWaker>, EngineError> {
         self.apply_rt_commands(cfg, plan, driver)?;
 
-        // The edit is accepted (every check that refuses it is above): a
-        // follower playing the new device stops before the reopen.
+        if plan.master_ir_changed || follower_paths_differ(&self.cfg, cfg) {
+            self.invalidate_follower_need();
+        }
+        // All refusal points have passed. A follower on the new master
+        // must stop before the reopen. Publish its removal together with
+        // the rest of the group in the nested sync below.
+        self.tee.begin_batch();
         if plan.old_cfg.device != cfg.device {
             self.release_follower_on(&cfg.device);
         }
@@ -517,26 +662,38 @@ impl BuilderState {
                 ));
             }
         }
-        self.config_generation = plan.next_gen;
-        mirror
-            .config_generation
-            .store(plan.next_gen, Ordering::Release);
-        let paths_changed = plan.master_ir_changed || follower_paths_differ(&self.cfg, cfg);
+        if plan.force_reopen {
+            self.output_request = plan.next_gen;
+            self.awaiting_output = true;
+            self.landing.key = None;
+        }
+        self.publication.accept_config(plan.next_gen, mirror);
+        self.publication.structural_generation = plan.next_gen;
         self.cfg = cfg.clone();
         self.tee.master_config_changed(&self.cfg);
-        let follower_ir_changed = self
-            .followers
-            .config_changed(&self.cfg, plan.reload_calibration);
-        if paths_changed || follower_ir_changed {
-            // What the followers needed of the alignment was for the old paths.
-            self.align.forget_need();
+        let follower_ir_changed = self.followers.config_changed(
+            &self.cfg,
+            plan.reload_calibration,
+            plan.follower_builds.as_mut(),
+        );
+        if follower_ir_changed {
+            self.invalidate_follower_need();
         }
         self.sync_followers(Some(&plan.old_cfg));
+        self.tee.end_batch();
         mirror
             .output_bits
             .store(cfg.chain.output.bits, Ordering::Release);
         mirror.set_bypass_config(cfg);
+        // Both full and staged edits have passed all refusal points. Publish
+        // the side before any swap can reach prepare_incoming, even when
+        // the output stays open and negotiation will not run again.
+        if plan.old_cfg.ab.is_some() && cfg.ab.is_none() {
+            self.ab_selects.retire_pair();
+        }
         self.ab_side = plan.next_side;
+        self.incoming_ab_side
+            .store(side_to_u8(plan.next_side), Ordering::Release);
 
         let waker = driver.map(PlatformDriver::waker);
         self.sync_volume(mirror, waker.as_ref());
@@ -632,9 +789,8 @@ impl BuilderState {
                 self.shown_ab_gains_for(cfg, self.ab_gains),
             );
         }
-        if self.built_generation == plan.prev_gen && self.pending_publication.is_none() {
-            self.built_generation = plan.next_gen;
-        }
+        self.publication
+            .advance_unchanged_build(plan.prev_gen, plan.next_gen);
         if plan.hold_ended && plan.old_cfg.dsp_enabled == cfg.dsp_enabled {
             self.end_bypass_hold(waker);
         }
@@ -662,6 +818,7 @@ impl BuilderState {
         }) = plan.built.take()
         {
             self.built_convolution = convolution;
+            self.publication.note_dsp_period(plan.period_out);
             let can_hold =
                 plan.playing_dsp && plan.old_cfg.dsp_enabled && plan.running == plan.target_ratio;
             let wait_load = self.prepare_load_edit(
@@ -681,7 +838,8 @@ impl BuilderState {
                         plan.target_ratio,
                     )
                     .is_err();
-            self.record_in_flight(plan.next_gen, plan.old_cfg.clone());
+            self.publication
+                .record_in_flight(plan.next_gen, plan.old_cfg.clone());
             mirror.clear_chain_error();
             let has_effect = chain_effect || dsp_has_effect(cfg, self.software_db);
             let _ = self.publish_built_gated(
@@ -704,24 +862,7 @@ impl BuilderState {
                 d.clear_chain_warning_through(plan.next_gen);
             }
         } else {
-            // Drop any stale pre-reopen pending chain; `on_negotiated` will build
-            // and publish the exact chain once ALSA reopens.
-            self.built_convolution = None;
-            self.pending_publication = None;
-            mirror.requested_swap_seq.store(0, Ordering::Release);
-            mirror
-                .load_calibration_held_generation
-                .store(0, Ordering::Release);
-            self.has_pending_swap.store(false, Ordering::Release);
-            // The pair is built on the reopen; until then status estimates
-            // its gains from the config.
-            let ab_gains = None;
-            self.ab_gains = ab_gains;
-            self.last_dsp_ratio = plan.target_ratio;
-            mirror
-                .dsp_has_effect
-                .store(dsp_has_effect(cfg, self.software_db), Ordering::Release);
-            mirror.set_ab(cfg.ab.is_some(), plan.next_side, ab_gains);
+            self.await_rebuild(cfg, plan.target_ratio, plan.next_side, mirror);
             if let (Some(key), Some(design)) =
                 (plan.resample_key.take(), plan.resample_design.take())
             {

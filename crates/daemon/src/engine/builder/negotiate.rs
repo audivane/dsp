@@ -2,18 +2,39 @@
 //! fallback when it cannot be built.
 use super::*;
 
+/// Geometry of the latest accepted open. A forced reopen invalidates the
+/// key while the previous rate and ratio still describe the running path.
+pub(crate) struct NegotiatedLanding {
+    pub(crate) key: Option<NegotiatedKey>,
+    pub(crate) graph_rate: u32,
+    pub(crate) ratio: RateRatio,
+}
+
+impl NegotiatedLanding {
+    pub(crate) fn new(graph_rate: u32, ratio: RateRatio) -> Self {
+        Self {
+            key: None,
+            graph_rate,
+            ratio,
+        }
+    }
+
+    pub(super) fn period_for(&self, graph_rate: u32, ratio: RateRatio) -> Option<u32> {
+        self.key
+            .filter(|key| ratio == self.ratio && key.graph_rate == graph_rate)
+            .and_then(|key| key.period_out)
+    }
+}
+
 impl BuilderState {
-    /// The driver opened `device`. A rate reopen (or an acquire) of card A
-    /// can finish after a config change moved the engine to card B (that
-    /// change waits behind it in the driver's queue): writing the mixer now
-    /// would touch B before it is reserved, and give A the digital gain
-    /// planned for B. Such an open is superseded: nothing is written,
-    /// built or taken, and the driver closes it without resuming.
+    /// A driver open can finish while a newer output request is still in
+    /// the driver's queue. Reject stale opens so they cannot become the
+    /// source of PCM geometry or resume playback with the new config.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn negotiated_on(
         &mut self,
-        device: &str,
-        key: Option<NegotiatedKey>,
+        output: &EngineDriverConfig,
+        key: NegotiatedKey,
         graph_rate: u32,
         actual_ratio: RateRatio,
         active_sink: SinkChoice,
@@ -22,21 +43,22 @@ impl BuilderState {
         ab_atomic: &AtomicU8,
         waker: Option<&DriverWaker>,
     ) -> NegotiatedChain {
-        if device != self.cfg.device {
+        if output.device != self.cfg.device || output.output_request != self.output_request {
             log::info!(
-                "engine: the open of {device} is superseded (the config is on {}); not taking it",
-                self.cfg.device
+                "engine: open of {} for output request {} superseded by {} for request {}",
+                output.device,
+                output.output_request,
+                self.cfg.device,
+                self.output_request
             );
             return NegotiatedChain {
-                generation: self.config_generation,
+                generation: self.publication.config_generation(),
                 superseded: true,
                 ..NegotiatedChain::default()
             };
         }
         // Only an open the engine takes describes what is open now.
-        if let Some(key) = key {
-            self.negotiated_key = Some(key);
-        }
+        self.landing.key = Some(key);
         self.apply_negotiated(
             graph_rate,
             actual_ratio,
@@ -62,28 +84,18 @@ impl BuilderState {
         // A new negotiation builds its own chain: an edit's request from
         // before it is void, and no crossfade carries an outgoing chain over
         // a reopen.
+        self.awaiting_output = false;
         self.negotiation_seq += 1;
         self.pending_resample = None;
-        self.in_flight_cfgs.clear();
-        let rate_changed = self.last_rate != graph_rate;
+        self.publication.begin_negotiation();
+        let rate_changed = self.landing.graph_rate != graph_rate;
         let format_changed = self.out_format != Some(format);
         self.out_format = Some(format);
         self.dac_bits.store(format.bits(), Ordering::Relaxed);
-        let cfg_stale =
-            self.built_generation != self.config_generation || self.pending_publication.is_some();
-        if self
-            .pending_publication
-            .as_ref()
-            .is_some_and(|p| p.wait_load.is_some())
-        {
-            self.pending_publication = None;
-            mirror.requested_swap_seq.store(0, Ordering::Release);
-            mirror
-                .load_calibration_held_generation
-                .store(0, Ordering::Release);
-        }
-        self.last_rate = graph_rate;
-        self.last_ratio = actual_ratio;
+        let cfg_stale = self.publication.build_is_stale();
+        self.publication.cancel_load_hold(mirror);
+        self.landing.graph_rate = graph_rate;
+        self.landing.ratio = actual_ratio;
         // Varispeed: a stage for the rate the graph runs at now, built here
         // (off the RT thread) and queued before the driver resumes.
         let budget = crate::control::config::check_stage_budget_for(
@@ -100,8 +112,7 @@ impl BuilderState {
         mirror.set_varispeed_error(self.varispeed.last_error.clone());
         // The chain is built for the format just negotiated: dither never
         // targets more bits than the DAC format carries.
-        // The per-rate plan's upsampler at this rate, if any: an over-budget
-        // rate never builds the requested one.
+        // Apply the per-rate plan before pricing the actual callback.
         let (substitute, planned) = {
             let plan = self.rate_plan.lock().unwrap_or_else(|e| e.into_inner());
             (
@@ -118,7 +129,7 @@ impl BuilderState {
         let cfg_clone = cap_dither_bits(&planned, Some(format));
         self.built_substitute = substitute;
         let cur_side = self.ab_side;
-        let cfg_gen = self.config_generation;
+        let cfg_gen = self.publication.config_generation();
         ab_atomic.store(side_to_u8(cur_side), Ordering::Release);
 
         // Every open/reopen/acquire and device change: the DAC's switch is
@@ -138,20 +149,26 @@ impl BuilderState {
         }
 
         let build_ratio = if active_sink == SinkChoice::Direct {
-            if !rate_changed && !format_changed && !cfg_stale && !self.last_built_resample {
-                // Direct only temporarily holds ALSA at 1x and no config or rate
-                // change occurred; keep the warm DSP chain untouched.
-                return NegotiatedChain {
-                    generation: cfg_gen,
-                    ..NegotiatedChain::default()
-                };
-            }
             // Where a switch to the DSP sink would land, from what this open
             // found, as for an edit while Direct plays.
-            warm_dsp_ratio(&cfg_clone, graph_rate, self.negotiated_key.as_ref())
+            warm_dsp_ratio(&cfg_clone, graph_rate, self.landing.key.as_ref())
         } else {
             actual_ratio
         };
+        let period_out = self.landing.period_for(graph_rate, build_ratio);
+        if active_sink == SinkChoice::Direct
+            && !rate_changed
+            && !format_changed
+            && !cfg_stale
+            && self.publication.warm_chain_fits(build_ratio, period_out)
+        {
+            // Keep the warm chain if it still fits this landing and was
+            // priced for the period when the same PCM can play it.
+            return NegotiatedChain {
+                generation: cfg_gen,
+                ..NegotiatedChain::default()
+            };
+        }
 
         log::debug!(
             "engine on_negotiated: gen={cfg_gen} rate={graph_rate} actual_ratio={actual_ratio} build_ratio={build_ratio} sink={active_sink:?} cfg_stale={cfg_stale}"
@@ -169,10 +186,18 @@ impl BuilderState {
         // Each Harmonics side calibrated for the load in use.
         let cal = self.load_calibration_for(&cfg_clone, graph_rate, build_ratio);
         match self.ir_cache.capture_convolution(|cache| {
-            build_active_chain(&cfg_clone, cache, graph_rate, build_ratio, cur_side)
+            chain_build::build_active_chain_for_period(
+                &cfg_clone,
+                cache,
+                graph_rate,
+                build_ratio,
+                cur_side,
+                period_out,
+            )
         }) {
             Ok(((mut chain, ab_gains, chain_effect), convolution)) => {
                 self.built_convolution = Some(convolution);
+                self.publication.note_dsp_period(period_out);
                 chain.set_load_calibration(cal);
                 mirror.clear_chain_error();
                 let has_effect = chain_effect || dsp_has_effect(&cfg_clone, software_db);
@@ -214,8 +239,10 @@ impl BuilderState {
                     graph_rate,
                     build_ratio,
                     cur_side,
+                    period_out,
                 ) {
                     Ok((mut chain, ab_gains, chain_effect, given_up)) => {
+                        self.publication.note_dsp_period(period_out);
                         chain.set_load_calibration(cal);
                         let has_effect = chain_effect || dsp_has_effect(&cfg_clone, software_db);
                         let swap_seq = self.publish_built(

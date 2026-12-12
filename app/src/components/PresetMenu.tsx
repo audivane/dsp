@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import type { PresetInfo, PresetPart } from "../api/types";
 import { PART_HOLDS, PART_NAME, PRESET_PARTS, presetCovers } from "../lib/presetParts";
+import { type PresetPreview, type PreviewInputs, SHORT_PART, presetPreview, scopeText } from "../lib/presetPreview";
 import { store, useApp } from "../store/store";
-import { ImportApoButton } from "../views/EqView";
+import { ImportApoButton } from "../views/eq/EqView";
 import { Check, ChevronDown } from "./Icons";
+import { PresetPreviewPane } from "./PresetPreview";
 
-type Pane = { kind: "main" } | { kind: "rename" } | { kind: "delete" };
+/** `preview`: a global preset picked in the list, shown before it loads. */
+type Pane = { kind: "main" } | { kind: "rename" } | { kind: "delete" } | { kind: "preview"; shown: PresetPreview };
 
 function bandsText(n: number) {
   return n === 1 ? "1 band" : `${n} bands`;
@@ -17,25 +20,17 @@ function presetSub(p: PresetInfo, part?: PresetPart): string {
   if (part === "convolution") return p.convolution === 1 ? "1 IR" : `${p.convolution} IRs`;
   if (part) return "";
   const parts = presetCovers(p);
-  if (parts.length < PRESET_PARTS.length) return parts.length <= 2 ? parts.map((x) => SHORT_PART[x]).join(" + ") : `${parts.length} parts`;
+  if (parts.length < PRESET_PARTS.length) return scopeText(parts);
   return bandsText(p.bands) + (p.convolution > 0 ? ` · ${p.convolution} IR` : "");
 }
-
-const SHORT_PART: Record<PresetPart, string> = {
-  eq: "EQ",
-  convolution: "Convolution",
-  stereo: "Stereo",
-  harmonics: "Harmonics",
-  upsampling: "Upsampling",
-  output: "Output side",
-};
 
 /**
  * A preset picker. Without `part`: the global presets in the top bar, which
  * can hold any set of parts (ticked when saving). With `part`: the page's
  * own saved settings, in its header; loading one changes that part only.
  * The output part spans four pages (DC block, pitch, limiter, output): the
- * same picker shows on each, labelled "Output saved".
+ * same picker shows on each, labelled "Output saved". A global preset picked
+ * in the list first shows what it replaces and clears; it loads on Apply.
  */
 export function PresetControl({ part }: { part?: PresetPart }) {
   const st = store();
@@ -51,6 +46,8 @@ export function PresetControl({ part }: { part?: PresetPart }) {
   const [saveName, setSaveName] = useState("");
   const [renameTo, setRenameTo] = useState("");
   const [ticked, setTicked] = useState<PresetPart[]>(PRESET_PARTS);
+  // The list entry a preview was opened from, focused again on Cancel.
+  const [returnTo, setReturnTo] = useState<string | null>(null);
   // A page's menu opens toward the side with room (the header wraps).
   const [alignRight, setAlignRight] = useState(false);
   const root = useRef<HTMLDivElement>(null);
@@ -69,7 +66,7 @@ export function PresetControl({ part }: { part?: PresetPart }) {
     };
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);
-    menu.current?.querySelector<HTMLElement>("button:not(:disabled), input")?.focus();
+    (menu.current?.querySelector<HTMLElement>("[data-autofocus]") ?? menu.current?.querySelector<HTMLElement>("button:not(:disabled), input"))?.focus();
     return () => {
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("keydown", onKey);
@@ -79,7 +76,18 @@ export function PresetControl({ part }: { part?: PresetPart }) {
   const close = () => {
     setOpen(false);
     setPane({ kind: "main" });
+    setReturnTo(null);
   };
+  // What a global load would touch (each selector returns a store reference).
+  const globalPreset = useApp((s) => s.status?.preset);
+  const partPresets = useApp((s) => s.status?.part_presets);
+  const activePartPresets = useApp((s) => s.config?.active_part_presets);
+  const outputs = useApp((s) => s.config?.outputs);
+  const inputs: PreviewInputs = { presets: all, preset: globalPreset, partPresets, activePartPresets, outputs };
+  // The preview as the store reads now: stale when it differs from the one shown.
+  const live = pane.kind === "preview" ? presetPreview(pane.shown.name, inputs) : null;
+  const missing = pane.kind === "preview" && !live;
+  const stale = pane.kind === "preview" && !!live && live.key !== pane.shown.key;
   // A page's picker is hidden on an engine without presets (the top bar says so).
   if (part && caps === false) return null;
   const what = part ? `Saved ${PART_NAME[part]} settings` : "Presets";
@@ -98,6 +106,7 @@ export function PresetControl({ part }: { part?: PresetPart }) {
         aria-label={`${part ? what : "Preset"}: ${label}${dirty ? ", unsaved changes" : ""}`}
         onClick={() => {
           setPane({ kind: "main" });
+          setReturnTo(null);
           const r = btn.current?.getBoundingClientRect();
           setAlignRight(!!r && r.left + 280 > window.innerWidth);
           setOpen(!open);
@@ -129,7 +138,18 @@ export function PresetControl({ part }: { part?: PresetPart }) {
                       className="item"
                       role="menuitemradio"
                       aria-checked={p.name === active}
+                      data-autofocus={p.name === returnTo ? true : undefined}
+                      title={part ? undefined : `Holds: ${presetCovers(p).map((x) => PART_NAME[x]).join(", ")}. Shows what it replaces before loading.`}
                       onClick={() => {
+                        // A global preset loads only from its preview's Apply.
+                        if (!part) {
+                          const shown = presetPreview(p.name, inputs);
+                          if (shown) {
+                            setReturnTo(p.name);
+                            setPane({ kind: "preview", shown });
+                          }
+                          return;
+                        }
                         close();
                         void st.loadPreset(p.name, part);
                       }}
@@ -220,6 +240,22 @@ export function PresetControl({ part }: { part?: PresetPart }) {
                 </>
               )}
             </>
+          )}
+          {pane.kind === "preview" && (
+            <PresetPreviewPane
+              name={pane.shown.name}
+              preview={pane.shown}
+              missing={missing}
+              stale={stale}
+              onApply={() => {
+                // Only what was shown: a changed or vanished preset needs another look.
+                if (missing || stale) return;
+                close();
+                void st.loadPreset(pane.shown.name);
+              }}
+              onRefresh={() => live && setPane({ kind: "preview", shown: live })}
+              onCancel={() => setPane({ kind: "main" })}
+            />
           )}
           {pane.kind === "rename" && active && (
             <form

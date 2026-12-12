@@ -31,6 +31,8 @@ pub struct SessionOptions {
     pub restore_path: Option<PathBuf>,
     /// The apps whose endpoint this daemon persisted.
     pub apps_path: Option<PathBuf>,
+    pub shared_rate: Option<u32>,
+    pub shared_format_path: Option<PathBuf>,
     /// A full look this often even without a notification (a process that
     /// exited leaves an inactive session behind without one).
     pub resync: Duration,
@@ -64,6 +66,8 @@ pub(super) struct Shared {
     #[cfg(windows)]
     pub(super) pause_candidates: Mutex<Vec<crate::control::players::StreamOwner>>,
     pub(super) generation: AtomicU64,
+    /// The requested rate and its edit generation are read together by the watcher.
+    pub(super) shared_rate: Mutex<(Option<u32>, u64)>,
     quit: AtomicBool,
     /// Why per-app routing is not available, when it is not.
     app_routing: Mutex<Option<String>>,
@@ -75,6 +79,7 @@ pub(super) struct Shared {
 /// except [`Self::set_stream_volume`], which waits for its answer.
 pub struct SessionWatcher {
     shared: Arc<Shared>,
+    wake: Wake,
     tx: mpsc::Sender<Command>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -94,6 +99,7 @@ impl SessionWatcher {
             #[cfg(windows)]
             pause_candidates: Mutex::default(),
             generation: AtomicU64::new(0),
+            shared_rate: Mutex::new((opts.shared_rate, 0)),
             quit: AtomicBool::new(false),
             app_routing: Mutex::new(None),
             default_routing: Mutex::new(None),
@@ -101,9 +107,10 @@ impl SessionWatcher {
         let wake = Wake::new(tx.clone());
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let thread_shared = Arc::clone(&shared);
+        let thread_wake = wake.clone();
         let handle = thread::Builder::new()
             .name("avdsp-sessions".into())
-            .spawn(move || run(thread_shared, opts, rx, wake, make, ready_tx))?;
+            .spawn(move || run(thread_shared, opts, rx, thread_wake, make, ready_tx))?;
         match ready_rx.recv_timeout(START_TIMEOUT) {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
@@ -114,12 +121,13 @@ impl SessionWatcher {
                 // Leave the thread: it stops by itself once it gets going
                 // and finds the handle gone.
                 shared.quit.store(true, Ordering::SeqCst);
-                let _ = tx.send(Command::QuitAbandon);
+                let _ = tx.send(Command::Quit);
                 anyhow::bail!("timed out starting the audio session watcher");
             }
         }
         Ok(Arc::new(Self {
             shared,
+            wake,
             tx,
             thread: Mutex::new(Some(handle)),
         }))
@@ -171,6 +179,19 @@ impl SessionWatcher {
             .lock()
             .ok()
             .and_then(|r| r.clone())
+    }
+
+    /// A queued rescan uses the most recent requested rate.
+    pub fn set_shared_rate(&self, rate: u32) {
+        let mut request = self
+            .shared
+            .shared_rate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if request.0 != Some(rate) {
+            *request = (Some(rate), request.1.wrapping_add(1));
+            self.wake.wake();
+        }
     }
 
     /// Enter or leave system-wide routing.
@@ -311,7 +332,7 @@ fn run<B, F>(
     wake.taken();
     state.rescan();
     let mut last_scan = Instant::now();
-    if ready.send(Ok(())).is_err() || shared.quit.load(Ordering::SeqCst) {
+    if ready.send(Ok(())).is_err() {
         // The start timed out and was reported as failed: nothing of
         // ours may stay behind.
         state.quit();

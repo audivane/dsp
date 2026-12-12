@@ -1,0 +1,187 @@
+{
+  "enabled": true,
+  "dc_block": true,
+  "devices": [
+    {
+      "id": "source",
+      "channels": {
+        "first": 0,
+        "count": 2
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "id": "out",
+          "level": "line",
+          "impedance_ohm": 47,
+          "nominal_peak_v": 2.8284271247461903
+        }
+      ],
+      "kind": "source"
+    },
+    {
+      "id": "line_stage",
+      "channels": {
+        "first": 0,
+        "count": 2
+      },
+      "inputs": [
+        {
+          "id": "in",
+          "level": "line",
+          "impedance": {
+            "kind": "resistor",
+            "ohm": 100000
+          },
+          "nominal_peak_v": 0.5
+        }
+      ],
+      "outputs": [
+        {
+          "id": "out",
+          "level": "line",
+          "impedance_ohm": 13800,
+          "nominal_peak_v": 2.83
+        }
+      ],
+      "kind": "amplifier",
+      "active_model": "circuit",
+      "input_gain_db": -15.05,
+      "circuit": {
+        "model": {
+          "kind": "line_stage",
+          "drive_v": 2.8284271247461903,
+          "tube": "medium_mu",
+          "bplus_v": 250,
+          "plate_ohm": 22000,
+          "cathode_ohm": 1500,
+          "coupling_uf": 2.2,
+          "load": {
+            "kind": "resistor",
+            "ohm": 100000
+          },
+          "supply": {
+            "kind": "regulated",
+            "filter": "capacitor_input",
+            "winding_ohm": 50,
+            "reservoir_uf": 33,
+            "choke_h": 10,
+            "choke_ohm": 82,
+            "filter_uf": 100
+          },
+          "grid_current": true
+        }
+      },
+      "approximation": {
+        "circuit_fit": {
+          "accuracy": {
+            "magnitude_db": 0.007522896022564396,
+            "phase_deg": 0.20715555403359132,
+            "settled": true
+          },
+          "across_volume_clean": true,
+          "circuit_name": "tube line stage",
+          "core_note": "No nonlinear output transformer to fit.",
+          "gain": -1.1302381790874203,
+          "limitations": [],
+          "load_name": "Flat 100000 \u03a9",
+          "source_hash": "v3-f7b98bc13fd9e763",
+          "source_ohm": 13814.401751533971
+        },
+        "layers": [
+          {
+            "amount": 1.0,
+            "clip": {
+              "device": "triode",
+              "negative": {
+                "conduct": 1.0,
+                "headroom": 0.40218257401138546,
+                "knee": 2.5120708332397044,
+                "onset": 0.05027894378639758
+              },
+              "positive": {
+                "conduct": 1.0,
+                "headroom": 1.0012749675661325,
+                "knee": 2.00693599274382,
+                "onset": 0.050283722421154385
+              }
+            },
+            "drive_db": -12.006682681385428,
+            "enabled": true,
+            "kind": "chebyshev",
+            "levels_db": [
+              -40.271846035794226,
+              -73.27478885755896,
+              -120.0,
+              null,
+              null,
+              null,
+              null,
+              null
+            ],
+            "signs": [
+              "+",
+              "-",
+              "+",
+              "+",
+              "+",
+              "+",
+              "+",
+              "+"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "load",
+      "channels": {
+        "first": 0,
+        "count": 2
+      },
+      "inputs": [
+        {
+          "id": "in",
+          "level": "line",
+          "impedance": {
+            "kind": "resistor",
+            "ohm": 100000
+          },
+          "nominal_peak_v": 2.8001
+        }
+      ],
+      "outputs": [],
+      "kind": "load",
+      "sections": [
+        {
+          "input": "in",
+          "transfer": {
+            "kind": "flat"
+          }
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "from": {
+        "device": "source",
+        "jack": "out"
+      },
+      "to": {
+        "device": "line_stage",
+        "jack": "in"
+      }
+    },
+    {
+      "from": {
+        "device": "line_stage",
+        "jack": "out"
+      },
+      "to": {
+        "device": "load",
+        "jack": "in"
+      }
+    }
+  ]
+}

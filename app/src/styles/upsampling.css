@@ -1,0 +1,70 @@
+/* Upsampling: rate landing, Preset / Custom, preset families. */
+.ups-sep { border-top: 1px solid var(--line); margin: 2px 0; }
+.ups-landing { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; padding-left: 152px; font-size: 12px; }
+.ups-landing-now { font-family: var(--mono); color: var(--fg); font-variant-numeric: tabular-nums; }
+.ups-landing .hint { color: var(--muted); font-size: 12px; flex: 1 1 30ch; min-width: 0; }
+.ups-check { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12.5px; cursor: pointer; user-select: none; -webkit-user-select: none; }
+.ups-check input { accent-color: var(--accent); width: 15px; height: 15px; margin: 0; }
+.ups-check:hover:not(.disabled) { color: var(--fg); }
+.ups-check.disabled { opacity: .5; cursor: default; }
+.ups-check.disabled:focus-within { opacity: .8; }
+.ups-starts { position: relative; display: inline-flex; gap: 6px; flex-wrap: wrap; }
+.ups-num { height: 28px; width: auto; min-width: 128px; flex: 0 1 auto; }
+.ups-num input { width: 72px; font-size: 13px; }
+.ups-mix { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.ups-mix input[type="range"] { width: 140px; }
+.ups-mix output { min-width: 9ch; color: var(--fg); font-size: 12px; }
+.ups-mix-end { font-size: 11px; color: var(--faint); }
+.fam-grid { position: relative; display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 6px; }
+.fam {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; min-width: 0;
+  padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel-2); color: var(--fg);
+}
+.fam:hover:not(:disabled):not([aria-disabled="true"]) { border-color: var(--line-strong); }
+.fam[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 1px var(--accent) inset; }
+.fam:disabled, .fam[aria-disabled="true"] { opacity: .45; cursor: default; }
+.fam[aria-disabled="true"]:focus-visible { opacity: .8; }
+.fam-name { font-weight: 600; font-size: 12.5px; }
+.fam-blurb { font-size: 11.5px; color: var(--muted); line-height: 1.35; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
+.ups-preset-detail { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding-left: 152px; font-size: 12px; color: var(--muted); }
+/* The description takes the row's width beside the preset name and the
+   button, which wrap under it on a narrow panel. */
+.ups-preset-detail > span:first-child { flex: 1 1 40ch; min-width: 0; }
+.ups-preset-name { font-size: 11px; color: var(--faint); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; user-select: all; -webkit-user-select: all; }
+.ups-engine-err { font-size: 12.5px; }
+.ups-term-note { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; }
+.ups-badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line-strong); color: var(--muted); white-space: nowrap; }
+.ups-badge.live { border-color: var(--accent); color: var(--accent); }
+.fam-cell { position: relative; display: flex; min-width: 0; }
+.fam-cell > .fam { flex: 1 1 auto; min-width: 0; }
+.ups-num-short { min-width: 0; }
+.ups-num-short input { width: 60px; }
+/* Custom filter design (v2): basis line, field errors, per-rate plan. */
+.ups-basis { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12.5px; color: var(--muted); }
+.ups-field-err { display: flex; flex-direction: column; gap: 2px; padding-left: 152px; font-size: 12px; color: var(--warn); }
+.ups-from-preset { height: 28px; font-size: 12.5px; }
+.ups-edit-custom { margin-left: auto; }
+.ups-plan { display: flex; flex-direction: column; gap: 6px; padding-left: 152px; font-size: 12px; }
+.ups-plan-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; }
+.ups-plan-head .hint { color: var(--muted); font-size: 12px; }
+.ups-plan-title { color: var(--fg); font-weight: 500; cursor: help; text-decoration: underline dotted var(--line-strong); text-underline-offset: 3px; }
+.ups-plan-table { border-collapse: collapse; font-variant-numeric: tabular-nums; width: max-content; max-width: 100%; }
+.ups-plan-table th { text-align: right; font-weight: 500; color: var(--faint); padding: 2px 10px 2px 0; border-bottom: 1px solid var(--line); }
+.ups-plan-table td { text-align: right; padding: 2px 10px 2px 0; color: var(--muted); font-family: var(--mono); font-size: 11.5px; }
+.ups-plan-table th:first-child, .ups-plan-table td:first-child { text-align: left; }
+.ups-plan-table tr.here td { color: var(--fg); }
+.ups-plan-table tr.over td:last-child { color: var(--warn); }
+.ups-plan.pending .ups-plan-table { opacity: .55; }
+@media (max-width: 900px) { .ups-field-err, .ups-plan { padding-left: 0; } }
+/* The design rows and the cost table: side by side when the panel is wide enough, else the table below. */
+.ups-design { container: ups-design / inline-size; }
+.ups-design-grid, .ups-design-rows { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+@container ups-design (min-width: 1000px) {
+  .ups-design-grid { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 20px; align-items: start; }
+  .ups-design-grid > .ups-plan, .ups-design-grid > .ups-adv-readout { padding-left: 16px; border-left: 1px solid var(--line); }
+}
+.ups-offer, .ups-draft { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; font-size: 12.5px; }
+.ups-offer > span, .ups-draft > span { flex: 1 1 280px; }
+@media (max-width: 900px) {
+  .ups-landing, .ups-preset-detail { padding-left: 0; }
+}

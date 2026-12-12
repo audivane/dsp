@@ -2,8 +2,8 @@
 //! the commands given to it, and the multi-device schedule.
 
 use crate::engine::tee::VsCommand;
-use audivane_dsp_core::tempo::TempoStretch;
-use audivane_dsp_core::varispeed::{self as vsp, Varispeed};
+use audivane_dsp_core::time::tempo::TempoStretch;
+use audivane_dsp_core::time::varispeed::{self as vsp, Varispeed};
 
 /// Fades around installs, retirements and gaps, milliseconds (the
 /// processor's swap fade half, as the stage's own cap-drop fade).
@@ -51,7 +51,7 @@ impl Stage {
         both!(self, s => s.speed())
     }
 
-    pub fn step(&self) -> audivane_dsp_core::adaptive::Step {
+    pub fn step(&self) -> audivane_dsp_core::time::adaptive::Step {
         both!(self, s => s.step())
     }
 

@@ -6,7 +6,7 @@
 //!   index). The master never waits on it: a full ring drops the block, and
 //!   the reader sees the gap in the indices ([`TeeChunk::gap`]).
 //! - **The master's position at the DAC** ([`MasterPositionSlot`]): each DAC
-//!   reading is mapped through a [`PositionMap`](audivane_dsp_core::drift::PositionMap) to the source position it
+//!   reading is mapped through a [`PositionMap`](audivane_dsp_core::time::drift::PositionMap) to the source position it
 //!   carries, published with its time, the applied speed and whether the
 //!   stage ramps, through a seqlock.
 //! - **The command log** ([`CommandLog`]): each varispeed command with the
@@ -15,8 +15,8 @@
 //! - **The alignment delay** ([`AlignDelay`]): whole source frames in front
 //!   of the master's stage, at most [`MAX_ALIGN_MS`], changed under a
 //!   cross-fade.
-//! - **Per-device slots** ([`FollowerSlots`]): keyed by device, each with the
-//!   chain config its own chain instance is built from.
+//! - **Per-device slots** ([`FollowerSlots`]): each new attachment has
+//!   its own ring, even when a device is removed and added again.
 //!
 //! **The source index** counts the source frames the processor has been
 //! handed, across every block and mode, since it was built. It never
@@ -48,8 +48,8 @@ pub use command::{
 };
 pub use host::{FollowerSlot, FollowerSlots, TeeHost};
 pub use limits::{
-    MAX_ALIGN_MS, MAX_BLOCK_FRAMES, MAX_COMP_MS, MAX_FOLLOWERS, MAX_GRAPH_RATE, MAX_LAG_MS,
-    MAX_LEAD_MS, QUIET_MARGIN_MS, max_align_frames, max_comp_frames,
+    MAX_ALIGN_MS, MAX_BLOCK_FRAMES, MAX_COMP_MS, MAX_GRAPH_RATE, MAX_LAG_MS, MAX_LEAD_MS,
+    QUIET_MARGIN_MS, max_align_frames, max_comp_frames,
 };
 pub use position::{
     MasterPoint, MasterPositionSlot, STEP_UNIT_SHIFT, StageView, decode_pos, encode_pos,
@@ -59,5 +59,4 @@ pub use ring::{TeeChunk, TeeReader, TeeWriter, ring_frames, tee_ring};
 pub use rt::{F64Cell, TeeCmd, TeeRetired, TeeRt, TeeShared};
 
 #[cfg(test)]
-#[path = "tee_tests.rs"]
 mod tests;

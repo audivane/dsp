@@ -39,6 +39,7 @@
 
 mod backend;
 mod journal;
+mod shared_format;
 mod state;
 mod watcher;
 
@@ -46,7 +47,8 @@ mod watcher;
 mod tests;
 
 pub use backend::{
-    Defaults, EndpointInfo, EndpointMatch, ROLES, Role, SessionBackend, SessionInfo, Wake,
+    Defaults, EndpointInfo, EndpointMatch, MixFormat, ROLES, Role, SessionBackend, SessionInfo,
+    Wake,
 };
 pub use journal::{AppJournal, AppRoute, DefaultSnapshot};
 pub use watcher::{SessionOptions, SessionWatcher};

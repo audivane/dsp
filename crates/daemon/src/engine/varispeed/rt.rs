@@ -7,9 +7,9 @@ use super::stage::{
     Issued, STAGE_FADE_MS, Scheduled, Stage, clamp_limit, limit_stage, speed_stage,
 };
 use crate::engine::tee::{StageView, VsCommand};
-use audivane_dsp_core::tempo::TempoStretch;
-use audivane_dsp_core::varispeed::{self as vsp, Varispeed};
-use audivane_io_core::varispeed_rt::VarispeedPort;
+use audivane_dsp_core::time::tempo::TempoStretch;
+use audivane_dsp_core::time::varispeed::{self as vsp, Varispeed};
+use audivane_io_core::varispeed::rt::VarispeedPort;
 use std::f64::consts::PI;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

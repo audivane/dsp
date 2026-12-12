@@ -1,5 +1,7 @@
 //! Tests for the engine driver.
 
+use super::pw::session::record_connection_loss;
+use super::rt::graph::{CyclePacer, drain_ring, start_cushion_frames, take_block_input};
 use super::*;
 use crate::error::PwError;
 use crate::lifecycle::{DeviceBackend, DeviceLifecycle, OpenedDevice};

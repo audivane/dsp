@@ -41,16 +41,78 @@ impl DefaultSnapshot {
     }
 }
 
-/// One app whose endpoint this daemon persisted.
+/// One app whose endpoints this daemon persisted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredAppRoute")]
 pub struct AppRoute {
-    /// The executable's full path (for the log).
     pub exe: String,
-    /// What the app was persisted to before (`None`: it followed the
-    /// default).
+    pub roles: BTreeMap<Role, AppRoleRoute>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRoleRoute {
+    /// `None` means the app followed the default for this role.
     pub previous: Option<String>,
-    /// The endpoint this daemon persisted.
     pub written: String,
+    /// A previously written endpoint that could still be set while its
+    /// replacement is pending.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub replacing: Option<String>,
+    #[serde(default)]
+    pub pending: bool,
+}
+
+impl AppRoleRoute {
+    pub fn wrote(&self, id: Option<&str>) -> bool {
+        id.is_some_and(|id| {
+            id.eq_ignore_ascii_case(&self.written)
+                || self
+                    .replacing
+                    .as_ref()
+                    .is_some_and(|old| id.eq_ignore_ascii_case(old))
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredAppRoute {
+    PerRole {
+        exe: String,
+        roles: BTreeMap<Role, AppRoleRoute>,
+    },
+    Legacy {
+        exe: String,
+        previous: Option<String>,
+        written: String,
+    },
+}
+
+impl From<StoredAppRoute> for AppRoute {
+    fn from(route: StoredAppRoute) -> Self {
+        match route {
+            StoredAppRoute::PerRole { exe, roles } => Self { exe, roles },
+            StoredAppRoute::Legacy {
+                exe,
+                previous,
+                written,
+            } => {
+                log::warn!("old app-route journal for {exe} only recorded the Multimedia role");
+                Self {
+                    exe,
+                    roles: BTreeMap::from([(
+                        Role::Multimedia,
+                        AppRoleRoute {
+                            previous,
+                            written,
+                            replacing: None,
+                            pending: false,
+                        },
+                    )]),
+                }
+            }
+        }
+    }
 }
 
 /// Every app this daemon routed, by executable key (the lowercased path).

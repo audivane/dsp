@@ -66,3 +66,35 @@ describe("ladder", () => {
   });
 });
 
+describe("fineStep", () => {
+  // The overlay offset: 0.5 dB steps, Shift 0.1 dB (its stored resolution), so every fine nudge
+  // survives the 0.1 dB rounding in both directions and on both signs.
+  const offset = { step: 0.5, fineStep: 0.1, min: -60, max: 60 };
+  const stored = (v: number) => Math.round(v * 10) / 10;
+
+  it("Shift moves by the fine step, the plain step is unchanged", () => {
+    expect(nudge(0, 1, false, offset)).toBe(0.5);
+    expect(nudge(0, -1, false, offset)).toBe(-0.5);
+    expect(nudge(0, 1, true, offset)).toBe(0.1);
+    expect(nudge(0, -1, true, offset)).toBe(-0.1);
+    expect(nudge(-0.5, -1, true, offset)).toBe(-0.6);
+    expect(nudge(-0.5, 1, true, offset)).toBe(-0.4);
+  });
+
+  it("every fine nudge changes the stored value and reverses exactly", () => {
+    for (const v0 of [-60, -12.3, -0.5, -0.1, 0, 0.1, 0.5, 12.3, 59.9]) {
+      for (const dir of [1, -1] as const) {
+        const v1 = stored(nudge(v0, dir, true, offset));
+        if ((dir > 0 && v0 >= 60) || (dir < 0 && v0 <= -60)) expect(v1).toBe(v0);
+        else {
+          expect(v1).not.toBe(v0);
+          expect(stored(nudge(v1, dir > 0 ? -1 : 1, true, offset))).toBe(v0);
+        }
+      }
+    }
+  });
+
+  it("without it Shift stays a tenth of the step", () => {
+    expect(nudge(0, 1, true, { step: 0.5 })).toBe(0.05);
+  });
+});

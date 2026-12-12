@@ -13,8 +13,8 @@
 //! linear-phase kernel the preset starts from, before normalisation. A
 //! JSON summary goes to stdout.
 
-use audivane_dsp_core::design::{self, catalogue, phase::cepstral};
-use audivane_dsp_core::presets::FilterPreset;
+use audivane_dsp_core::upsampling::design::{self, catalogue, phase::cepstral};
+use audivane_dsp_core::upsampling::presets::FilterPreset;
 use audivane_protocol::{FilterPhase, RateRatio};
 use std::io::{Read, Write};
 

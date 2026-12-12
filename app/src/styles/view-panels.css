@@ -1,0 +1,28 @@
+.facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.fact { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; min-width: 0; }
+.fact .k { font-size: 10.5px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fact .v { font-family: var(--mono); font-size: 13px; margin-top: 3px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.row .hw-rates { font-family: var(--mono); font-size: 13px; font-variant-numeric: tabular-nums; }
+.ir-list { display: flex; flex-direction: column; gap: 8px; }
+.ir-card { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto auto; gap: 10px; align-items: center; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-2); }
+.ir-card.off { opacity: .55; }
+.ir-card .n { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ir-card .m { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ir-card .gain { display: flex; align-items: center; gap: 6px; }
+.ir-card .gain input { width: 110px; }
+.ir-card output { font-size: 12px; min-width: 60px; text-align: right; }
+table.streams { width: 100%; border-collapse: collapse; }
+table.streams th { text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); font-weight: 500; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+table.streams td { padding: 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+table.streams tr:last-child td { border-bottom: 0; }
+table.streams select { height: 28px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel-2); padding: 0 6px; }
+table.streams .muted { color: var(--muted); }
+.table-wrap { overflow-x: auto; }
+.rules { display: flex; flex-wrap: wrap; gap: 6px; }
+.rule { display: inline-flex; align-items: center; gap: 6px; padding: 2px 4px 2px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel-2); font-size: 12px; }
+.rule .icon-btn { width: 24px; height: 24px; }
+.big-ab { display: flex; gap: 12px; }
+.big-ab button { flex: 1; height: 104px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel-2); font-size: 34px; font-weight: 600; color: var(--muted); }
+.big-ab button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+.big-ab button small { display: block; font-size: 12px; font-weight: 400; margin-top: 2px; }
+.big-ab button:disabled { opacity: .5; }

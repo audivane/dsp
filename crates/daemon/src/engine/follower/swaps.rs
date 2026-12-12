@@ -1,10 +1,7 @@
-//! Queues and fade durations for follower chain swaps.
+//! Queues and playback identities for follower chain swaps.
 
 use crate::engine::processor::ActiveChain;
 use std::f64::consts::PI;
-
-pub(super) const SWAP_CROSSFADE_MS: f64 = 10.0;
-pub(super) const SWAP_FADE_HALF_MS: f64 = 5.0;
 
 // ---------------------------------------------------------------------------
 // The follower's audio path.

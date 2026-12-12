@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use audivane_dsp_core::bypass::hash_u64;
+use audivane_dsp_core::output::bypass::hash_u64;
 use audivane_dsp_daemon::control::config::{
     check_rational_at, rational_pipelines, validate_upsampler_at,
 };

@@ -5,8 +5,7 @@ use super::limits::MAX_BLOCK_FRAMES;
 use std::f64::consts::PI;
 
 /// A source sample at most this large (−80 dBFS) counts as silence for a
-/// shrink of the alignment ([`TeeCmd::SetAlign`](super::rt::TeeCmd::SetAlign)
-/// `quiet`).
+/// shrink of the alignment ([`TeeHost::shrink_alignment_ms`](super::TeeHost::shrink_alignment_ms)).
 pub const QUIET_LEVEL: f32 = 1e-4;
 
 /// The cross-fade of an alignment change, and the fade-in after the delay

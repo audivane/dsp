@@ -25,7 +25,8 @@
 
 namespace {
 
-// Packets completed per top-up at most: bounds the time under m_Lock.
+// Bound both the nonpaged storage and the packet copy under m_Lock.
+const ULONG kMaxPacketMs = 500;
 // Shortest timer delay.
 const LONGLONG kMinTimerHns = 10000;  // 1 ms
 // Minimum watchdog interval.
@@ -552,6 +553,10 @@ NTSTATUS AvStream::AllocateRtPackets(_In_ ULONG PacketCount, _In_ ULONG PacketSi
         return STATUS_INVALID_PARAMETER;
     }
     framesPerPacket = PacketSize / m_BlockAlign;
+    if ((ULONGLONG)framesPerPacket * 1000 > (ULONGLONG)m_SampleRate * kMaxPacketMs) {
+        AV_LOG_ERROR("AllocateRtPackets: rejected packet of %lu frames at %lu Hz", framesPerPacket, m_SampleRate);
+        return STATUS_INVALID_PARAMETER;
+    }
 
     // FIFO: the largest target (AUDIVANE_MAX_TARGET_US plus a packet) and
     // one more packet, so a completion always fits below the target.

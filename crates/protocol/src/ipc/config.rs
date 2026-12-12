@@ -135,6 +135,10 @@ pub struct CalibrationConfig {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct CalibrationFollower {
     pub device: String,
+    /// Original manifest endpoint, even if ALSA has renamed the device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub manifest_device: Option<String>,
     /// Its chain patch's whole `convolution` while the calibration is on.
     pub item: ConvolutionConfig,
     /// The trim the bundle set.
@@ -145,6 +149,34 @@ pub struct CalibrationFollower {
     #[cfg_attr(feature = "ts", ts(optional))]
     pub manifest_gain_db: Option<f64>,
     pub restore: CalibrationRestore,
+    /// Saved while this part has no follower slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub removed: Option<CalibrationRemoved>,
+    /// Remember level and main-volume following on later rejoins.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub follow_on_rejoin: bool,
+}
+
+/// What identifies a removed calibration part and restores its level settings.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct CalibrationRemoved {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub identity: Option<DeviceIdentity>,
+    /// The follower volume if the bundle originally added the slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub volume_db: Option<f64>,
+    // Older removal records have no explicit follow choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub follow_volume: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub follow_ref_db: Option<f64>,
 }
 
 /// What unloading a calibration puts back on a follower.
@@ -190,6 +222,9 @@ pub struct CalibrationStatus {
     pub label: String,
     pub path: String,
     pub design_rate_hz: u32,
+    /// Shared lead silence removed from the bundle's IRs, ms.
+    #[serde(default)]
+    pub removed_lead_ms: f64,
     /// Whether the calibration plays (`bundle_enable`).
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

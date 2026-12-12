@@ -1,15 +1,15 @@
 //! `conv_response`: the frequency response of a chain's convolution for the
 //! app's plot, from the IRs the engine plays (loaded through the engine's
 //! IR cache at the graph rate, every gain applied, combined by
-//! [`audivane_dsp_core::matrix::combine_conv`] as the engine combines them).
+//! [`audivane_dsp_core::convolution::matrix::combine_conv`] as the engine combines them).
 //! Off the audio thread and the mutation lock; the curves are kept for the
 //! last few loaded IR sets so a redraw is cheap.
 
 use std::sync::{Arc, Mutex};
 
-use audivane_dsp_core::conv_response::{Curve, log_grid, output_curves, response};
-use audivane_dsp_core::db_to_lin;
-use audivane_dsp_core::matrix::{LoadedConv, combine_conv};
+use audivane_dsp_core::convolution::matrix::{LoadedConv, combine_conv};
+use audivane_dsp_core::convolution::response::{Curve, log_grid, output_curves, response};
+use audivane_dsp_core::math::db::db_to_lin;
 use audivane_protocol::ChainConfig;
 use audivane_protocol::ConvolutionConfig;
 use audivane_protocol::ipc::{
@@ -268,6 +268,7 @@ mod tests {
             gain_db,
             matrix: None,
             calibration: false,
+            ir_lead: None,
         }
     }
 

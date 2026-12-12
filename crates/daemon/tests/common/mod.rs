@@ -1,7 +1,7 @@
 //! Test helpers shared by the daemon integration tests.
 #![allow(dead_code)]
 
-use audivane_dsp_daemon::api::{Engine, EngineError, EngineSnapshot};
+use audivane_dsp_daemon::api::{Engine, EngineError, EngineSnapshot, RatePlan, StagedChainEdit};
 use audivane_dsp_daemon::control::config::ConfigStore;
 use audivane_dsp_daemon::control::daemon::{Daemon, DaemonOptions};
 use audivane_protocol::ipc::{
@@ -12,7 +12,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -61,6 +61,7 @@ impl Drop for TempDir {
 /// Scriptable [`Engine`] for control-plane tests. Every method records that it
 /// was called and can be made to fail.
 pub type ApplyHook = Arc<dyn Fn(&EngineConfig) + Send + Sync>;
+pub type BuildHook = Arc<dyn Fn(&EngineConfig) -> Result<(), EngineError> + Send + Sync>;
 
 pub struct MockEngine {
     pub config: Mutex<EngineConfig>,
@@ -77,8 +78,11 @@ pub struct MockEngine {
     pub fail_apply: Mutex<Option<EngineError>>,
     pub fail_selftest: Mutex<Option<EngineError>>,
     pub on_apply: Mutex<Option<ApplyHook>>,
+    pub on_build: Mutex<Option<BuildHook>>,
+    /// Staged builds report that the edit needs the full apply path.
+    pub build_declines: AtomicBool,
     /// Reported by [`Engine::cpu_rates`] (CPU admission off when `None`).
-    pub cpu_rates: Mutex<Option<&'static audivane_dsp_core::cpu_bench::KernelRates>>,
+    pub cpu_rates: Mutex<Option<&'static audivane_dsp_core::upsampling::cpu_bench::KernelRates>>,
     /// Varispeed as [`Engine::varispeed_request`] reports it, and every
     /// hold the overload fallback set (a retired stage stops running).
     pub varispeed: Mutex<audivane_dsp_daemon::api::VarispeedRequest>,
@@ -155,6 +159,8 @@ impl MockEngine {
             fail_apply: Mutex::new(None),
             fail_selftest: Mutex::new(None),
             on_apply: Mutex::new(None),
+            on_build: Mutex::new(None),
+            build_declines: AtomicBool::new(false),
             cpu_rates: Mutex::new(None),
             varispeed: Mutex::new(Default::default()),
             varispeed_holds: Mutex::new(Vec::new()),
@@ -187,7 +193,39 @@ impl MockEngine {
     }
 }
 
+struct MockChainEdit<'a> {
+    engine: &'a MockEngine,
+    cfg: EngineConfig,
+    hook: BuildHook,
+}
+
+impl StagedChainEdit for MockChainEdit<'_> {
+    fn build(&mut self, _plan: &RatePlan) -> Result<bool, EngineError> {
+        (self.hook)(&self.cfg)?;
+        Ok(!self.engine.build_declines.load(Ordering::Relaxed))
+    }
+
+    fn commit(&mut self, cfg: &EngineConfig, plan: &RatePlan) -> Result<(), EngineError> {
+        self.engine.apply(cfg)?;
+        self.engine.set_rate_plan(plan.clone());
+        Ok(())
+    }
+}
+
 impl Engine for MockEngine {
+    fn stage_chain_edit(
+        &self,
+        cfg: &EngineConfig,
+    ) -> Result<Option<Box<dyn StagedChainEdit + '_>>, EngineError> {
+        Ok(self.on_build.lock().unwrap().clone().map(|hook| {
+            Box::new(MockChainEdit {
+                engine: self,
+                cfg: cfg.clone(),
+                hook,
+            }) as Box<dyn StagedChainEdit>
+        }))
+    }
+
     fn set_rate_plan(&self, plan: audivane_dsp_daemon::api::RatePlan) {
         *self.rate_plan.lock().unwrap() = plan;
     }
@@ -236,7 +274,7 @@ impl Engine for MockEngine {
         }
         Ok(())
     }
-    fn cpu_rates(&self) -> Option<&'static audivane_dsp_core::cpu_bench::KernelRates> {
+    fn cpu_rates(&self) -> Option<&'static audivane_dsp_core::upsampling::cpu_bench::KernelRates> {
         *self.cpu_rates.lock().unwrap()
     }
     fn apply(&self, cfg: &EngineConfig) -> Result<(), EngineError> {
@@ -524,7 +562,7 @@ pub enum Reply {
 }
 
 impl Reply {
-    fn from_value(value: Value) -> Self {
+    pub fn from_value(value: Value) -> Self {
         if let Some(error) = value.get("error") {
             Reply::Error(serde_json::from_value(error.clone()).expect("error reply"))
         } else {

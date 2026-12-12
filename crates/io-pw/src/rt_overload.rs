@@ -156,7 +156,7 @@ impl RtLoopGuard {
     /// chain generation running on the thread
     /// ([`crate::EngineAudioProcessor::running_generation`]) and the
     /// varispeed hold's sequence it applies
-    /// ([`crate::varispeed_rt::VarispeedDriver::hold_seq`]), which a
+    /// ([`audivane_io_core::varispeed::rt::VarispeedDriver::hold_seq`]), which a
     /// demotion is published with. No allocation, no lock; a nap is one
     /// 100 µs sleep.
     #[inline]

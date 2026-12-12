@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { MockDaemon, MockTransport } from "../api/mock";
+import { MockDaemon, MockTransport } from "../api/mock/mock";
 import { AppStore, clearStash } from "./store";
 import { resetShell } from "./shell";
 

@@ -1,12 +1,12 @@
 //! A plain chain's virtual DAC (its end, without a Harmonics Source point):
 //! the music's need learnt on the chain's output before the volume, into
 //! the output's store, and the cut given back by the digital volume
-//! ([`crate::dac_headroom`]).
+//! ([`crate::output::dac_headroom`]).
 
-use crate::dac_headroom::{DacHeadroom, NeedRamp, SwitchFall, cut_db};
-use crate::gain::StereoGainRamp;
-use crate::limiter::PeakNeed;
-use crate::{db_to_lin, lin_to_db};
+use crate::level::gain::StereoGainRamp;
+use crate::math::db::{db_to_lin, lin_to_db};
+use crate::output::dac_headroom::{DacHeadroom, NeedRamp, SwitchFall, cut_db};
+use crate::output::limiter::PeakNeed;
 use audivane_protocol::{LimiterConfig, LimiterMode};
 
 /// Below this gain (-120 dB) a channel counts as muted.
@@ -41,7 +41,10 @@ impl PlainDac {
         Self {
             auto: limiter.mode == LimiterMode::AutoHeadroom,
             detector: PeakNeed::for_limiter(limiter, output_rate, channels),
-            need: NeedRamp::new(channels, crate::gain::ramp_frames_for_rate(output_rate)),
+            need: NeedRamp::new(
+                channels,
+                crate::level::gain::ramp_frames_for_rate(output_rate),
+            ),
             events: 0,
             db: 0.0,
         }

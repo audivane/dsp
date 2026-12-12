@@ -17,32 +17,41 @@ gain_db: number,
 thd_db: number, 
 /**
  * Everything but the fundamental in 20 Hz..=20 kHz (harmonics and
- * aliases) plus the output word's dither and rounding noise in that
- * band (flat TPDF assumed for the shaped kinds, whose noise sits mostly
- * above the band: an upper bound), dB relative to the fundamental.
+ * aliases) plus the words' dither and rounding noise in that band (the
+ * output's, flat TPDF assumed for the shaped kinds, whose noise sits
+ * mostly above the band: an upper bound; and the source's when known),
+ * dB relative to the fundamental.
  */
 thd_n_db: number, 
 /**
- * The output word's noise per FFT bin on the plot's window, dB
- * relative to the fundamental: the floor a measurement of the engine's
- * output would show.
+ * The words' mean noise per FFT bin, dB relative to the fundamental.
+ * The dashed line includes the output word, the source word when
+ * known, and the taper's noise bandwidth when `windowed`. Above the
+ * source's Nyquist, only the output word contributes to the plot.
  */
 floor_db: number, 
 /**
- * `levels_db` is windowed (7-term Blackman-Harris): the steady state is
- * not periodic enough over the window for the exact spectrum (a slow
- * envelope still moving). Absent: unwindowed and exact, every order in
- * one bin.
+ * The plot uses a 7-term Blackman-Harris window after subtracting the
+ * frame's mean. Chosen from the trace's modeled state or measured
+ * frame-boundary leakage, independently of the output and source words.
+ * Absent: the plot is unwindowed.
  */
 windowed?: boolean, 
 /**
- * The spectrum at `freqs_hz`, peak held over each point's span, dB
- * relative to the fundamental (−250 floor). Exact: each bin (one order)
- * on the one point whose span holds it, the floor where a span holds
- * none. Windowed: interpolated in dB between bins where a span holds
- * none.
+ * The spectrum as an analyser shows it at `freqs_hz`, dB relative to
+ * the fundamental: each bin plus one draw of the words' noise
+ * (`floor_db` mean, four averages, the same draw on every line and
+ * call), highest bin over each point's span. Where a span holds no bin:
+ * exact, the noise interpolated in dB between the bins around it (a
+ * coherent order stays on its one point); windowed, the whole spectrum
+ * interpolated. DC is left out.
  */
 levels_db: Array<number>, 
+/**
+ * As `levels_db`, the lowest bin over each point's span: the bottom of
+ * the noise band (equal to `levels_db` where a span holds no bin).
+ */
+levels_lo_db: Array<number>, 
 /**
  * Orders H2..=H64 above −200 dB, where they land.
  */

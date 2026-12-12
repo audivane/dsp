@@ -1,9 +1,9 @@
 //! The per-channel meters the processor accumulates into atomics.
 
 use crate::api::StageLoad;
-use audivane_dsp_core::ab_measure::AbHop;
 use audivane_dsp_core::chain::StageTiming;
-use audivane_dsp_core::dither::ClipStats;
+use audivane_dsp_core::level::ab_measure::AbHop;
+use audivane_dsp_core::output::dither::ClipStats;
 use audivane_protocol::ipc::Meters;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -49,6 +49,7 @@ pub struct MeterBank {
     bypass_muted: AtomicBool,
     /// Stage overlap delay on the active route, in output frames.
     stage_overlap_delay: AtomicU32,
+    pub(in crate::engine) cpu_projection: crate::engine::cpu_projection::ProjectionMeter,
     /// Swap sequence (low 22 bits), then three 14-bit period shares.
     stage_load: AtomicU64,
     pub(crate) chain_swap_seq: AtomicU64,
@@ -187,6 +188,7 @@ impl MeterBank {
             ab_headroom_bits: AtomicU64::new(f64::NAN.to_bits()),
             bypass_muted: AtomicBool::new(false),
             stage_overlap_delay: AtomicU32::new(0),
+            cpu_projection: Default::default(),
             stage_load: AtomicU64::new(0),
             chain_swap_seq: AtomicU64::new(0),
             class_ab_cap: Default::default(),
@@ -232,7 +234,7 @@ impl MeterBank {
     #[inline]
     pub(super) fn record_circuit(
         &self,
-        delta: audivane_dsp_core::harmonics_circuit::CircuitTotals,
+        delta: audivane_dsp_core::harmonics::circuit::channel::CircuitTotals,
     ) {
         if !self.circuit_seen.load(Ordering::Relaxed) {
             self.circuit_seen.store(true, Ordering::Relaxed);

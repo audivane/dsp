@@ -1,12 +1,11 @@
 // The upsampler: coalesced edits, builds and their outcome, presets and custom designs, rate targets.
 
 import type { AppStore } from "../store";
-import { normalizeUpsamplerResponse } from "../../api/legacy";
 import { DaemonError, ErrorCode, isUnknownMethod } from "../../api/transport";
 import type { DesignCheck, FilterDesign, FilterPreset, RateTarget, ResponseWindowRequest, UpsamplerConfig, UpsamplerResponse } from "../../api/types";
-import { defaultDesign, patchUpsampler, RECOMMENDED_PRESET } from "../../lib/filterDesign";
-import { type RateKind, targetForEngine } from "../../lib/upsamplerRate";
-import { RECOMMENDED_TARGET, recommendedUpsampler } from "../../lib/upsamplerRecommended";
+import { defaultDesign, patchUpsampler, RECOMMENDED_PRESET } from "../../lib/upsampling/filterDesign";
+import type { RateKind } from "../../lib/upsampling/upsamplerRate";
+import { RECOMMENDED_TARGET, recommendedUpsampler } from "../../lib/upsampling/upsamplerRecommended";
 import { errorText, stash } from "../shared";
 import type { AppState, UpsamplerPatch } from "../types";
 
@@ -297,7 +296,7 @@ export const upsamplingMethods = {
         return { ...cur, target: "off" };
       }
       if (cur.target !== "off") return cur;
-      return { ...cur, target: targetForEngine(stash<UpsamplerConfig["target"]>("ups") ?? { max_rate: 768000 }, this.state.caps.rationalRates !== false) };
+      return { ...cur, target: stash<UpsamplerConfig["target"]>("ups") ?? { max_rate: 768000 } };
     });
   },
 
@@ -309,7 +308,7 @@ export const upsamplingMethods = {
   },
 
   upsamplerResponse(config: UpsamplerConfig | null, sourceRate: number | null, window?: ResponseWindowRequest): Promise<UpsamplerResponse> {
-    return this.transport.upsamplerResponse(config, sourceRate, window).then(normalizeUpsamplerResponse);
+    return this.transport.upsamplerResponse(config, sourceRate, window);
   }
 } satisfies ThisType<AppStore>;
 

@@ -8,7 +8,7 @@
 import { useEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { parseNumber } from "../lib/format";
 import { nudge, type NudgeRule } from "../lib/numberStep";
-import { WHEEL_IDLE_MS, WheelAccumulator, attachSliderWheelGate } from "./sliderWheel";
+import { WHEEL_IDLE_MS, WheelAccumulator, attachSliderWheelGate, wheelNotchPx } from "./sliderWheel";
 
 export interface NumberInputProps extends NudgeRule {
   value: number;
@@ -46,7 +46,7 @@ export function useWheelNudge(ref: RefObject<HTMLInputElement | null>, onSteps: 
       if (cb.current.disabled() || e.ctrlKey) return;
       const t = performance.now();
       if (!gate.canTakeWheel(t)) return;
-      const { steps, dir } = acc.push(e.deltaY, e.deltaMode, t, e.deltaX);
+      const { steps, dir } = acc.pushPx(wheelNotchPx(e), t);
       if (dir === 0) return;
       e.preventDefault();
       if (steps !== 0) cb.current.onSteps(steps > 0 ? 1 : -1, e.shiftKey, Math.abs(steps));
@@ -72,16 +72,23 @@ export function NumberInput(props: NumberInputProps) {
   const now = useRef(props);
   now.current = props;
 
+  // Bumped when a run of nudges commits, so an unfocused field redraws even when the value stays.
+  const [settled, setSettled] = useState(0);
+
   useEffect(() => {
     if (!focused && pending.current === null) setText(format(value));
-  }, [value, focused, format]);
+  }, [value, focused, format, settled]);
 
   const flush = () => {
     if (timer.current) clearTimeout(timer.current);
     timer.current = null;
     const v = pending.current;
     pending.current = null;
-    if (v !== null && v !== now.current.value) now.current.onCommit(v);
+    if (v === null) return;
+    if (v !== now.current.value) now.current.onCommit(v);
+    // Redraw from the value the owner kept: it may round or refuse the run,
+    // and then no new value arrives to replace the nudged text.
+    setSettled((n) => n + 1);
   };
   useEffect(() => () => flush(), []);
 
@@ -90,7 +97,7 @@ export function NumberInput(props: NumberInputProps) {
     const p = now.current;
     const typed = parse(input.current?.value ?? "");
     let v = pending.current ?? (focused && typed !== null ? typed : p.value);
-    for (let i = 0; i < times; i++) v = nudge(v, dir, fine, { step: p.step, min: p.min, max: p.max, ladder: p.ladder });
+    for (let i = 0; i < times; i++) v = nudge(v, dir, fine, { step: p.step, fineStep: p.fineStep, min: p.min, max: p.max, ladder: p.ladder });
     pending.current = v;
     setText((p.format ?? plain)(v));
     if (timer.current) clearTimeout(timer.current);

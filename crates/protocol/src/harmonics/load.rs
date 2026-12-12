@@ -11,6 +11,15 @@ pub const HARMONICS_LOAD_MAX_EXPONENT: f64 = 1.0;
 pub const HARMONICS_ENVELOPE_MIN_MS: f64 = 0.1;
 pub const HARMONICS_ENVELOPE_MAX_MS: f64 = 10_000.0;
 
+/// What the driven impedance is measured against.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum HarmonicsLoadReference {
+    /// Replace the live load with the nominal resistor in the same output network.
+    FlatNominal,
+}
+
 /// How a power stage's distortion follows its load: the curve is driven
 /// through an emphasis `|z(f)|^(−exponent)`, `z` the load the output
 /// stage's source sees against its nominal load, so harmonic `k` of a
@@ -35,6 +44,10 @@ pub struct HarmonicsLoadLaw {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub low_exponent: Option<f64>,
+    /// Impedance reference. Omitted: the nominal resistance in ohms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub reference: Option<HarmonicsLoadReference>,
     /// Coupling from the estimated transformer primary magnetizing current
     /// to a single-ended tube's cutoff knee (0..=1, omitted: off).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,13 +66,7 @@ pub struct HarmonicsLoadLaw {
 
 impl Default for HarmonicsLoadLaw {
     fn default() -> Self {
-        Self {
-            exponent: 0.5,
-            low_exponent: None,
-            primary_cutoff: None,
-            oversample: false,
-            supply_gain: None,
-        }
+        Self::new(0.5)
     }
 }
 
@@ -69,6 +76,7 @@ impl HarmonicsLoadLaw {
         Self {
             exponent,
             low_exponent: None,
+            reference: None,
             primary_cutoff: None,
             oversample: false,
             supply_gain: None,

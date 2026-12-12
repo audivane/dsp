@@ -81,7 +81,10 @@ fn every_call_round_trips() {
     let on_disk = harness.wait_for_config(Duration::from_secs(3), |cfg| cfg.device == "hw:1,0");
     assert_eq!(on_disk.quantum, 512);
     let value = harness.config_json();
-    assert_eq!(value["version"], 1);
+    assert_eq!(
+        value["version"],
+        audivane_dsp_daemon::control::config::CONFIG_VERSION
+    );
     assert_eq!(value["config"]["device"], "hw:1,0");
     assert_eq!(harness.engine.config_now().device, "hw:1,0");
 
@@ -120,6 +123,15 @@ fn every_call_round_trips() {
     )));
     let config: EngineConfig = serde_json::from_value(client.ok(Call::GetConfig)).unwrap();
     assert!(config.chain.harmonics.as_ref().is_some_and(|h| h.enabled));
+    let gain = client.ok(Call::HarmonicsStockCurveGain {
+        config: audivane_protocol::HarmonicsConfig::from_preset("se_triode_high_mu").unwrap(),
+        device_id: "fit".into(),
+    });
+    assert!(gain.as_f64().unwrap().is_finite());
+    assert!(matches!(
+        client.call(Call::StepHardwareVolume { device: "missing".into(), card_token: "stale".into(), up: true }),
+        common::Reply::Error(e) if e.code == RpcError::INVALID_PARAMS
+    ));
     // Readouts of the active stage, and of a config passed in.
     let readout: audivane_protocol::ipc::HarmonicsReadout =
         serde_json::from_value(client.ok(Call::HarmonicsReadout {
@@ -139,6 +151,7 @@ fn every_call_round_trips() {
             freq_hz: 1_000.0,
             level_dbfs: 0.0,
             traces: Vec::new(),
+            range_hz: None,
         }))
         .unwrap();
     assert_eq!(spectrum.lines.len(), 1);
@@ -146,12 +159,26 @@ fn every_call_round_trips() {
     let h2 = line.peaks.iter().find(|p| p.order == 2).unwrap();
     assert!((h2.level_db - readout.points[0].harmonics_db[0]).abs() < 0.05);
     assert!(line.floor_db < h2.level_db);
+    // Zoomed on H2: its bins from the cached line, peaking at its level.
+    let bins: audivane_protocol::ipc::HarmonicsSpectrumBins =
+        serde_json::from_value(client.ok(Call::HarmonicsSpectrum {
+            config: None,
+            freq_hz: 1_000.0,
+            level_dbfs: 0.0,
+            traces: Vec::new(),
+            range_hz: Some([h2.freq_hz - 20.0, h2.freq_hz + 20.0]),
+        }))
+        .unwrap();
+    let levels = bins.lines[0].as_ref().unwrap();
+    let top = levels.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!((f64::from(top) - h2.level_db).abs() < 0.05, "{top}");
     assert!(matches!(
         client.call(Call::HarmonicsSpectrum {
             config: None,
             freq_hz: 1_000.0,
             level_dbfs: 0.0,
             traces: vec![audivane_protocol::ipc::HarmonicsSpectrumTrace::Device { device: "missing".into(), isolated: false }],
+            range_hz: None,
         }),
         common::Reply::Error(e) if e.code == RpcError::INVALID_PARAMS
     ));
@@ -272,6 +299,7 @@ fn every_call_round_trips() {
             gain_db: -1.5,
             matrix: None,
             calibration: false,
+            ir_lead: None,
         },
     ]));
     let config: EngineConfig = serde_json::from_value(client.ok(Call::GetConfig)).unwrap();
@@ -281,7 +309,7 @@ fn every_call_round_trips() {
 
     // set_upsampler
     client.ok(Call::SetUpsampler(
-        audivane_dsp_core::resample::ManualConfig {
+        audivane_dsp_core::upsampling::resample::ManualConfig {
             target: RateTarget::Ratio(4),
             taps: 8192,
             ..Default::default()
@@ -510,7 +538,7 @@ fn error_paths() {
 
     // Validation errors name the field.
     match client.call(Call::SetUpsampler(
-        audivane_dsp_core::resample::ManualConfig {
+        audivane_dsp_core::upsampling::resample::ManualConfig {
             taps: 0,
             ..Default::default()
         }
@@ -531,6 +559,7 @@ fn error_paths() {
             gain_db: 0.0,
             matrix: None,
             calibration: false,
+            ir_lead: None,
         },
     ])) {
         Reply::Error(error) => {
@@ -882,7 +911,7 @@ fn presets_round_trip_and_track_the_active_one() {
     let mut client = harness.client();
     client.ok(Call::SetEq(Some(profile())));
     client.ok(Call::SetUpsampler(
-        audivane_dsp_core::resample::ManualConfig {
+        audivane_dsp_core::upsampling::resample::ManualConfig {
             target: RateTarget::Ratio(4),
             taps: 8192,
             ..Default::default()

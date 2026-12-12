@@ -1,11 +1,6 @@
 // The types the UI works with: the protocol types generated from
 // crates/protocol by ts-rs (`npm run gen:types`). Nothing here is hand-written
 // except the names the UI uses for a few unions and call parameters.
-//
-// Older daemons still send a few legacy shapes:
-// `chain.convolution` as `null` or one object, and no `volume`/`preset` in
-// `Status`. Code that reads them goes through `lib/chain.ts::convList` and
-// optional chaining, so those daemons keep working with features disabled.
 
 import type * as G from "./generated";
 
@@ -81,6 +76,7 @@ export type {
   FilterPreset,
   FilterType,
   FollowerConfig,
+  FollowerLimit,
   FollowerState,
   FollowerStatus,
   FormatCapability,
@@ -132,6 +128,7 @@ export type {
   HarmonicsLiveSplit,
   HarmonicsLiveState,
   HarmonicsSpectrum,
+  HarmonicsSpectrumBins,
   HarmonicsSpectrumLine,
   HarmonicsSpectrumPeak,
   HarmonicsSpectrumTrace,
@@ -167,6 +164,9 @@ export type {
   NowPlaying,
   OutputChannels,
   OutputConfig,
+  OutputEqEntry,
+  OutputEqMode,
+  OutputEqState,
   OutputsConfig,
   OutputsStatus,
   OverloadAction,
@@ -226,6 +226,9 @@ export type {
   VolumeStatus,
   Window,
   WindowKind,
+  WindowsDriverState,
+  WindowsInput,
+  WindowsInputSource,
 } from "./generated";
 
 /** `set_varispeed` params: each field optional, omitted ones keep their value. */
@@ -236,6 +239,9 @@ export type SetStreamVolumeParams = Extract<G.Call, { method: "set_stream_volume
 export type SetVolumeParams = Extract<G.Call, { method: "set_volume" }>["params"];
 /** `set_volume_guarded` params: the same, conditional on `if_instance` and `if_revision`. */
 export type SetVolumeGuardedParams = Extract<G.Call, { method: "set_volume_guarded" }>["params"];
+
+/** `set_output_eq` params: one follower's EQ ownership, guarded by the `get_output_eq` revision. */
+export type SetOutputEqParams = Extract<G.Call, { method: "set_output_eq" }>["params"];
 
 /** Every daemon event (`event` + `data`), as pushed after `subscribe`. */
 export type DaemonEvent = G.Event;

@@ -38,6 +38,14 @@ pub(crate) fn print_outputs(o: &OutputsStatus) {
         println!("followers:  none");
         return;
     }
+    let parked = o
+        .followers
+        .iter()
+        .filter(|f| f.state == FollowerState::Parked)
+        .count();
+    if parked > 0 {
+        println!("followers:  {} saved, {parked} parked", o.followers.len());
+    }
     println!("alignment:  {}", format_alignment(o));
     if o.master.rate_hz > 0 {
         println!("main:       {}", format_path_latency(&o.master));

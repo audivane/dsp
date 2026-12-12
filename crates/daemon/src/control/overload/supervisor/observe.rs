@@ -392,8 +392,14 @@ impl Supervisor {
     ) -> Step {
         self.reset_window(SETTLE);
         let next = self
-            .choose(Some(&from), true, trip, requested, plays)
-            .or_else(|| self.choose(None, true, trip, requested, plays));
+            .choose(
+                Some(&from),
+                true,
+                (trip, rate, source_rate),
+                requested,
+                plays,
+            )
+            .or_else(|| self.choose(None, true, (trip, rate, source_rate), requested, plays));
         if let Some((level, landing)) = next {
             log::info!("overload fallback: trying {}", action_name(level.action()));
             return Step::Try(Transition {

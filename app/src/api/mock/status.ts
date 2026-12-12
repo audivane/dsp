@@ -2,16 +2,17 @@
 // and stage facts behind them. `validateOutputs` and `checkKeepPitch` carry
 // `this: MockDaemon`: TypeScript drops `never`-call narrowing under ThisType.
 
-import { ALLOWED_SOURCE_RATES } from "../../lib/upsamplerLimits";
+import { blockingCalibration, DEFAULT_MAX_FOLLOWERS, liveFollowers, validFollowerLimit } from "../../lib/device/followers";
+import { ALLOWED_SOURCE_RATES } from "../../lib/upsampling/upsamplerLimits";
 import { DEVICES, MOCK_LIMITS, clone, zeroLatency } from "./fixtures";
 import { DaemonError, ErrorCode } from "../transport";
 import { ONE, capsFor, chainB, chainIsPassthrough, devicePlaysAt, outRate, planOpen, ratioCandidates, sameDevice } from "./model";
 import { PRESET_PARTS } from "../../lib/presetParts";
 import { convList } from "../../lib/chain";
-import { cpuRefusal } from "../../lib/cpuBudget";
-import { effectiveEndHz, tiltPairProblem, tiltProblem } from "../../lib/tilt";
+import { cpuRefusal } from "./cpuBudget";
+import { effectiveEndHz, tiltPairProblem, tiltProblem } from "../../lib/eq/tilt";
 import { limiterDelay, pitchActive as stagePitchActive } from "../../lib/effects";
-import { chainMaxBlock, scaledQuantum } from "../../lib/filterDesign";
+import { chainMaxBlock, scaledQuantum } from "../../lib/upsampling/filterDesign";
 import type { ChainConfig, DeviceInfo, EngineConfig, FollowerState, FollowerStatus, OutputsStatus, PassthroughBreak, RateRatio, SinkChoice, Status, TiltConfig, VarispeedStatus } from "../types";
 import type { MockDaemon } from "./daemon";
 
@@ -25,13 +26,7 @@ export const statusMethods = {
   },
   status(): Status {
     this.perRateEnd();
-    const st = this.currentStatus();
-    if (!this.legacyRatio) return st;
-    // A daemon that predates `rate_ratio` also predates stage overlap.
-    const { rate_ratio: _gone, stage_overlap: _overlap, ...old } = st;
-    void _gone;
-    void _overlap;
-    return old as Status;
+    return this.currentStatus();
   },
   currentStatus(): Status {
     // The engine runs the overload fallback, not the saved upsampler.
@@ -164,14 +159,16 @@ export const statusMethods = {
     const list = this.config.outputs.followers;
     const now = this.followerClock();
     const heard = sink !== "direct" && this.config.dsp_enabled;
-    const followers = list.map((f): FollowerStatus => {
+    const limit = this.config.outputs.max_followers ?? DEFAULT_MAX_FOLLOWERS;
+    const followers = list.map((f, i): FollowerStatus => {
       const listed = DEVICES.find((d) => d.id === f.device);
       const card = listed?.card ?? "";
       const lost = !listed || this.lostFollowers.has(f.device);
       const age = now - (this.followerSince.get(f.device) ?? now);
       const running = this.running && !this.released;
-      const state: FollowerState = !running ? "off" : lost ? "lost" : age < 400 ? "opening" : age < 3000 ? "locking" : !f.enabled || !heard ? "muted" : card === "SPK" ? "unaligned" : "locked";
-      const open = state !== "off" && state !== "lost" && state !== "opening";
+      const state: FollowerState = i >= limit ? "parked" : !running ? "off" : lost ? "lost"
+        : age < 400 ? "opening" : age < 3000 ? "locking" : !f.enabled || !heard || calibrationMutes(this.config, f.device) ? "muted" : card === "SPK" ? "unaligned" : "locked";
+      const open = state !== "parked" && state !== "off" && state !== "lost" && state !== "opening";
       // A steady clock offset per card, settling while it locks.
       const seed = [...f.device].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 997, 7);
       const ppm = ((seed % 120) - 60) / 1.7;
@@ -185,7 +182,7 @@ export const statusMethods = {
         trim_ms: f.trim_ms,
         volume_db: f.volume_db,
         follow_volume: f.follow_volume ?? false,
-        level_db: f.volume_db,
+        level_db: state !== "parked" && f.follow_volume && typeof f.follow_ref_db === "number" ? Math.min(0, f.volume_db + this.volume.volume_db - f.follow_ref_db) : f.volume_db,
         state,
         offset_ms: state === "unaligned" || (state === "muted" && card === "SPK") ? 42 : 0,
         ppm: open ? Math.round(ppm * settle * 10) / 10 : 0,
@@ -205,30 +202,39 @@ export const statusMethods = {
         latency: zeroLatency(open ? rate : 0),
       };
     });
-    const alignment = followers.length === 0 ? 0 : followers.some((f) => f.offset_ms > 0) ? 60 : 6;
-    return { alignment_ms: alignment, master: zeroLatency(followers.length ? masterRate : 0), followers, settling: null };
+    const alignment = !limit || followers.length === 0 ? 0 : followers.some((f) => f.offset_ms > 0) ? 60 : 6;
+    return { alignment_ms: alignment, master: zeroLatency(limit && followers.length ? masterRate : 0), followers, settling: null };
   },
   /** Like the daemon's `validate_outputs`. */
   validateOutputs(this: MockDaemon, c: EngineConfig) {
     const list = c.outputs?.followers ?? [];
-    if (list.length > 3) this.bad(`outputs.followers: at most 3 followers (got ${list.length})`);
+    const limit = this.legacyFollowers ? DEFAULT_MAX_FOLLOWERS : c.outputs.max_followers;
+    if (!validFollowerLimit(limit)) this.bad("max_followers must be a whole number from 0 to 4294967295");
+    if (this.legacyFollowers && list.length > limit) this.bad(`outputs.followers: at most ${limit} followers`);
+    const bundle = blockingCalibration(c, limit);
+    if (bundle) this.bad(`Turn off room calibration “${bundle}” before parking its devices.`);
+    const seen = new Set<string>();
     list.forEach((f, i) => {
       const at = `outputs.followers[${i}]`;
       if (!f.device.startsWith("hw:") || f.device.trim() !== f.device) this.bad(`${at}.device "${f.device}" must be an ALSA \`hw:\` device such as "hw:CARD=USB,DEV=0"`);
       if (f.device === c.device) this.bad(`${at}.device ${f.device} is the main output device; a follower plays another one`);
-      if (list.slice(0, i).some((g) => g.device === f.device)) this.bad(`${at}.device ${f.device} is listed twice`);
+      if (seen.has(f.device)) this.bad(`${at}.device ${f.device} is listed twice`);
+      seen.add(f.device);
       if (!Number.isFinite(f.trim_ms) || Math.abs(f.trim_ms) > 50) this.bad(`${at}.trim_ms must be between -50 and 50 ms (got ${f.trim_ms})`);
       if (!Number.isFinite(f.volume_db) || f.volume_db < -120 || f.volume_db > 0) this.bad(`${at}.volume_db must be between -120 and 0 dB (got ${f.volume_db})`);
+      if (f.output_channels) this.validateOutputChannels(f.output_channels, `${at}.output_channels`);
+      const period = f.period_ms;
+      if (period != null && !(Number.isFinite(period) && period >= 5 && period <= 50)) this.bad(`${at}.period_ms must be between 5 and 50 ms (got ${period})`);
     });
-    if (list.length && c.varispeed.enabled && c.varispeed.speed > 1.996) {
+    if (limit && list.length && c.varispeed.enabled && c.varispeed.speed > 1.996) {
       this.bad(`varispeed.speed is at most 1.996 while followers play (got ${c.varispeed.speed}): each follower corrects its clock on top of it`);
     }
   },
   /** Start the walk of followers new to the list; forget removed ones. */
   syncFollowers() {
     const now = this.followerClock();
-    const list = this.config.outputs.followers.map((f) => f.device);
-    for (const d of [...this.followerSince.keys()]) if (!list.includes(d)) this.followerSince.delete(d);
+    const list = new Set(liveFollowers(this.config.outputs).map((f) => f.device));
+    for (const d of [...this.followerSince.keys()]) if (!list.has(d)) this.followerSince.delete(d);
     for (const d of list) if (!this.followerSince.has(d)) this.followerSince.set(d, now);
   },
   /**
@@ -356,3 +362,9 @@ export const statusMethods = {
 } satisfies ThisType<MockDaemon>;
 
 export type StatusSlice = typeof statusMethods;
+
+/** Like the engine's `muted_by_calibration`: a part of a loaded calibration switched off. */
+function calibrationMutes(cfg: EngineConfig, device: string): boolean {
+  const cal = cfg.calibration;
+  return !!cal && cal.enabled === false && cal.followers.some((p) => !p.removed && p.device === device);
+}

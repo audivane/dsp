@@ -6,7 +6,7 @@ pub fn passthrough_line(status: &Status) -> String {
     let p = &status.passthrough;
     let rate = format_rate(status.output_rate.max(status.graph_rate));
     if p.intact || p.broken_because.is_empty() {
-        return format!("Bit-perfect · {rate}");
+        return format!("Bit-perfect, {rate}");
     }
     let chosen = p.broken_because.iter().any(|b| {
         matches!(
@@ -16,8 +16,8 @@ pub fn passthrough_line(status: &Status) -> String {
     });
     if chosen {
         return match fallback_now(status) {
-            Some(what) => format!("DSP active · {rate} · plays {what}"),
-            None => format!("DSP active · {rate}"),
+            Some(what) => format!("DSP active, {rate}, plays {what}"),
+            None => format!("DSP active, {rate}"),
         };
     }
     let only_idle = p
@@ -27,7 +27,7 @@ pub fn passthrough_line(status: &Status) -> String {
     if only_idle {
         return "Nothing playing".to_string();
     }
-    format!("Not bit-perfect · {rate}")
+    format!("Not bit-perfect, {rate}")
 }
 
 /// What the rate playing now plays in place of the chosen filter

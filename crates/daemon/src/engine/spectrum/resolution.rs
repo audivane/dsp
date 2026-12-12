@@ -2,7 +2,7 @@
 //! values of the log bins it serves.
 
 use super::bands::{LogBand, band_power, to_db, tonal_peaks_in};
-use audivane_dsp_core::fft::RealFftPair;
+use audivane_dsp_core::math::fft::RealFftPair;
 use rustfft::num_complex::Complex64;
 
 /// One FFT size for a tap: window, plan, last power spectrum and the

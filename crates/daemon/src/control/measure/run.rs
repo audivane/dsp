@@ -4,7 +4,7 @@ mod follow;
 mod prepare;
 
 use crate::api::Engine;
-use crate::engine::measure::MeasureJob;
+use crate::engine::measure::{MeasureFault, MeasureJob, OutputPairGuard};
 use audivane_protocol::RateRatio;
 use audivane_protocol::ipc::{
     MeasureErrorCode, MeasureErrorReason, MeasurePlayRequest, MeasureStatus, RpcError,
@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use super::carrier::Carrier;
 use super::check::DeviceRoutes;
 use super::limits::RETIRE_WAIT;
-use super::registry::{RunFailure, RunState};
+use super::registry::RunFailure;
+use super::registry::run_state::RunState;
 use super::wav::Wav;
 
 pub(super) struct Run {
@@ -27,6 +28,7 @@ pub(super) struct Run {
     pub(super) state: Arc<RunState>,
     pub(super) expect_main: Option<String>,
     pub(super) expect_calibration: Option<u64>,
+    pub(super) output_pairs: Option<OutputPairGuard>,
     pub(super) master: String,
     pub(super) ceiling_dbfs: Option<f64>,
     pub(super) channels: usize,
@@ -67,7 +69,7 @@ impl Run {
         }
     }
 
-    pub(super) fn run(self) {
+    pub(super) fn run(mut self) {
         let carrier = match Carrier::start(self.wav.rate, self.channels as u32) {
             Ok(c) => Some(c),
             Err(e) => {
@@ -84,10 +86,12 @@ impl Run {
                 .measure_post(Some(Arc::clone(&job)))
                 .map_err(|e| match e.code {
                     RpcError::STALE_REVISION | RpcError::STALE_INSTANCE => {
-                        RunFailure::precondition(
-                            self.precondition_reason(&self.engine.snapshot().device),
-                            e.message,
-                        )
+                        let reason = if job.fault() == MeasureFault::OutputPair {
+                            MeasureErrorReason::OutputPair
+                        } else {
+                            self.precondition_reason(&self.engine.snapshot().device)
+                        };
+                        RunFailure::precondition(reason, e.message)
                     }
                     RpcError::IO => RunFailure::new(MeasureErrorCode::DeviceLost, e.message),
                     _ => RunFailure::new(MeasureErrorCode::PlaybackFailed, e.message),

@@ -1,0 +1,27 @@
+/* Device page: one toggle per engine rate. */
+.rate-list { display: inline-flex; flex-wrap: wrap; gap: 6px; position: relative; }
+.rate-chip {
+  position: relative; display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px;
+  font-family: var(--mono); font-size: 12px; border: 1px solid var(--line); border-radius: 6px;
+  background: transparent; color: var(--muted); user-select: none; -webkit-user-select: none; cursor: pointer;
+}
+/* Off: clearly dimmed (faint text, no fill); on: tinted fill and full-strength text. */
+.rate-chip[aria-pressed="false"] { color: var(--faint); border-color: transparent; background: color-mix(in srgb, var(--line) 35%, transparent); opacity: .6; }
+.rate-chip:hover:not(:disabled) { color: var(--fg); border-color: var(--line-strong); opacity: 1; }
+.rate-chip[aria-pressed="true"] { background: var(--accent-soft); color: var(--fg); border-color: color-mix(in srgb, var(--accent) 45%, var(--line-strong)); }
+.rate-chip.playing { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.rate-chip.unsupported { color: var(--faint); border-style: dashed; }
+/* Allowed, but the device does not play it: kept (accent outline), inactive (no fill). */
+.rate-chip.unsupported[aria-pressed="true"] { background: transparent; color: var(--muted); border-color: color-mix(in srgb, var(--accent) 45%, var(--line-strong)); }
+.rate-chip:disabled { cursor: default; opacity: .55; }
+.rate-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.rate-chip .def-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex: none; }
+.rate-legend { display: inline-flex; align-items: center; gap: 5px; }
+.rate-legend .def-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); display: inline-block; }
+.rate-menu {
+  position: absolute; z-index: 40; min-width: 150px; padding: 4px; border-radius: 8px;
+  background: var(--raised); border: 1px solid var(--line-strong); box-shadow: var(--shadow);
+}
+.rate-menu button { display: block; width: 100%; text-align: left; height: 28px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent; color: var(--fg); }
+.rate-menu button:hover:not(:disabled), .rate-menu button:focus-visible { background: var(--panel-2); outline: none; }
+.rate-menu button:disabled { color: var(--faint); }

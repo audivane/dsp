@@ -41,6 +41,7 @@ export const eventsMethods = {
     this.emit({ event: "status", data: st });
   },
   emitConfig() {
+    this.configRev += 1;
     this.emit({ event: "config", data: this.config });
     this.emitStatus();
   },
@@ -81,7 +82,7 @@ export const eventsMethods = {
       this.tickCount++;
       this.emit({ event: "meters", data: this.meters() });
       // Followers lock over a few seconds: push their status as it moves.
-      if (this.config.outputs.followers.length && this.tickCount % 15 === 0) this.emitStatus();
+      if (this.followerSince.size && this.tickCount % 15 === 0) this.emitStatus();
       if (this.spectrumEnabled && this.tickCount % 2 === 0 && this.feeding().length > 0 && !this.released && !this.volume.muted) {
         this.emit({ event: "spectrum", data: this.spectrum() });
       }

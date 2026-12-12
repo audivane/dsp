@@ -2,7 +2,7 @@
 //! Platform neutral: the Windows stand-in (`unsupported.rs`) shares it.
 
 use super::default_restore_path;
-use audivane_protocol::ipc::{AppRule, SinkChoice};
+use audivane_protocol::ipc::{AppRule, SinkChoice, WindowsSharedFormat};
 use std::path::PathBuf;
 
 pub const DSP_SINK_NAME: &str = "audivane_dsp";
@@ -62,6 +62,7 @@ pub struct Facts {
     /// ours (the output an unrouted stream plays on in per-app mode). `None`
     /// when the default is ours, unset, or names a sink that does not exist.
     pub normal_output: Option<String>,
+    pub windows_shared_format: Option<WindowsSharedFormat>,
 }
 
 impl Facts {
@@ -90,6 +91,10 @@ pub struct GraphOptions {
     /// repaired on the next start. `None` disables crash safety (tests that
     /// never touch the default).
     pub restore_path: Option<PathBuf>,
+    #[cfg(windows)]
+    pub shared_rate: u32,
+    #[cfg(windows)]
+    pub shared_format_path: Option<PathBuf>,
 }
 
 impl Default for GraphOptions {
@@ -100,6 +105,10 @@ impl Default for GraphOptions {
             rules: Vec::new(),
             system_default: true,
             restore_path: default_restore_path(),
+            #[cfg(windows)]
+            shared_rate: 48_000,
+            #[cfg(windows)]
+            shared_format_path: None,
         }
     }
 }

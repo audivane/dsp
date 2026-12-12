@@ -165,3 +165,68 @@ fn only_a_confirmed_rejection_is_a_capability() {
         FORMAT_PREFERENCE[0]
     );
 }
+
+#[test]
+fn probed_follower_retries_only_a_refused_layout() {
+    use super::open::walk_probed;
+    use SampleFormat::{S16, S32};
+    use audivane_protocol::RateRatio;
+    use audivane_protocol::ipc::{
+        ChannelMode, DeviceCapabilities, FormatCapability, RateCapability,
+    };
+
+    let mode = |channels| ChannelMode {
+        channels,
+        rates: [48_000, 96_000, 192_000]
+            .into_iter()
+            .map(|rate| RateCapability {
+                rate,
+                formats: [S16, S32]
+                    .into_iter()
+                    .map(|format| FormatCapability {
+                        format,
+                        sbits: None,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    };
+    let caps = DeviceCapabilities {
+        modes: vec![mode(2), mode(4)],
+        ..Default::default()
+    };
+    let mut config = cfg(48_000);
+    config.channel_map = vec![2, 3];
+    // The caller masked 96 kHz. Only 48 kHz remains after 192 kHz.
+    let ladder = [RateRatio::integer(4), RateRatio::ONE];
+    for errno in [libc::EINVAL, libc::EIO] {
+        let mut space = Scripted {
+            rates: vec![48_000, 192_000],
+            ..Default::default()
+        };
+        let mut periods = Vec::new();
+        let result = walk_probed(
+            &config,
+            48_000,
+            &ladder,
+            256,
+            &FORMAT_PREFERENCE,
+            &caps,
+            |cfg, formats, channels| {
+                assert_eq!(channels, 4);
+                assert_eq!(formats, &[S32, S16]);
+                periods.push(cfg.period_frames);
+                space.buffer_errno = (cfg.period_frames > 256).then_some(errno);
+                choose_format(&mut space, "hw:Test", cfg, formats, channels, String::new)
+            },
+        )
+        .unwrap();
+        if errno == libc::EINVAL {
+            assert_eq!(result.unwrap(), (S32, RateRatio::ONE));
+            assert_eq!(periods, [1024, 256]);
+        } else {
+            assert!(matches!(result, Err(AlsaError::Alsa(e)) if e.errno() == errno));
+            assert_eq!(periods, [1024]);
+        }
+    }
+}

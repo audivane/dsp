@@ -1,11 +1,12 @@
 //! What the driver needs from the platform: the DAC, the endpoints, an
 //! event to wake the audio thread, the probe and the clock. The Windows
-//! implementation is [`crate::wasapi::WasapiSystem`]; the tests use a fake.
+//! implementation is `crate::wasapi::WasapiSystem`; the tests use a fake.
 
 use crate::endpoint::EndpointBackend;
 use audivane_io_core::output_plan::RatioOpen;
-use audivane_protocol::ipc::DeviceCapabilities;
+use audivane_protocol::ipc::{DeviceCapabilities, OutputChannels};
 use audivane_protocol::{RateRatio, SampleFormat};
+use std::sync::Arc;
 
 /// An auto-reset event: set from any thread, waited on by one.
 pub trait CmdEvent: Send + Sync + 'static {
@@ -55,6 +56,13 @@ pub trait DacError: std::fmt::Display + Send + 'static {
     /// The device is gone (unplugged, invalidated, stopped answering):
     /// close it and wait for it.
     fn is_lost(&self) -> bool;
+    /// The same open may work after the device or audio service recovers.
+    fn retry_open(&self) -> bool;
+    /// The device refused the format or rate itself (not a busy device,
+    /// a lost one, or exclusive mode turned off).
+    fn refuses_format(&self) -> bool {
+        false
+    }
 }
 
 /// An open DAC stream. It lives on the audio thread that opened it.
@@ -62,6 +70,8 @@ pub trait Dac {
     type Error: DacError;
     type Event: CmdEvent;
     fn params(&self) -> DacParams;
+    /// The resolved endpoint ID and physical stereo mapping of this stream.
+    fn output_route(&self) -> (&Arc<str>, OutputChannels);
     /// Start playing (one period must have been written).
     fn start(&mut self) -> Result<(), Self::Error>;
     /// Stop and drop what is queued: the next start begins a fresh

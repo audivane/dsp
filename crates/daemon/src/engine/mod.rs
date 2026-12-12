@@ -13,8 +13,6 @@ pub mod follower;
 pub mod harmonics_live;
 pub mod ir;
 pub mod measure;
-#[cfg(test)]
-mod pp_swap_tests;
 pub mod processor;
 pub mod spectrum;
 pub mod tee;
@@ -27,6 +25,7 @@ mod amp_clip;
 mod builder;
 mod chain_build;
 mod conv_guard;
+mod cpu_projection;
 mod floor;
 mod handle;
 mod landing;
@@ -37,21 +36,21 @@ mod shared;
 mod validation;
 
 #[cfg(test)]
-mod builder_tests;
-#[cfg(test)]
-mod volume_tests;
+#[path = "../../../../test-support/worker_gate.rs"]
+mod worker_gate;
 
+#[cfg(test)]
 pub(crate) use chain_build::build_active_chain;
 pub(crate) use conv_guard::{ConvBoostCap, conv_guard, load_conv_items};
 pub use handle::{RealEngine, VarispeedStatus};
-pub(crate) use landing::follower_landings;
+pub(crate) use landing::{ab_level_only_offset, follower_landings};
 pub use landing::{predicted_landings, preview_landings, source_landings};
-pub(crate) use validation::{cap_dither_bits, reduced_solver_rate, validate_engine_config};
+pub(crate) use validation::{cap_dither_bits, validate_engine_config};
 
 use crate::api::{ApplyKind, Engine, EngineError, EngineSnapshot};
-use audivane_dsp_core::ab_level::{AbGains, AbLevel};
-use audivane_dsp_core::bypass::{hash_i32, i32_to_f32};
 use audivane_dsp_core::chain::{AbChain, Chain, ChainSpec, Side};
+use audivane_dsp_core::level::ab_level::{AbGains, AbLevel};
+use audivane_dsp_core::output::bypass::{hash_i32, i32_to_f32};
 use audivane_io_core::driver::{EngineDriverConfig, NegotiatedChain, RatioNegotiator};
 use audivane_io_core::lifecycle::{NegotiatedKey, Rungs};
 use audivane_io_core::output_plan::DEFAULT_RESERVE_PRIORITY;
@@ -70,9 +69,9 @@ use chain_build::{build_fallback_chain, bypass_chain_builder};
 use conv_guard::{binaural_guard, check_chain_conv, load_and_combine_irs};
 use ir::IrCache;
 use landing::{
-    ab_level_only_offset, bypass_muted_error, chain_has_effect, desired_ratio_for,
-    diff_requires_reopen, dsp_active, dsp_has_effect, follower_ratio_for, plays_resample_only,
-    sink_view, to_driver_config, warm_dsp_ratio,
+    bypass_muted_error, chain_has_effect, desired_ratio_for, diff_requires_reopen, dsp_active,
+    dsp_has_effect, follower_ratio_for, plays_resample_only, sink_view, to_driver_config,
+    warm_dsp_ratio,
 };
 // The driver's methods: inherent on Linux's driver, through the traits on
 // the stand-in.

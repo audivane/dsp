@@ -2,7 +2,7 @@
 
 use crate::KernelArgs;
 use anyhow::{Context, Result};
-use audivane_dsp_core::resample::{UpsamplerDesign, try_design_kernel};
+use audivane_dsp_core::upsampling::resample::{UpsamplerDesign, try_design_kernel};
 use serde_json::json;
 use std::fs::File;
 use std::io::{BufWriter, Write};

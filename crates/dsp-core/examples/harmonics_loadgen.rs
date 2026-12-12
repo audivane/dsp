@@ -1,5 +1,5 @@
 //! Offline load-impedance generator: passive electrical models to
-//! `crates/protocol/src/harmonics_loads.json`.
+//! `crates/protocol/catalog/harmonics_loads.json`.
 //!
 //! Each archetype is a passive lumped network (DC voice-coil resistance `Re`,
 //! voice-coil inductance `j*w*Le + (L2 || R2)`, parallel RLC resonances
@@ -12,7 +12,7 @@
 //!
 //! ```text
 //! cargo run --release -p audivane-dsp-core --example harmonics_loadgen \
-//!   > crates/protocol/src/harmonics_loads.json
+//!   > crates/protocol/catalog/harmonics_loads.json
 //! ```
 //!
 //! Verify the committed JSON and targets:
@@ -612,8 +612,8 @@ mod tests {
         assert_eq!(
             ids(shipped),
             ids(&generated),
-            "crates/protocol/src/harmonics_loads.json is out of date; regenerate with: \
-             cargo run --release -p audivane-dsp-core --example harmonics_loadgen > crates/protocol/src/harmonics_loads.json"
+            "crates/protocol/catalog/harmonics_loads.json is out of date; regenerate with: \
+             cargo run --release -p audivane-dsp-core --example harmonics_loadgen > crates/protocol/catalog/harmonics_loads.json"
         );
         hit_targets(shipped);
     }

@@ -9,7 +9,9 @@
 use audivane_dsp_core::Stage;
 use audivane_dsp_core::harmonics::Harmonics;
 use audivane_dsp_core::harmonics::HarmonicsAnalysisConfig;
-use audivane_dsp_core::tube_dynamics::{BiasConfig, SagConfig, TubeDynamics, TubeDynamicsConfig};
+use audivane_dsp_core::harmonics::layer::tube_dynamics::{
+    BiasConfig, SagConfig, TubeDynamics, TubeDynamicsConfig,
+};
 use audivane_protocol::{ChebyshevLayer, HARMONICS_DEFAULT_SIGNS, HarmonicsLayer};
 use std::hint::black_box;
 use std::time::Instant;

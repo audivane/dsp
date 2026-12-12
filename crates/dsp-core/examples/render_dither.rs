@@ -1,6 +1,6 @@
 //! Offline quantizer harness. Input: interleaved little-endian f64. Output:
 //! interleaved little-endian, left-justified i32 (including 16/24-bit output).
-use audivane_dsp_core::dither::Quantizer;
+use audivane_dsp_core::output::dither::Quantizer;
 use audivane_protocol::{DitherKind, OutputConfig};
 use std::error::Error;
 use std::fs::{self, File};

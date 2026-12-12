@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vitest";
 import { App } from "./App";
 import { StatusBar } from "./components/StatusBar";
-import { MockTransport } from "./api/mock";
+import { MockTransport } from "./api/mock/mock";
 import type { HarmonicsConfig } from "./api/types";
 import { AppStore, type AppState } from "./store/store";
 

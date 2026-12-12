@@ -98,6 +98,15 @@ impl Daemon {
                     RoutingMode::System => Vec::new(),
                 },
                 system_default: matches!(config.routing, RoutingMode::System),
+                #[cfg(windows)]
+                shared_rate: config.rate.default_rate,
+                #[cfg(windows)]
+                shared_format_path: opts.store.as_ref().map(|store| {
+                    let path = store.path();
+                    let mut name = path.file_name().unwrap_or_default().to_os_string();
+                    name.push(".shared-format.json");
+                    path.with_file_name(name)
+                }),
                 ..GraphOptions::default()
             };
             match GraphWatcher::spawn(graph_opts) {

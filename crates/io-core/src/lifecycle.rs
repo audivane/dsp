@@ -5,7 +5,7 @@
 //! ladder may offer), `rungs` (rate sets and ladders without allocating),
 //! `desired` (what control wants), `bypass` (the engine bypass
 //! resampler's fallback), `negotiate` (what an open found and the RT
-//! thread's reopen decision), `reopen_gate` and `handoff`.
+//! thread's reopen and resume chain decisions), `reopen_gate` and `handoff`.
 
 mod bypass;
 mod desired;
@@ -23,7 +23,10 @@ pub use bypass::{
 };
 pub use desired::{BypassLeg, DesiredDspConfig};
 pub use handoff::{DeviceBackend, DeviceLifecycle, OpenedDevice};
-pub use negotiate::{NegotiatedKey, PlaybackSessions, decide_rt_reopen, negotiated_key};
+pub use negotiate::{
+    NegotiatedKey, PlaybackSessions, ResumeChainStatus, decide_rt_reopen, negotiated_key,
+    resume_chain_status,
+};
 pub use rate_mask::{MASK_OUTPUT_RATES, MAX_RATIONAL_TERM, RatePairMask};
 pub use reopen_gate::ReopenGate;
 pub use rungs::{DeviceRates, MAX_RUNGS, Rungs, max_rate_any_ladder};

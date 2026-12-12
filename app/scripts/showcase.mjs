@@ -97,8 +97,8 @@ async function loadSystem(page, name) {
   await page.locator(".harm-stat-group.sine").waitFor();
 }
 
-// Load a stock system in Harmonics, make sure the stage is on, turn the room
-// correction off, then return to the EQ view with its editor closed.
+// Load a stock system in Harmonics, make sure the stage is on, then return to
+// the EQ view with its editor closed.
 async function harmonicsOn(page) {
   const side = page.getByRole("navigation", { name: "Signal path" });
   await side.locator(".nav-main").filter({ hasText: "Harmonics" }).click();
@@ -106,9 +106,7 @@ async function harmonicsOn(page) {
   const power = side.getByRole("button", { name: "Harmonics on", exact: true });
   if (await power.getAttribute("aria-pressed") !== "true") await power.click();
   await page.waitForFunction(() => window.avdsp.getState().config.chain.harmonics?.enabled);
-  // Leave only the crossfeed impulse response on in Convolution.
-  const room = side.locator(".slot").filter({ hasText: "Living room" }).locator("button.pwr");
-  if (await room.getAttribute("aria-pressed") === "true") await room.click();
+  // The demo starts with only the room correction on in Convolution.
   await side.locator(".nav-sub").filter({ hasText: "1 of 2 filters" }).waitFor();
   // Save into the mock's preset so the header shows no unsaved changes.
   await page.locator(".top").getByRole("button", { name: "Save", exact: true }).click();

@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { MockDaemon, MockTransport, type MockLatency } from "../api/mock";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { MockDaemon, MockTransport, type MockLatency } from "../api/mock/mock";
 import { DaemonError, ErrorCode } from "../api/transport";
-import { profilePeakGainDb } from "../lib/eqmath";
+import { profilePeakGainDb } from "../lib/eq/eqmath";
 import { AppStore, clearStash } from "./store";
 
 const until = async (pred: () => boolean, ms = 2000) => {
@@ -40,8 +40,8 @@ class SpyTransport extends MockTransport {
 }
 
 let stores: AppStore[] = [];
-async function setup(opts: { refuse?: string[]; latency?: MockLatency; legacyRatio?: boolean } = {}) {
-  const daemon = new MockDaemon({ legacyRatio: opts.legacyRatio });
+async function setup(opts: { refuse?: string[]; latency?: MockLatency } = {}) {
+  const daemon = new MockDaemon();
   const t = new SpyTransport(daemon, opts.latency);
   for (const m of opts.refuse ?? []) t.refuse.add(m);
   const s = new AppStore(t);
@@ -69,24 +69,113 @@ describe("store", () => {
     expect(info).toMatchObject({ name: "Flat", bands: 7 });
   });
 
+  it("sends volume and A/B changes while an upsampler edit is pending", async () => {
+    const { s, t, daemon } = await setup();
+    await s.setAbSource("flat");
+
+    let release!: () => void;
+    t.hold.set("set_upsampler", new Promise<void>((r) => (release = r)));
+    const first = s.setUpsampler({ target: { ratio: 2 } });
+    await until(() => t.count("set_upsampler") === 1);
+    const second = s.setUpsampler({ target: { ratio: 4 } });
+
+    const level = { volume_db: -31, balance_db: -4, muted: true };
+    try {
+      expect(s.setVolume(level)).toBe(true);
+      await until(() => daemon.volume.volume_db === level.volume_db);
+      await s.abSelect("b");
+      expect(t.count("set_volume_guarded")).toBe(1);
+      expect(t.count("ab_select")).toBe(1);
+      expect(s.getState().status?.ab?.current).toBe("b");
+      expect(t.count("set_upsampler")).toBe(1);
+      expect(s.getState().upsBuilding).not.toBeNull();
+    } finally {
+      t.hold.delete("set_upsampler");
+      release();
+    }
+
+    expect(await Promise.all([first, second])).toEqual([true, true]);
+    await s.whenIdle();
+    expect(t.count("set_upsampler")).toBe(2);
+    expect(s.upsampler()?.target).toEqual({ ratio: 4 });
+    expect(s.volume()).toMatchObject(level);
+    expect(s.getState().config?.volume).toMatchObject(level);
+    expect(s.getState().status?.ab?.current).toBe("b");
+  });
+
   it("a set_volume dispatched before a restart and delivered after it is refused", async () => {
     const { s, t, daemon } = await setup();
+    const view = s.volumeView()!;
+    const gesture = s.beginVolumeGesture(view)!;
+    const status = s.getState().status!;
     let release!: () => void;
     t.hold.set("set_volume_guarded", new Promise<void>((r) => (release = r)));
-    s.setVolume({ volume_db: 0, balance_db: -2, muted: false });
+    s.setVolume({ volume_db: 0, balance_db: -2, muted: false }, "drag", gesture);
     await until(() => t.count("set_volume_guarded") > 0);
     daemon.volume = { ...daemon.volume, volume_db: -30, muted: true };
     if (daemon.config.volume) daemon.config.volume = { ...daemon.config.volume, volume_db: -30, muted: true };
     daemon.restartEngine();
     await until(() => s.getState().conn === "down");
     await until(() => s.getState().conn === "up" && s.volume()?.volume_db === -30);
+    expect(s.beginVolumeGesture(view)).toBeNull();
+    expect(s.setVolume({ volume_db: 0 }, "commit", gesture)).toBe(false);
+    s.applyStatus(status, view.epoch);
+    expect(s.volume()?.volume_db).toBe(-30);
     // The old request now reaches the replacement daemon.
     t.hold.delete("set_volume_guarded");
     release();
-    await sleep(50);
+    await s.whenIdle();
+    expect(t.count("set_volume_guarded")).toBe(1);
     expect(daemon.volume).toMatchObject({ volume_db: -30, balance_db: 0, muted: true });
     expect(daemon.config.volume).toMatchObject({ volume_db: -30, balance_db: 0, muted: true });
     expect(s.volume()).toMatchObject({ volume_db: -30, muted: true });
+  });
+
+  it("rejects an older volume revision in both status reads and writes", async () => {
+    const { s, t, daemon } = await setup();
+    const view = s.volumeView()!;
+    const status = s.getState().status!;
+    const nextDb = view.level.volume_db - 1;
+    s.setVolume({ volume_db: nextDb });
+    await s.whenIdle();
+    const volume = s.getState().status!.volume;
+    expect(volume?.volume_db).toBe(nextDb);
+
+    s.applyStatus(status, view.epoch);
+    expect(s.getState().status?.volume).toEqual(volume);
+
+    s.setVolume({ volume_db: nextDb - 1 }, "commit", s.beginVolumeGesture(view));
+    await s.whenIdle();
+    await until(() => s.getState().volumeFresh);
+    expect(t.count("set_volume_guarded")).toBe(2);
+    expect(daemon.volume.volume_db).toBe(nextDb);
+    expect(s.volume()?.volume_db).toBe(nextDb);
+  });
+
+  it("a secondary tray store writes volume without touching the main store's draft or subscriptions", async () => {
+    const { s: main, daemon } = await setup();
+    const t = new SpyTransport(daemon);
+    const spectrum = vi.spyOn(t, "setSpectrumEnabled");
+    const overlays = vi.spyOn(t, "listOverlays");
+    const tray = new AppStore(t, { secondary: true });
+    stores.push(tray);
+    tray.connect();
+    await until(() => tray.getState().volumeFresh);
+
+    const startDb = main.volume()!.volume_db;
+    main.setVolume({ volume_db: startDb - 1 }, "drag");
+    expect(tray.volume()?.volume_db).toBe(startDb);
+    await main.whenIdle();
+    await until(() => tray.volume()?.volume_db === startDb - 1);
+
+    tray.volumeKey("down", 1);
+    await tray.whenIdle();
+    expect(daemon.volume.volume_db).toBe(startDb - 2);
+    expect(main.volume()?.volume_db).toBe(startDb - 1);
+    expect(t.count("list_presets")).toBe(0);
+    expect(t.count("list_devices")).toBe(0);
+    expect(overlays).not.toHaveBeenCalled();
+    expect(spectrum).not.toHaveBeenCalled();
   });
 
   it("every app volume write is a compare-and-set on the status it came from", async () => {
@@ -136,6 +225,32 @@ describe("store", () => {
     await s.whenIdle();
     const eqFixed = s.eq()!;
     expect(profilePeakGainDb(eqFixed, s.graphRate())).toBeLessThanOrEqual(0);
+  });
+
+  it("drains EQ drag edits as one undo step and settles the draft on release", async () => {
+    const { s, t, daemon } = await setup();
+    const before = s.eq()!.bands.slice(0, 2).map((band) => band.gain_db);
+    const next = before.map((gain) => gain + 1);
+    const firstCall = t.calls.length;
+    s.beginEqDrag();
+    s.updateBand(0, { gain_db: next[0] }, "drag");
+    s.updateBand(1, { gain_db: next[1] }, "drag");
+    await s.whenIdle();
+    expect(t.calls.slice(firstCall).map(({ method }) => method)).toEqual(["get_config", "set_eq"]);
+    expect(daemon.config.chain.eq?.bands.slice(0, 2).map((band) => band.gain_db)).toEqual(next);
+    expect(s.getState().eqDraft).not.toBeNull();
+
+    s.endEqDrag();
+    await s.whenIdle();
+    expect(s.getState().eqDraft).toBeNull();
+    s.undo();
+    await s.whenIdle();
+    expect(s.eq()?.bands.slice(0, 2).map((band) => band.gain_db)).toEqual(before);
+    expect(s.getState().canUndo).toBe(false);
+    expect(s.getState().canRedo).toBe(true);
+
+    s.afterPresetLoad();
+    expect(s.getState().canRedo).toBe(false);
   });
 
 });

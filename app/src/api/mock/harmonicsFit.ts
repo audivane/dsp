@@ -2,8 +2,8 @@
 
 import type { HarmonicsApproximation, HarmonicsConfig, HarmonicsDevice, HarmonicsFitPhase, HarmonicsFitStatus } from "../generated";
 import { DaemonError, ErrorCode } from "../transport";
-import { MOCK_HARMONICS_PRESETS, MOCK_HARMONICS_SYSTEMS } from "../mockHarmonics";
-import { graphOrder } from "../../lib/harmonicsDevices";
+import { MOCK_HARMONICS_PRESETS, MOCK_HARMONICS_SYSTEMS } from "./mockHarmonics";
+import { graphOrder } from "../../lib/harmonics/harmonicsDevices";
 import { clone } from "./fixtures";
 
 type Amplifier = Extract<HarmonicsDevice, { kind: "amplifier" }>;

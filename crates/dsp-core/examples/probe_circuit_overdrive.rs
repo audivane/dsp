@@ -7,12 +7,14 @@
 //! cargo run --release -p audivane-dsp-core --example probe_circuit_overdrive
 //! ```
 
-#[path = "../tests/common/harmonics_wiring.rs"]
-mod wiring;
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+use common::harmonics_wiring as wiring;
 
 use audivane_dsp_core::Stage;
 use audivane_dsp_core::harmonics::Harmonics;
-use audivane_dsp_core::harmonics_circuit::load_ref;
+use audivane_dsp_core::harmonics::circuit::load_ref;
 use audivane_protocol::CircuitModel;
 use audivane_protocol::circuit::SE_TRIODE_REFERENCE;
 use std::time::Instant;

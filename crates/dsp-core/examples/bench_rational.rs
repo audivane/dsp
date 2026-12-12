@@ -8,7 +8,7 @@
 //! Defaults: 44100 48000 4095 2 10. Prints the time per second of audio
 //! (the real-time factor on one core) and the multiply-add rate.
 
-use audivane_dsp_core::rational::RationalResampler;
+use audivane_dsp_core::upsampling::rational::RationalResampler;
 use audivane_protocol::RateRatio;
 use std::time::Instant;
 

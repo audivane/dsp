@@ -1,7 +1,7 @@
 // EQ graph overlays: the file folder, colours, import and normalisation.
 
 import type { AppStore } from "../store";
-import { boundsFromCurves, type Overlay, OVERLAY_COLOURS, overlayData, type OverlayData, OverlayError, overlayFile, type OverlayKind, overlayNameFromFile, parseOverlayText, toOverlay, uniqueName } from "../../lib/overlays";
+import { boundsFromCurves, type Overlay, OVERLAY_COLOURS, overlayData, type OverlayData, OverlayError, overlayFile, type OverlayKind, overlayNameFromFile, parseOverlayText, toOverlay, uniqueName } from "../../lib/plot/overlays";
 import { errorText } from "../shared";
 
 export const overlaysMethods = {

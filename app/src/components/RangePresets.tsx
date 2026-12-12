@@ -3,7 +3,7 @@
 // The level presets apply to the dB spectra only.
 
 import type { ReactNode } from "react";
-import { X_PRESETS, Y_PRESETS, type XPreset, type YPreset } from "../lib/graphPrefs";
+import { X_PRESETS, Y_PRESETS, type XPreset, type YPreset } from "../lib/plot/graphPrefs";
 import { Seg } from "./Seg";
 
 export const X_PRESET_LABEL: Record<XPreset, string> = {

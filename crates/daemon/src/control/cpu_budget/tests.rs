@@ -2,13 +2,13 @@
 
 use super::cost::landing_cost;
 use super::*;
-use audivane_dsp_core::cpu_bench::KernelRates;
-use audivane_dsp_core::design;
+use audivane_dsp_core::upsampling::cpu_bench::KernelRates;
+use audivane_dsp_core::upsampling::design::{self, budget::CallbackPeriod};
 use audivane_protocol::ipc::{EngineConfig, OverloadAction, RateFallbackCause};
 use audivane_protocol::{RateRatio, RateTarget, UpsamplerConfig};
 
 fn manual(taps: usize, ratio: u32) -> UpsamplerConfig {
-    audivane_dsp_core::resample::ManualConfig {
+    audivane_dsp_core::upsampling::resample::ManualConfig {
         target: RateTarget::Ratio(ratio),
         taps,
         ..Default::default()
@@ -53,17 +53,50 @@ fn a_binaural_crossfeed_is_priced_on_the_audio_thread() {
         .into(),
         ..Default::default()
     });
-    let load = binaural_load(&rates, &cfg.chain, 48_000, 1024);
+    let load = binaural_load(
+        &rates,
+        &cfg.chain,
+        48_000,
+        1024,
+        CallbackPeriod::for_frames(1024),
+    );
     assert!(load > 0.0, "{load}");
-    // Four single-channel convolvers, not one.
+    // A 2x2 matrix: four entries' bins, but two forward and two inverse
+    // transforms where four convolvers would run eight.
     let (native, taps) =
         audivane_dsp_brir::taps(&cfg.chain.crossfeed.as_ref().unwrap().binaural_path).unwrap();
     assert_eq!(native, 48_000);
     let one = design::budget::convolution_secs(&rates, taps, 48_000, 1024);
-    assert!((load / one - 4.0).abs() < 1e-12, "{load} vs {one}");
+    assert!(load > 2.0 * one && load < 4.0 * one, "{load} vs {one}");
+    // Room-length matrices, 2x2 and 4x4 on the room partition: a single
+    // entry prices as one convolver plus the matrix's overhead; more
+    // entries share the transforms.
+    let period = CallbackPeriod::for_frames(1024);
+    let base = audivane_dsp_core::convolution::conv::ROOM_CONVOLUTION_BLOCK;
+    let full = |c: usize| -> Vec<(usize, usize, usize)> {
+        (0..c * c).map(|k| (k / c, k % c, 65_536)).collect()
+    };
+    let price = |entries: &[(usize, usize, usize)]| {
+        design::budget::matrix_convolution_secs_for_period(&rates, entries, 768_000, period, base)
+    };
+    let one = design::budget::convolution_secs_for_period(&rates, 65_536, 768_000, period, base);
+    let m1 = price(&full(1));
+    assert!(m1 > one && m1 < 1.2 * one, "1x1: {m1} vs {one}");
+    let (m2, m4) = (price(&full(2)), price(&full(4)));
+    assert!(m2 > 2.0 * one && m2 < 4.0 * one, "2x2: {m2} vs {one}");
+    assert!(m4 > 2.0 * m2 && m4 < 16.0 * one, "4x4: {m4} vs {one}");
     // The filter-model modes cost nothing here.
     cfg.chain.crossfeed = Some(audivane_protocol::CrossfeedConfig::default());
-    assert_eq!(binaural_load(&rates, &cfg.chain, 48_000, 1024), 0.0);
+    assert_eq!(
+        binaural_load(
+            &rates,
+            &cfg.chain,
+            48_000,
+            1024,
+            CallbackPeriod::for_frames(1024)
+        ),
+        0.0
+    );
 }
 
 fn heavy() -> EngineConfig {
@@ -110,10 +143,12 @@ fn matrix_item(
                     ir_path: dir.join(f),
                     channel: None,
                     gain_db: 0.0,
+                    ir_digest: None,
                 })
                 .collect(),
         ),
         calibration: false,
+        ir_lead: None,
     }
 }
 
@@ -411,6 +446,37 @@ fn rates_over_budget_fall_back_per_rate() {
 }
 
 #[test]
+fn a_heavy_side_b_does_not_force_an_equal_or_costlier_estimate_for_a() {
+    let mut cfg = base();
+    cfg.channel_workers = false;
+    cfg.rate.allowed_rates = vec![48_000, 192_000];
+    cfg.chain.upsampler = manual(1024, 4);
+    let mut b = cfg.chain.clone();
+    b.upsampler = manual(262_144, 4);
+    cfg.ab = Some(audivane_protocol::ipc::AbConfig::chain(b));
+
+    // At 192 kHz B alone costs a whole core. At 48 kHz the pair fits.
+    let slow = slow_machine();
+    let ratio = RateRatio::integer(4);
+    let high = landing_cost(&slow, &cfg, None, 192_000, ratio).unwrap();
+    let rates = scaled(&slow, high.load_b.unwrap());
+    admit(&rates, &base(), &cfg, None, Some(48_000)).unwrap();
+    let (plan, rows) = plan_rates(Some(&rates), &cfg, None, None, &[]);
+    let row = rows.iter().find(|w| w.source_rate == 192_000).unwrap();
+    assert!(row.load > RT_BUDGET);
+    assert!(row.fallback.is_none());
+    assert!(plan.substitute(&cfg, 192_000).is_none());
+
+    // A real overload still tries a substitute despite the estimate.
+    let (plan, rows) = plan_rates(Some(&rates), &cfg, None, None, &[192_000]);
+    let tripped = rows.iter().find(|w| w.source_rate == 192_000).unwrap();
+    let fallback = tripped.fallback.as_ref().unwrap();
+    assert_eq!(fallback.cause, RateFallbackCause::Overload);
+    assert!(fallback.load >= row.load);
+    assert!(plan.substitute(&cfg, 192_000).is_some());
+}
+
+#[test]
 fn a_new_follower_is_checked_at_its_probed_ratio_and_format() {
     use audivane_protocol::SampleFormat;
     use audivane_protocol::ipc::{
@@ -474,6 +540,14 @@ fn a_new_follower_is_checked_at_its_probed_ratio_and_format() {
     let error = admit_follower(&rates, &old, &next, &follower, Some(&caps)).unwrap_err();
     assert!(error.contains("3072 kHz"), "{error}");
     assert!(admit_follower(&rates, &next, &next, &follower, Some(&caps)).is_ok());
+    let mut parked = next.clone();
+    parked.outputs.max_followers = 0;
+    assert!(!super::load::followers_enabled(&parked));
+    assert_eq!(
+        admit_follower(&rates, &parked, &next, &follower, Some(&caps)).unwrap_err(),
+        error,
+        "a previously parked chain must pass admission on return"
+    );
     assert!(next.channel_workers);
     assert_eq!(lanes(&next), 1, "the master retains its conservative price");
     next.channel_workers = false;
@@ -537,4 +611,65 @@ fn long_deep_decimation_with_ab_and_a_follower_exceeds_admission() {
         .clone();
     cfg.ab = Some(AbConfig::chain(cfg.chain.clone()));
     assert!(admit(&rates, &old, &cfg, None, Some(768_000)).is_ok());
+}
+
+#[test]
+fn room_admission_prices_the_third_partition_and_the_negotiated_period() {
+    use audivane_dsp_core::convolution::conv::ROOM_CONVOLUTION_BLOCK as BASE;
+    use audivane_io_core::driver::PeriodPlanner;
+    use audivane_protocol::ipc::FollowerConfig;
+
+    let mut cfg = EngineConfig {
+        quantum: 256,
+        ..EngineConfig::default()
+    };
+    let rate = 44_100;
+    let ratio = RateRatio::from_rates(rate, 48_000);
+    let period = ratio.scale_to_output(cfg.quantum);
+    let callback = super::cost::callback_period(&cfg, rate, ratio, None);
+    let mut planner = PeriodPlanner::default();
+    let mut max_parts = 0;
+    for _ in 0..1_000 {
+        let (n, out) = planner.plan(ratio, period);
+        assert!(n <= callback.max_input_frames);
+        max_parts = max_parts.max((planner.pos as usize % BASE + n) / BASE);
+        planner.commit(n, out, period);
+    }
+    assert_eq!(callback.max_input_frames, 258);
+    assert_eq!(callback.partitions(BASE), max_parts);
+    assert_eq!(max_parts, 3);
+    assert!((callback.deadline_input_frames - 279.0 * 44_100.0 / 48_000.0).abs() < 1e-12);
+
+    cfg.outputs
+        .followers
+        .push(FollowerConfig::new(cfg.device.clone()));
+    let actual_period = 513;
+    let actual =
+        super::cost::callback_period(&cfg, 48_000, RateRatio::integer(2), Some(actual_period));
+    assert_eq!(actual.max_input_frames, 258);
+    assert_eq!(actual.deadline_input_frames, 256.5);
+}
+
+#[test]
+fn an_odd_windows_pcm_period_prices_three_room_partitions_at_x2() {
+    use audivane_dsp_core::convolution::conv::ROOM_CONVOLUTION_BLOCK as BASE;
+    let period = 513;
+    let ratio = RateRatio::integer(2);
+    let callback =
+        super::cost::callback_period(&EngineConfig::default(), 48_000, ratio, Some(period));
+    let mut carry = 0;
+    let mut pos = 0_u64;
+    let mut largest = 0;
+    for _ in 0..260 {
+        // The WASAPI renderer carries output frames into the next exchange.
+        let frames = ratio.frames_in_for(pos, period as usize - carry);
+        assert!(frames <= callback.max_input_frames);
+        largest = largest.max((pos as usize % BASE + frames) / BASE);
+        carry += ratio.frames_out(pos, frames);
+        carry -= period as usize;
+        pos += frames as u64;
+    }
+    assert_eq!(largest, 3);
+    assert_eq!(callback.partitions(BASE), largest);
+    assert_eq!(callback.deadline_input_frames, 256.5);
 }

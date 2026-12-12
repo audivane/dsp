@@ -1,6 +1,6 @@
 //! Admission: refuse a client change this machine cannot run in real time.
 
-use audivane_dsp_core::cpu_bench::KernelRates;
+use audivane_dsp_core::upsampling::cpu_bench::KernelRates;
 use audivane_protocol::ipc::{DeviceCapabilities, EngineConfig};
 
 use crate::control::follower_chain;
@@ -24,8 +24,8 @@ pub fn refusal(rates: &KernelRates, worst: &Worst) -> String {
     };
     if worst.load_conv > 0.0 && worst.load - worst.load_conv <= RT_BUDGET {
         return format!(
-            "Too heavy for this CPU at {} from a {} source: the convolution filter matrix \
-             (one convolver per filter, with the EQ before it, on the audio thread) needs about \
+            "Too heavy for this CPU at {} from a {} source: the convolution filter matrix or per-channel convolution \
+             needs about \
              {:.0}% of a core, {:.0}% in all with the rest of the chain. Use shorter filters or \
              fewer matrix entries.",
             khz(worst.output_rate),
@@ -85,7 +85,7 @@ fn upsampler_part(cfg: &EngineConfig) -> impl PartialEq + '_ {
 }
 
 /// The convolution lists (both sides): a change there is admitted too,
-/// for what a filter matrix costs ([`matrix_load`]).
+/// for what the room convolution costs.
 fn convolution_part(cfg: &EngineConfig) -> impl PartialEq + '_ {
     (
         &cfg.chain.convolution,
@@ -98,9 +98,9 @@ fn convolution_part(cfg: &EngineConfig) -> impl PartialEq + '_ {
 /// run in real time ([`RT_BUDGET`]) at the source rate playing now
 /// (`playing`: the one playing, else the last one played; the worst case
 /// without one, [`admission_case`]). Other source rates over budget fall
-/// back per rate ([`super::plan::plan_rates`]). Where a filter matrix counts in `old` or
-/// `next`, a change that costs no more than `old` there is never refused,
-/// whatever it touches (removing or shortening a matrix, turning A/B off).
+/// back per rate ([`super::plan::plan_rates`]). With convolution in `old`
+/// or `next`, a change that costs no more than `old` there is never refused
+/// (for example, shortening a filter or turning A/B off).
 /// A change elsewhere in the chain is
 /// never refused, so a client can still edit the EQ of a config that
 /// overloads.
@@ -118,11 +118,8 @@ pub fn admit(
     }
     match admission_case(rates, next, caps, playing)? {
         Some(w) if w.load > RT_BUDGET => {
-            // Where a filter matrix counts (in either config), never refuse
-            // what costs no more than the config it replaces, whatever else
-            // the change touches (a preset that shortens a matrix and moves
-            // the headroom, A/B off). An upsampler alone over budget is
-            // still refused, lighter or not.
+            // Convolution edits may still apply over budget when they
+            // lighten the path. An upsampler alone must fit the budget.
             let before = admission_case(rates, old, caps, playing).ok().flatten();
             if before.is_some_and(|b| (w.load_conv > 0.0 || b.load_conv > 0.0) && w.load <= b.load)
             {
@@ -151,7 +148,7 @@ pub fn admit_follower(
 ) -> Result<(), String> {
     let previous = old
         .outputs
-        .followers
+        .playing()
         .iter()
         .find(|g| g.enabled && g.device == f.device && g.identity == f.identity);
     let mut next_view = follower_chain::config(next, f);
@@ -161,11 +158,13 @@ pub fn admit_follower(
         view.channel_workers = false;
         view
     });
-    if before.as_ref().is_some_and(|view| {
-        upsampler_part(view) == upsampler_part(&next_view)
-            && convolution_part(view) == convolution_part(&next_view)
-            && view.output_channels == next_view.output_channels
-    }) {
+    if previous.is_some_and(|g| g.period_ms == f.period_ms)
+        && before.as_ref().is_some_and(|view| {
+            upsampler_part(view) == upsampler_part(&next_view)
+                && convolution_part(view) == convolution_part(&next_view)
+                && view.output_channels == next_view.output_channels
+        })
+    {
         return Ok(());
     }
     let worst = follower_worst_case(rates, &next_view, caps)

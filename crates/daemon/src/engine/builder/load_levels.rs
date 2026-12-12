@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::engine::load_cal::SideCal;
-use audivane_dsp_core::harmonics_volume::LoadCalibration;
+use audivane_dsp_core::harmonics::volume::load_gain::LoadCalibration;
 
 /// Give ordinary background renders time to finish without letting a busy
 /// worker or an unusually expensive render hold an edit indefinitely.
@@ -55,8 +55,7 @@ impl BuilderState {
         can_hold: bool,
     ) -> Option<Instant> {
         let previous = self.load_requested;
-        let prior = self.pending_publication.as_ref();
-        let prior_wait = prior.and_then(|p| p.wait_load);
+        let prior_wait = self.publication.load_deadline();
         let cal = self.load_calibration_for(cfg, rate, ratio);
         chain.set_load_calibration(cal);
         let pending = pending_keys(self.load_requested);
@@ -102,25 +101,17 @@ impl BuilderState {
     /// value is now known sends it keyed, and the chains built for it ramp
     /// to it (a rise over the slow rise).
     pub(crate) fn load_calibrated(&mut self, mirror: &SharedMirror, waker: Option<&DriverWaker>) {
-        let Some(out) = self.last_dsp_ratio.output_rate(self.last_rate) else {
+        let Some(out) = self
+            .publication
+            .built_ratio()
+            .output_rate(self.landing.graph_rate)
+        else {
             return;
         };
         let cfg = self.cfg.clone();
         let cals = self.load_cal.calibrations(&cfg, out);
         self.load_requested = cals;
-        if let Some(p) = &mut self.pending_publication
-            && p.wait_load.is_some()
-        {
-            for c in cals.iter().flatten().filter(|c| !c.pending) {
-                p.swap
-                    .chain
-                    .land_load_calibration(c.info.key, c.info.required_db);
-            }
-            if cals.iter().flatten().all(|c| !c.pending) {
-                p.wait_load = None;
-                self.flush_pending_swap(mirror, waker);
-            }
-        }
+        self.calibrate_held_swap(&cals, mirror, waker);
         for (k, c) in cals.into_iter().enumerate() {
             let Some(c) = c.filter(|c| !c.pending) else {
                 continue;

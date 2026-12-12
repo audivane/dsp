@@ -351,7 +351,7 @@ pub fn reconcile(cfg: &mut EngineConfig, cards: &[CardFacts]) -> Outcome {
         f.identity = o.identity;
     }
     if let Some(cal) = cfg.calibration.as_mut() {
-        for part in &mut cal.followers {
+        for part in cal.followers.iter_mut().filter(|p| p.removed.is_none()) {
             if let Some(new) = moved.get(&part.device) {
                 part.device = new.clone();
             }

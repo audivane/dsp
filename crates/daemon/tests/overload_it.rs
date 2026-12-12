@@ -9,7 +9,7 @@
 
 mod common;
 
-use audivane_dsp_core::cpu_bench::KernelRates;
+use audivane_dsp_core::upsampling::cpu_bench::KernelRates;
 use audivane_protocol::ipc::{
     Call, EngineState, Event, OverloadAction, OverloadReport, SinkChoice, Status, Topic,
 };
@@ -33,7 +33,7 @@ fn slow_machine() -> &'static KernelRates {
 }
 
 fn manual(taps: usize) -> UpsamplerConfig {
-    audivane_dsp_core::resample::ManualConfig {
+    audivane_dsp_core::upsampling::resample::ManualConfig {
         target: RateTarget::Ratio(16),
         taps,
         ..Default::default()
@@ -43,7 +43,7 @@ fn manual(taps: usize) -> UpsamplerConfig {
 }
 
 fn light_up() -> UpsamplerConfig {
-    audivane_dsp_core::resample::ManualConfig {
+    audivane_dsp_core::upsampling::resample::ManualConfig {
         target: RateTarget::Ratio(4),
         taps: 4095,
         ..Default::default()
@@ -155,4 +155,62 @@ fn a_saved_config_that_overloads_falls_back_and_is_kept() {
     let running = h.engine.config_now();
     assert_eq!(running.chain.upsampler.target, RateTarget::Ratio(4));
     assert!(status(&h).overload.is_none());
+}
+
+#[test]
+fn overload_protection_can_replace_the_chain_before_a_filter_build_finishes() {
+    use audivane_protocol::{EqProfile, RateRatio, ipc::RpcError};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    let h = Harness::start_with("overload-during-build", |cfg| {
+        cfg.rate.allowed_rates = vec![48_000];
+        cfg.chain.upsampler = light_up();
+    });
+    h.engine.set_snapshot(|s| {
+        s.state = EngineState::Playing;
+        s.active_sink = Some(SinkChoice::Dsp);
+        s.ratio = RateRatio::integer(4);
+        s.output_rate = 192_000;
+    });
+
+    let (started, building) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let resume = Mutex::new(resume);
+    *h.engine.on_build.lock().unwrap() = Some(Arc::new(move |_| {
+        started.send(()).unwrap();
+        resume
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap();
+        Ok(())
+    }));
+    let mut filter = h.client();
+    filter.send(Call::SetEq(Some(EqProfile {
+        preamp_db: -6.0,
+        ..Default::default()
+    })));
+    building.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    h.engine.set_snapshot(|s| s.dsp_load = 1.4);
+    let service = h.daemon.service();
+    assert!(
+        (0..48).any(|_| {
+            service.overload_tick();
+            h.engine.config_now().chain.upsampler.target == RateTarget::Off
+        }),
+        "overload protection never installed its fallback"
+    );
+    release.send(()).unwrap();
+    let reply = serde_json::from_str(&filter.read_line().unwrap()).unwrap();
+    let Reply::Error(error) = Reply::from_value(reply) else {
+        panic!("accepted a candidate built before the fallback")
+    };
+    assert_eq!(error.code, RpcError::STALE_REVISION);
+    assert_eq!(
+        h.engine.config_now().chain.upsampler.target,
+        RateTarget::Off
+    );
+    assert_eq!(service.config().chain.upsampler, light_up());
+    assert!(service.config().chain.eq.is_none());
 }

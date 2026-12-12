@@ -91,7 +91,7 @@ impl Service {
             }
         }
         if next != cfg.volume {
-            if let Err(err) = self.edit_locked(|c| c.volume = next, None) {
+            if let Err(err) = self.edit_levels_locked(|c| c.volume = next) {
                 log::warn!(
                     "sink volume request {request:?} not applied: {}",
                     err.message
@@ -127,7 +127,7 @@ impl Service {
         };
         let pending = guard.is_slewing();
         drop(guard);
-        if let Err(err) = self.edit_locked(|c| c.volume.volume_db = next_db, None) {
+        if let Err(err) = self.edit_levels_locked(|c| c.volume.volume_db = next_db) {
             log::warn!("guarded volume step not applied: {}", err.message);
             self.lock_sink_guard().cancel();
             return false;

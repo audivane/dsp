@@ -165,7 +165,7 @@ pub(super) fn validate_upsampler_variants(
                 audivane_protocol::TapsUnit::Output => manual.taps,
                 audivane_protocol::TapsUnit::Input => manual.taps.saturating_mul(ratio as usize),
             };
-            audivane_dsp_core::resample::nyquist_stop_check_for(
+            audivane_dsp_core::upsampling::resample::nyquist_stop_check_for(
                 manual.window,
                 eff_taps,
                 ratio as usize,

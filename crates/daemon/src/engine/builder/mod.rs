@@ -10,28 +10,18 @@ mod load_levels;
 mod master_volume;
 mod negotiate;
 mod publish;
+#[cfg(test)]
+pub(super) mod tests;
 mod varispeed_control;
 
+pub(super) use apply::ChainBuild;
+#[cfg(test)]
+pub(super) use apply::build_pause;
+pub(super) use followers::follower_chain;
 pub(crate) use followers::{follower_host, follower_paths_differ};
 
-pub(crate) struct PendingPublication {
-    pub(crate) swap: PendingSwap,
-    pub(crate) built_generation: u64,
-    pub(crate) ab_gains: Option<AbGains>,
-    pub(crate) has_effect: bool,
-    pub(crate) ab_enabled: bool,
-    /// Hold pushing `swap` to the RT thread until the varispeed stage has
-    /// finished fading out and retired, because this chain only fits the
-    /// static budget with varispeed off; at most until this deadline (the
-    /// fade takes milliseconds), so a retirement that never completes
-    /// cannot keep an accepted config from playing.
-    pub(crate) wait_varispeed_retire: Option<Instant>,
-    pub(crate) wait_load: Option<Instant>,
-}
-
-/// The longest a chain waits for varispeed's retirement before it is
-/// published anyway (the overload fallback covers a brief overlap).
-const VARISPEED_RETIRE_WAIT: Duration = Duration::from_secs(1);
+pub(crate) use negotiate::NegotiatedLanding;
+pub(crate) use publish::Publication;
 
 pub(crate) struct BuilderState {
     pub(crate) cfg: EngineConfig,
@@ -39,36 +29,20 @@ pub(crate) struct BuilderState {
     /// IRs used by the latest accepted full master build, including queued swaps.
     pub(crate) built_convolution: Option<super::ir::ConvolutionSources>,
     pub(crate) ab_side: AbSide,
+    /// Selection to apply to incoming chains, written only under the builder lock.
+    pub(crate) incoming_ab_side: Arc<AtomicU8>,
+    pub(super) ab_selects: processor::AbSelectCursor,
     pub(crate) ab_gains: Option<AbGains>,
-    pub(crate) last_rate: u32,
-    pub(crate) last_ratio: RateRatio,
-    /// The ratio of the latest DSP chain built (published or still
-    /// deferred), at `last_rate`: what edits build for, so an edit that
-    /// supersedes a chain a resume waits for fits the same gate.
-    pub(crate) last_dsp_ratio: RateRatio,
-    /// The latest chain built is the engine bypass resampler's
-    /// ([`ActiveChain::Resample`]), not a DSP chain.
-    pub(crate) last_built_resample: bool,
+    pub(crate) landing: NegotiatedLanding,
     /// Format ALSA negotiated on the last open: caps the dither depth.
     pub(crate) out_format: Option<SampleFormat>,
-    /// What the last open found (the driver's key for it): where a switch
-    /// to the DSP sink would land, for the chain Direct keeps warm.
-    pub(crate) negotiated_key: Option<NegotiatedKey>,
-    pub(crate) config_generation: u64,
-    pub(crate) built_generation: u64,
-    pub(crate) next_swap_seq: u64,
-    /// Packed `(active_generation << 1) | u64::from(in_flight)` from the RT
-    /// processor: lets us observe promoted generation and swap-phase state
-    /// atomically in one load.
-    pub(crate) swap_state: Arc<AtomicU64>,
-    /// Configs of outgoing/intermediate chains paired with the generation that
-    /// replaced them, kept until `swap_state` proves they are retired on RT.
-    pub(crate) in_flight_cfgs: Vec<(u64, EngineConfig)>,
+    /// Latest forced output reopen and whether it still needs a matching open.
+    pub(crate) output_request: u64,
+    pub(crate) awaiting_output: bool,
+    pub(crate) publication: Publication,
     /// Shared handle to the RT varispeed stage's applied state (used to gate
     /// over-budget chain swaps on stage retirement).
     pub(crate) varispeed_applied: Arc<varispeed::VarispeedApplied>,
-    pub(crate) pending_publication: Option<PendingPublication>,
-    pub(crate) has_pending_swap: Arc<AtomicBool>,
     pub(crate) shared_volume: Arc<SharedVolume>,
     /// Reads (never writes) a DAC's playback switch: `Some(false)` off.
     pub(crate) hardware_switch: HardwareSwitchFn,
@@ -95,7 +69,6 @@ pub(crate) struct BuilderState {
     /// once the driver runs.
     pub(crate) sink_port: Option<SinkVolumePort>,
     pub(crate) cmd_tx: rtrb::Producer<RtDspCmd>,
-    pub(crate) swap_tx: rtrb::Producer<PendingSwap>,
     /// The engine bypass resampler's designs, checked off this lock
     /// ([`bypass_design`]).
     pub(crate) designer: bypass_design::BypassDesigner<ActiveChain>,
@@ -131,7 +104,7 @@ pub(crate) struct BuilderState {
     pub(crate) varispeed_requests: u64,
     /// The overload fallback's hold on varispeed, and the sequence the
     /// driver gave it.
-    pub(crate) varispeed_hold: audivane_io_core::varispeed_rt::VarispeedHold,
+    pub(crate) varispeed_hold: audivane_io_core::varispeed::rt::VarispeedHold,
     pub(crate) varispeed_hold_seq: u64,
     /// Multi-device: the followers' per-device slots (chain config, tee
     /// ring) and the processor's tee slot they drive.

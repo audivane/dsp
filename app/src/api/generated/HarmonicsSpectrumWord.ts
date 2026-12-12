@@ -2,11 +2,23 @@
 import type { DitherKind } from "./DitherKind";
 
 /**
- * The output word a [`HarmonicsSpectrum`]'s floor and THD+N assume: the
- * engine's own (`chain.output`, bits capped at the device format).
+ * The words a [`HarmonicsSpectrum`]'s floor and THD+N assume: the engine's
+ * output word (`chain.output`, bits capped at the device format) and, when
+ * known, the playing source's.
  */
 export type HarmonicsSpectrumWord = { 
 /**
  * Bit depth the dither targets.
  */
-bits: number, dither: DitherKind, };
+bits: number, dither: DitherKind, 
+/**
+ * The playing source's integer bit depth when known
+ * ([`crate::ipc::Status::source_bits`]): its own TPDF-dithered word
+ * noise rides on the tone. Absent: unknown or float, left out.
+ */
+source_bits?: number, 
+/**
+ * The playing source's own rate, Hz, when known: its noise fills only
+ * up to half of it. Absent: the output rate.
+ */
+source_rate_hz?: number, };

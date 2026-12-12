@@ -4,8 +4,8 @@
 use super::super::num::fixed;
 use super::{FollowerRt, STAGE_FRAMES, STARVED_S};
 use crate::engine::tee::{LOG_LEN, LogRead, LoggedCommand, VsCommand};
-use audivane_dsp_core::drift::{EPS_MAX, FRAME};
-use audivane_dsp_core::varispeed::MAX_SPEED;
+use audivane_dsp_core::time::drift::{EPS_MAX, FRAME};
+use audivane_dsp_core::time::varispeed::MAX_SPEED;
 use std::sync::atomic::Ordering;
 
 /// Log entries one call looks at, at most (bounded RT time).

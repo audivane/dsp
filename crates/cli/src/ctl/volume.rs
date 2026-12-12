@@ -169,7 +169,24 @@ pub(crate) fn hw_volume(
                     cfg.device
                 }
             };
-            let v = client.call(Call::SetHardwareVolume { device, level_db })?;
+            let rows: Vec<audivane_protocol::ipc::HardwareVolume> =
+                serde_json::from_value(client.call(Call::GetHardwareVolume)?)?;
+            let Some(row) = rows.into_iter().find(|r| r.outputs.contains(&device)) else {
+                bail!("{device:?} is not one of Audivane's outputs.");
+            };
+            let Some(card_token) = row.card_token else {
+                bail!(
+                    "{}",
+                    row.reason
+                        .as_deref()
+                        .unwrap_or("The DAC has no mixer token.")
+                );
+            };
+            let v = client.call(Call::SetHardwareVolume {
+                device,
+                card_token,
+                level_db,
+            })?;
             serde_json::Value::Array(vec![v])
         }
         None => client.call(Call::GetHardwareVolume)?,

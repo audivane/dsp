@@ -1,7 +1,7 @@
 // A control that is unavailable for a reason. A native `disabled` button
 // leaves the tab order and screen readers never get its title, so these
 // stay focusable, are marked `aria-disabled`, point `aria-describedby` at
-// the reason and show it while focused (`.why-tip` in app.css). Callers
+// the reason and show it while focused (`.why-tip` in styles/base.css). Callers
 // ignore the click themselves.
 
 export interface WhyAttrs {

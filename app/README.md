@@ -9,13 +9,13 @@ app/
   src/                 React frontend
     api/generated/     TypeScript types generated from crates/protocol (ts-rs); do not edit
     api/types.ts       Re-exports of api/generated used by the UI
-    api/mock.ts        In-memory mock daemon for browser dev, Playwright and Vitest
+    api/mock/mock.ts   In-memory mock daemon for browser dev, Playwright and Vitest
     api/tauri.ts       Tauri IPC transport (commands and event channel)
     store/             App state (useSyncExternalStore) and meter buffer
     lib/               EQ maths, ParametricEQ.txt parser, passthrough wording, throttle, undo
     views/, components/
   src-tauri/           Rust shell: daemon client, tray, service control, windows
-  scripts/             Type generation, screenshots, Playwright interaction check
+  scripts/             Type generation, screenshots and showcase captures
 ```
 
 ## Browser development (mock daemon)
@@ -26,7 +26,7 @@ npm ci
 npm run dev            # http://127.0.0.1:1430
 ```
 
-Outside Tauri, the frontend uses `MockDaemon` (`src/api/mock.ts`), simulating
+Outside Tauri, the frontend uses `MockDaemon` (`src/api/mock/mock.ts`), simulating
 config, presets, streams, devices, A/B, volume and 30 Hz meters with daemon
 protocol semantics (including `BAD_STATE` on preset name conflicts, EQ-only
 imports, device capabilities and volume validation). In the browser console,
@@ -52,8 +52,7 @@ Supported URL query switches:
   42 ms late, exercising the unaligned case).
 - `?playing=<rate>`: set the initial playing rate.
 - `?engine_version=<version>`: simulate a daemon version mismatch.
-- `?legacy_ratio`, `?legacy_streams`: simulate older daemons without fractional
-  ratios (`rate_ratio`) or `set_stream_volume`.
+- `?legacy_streams`: simulate an older daemon without `set_stream_volume`.
 - `?measure=silent`: make "Match to this track" see silence on side B.
 - `?slow_build=<s>` and `?build_timeout=<s>`: simulate slow upsampler builds.
 - `?window=popup|osd`: render the tray popup or on-screen display view.
@@ -66,7 +65,6 @@ Supported URL query switches:
 npm run typecheck      # tsc --noEmit
 npm test               # Vitest unit suite
 npm run build          # tsc + Vite production bundle into dist/
-node scripts/interact.mjs test-results/interact
 npm run screenshots -- --views eq,conv,ups,out,routing,ab,device
                        # effect views: dc_block,pitch,crossfeed,harmonics,limiter
 ```
@@ -122,7 +120,9 @@ $R bash -lc "cd $W/app && CARGO_TARGET_DIR=$W/target/arch npx tauri build --no-b
 - **Requests:** One pipelined socket connection (`src-tauri/src/client.rs`,
   `client.rs`) handles `daemon_call({method, params?})`, preserving explicit
   `params` (such as `null` to clear EQ with `set_eq(null)`) and reopening
-  automatically on the next call after a disconnect.
+  automatically on the next call after a disconnect. The shell selects the
+  daemon socket through `audivane_platform::paths`. Set a nonempty
+  `AUDIVANE_DSP_SOCKET` to use a custom socket.
 - **Events:** A second socket sends `subscribe` for `meters`, `status`,
   `streams`, `now_playing`, `config`, `presets` and `devices` (`ALL_TOPICS`),
   falling back to the original four (`BASE_TOPICS` in `client.rs`) on older
@@ -166,7 +166,7 @@ $R bash -lc "cd $W/app && CARGO_TARGET_DIR=$W/target/arch npx tauri build --no-b
 
 - **Effect stages and bypass:** Effect stages (DC block, pitch, stereo image,
   harmonics, limiter) each have a sidebar tab and view
-  (`views/DcBlockView.tsx` and peers) and write through `AppStore.editStage`,
+  (`views/effects/DcBlockView.tsx` and peers) and write through `AppStore.editStage`,
   showing daemon refusals in `InlineError`. Bypass calls
   `set_dsp_enabled { enabled: false }`, keeping stage settings and routing
   untouched. Stage power buttons preserve settings (`enabled: false` for DC
@@ -177,10 +177,10 @@ $R bash -lc "cd $W/app && CARGO_TARGET_DIR=$W/target/arch npx tauri build --no-b
   which ones were on. The Pitch page combines pitch shift and varispeed under
   one switch (`AppStore.setPitchPageEnabled`, issuing `set_pitch` and
   `set_varispeed` only for what changed), including **Keep pitch**
-  (`keep_pitch` in `views/VarispeedPanel.tsx`: tempo-only mode adding about
+  (`keep_pitch` in `views/effects/VarispeedPanel.tsx`: tempo-only mode adding about
   135 ms delay and extra CPU, up to 96 kHz). Shared view maths lives in
-  `lib/effects.ts` and `lib/tilt.ts`.
-- **Harmonics (`views/HarmonicsView.tsx`):** Edits a series device signal path
+  `lib/effects.ts` and `lib/eq/tilt.ts`.
+- **Harmonics (`views/harmonics/HarmonicsView.tsx`):** Edits a series device signal path
   (virtual DAC, recording, amplifier, load) from stock systems
   (`harmonics_systems`) or Blank, switching devices between Circuit and
   Approximation modes (`harmonics_circuit_presets`, `harmonics_presets`) with
@@ -189,9 +189,9 @@ $R bash -lc "cd $W/app && CARGO_TARGET_DIR=$W/target/arch npx tauri build --no-b
   `under_load` with sag and bias, and `harmonics_spectrum` via
   `HarmonicsSpectrumPlot`) with live music polling (`harmonics_live` at 4 Hz in
   `HarmonicsLivePanel` while open, paused during blind tests) and Follow music
-  (`lib/harmonicsFollow.ts`, tracking the music's spectral centre and level).
+  (`lib/harmonics/harmonicsFollow.ts`, tracking the music's spectral centre and level).
   Ranges and series helpers live in `lib/effects.ts`.
-- **Limiter and Virtual DAC headroom (`views/LimiterView.tsx`):** DSP playback
+- **Limiter and Virtual DAC headroom (`views/effects/LimiterView.tsx`):** DSP playback
   always runs the output limiter. Virtual DAC headroom toggles between Auto
   (`auto_headroom`) and Off (`limit`), displaying the held cut in the top bar
   and tray popup (`−1.5 dB held`, `components/HeldHeadroom.tsx`, driven by
@@ -200,16 +200,16 @@ $R bash -lc "cd $W/app && CARGO_TARGET_DIR=$W/target/arch npx tauri build --no-b
   with "Turn on limiter" (`components/ClipWarning.tsx`, enabling
   `auto_headroom`).
 - **EQ, tone and tilt:** Auto preamp (default on) writes `preamp_db` from
-  dsp-core's peak boost across bands, `EqProfile.tone` (`views/TonePanel.tsx`,
-  bass and treble shelves, ±6 dB) and `EqProfile.tilt` (`lib/eqmath.ts` and
-  `lib/tilt.ts`, bounded to ±6 dB/oct and ±24 dB). Tilt curves and auto preamp
+  dsp-core's peak boost across bands, `EqProfile.tone` (`views/eq/TonePanel.tsx`,
+  bass and treble shelves, ±6 dB) and `EqProfile.tilt` (`lib/eq/eqmath.ts` and
+  `lib/eq/tilt.ts`, bounded to ±6 dB/oct and ±24 dB). Tilt curves and auto preamp
   are estimated from the ideal target (the engine's design stays within 0.1 dB
   away from the corners and 0.16 dB inside them at 6 dB/oct). Undo/redo tracks
   EQ edits per gesture and clears on preset load. ParametricEQ.txt import works
   in the EQ header (parsed in TypeScript) or in the preset menu (`import_apo`,
   EQ-only); Copy as ParametricEQ.txt writes `Channel: L/R` sections for a split
   EQ.
-- **Convolution and room calibration (`views/ConvolutionView.tsx`):** Displays
+- **Convolution and room calibration (`views/effects/ConvolutionView.tsx`):** Displays
   loaded room calibration bundles above the IR list with an enable toggle
   (`bundle_enable`: when off, mains play unfiltered and bundle followers are
   muted), load/unload (`bundle_load`, `bundle_unload`) and per-part gain trims
@@ -217,25 +217,25 @@ $R bash -lc "cd $W/app && CARGO_TARGET_DIR=$W/target/arch npx tauri build --no-b
   editable IR list.
 - **Volume, balance and stream levels:** Master volume and balance are always
   digital in 64-bit float before dither on every path (DSP, Direct and Bypass),
-  using perceptual tapers (`lib/taper.ts`: 80% of volume travel for −40 to
+  using perceptual tapers (`lib/volume/taper.ts`: 80% of volume travel for −40 to
   0 dB and the remaining 20% to the engine minimum; 70% of balance travel for
   ±3 dB and the rest to ±`BALANCE_MAX_DB`). Arrow keys and scroll wheel step
   0.5 dB (Shift 0.1 dB, Alt 0.01 dB, Page Up/Down 6 dB); double-click edits
   exact values or centres balance. `DIG` appears beside the volume while the
   engine scales the signal away from unity. Volume settings
-  (`views/VolumeSettings.tsx`, bounds checked in `lib/volumeSettings.ts`)
+  (`views/device/VolumeSettings.tsx`, bounds checked in `lib/volume/volumeSettings.ts`)
   configure the ceiling, desktop slider policy and volume guard (`off`, `lock`,
   `limit`, max rise rate and app stream cap) via `get_config` and `set_config`
   without overwriting level, balance or mute. "No rise limit (only the cap)"
   sends `max_rise_db_per_s: 0` and restores the last non-zero rate (or 6 dB/s)
-  when turned off. On Linux, `views/HardwareVolume.tsx` also displays live
+  when turned off. On Linux, `views/device/HardwareVolume.tsx` also displays live
   per-card hardware mixer sliders (`get_hardware_volume` /
   `set_hardware_volume`), independent of the engine volume knob. Routing stream
   sliders show dB only (0 dB = 100 % down to −120 dB; desktop percent uses a
   cubic scale) and write via `set_stream_volume` (store `setStreamLevel`),
   disabling when `volume_db` is absent on older daemons.
-- **A/B and blind tests (`views/AbView.tsx`, `lib/abCompare.ts`,
-  `views/BlindTest.tsx`, `lib/abBlind.ts`):** Stage headers include
+- **A/B and blind tests (`views/ab/AbView.tsx`, `lib/ab/abCompare.ts`,
+  `views/ab/BlindTest.tsx`, `lib/ab/abBlind.ts`):** Stage headers include
   `CompareButton` (`components/StageParts.tsx`), building side B merge patches
   like `avdsp ctl ab stage` via `set_ab` and clearing with `set_ab null`.
   Upsampling's `FilterCompare` sends `{"upsampler": {"preset", "design": null}}`
@@ -245,19 +245,24 @@ $R bash -lc "cd $W/app && CARGO_TARGET_DIR=$W/target/arch npx tauri build --no-b
   The A/B view displays `status.ab` (offset, gains, headroom, overs),
   `status.filter_latency_ms` (aligned to the slower side) and overload fallback
   (`status.overload` while `config.ab` is set). "Match to this track"
-  (`AppStore.abMeasure`, `lib/abMeasure.ts`) renders when `status.ab` carries
+  (`AppStore.abMeasure`, `lib/ab/abMeasure.ts`) renders when `status.ab` carries
   `measuring`, driving `ab_measure` from `status.ab.measuring` (20 s minimum
   plus 10 s settling window), `level: measured` and `measure_error`. The mock
   runs at about 8 s of music per second and supports
   `daemon.simulateTrackChange()` and `?measure=silent`. Blind tests (ABX, blind
   A/B and preference, 1 to 100 trials) draw hidden sides against a committed
-  secret (`lib/abx/commitment.ts`), switch via `ab_select`, score with
-  `lib/abx/statistics.ts`, set the non-persisted blind mask (`ab_blind`) and
+  secret (`lib/ab/abx/commitment.ts`), switch via `ab_select`, score with
+  `lib/ab/abx/statistics.ts`, set the non-persisted blind mask (`ab_blind`) and
   export `audivane-blind-1` JSON records.
-- **Followers and output pairs (`views/FollowersPanel.tsx`, `lib/followers.ts`,
-  `views/OutputPairPicker.tsx`):** Lists up to 3 follower DACs from
-  `config.outputs.followers` with `status.outputs` state chips and detail
-  lines. Add, remove, enable, delay trim, volume, Follow main volume
+- **Followers and output pairs (`views/device/FollowersPanel.tsx`, `lib/device/followers.ts`,
+  `views/device/OutputPairPicker.tsx`):** Lists saved DACs in order with
+  `status.outputs` state chips and details. On Linux, Device > Advanced >
+  Maximum extra outputs sets `outputs.max_followers` via `set_max_followers`
+  (default 3, 0 for the main output alone). The approximate CPU suggestion
+  from `get_follower_limit` only fills the field when selected. Apply confirms
+  which devices will stop. Parked devices keep their settings and return
+  muted when the limit rises or an earlier device is removed.
+  Add, remove, enable, delay trim, volume, Follow main volume
   (`follow_volume`) and channel pair (`output_channels` via `set_device` /
   `set_follower`) send targeted `set_follower` writes (`addFollower`,
   `removeFollower`, `editFollower`); followers with custom stages display
@@ -272,7 +277,7 @@ $R bash -lc "cd $W/app && CARGO_TARGET_DIR=$W/target/arch npx tauri build --no-b
 
 ## EQ graph overlays
 
-The EQ view's Overlays menu (`lib/overlays.ts`, `views/OverlayLayer.tsx`) draws
+The EQ view's Overlays menu (`lib/plot/overlays.ts`, `views/plot/OverlayLayer.tsx`) draws
 targets, preference bounds, measurements and the predicted curve (`+EQ`) behind
 the EQ graph.
 
@@ -294,7 +299,7 @@ the EQ graph.
   `$XDG_CONFIG_HOME/audivane-dsp/overlays/` (`~/.config/...`) via the Tauri
   commands `overlays_list`, `overlay_save` and `overlay_delete`
   (`src-tauri/src/overlays.rs`). `EqGraph.tsx` calls `paintOverlays` and
-  `useOverlayRedraw`, and `lib/overlays.ts::eqResponseDb` is the single wrapper
+  `useOverlayRedraw`, and `lib/plot/overlays.ts::eqResponseDb` is the single wrapper
   querying EQ response.
 
 ## Upsampling view, plots and meters
@@ -303,18 +308,16 @@ the EQ graph.
   same rate family, or Best for DAC = `max_rate_any`) and Fixed rate
   (`{rate}`, fractional or downsampling). The ×32/×64 and 1.5M/3M buttons are
   gated by `dacHighRateBlock` against `status.device_caps` (checking for
-  1411.2 kHz or 1536 kHz and 2822.4 or 3072 kHz). Status without `rate_ratio`
-  is adapted in `api/legacy.ts`, and `caps.rationalRates` disables Fixed rate
-  and Best for DAC on older engines.
-- **Presets and custom designs (`views/UpsamplingView.tsx`,
-  `views/CustomDesign.tsx`, `lib/filterDesign.ts`):** Recommended
-  (`lib/upsamplerRecommended.ts`) sends `set_upsampler` with
+  1411.2 kHz or 1536 kHz and 2822.4 or 3072 kHz).
+- **Presets and custom designs (`views/upsampling/UpsamplingView.tsx`,
+  `views/upsampling/CustomDesign.tsx`, `lib/upsampling/filterDesign.ts`):** Recommended
+  (`lib/upsampling/upsamplerRecommended.ts`) sends `set_upsampler` with
   `target {max_rate: 768000}` and `preset: "recommended"`. Preset mode sets
   `UpsamplerConfig.preset` across hierarchical `FilterPreset` rows
-  (`lib/filterPresets.ts`), validating against rate limits like
+  (`lib/upsampling/filterPresets.ts`), validating against rate limits like
   `validate_upsampler` and showing daemon refusals in `upsamplerError`. Edit as
   custom resolves a preset to a `FilterDesign` via `resolve_design` (setting
-  `based_on` and comparing by value via `lib/filterDesign.ts::sameDesign`).
+  `based_on` and comparing by value via `lib/upsampling/filterDesign.ts::sameDesign`).
   Custom edits accept shorthand tap counts (`2^20`, `64k`, `1M`, where
   k = 1024), debounce `check_design`, map errors to `design.…` fields, display
   Cost per rate beside the design rows at 1000 px width or wider, apply
@@ -325,11 +328,11 @@ the EQ graph.
   ("Too heavy for this CPU at 768 kHz: ..."). When the engine falls back on
   overload (`Status.overload`), a banner remains above the controls and plots
   are labelled "Saved setting" rather than "Playing now". The mock models both
-  in `lib/cpuBudget.ts` and `MockDaemon.simulateOverload`.
+  in `api/mock/cpuBudget.ts` and `MockDaemon.simulateOverload`.
 - **Spectrum and zoomable response plots:** Live spectra (8192- and 32768-point
   FFTs in the daemon, 1/24-octave band power) smooth to 1/3, 1/6, 1/12 or 1/24
-  octave via `lib/spectrum.ts::smoothFractionalOctave` as monotone cubic curves.
-  Upsampling plots (`views/ZoomPlot.tsx`, `lib/plotView.ts`, measured via
+  octave via `lib/plot/spectrum.ts::smoothFractionalOctave` as monotone cubic curves.
+  Upsampling plots (`views/plot/ZoomPlot.tsx`, `lib/plot/plotView.ts`, measured via
   `upsampler_response`) request zoomed frequency windows from the daemon over
   the analysis connection and list threshold crossings from −0.0001 to −150 dB.
 - **Meters:** Status bar meters pause rendering while idle and display
@@ -340,8 +343,16 @@ the EQ graph.
 ## Tray, windows and shortcuts
 
 One frontend (`main.tsx`) serves three window labels (`main`, `popup` and
-`osd`), each with its own store, event channel (`Hub`) and on-demand WebKit web
-process.
+`osd`), each with its own store and event subscription. Linux launches
+WebKit web processes on demand.
+
+The main window zooms like a browser: Ctrl+=, Ctrl+-, Ctrl+0 and Ctrl+wheel
+(`store/appZoom.ts`; plots keep Ctrl+wheel for their axes) step the `zoom`
+app setting (80 to 150 %, Device → Window). The app process applies it with
+the webview's own zoom (`windows::apply_zoom`) when the window is made and on
+every change. WebKitGTK and WebView2 both count it in `devicePixelRatio`, and
+the canvases resize their backing store when that changes
+(`lib/plot/canvasScale.ts`). The popup and the on-screen display stay at 100 %.
 
 ### Linux
 

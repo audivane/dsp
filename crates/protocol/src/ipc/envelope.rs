@@ -58,6 +58,12 @@ pub enum Call {
     HarmonicsCircuitPresets,
     /// The current fit source fingerprints by device ID for this wiring.
     HarmonicsFitSources { config: HarmonicsConfig },
+    /// The input gain, dB, for this wired stock approximation to reach
+    /// its curve's edge at full scale. Does not change the live wiring.
+    HarmonicsStockCurveGain {
+        config: HarmonicsConfig,
+        device_id: String,
+    },
     /// Start an offline fit of a device in this wiring. Returns a job ID.
     HarmonicsFitStart {
         config: HarmonicsConfig,
@@ -103,7 +109,9 @@ pub enum Call {
     /// steady state, every harmonic and alias where it lands, relative to the
     /// fundamental out. `traces` picks what runs (empty: the whole stage);
     /// see [`HarmonicsSpectrumTrace`]. Computed on the control thread,
-    /// nothing changes. → [`HarmonicsSpectrum`]
+    /// nothing changes. → [`HarmonicsSpectrum`]; with `range_hz` (low, high
+    /// Hz), each line's bins over that range from the cache instead (at most
+    /// 8192, from its low end) → [`HarmonicsSpectrumBins`]
     HarmonicsSpectrum {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "ts", ts(optional))]
@@ -116,6 +124,9 @@ pub enum Call {
             ts(as = "Option<Vec<HarmonicsSpectrumTrace>>", optional)
         )]
         traces: Vec<HarmonicsSpectrumTrace>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        range_hz: Option<[f64; 2]>,
     },
     /// The harmonics stage's live view: what the stage of the side playing
     /// does to the music now (the latest analysis frame; latest wins, cheap).
@@ -132,6 +143,8 @@ pub enum Call {
     SetOutput(crate::OutputConfig),
     /// Set the DAC sample formats to try, in order (`formats`). → `null`
     SetFormats(Vec<SampleFormat>),
+    /// Feed PCM zeros to the owned DACs while idle (Linux). → `null`
+    SetKeepDacAwake { enabled: bool },
     /// Set the rate policy (`rate`: allowed rates, default rate, following,
     /// conflicts). → `null`
     SetRate(RatePolicy),
@@ -220,7 +233,18 @@ pub enum Call {
     /// then read back. Calls for a card that arrive while a write to it
     /// runs wait, and only the newest of them is written. Nothing is
     /// stored; the card keeps the level. → [`HardwareVolume`]
-    SetHardwareVolume { device: String, level_db: f64 },
+    SetHardwareVolume {
+        device: String,
+        card_token: String,
+        level_db: f64,
+    },
+    /// Move the DAC's hardware volume one audible step in this direction.
+    /// Same output addressing and reply as `set_hardware_volume`.
+    StepHardwareVolume {
+        device: String,
+        card_token: String,
+        up: bool,
+    },
     /// Enable, disable, or change the varispeed stage without rebuilding
     /// the DSP chain. Omitted fields keep their current configured value;
     /// explicit `null` values are rejected. → [`VarispeedStatus`]
@@ -254,12 +278,26 @@ pub enum Call {
         #[cfg_attr(feature = "ts", ts(optional))]
         keep_pitch: Option<bool>,
     },
+    /// Current limit and any CPU recommendation. → [`FollowerLimit`]
+    GetFollowerLimit,
+    /// Park excess followers in saved order. Returning slots stay muted. → [`FollowerLimit`]
+    SetMaxFollowers { max_followers: u32 },
     /// Multi-device: add, edit or remove a follower (`outputs.followers`) live,
-    /// without rebuilding the master. An unlisted `device` is added with the
-    /// omitted fields at their defaults, `remove: true` removes it; omitted
-    /// fields follow the rule of [`Self::SetVarispeed`]. → [`OutputsStatus`]
+    /// without rebuilding the master. A new follower starts muted, following
+    /// at the current main level unless overridden. A returning calibrated
+    /// follower keeps its saved level and following choice. `remove: true`
+    /// removes it. Omitted fields on existing followers are kept. → [`OutputsStatus`]
     SetFollower {
         device: String,
+        /// Require this existing follower at exactly `device`, including
+        /// for removal. A mismatch returns [`RpcError::STALE_REVISION`].
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_some"
+        )]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        if_output_id: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
         remove: bool,
@@ -320,6 +358,22 @@ pub enum Call {
         )]
         #[cfg_attr(feature = "ts", ts(optional))]
         period_ms: Option<f64>,
+    },
+    /// Follower EQ ownership and resolved profiles. → [`OutputEqState`]
+    GetOutputEq,
+    /// Edit one existing follower using a current [`OutputEqState`] revision.
+    /// Supply a complete profile only for `own`. → [`OutputEqState`]
+    SetOutputEq {
+        output_id: String,
+        revision: String,
+        mode: OutputEqMode,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_output_eq_profile"
+        )]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        profile: Option<EqProfile>,
     },
     /// → `Vec<StreamInfo>`
     ListStreams,
@@ -510,6 +564,13 @@ pub enum Call {
     ReleaseDevice,
     /// Take the DAC again. → `null`
     AcquireDevice,
+    /// Windows: hear this active input instead of the one playing (see
+    /// [`WindowsEndpointStatus::inputs`]). It keeps the DAC until it
+    /// stops. An input with no audio now is ignored. → `null`
+    PlayWindowsInput {
+        sink: SinkChoice,
+        source: WindowsInputSource,
+    },
     /// Start receiving events on this connection. → `null`
     Subscribe { topics: Vec<Topic> },
     /// Stop the daemon. → `null`
@@ -528,6 +589,23 @@ where
     D: serde::Deserializer<'de>,
 {
     T::deserialize(deserializer).map(Some)
+}
+
+/// EqProfile accepts sparse legacy files. An output edit must send the
+/// full linked layer so a merge patch cannot silently reset that layer.
+fn deserialize_output_eq_profile<'de, D>(deserializer: D) -> Result<Option<EqProfile>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    for key in ["name", "version", "preamp_db", "linked_enabled", "bands"] {
+        if value.get(key).is_none() {
+            return Err(serde::de::Error::missing_field(key));
+        }
+    }
+    serde_json::from_value(value)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -566,8 +644,8 @@ impl RpcError {
     /// `set_volume_guarded`'s `if_instance` names another daemon process:
     /// the change was made against a daemon that has since restarted.
     pub const STALE_INSTANCE: i32 = 3;
-    /// `set_volume_guarded`'s `if_revision` is not the current level
-    /// revision: the level changed since the client read it.
+    /// A guarded mutation's revision or follower binding changed since
+    /// the client read it.
     pub const STALE_REVISION: i32 = 4;
     /// A slow read-only call (`harmonics_readout`, `harmonics_spectrum`,
     /// `upsampler_response`)

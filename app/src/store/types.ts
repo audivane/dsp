@@ -1,16 +1,16 @@
 // The store's state and the types its methods take and return (split from store.ts).
 
 import type { AppImageSetup, AppUpdateState, ConnState, IrInfo, Transport } from "../api/transport";
-import type { ChainConfig, CircuitPreset, DeviceInfo, EngineConfig, EqProfile, FilterDesign, FilterPreset, HarmonicsConfig, HarmonicsPreset, HarmonicsSystem, LevelMatch, NowPlaying, PresetInfo, RateTarget, SelfTestResult, Status, StreamInfo, UpsamplerConfig, VarispeedConfig } from "../api/types";
-import type { BlindButton, BlindPlan, TrialRecord } from "../lib/abBlind";
-import type { CustomSel, SavedCustomB } from "../lib/abCustom";
+import type { ChainConfig, CircuitPreset, DeviceInfo, EngineConfig, EqProfile, FilterDesign, FilterPreset, HarmonicsConfig, HarmonicsPreset, HarmonicsSystem, LevelMatch, NowPlaying, OutputEqState, PresetInfo, RateTarget, SelfTestResult, Status, StreamInfo, UpsamplerConfig, VarispeedConfig } from "../api/types";
+import type { BlindButton, BlindPlan, TrialRecord } from "../lib/ab/abBlind";
+import type { CustomSel, SavedCustomB } from "../lib/ab/abCustom";
 import type { EqSection } from "../lib/chain";
-import type { FollowerPatch } from "../lib/followers";
-import type { EqRange, HarmGraphPrefs } from "../lib/graphPrefs";
-import type { Overlay } from "../lib/overlays";
-import type { SpectrumPrefs } from "../lib/spectrum";
-import type { StreamLevelEdit, StreamMessage } from "../lib/streamVolume";
-import type { RateKind } from "../lib/upsamplerRate";
+import type { FollowerPatch } from "../lib/device/followers";
+import type { EqRange, HarmGraphPrefs } from "../lib/plot/graphPrefs";
+import type { Overlay } from "../lib/plot/overlays";
+import type { SpectrumPrefs } from "../lib/plot/spectrum";
+import type { StreamLevelEdit, StreamMessage } from "../lib/volume/streamVolume";
+import type { RateKind } from "../lib/upsampling/upsamplerRate";
 
 /** An upsampler edit: the fields to change (a preset clears the design, a design the preset). */
 export type UpsamplerPatch = Partial<UpsamplerConfig>;
@@ -18,7 +18,8 @@ export type UpsamplerPatch = Partial<UpsamplerConfig>;
 /** An EQ edit as a function of the EQ it applies to. */
 export type EqEdit = (eq: EqProfile | null) => EqProfile | null;
 
-export type ViewId = "eq" | "conv" | "ups" | "out" | "routing" | "ab" | "device" | StageId;
+/** `chain`: the read-only Main signal path. */
+export type ViewId = "eq" | "conv" | "ups" | "out" | "routing" | "ab" | "device" | "chain" | StageId;
 
 /**
  * The effect stages with a targeted setter each. A stage's view id is its
@@ -47,9 +48,6 @@ export interface Caps {
   volume: boolean | null;
   perChannel: boolean | null;
   convChain: boolean | null;
-  /** The engine runs fractional and decimating rates (`{rate}` and
-   *  `max_rate_any` targets): its status reports `rate_ratio`. */
-  rationalRates: boolean | null;
   /** `set_stream_volume`: its streams report `volume_db`, or the call
    *  was refused as unknown (false). */
   streamVolume: boolean | null;
@@ -68,6 +66,15 @@ export interface SelfTestState {
   state: "idle" | "running" | "done" | "error";
   result?: SelfTestResult;
   error?: string;
+}
+
+/** What an older engine's follower and the main output were when its card asked how loud to turn it on. */
+export interface FollowerConfirm {
+  volume_db: number;
+  /** Whether it follows the main volume (null: the engine cannot). */
+  follows: boolean | null;
+  main_db: number;
+  muted: boolean;
 }
 
 export interface VolumeDraft {
@@ -97,6 +104,18 @@ export interface AppState {
   eqRange: EqRange;
   eqMode: EqSection;
   selectedBand: number;
+  /** Whose EQ the EQ page shows and edits: null for the main output, else
+   *  a follower's `output_id`. Edits, drafts, drags and undo stay bound to
+   *  it; it never falls back to the main output on its own. */
+  eqTarget: string | null;
+  /** The followers' EQ ownership as `get_output_eq` last returned it (null: not read yet). */
+  outputEq: OutputEqState | null;
+  /** `get_output_eq`: the engine has it (true), refused it as unknown (false), not known yet (null). */
+  outputEqCap: boolean | null;
+  /** Per follower `output_id`: an EQ edit on its way, shown until the echo. */
+  outputEqDrafts: Record<string, EqProfile | null>;
+  /** Per follower `output_id`: the engine's refusal of its last EQ change. */
+  outputEqErrors: Record<string, string>;
   eqDraft: EqProfile | null;
   /** The EQ shown and edited while it is off (kept here; power on sends it). */
   eqOff: EqProfile | null;
@@ -112,6 +131,11 @@ export interface AppState {
    *  connection, and not refused as stale since. Until then volume, balance
    *  and mute show no level and send nothing. */
   volumeFresh: boolean;
+  /** The `connEpoch` the held config and status were read under (-1: none
+   *  yet). Behind `connEpoch`, they are from before a reconnect: shown, but
+   *  never claimed as what plays now. */
+  configEpoch: number;
+  statusEpoch: number;
   /** Curves drawn behind the EQ: targets, preference bounds, measurements. */
   overlays: Overlay[];
   /** Overlays are normalised at this frequency (Hz) before their own offset. */
@@ -136,6 +160,11 @@ export interface AppState {
   varispeedError: string | null;
   /** Per follower device: an edit on its way (a slider drag), shown until the echo. */
   followerDrafts: Record<string, FollowerPatch>;
+  /** Followers this window added that are still muted, by device: their
+   *  card offers a clear first "Turn on". */
+  followerFresh: Record<string, true>;
+  /** Followers on an engine without output IDs whose card asks how loud to turn them on, by device: what was true when asked. */
+  followerConfirm: Record<string, FollowerConfirm>;
   /** Per follower device: the daemon's refusal of its last `set_follower`
    *  ("" for an add that did not go through). */
   followerErrors: Record<string, string>;

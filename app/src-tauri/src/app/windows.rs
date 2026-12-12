@@ -78,6 +78,13 @@ pub(crate) fn main_window(app: &AppHandle) -> Option<WebviewWindow> {
     }
     match WebviewWindowBuilder::from_config(app, &cfg).and_then(|b| b.build()) {
         Ok(w) => {
+            let zoom = app
+                .state::<AppState>()
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .zoom;
+            apply_zoom(&w, zoom);
             // Its meters come back with it (the spectrum when its page
             // asks); at start the subscription is made after this and
             // asks for them itself.
@@ -96,6 +103,16 @@ pub(crate) fn main_window(app: &AppHandle) -> Option<WebviewWindow> {
             log::error!("cannot open the main window: {e}");
             None
         }
+    }
+}
+
+/// Zoom the main window's page (the `zoom` setting): the webview's own zoom
+/// (WebKitGTK's zoom level, WebView2's zoom factor), as a browser's Ctrl+=.
+/// The popup and the on-screen display keep 100 %: their windows are sized
+/// to their content.
+pub(crate) fn apply_zoom(w: &WebviewWindow, zoom: f64) {
+    if let Err(e) = w.set_zoom(zoom) {
+        log::warn!("cannot zoom the main window: {e}");
     }
 }
 

@@ -114,7 +114,7 @@ pub fn chain_builds_at(cfg: &EngineConfig, rate: u32, r: RateRatio) -> Result<()
 }
 
 /// Stop at Nyquist's calibrated range at the ratio `r` (on its design
-/// grid), as [`validate_upsampler_variants`] checks it at every rate.
+/// grid), as [`validate_upsampler_variants`](super::upsampler::validate_upsampler_variants) checks it at every rate.
 pub(super) fn nyquist_stop_at(d: &FilterDesign, r: RateRatio) -> Result<(), String> {
     if !r.is_integer() {
         return Ok(());
@@ -139,7 +139,7 @@ pub(super) fn nyquist_stop_at(d: &FilterDesign, r: RateRatio) -> Result<(), Stri
         audivane_protocol::TapsUnit::Output => manual.taps.saturating_mul(r.down as usize),
         audivane_protocol::TapsUnit::Input => manual.taps.saturating_mul(r.up as usize),
     };
-    audivane_dsp_core::resample::nyquist_stop_check_for(
+    audivane_dsp_core::upsampling::resample::nyquist_stop_check_for(
         manual.window,
         taps,
         grid_ratio,

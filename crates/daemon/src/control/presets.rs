@@ -304,17 +304,15 @@ impl PresetStore {
                 .and_then(|text| {
                     let mut value: serde_json::Value = serde_json::from_str(&text)
                         .map_err(|err| format!("{} is not a preset: {err}", path.display()))?;
-                    let migrated = config::migrate_safety_modes(&mut value);
-                    let harmonics_migrated = match value.get_mut("chain") {
-                        Some(chain) => config::migrate_preset_harmonics(chain, "preset.chain")
-                            .map_err(|err| {
-                                format!("{}: cannot migrate Harmonics ({err})", path.display())
-                            })?,
-                        None => false,
-                    };
-                    let migrated = harmonics_migrated || migrated;
+                    let migrated =
+                        config::drop_crossfeed_level(&mut value, &path.display().to_string());
                     let preset = serde_json::from_value::<Preset>(value.clone())
                         .map_err(|err| format!("{} is not a preset: {err}", path.display()))?;
+                    if let Some(harmonics) = &preset.chain.harmonics {
+                        config::validate_harmonics("chain.harmonics", harmonics).map_err(
+                            |err| format!("{}: skipping preset ({err})", path.display()),
+                        )?;
+                    }
                     if migrated {
                         // Written back once, best effort (it migrates again
                         // on the next read otherwise).
@@ -561,57 +559,59 @@ mod tests {
     }
 
     #[test]
-    fn legacy_harmonics_preset_is_written_back_and_bad_preset_is_left_alone() {
-        use serde_json::{Value, json};
+    fn unreadable_harmonics_presets_warn_and_stay_on_disk() {
+        use crate::control::config::tests::capture_warnings;
+        use serde_json::json;
 
-        let dir = temp_dir("harmonics-wiring");
+        let dir = temp_dir("unreadable-harmonics-preset");
         let store = PresetStore::new(&dir).scoped(Some(PresetPart::Harmonics));
         fs::create_dir_all(store.dir()).unwrap();
-        let path = store.dir().join("old-stack.json");
+        let path = store.dir().join("old.json");
+        let bytes = serde_json::to_vec(&json!({
+            "version": 1,
+            "name": "Old",
+            "chain": {"harmonics": {"drive_follows_volume": true}},
+        }))
+        .unwrap();
+        fs::write(&path, &bytes).unwrap();
+
+        let (listed, warnings) = capture_warnings(|| store.list());
+        assert!(listed.is_empty());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("drive_follows_volume"), "{warnings:?}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_retired_crossfeed_level_warns_and_is_written_out_of_presets() {
+        use crate::control::config::tests::capture_warnings;
+        use serde_json::{Value, json};
+
+        let dir = temp_dir("retired-crossfeed-preset");
+        let store = PresetStore::new(&dir);
+        let path = store.dir().join("crossfeed.json");
         let old = json!({
             "version": 1,
-            "name": "Old stack",
-            "chain": {"harmonics": {
-                "routing": "parallel",
-                "layers": [
-                    {"kind": "chebyshev", "levels_db": [-48, null, null, null, null, null, null, null]},
-                    {"kind": "chebyshev", "levels_db": [-55, null, null, null, null, null, null, null]}
-                ]
-            }},
-            "unchanged": {"data": true},
+            "name": "Crossfeed",
+            "chain": {"crossfeed": {"level": "peak_safe", "width": 0.7}},
         });
-        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
-        let mut bad = old;
-        bad["name"] = json!("Bad stack");
-        bad["chain"]["harmonics"]["layers"] =
-            json!([{"kind": "rectified_set", "model": "unreadable"}]);
-        let bad_path = store.dir().join("bad-stack.json");
-        let bad_bytes = serde_json::to_vec(&bad).unwrap();
-        fs::write(&bad_path, &bad_bytes).unwrap();
+        fs::write(&path, old.to_string()).unwrap();
 
-        assert_eq!(store.list()[0].name, "Old stack");
-        let preset = store.load("Old stack").unwrap();
-        assert_eq!(preset.part, Some(PresetPart::Harmonics));
-        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved["unchanged"], json!({"data": true}));
-        let harmonics = preset.chain.harmonics.unwrap();
-        assert_eq!(saved["chain"]["harmonics"], json!(harmonics));
-        let fit = harmonics.devices[1].active_approximation().unwrap();
-        let levels: Vec<_> = fit
-            .layers
-            .iter()
-            .map(|layer| match layer {
-                audivane_protocol::HarmonicsLayer::Chebyshev(layer) => layer.levels_db[0],
-                _ => panic!("expected the saved Chebyshev layers"),
-            })
-            .collect();
-        assert_eq!(levels, vec![Some(-48.0), Some(-55.0)]);
-
-        let compact = serde_json::to_vec(&saved).unwrap();
-        fs::write(&path, &compact).unwrap();
-        assert_eq!(store.list().len(), 1);
-        assert_eq!(fs::read(path).unwrap(), compact);
-        assert_eq!(fs::read(bad_path).unwrap(), bad_bytes);
+        let (preset, warnings) = capture_warnings(|| store.load("Crossfeed").unwrap());
+        assert_eq!(preset.chain.crossfeed.unwrap().width, 0.7);
+        let expected = format!(
+            r#"{}: dropping retired crossfeed level "peak_safe""#,
+            path.display()
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.starts_with(&expected)),
+            "{warnings:?}"
+        );
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["chain"]["crossfeed"], json!({"width": 0.7}));
         fs::remove_dir_all(dir).unwrap();
     }
 

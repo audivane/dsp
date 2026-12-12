@@ -1,8 +1,9 @@
 //! What a config costs the busiest thread: its upsamplers, an output
 //! compare's second quantizer, filter matrices and convolvers.
 
-use audivane_dsp_core::cpu_bench::KernelRates;
-use audivane_dsp_core::design::{self, BuildContext, FilterDesign};
+use audivane_dsp_core::upsampling::cpu_bench::KernelRates;
+use audivane_dsp_core::upsampling::design::budget::CallbackPeriod;
+use audivane_dsp_core::upsampling::design::{self, BuildContext, FilterDesign};
 use audivane_protocol::ipc::{DeviceCapabilities, EngineConfig};
 use audivane_protocol::{RateRatio, RateTarget, SampleFormat, UpsamplerConfig};
 
@@ -20,6 +21,7 @@ pub fn upsampler_load(
     ratio: RateRatio,
     max_block: usize,
     pipelines: usize,
+    period: CallbackPeriod,
 ) -> Result<f64, String> {
     if ratio.is_unity() || up.target == RateTarget::Off {
         return Ok(0.0);
@@ -48,7 +50,7 @@ pub fn upsampler_load(
         _ => e.to_string(),
     })?;
     let per_channel = work
-        .seconds(rates, source_rate, max_block)
+        .seconds_for_period(rates, source_rate, max_block, period)
         .map_err(|e| e.to_string())?;
     Ok(per_channel * CHANNELS as f64)
 }
@@ -105,7 +107,7 @@ pub fn lanes(cfg: &EngineConfig) -> usize {
 }
 
 pub(super) fn followers_enabled(cfg: &EngineConfig) -> bool {
-    cfg.outputs.followers.iter().any(|f| f.enabled)
+    cfg.outputs.playing().iter().any(|f| f.enabled)
 }
 
 /// The fraction of one core the busiest thread spends on a filter that
@@ -130,47 +132,51 @@ pub struct Worst {
     /// matrix.
     pub load_b: Option<f64>,
     /// The filter matrices' share of [`Self::load`] (both sides, with the
-    /// EQ before them, [`matrix_load`]); 0 without one.
+    /// EQ before them, [`room_convolution_load`]); 0 without one.
     pub load_conv: f64,
+    /// Largest contribution to the admission estimate, before Harmonics.
+    pub(crate) dominant_stage: Option<(audivane_protocol::ipc::CpuStage, f64)>,
 }
 
 /// Taps of the WAV at `path` once resampled to `rate`, from its header
 /// (`None`: unreadable; the config check reports that).
-fn wav_taps(path: &std::path::Path, rate: u32) -> Option<usize> {
+fn wav_taps(
+    path: &std::path::Path,
+    rate: u32,
+    lead: Option<audivane_protocol::CalibrationIrLead>,
+) -> Option<usize> {
     let reader = hound::WavReader::open(path).ok()?;
     let native = reader.spec().sample_rate;
-    let frames = u64::from(reader.duration());
+    let removed = lead.map_or(Some(0), |lead| lead.frames_exact(native))?;
+    let frames = u64::from(reader.duration()).checked_sub(removed as u64)?;
     if native == 0 || frames == 0 {
         return None;
     }
     Some((frames * u64::from(rate)).div_ceil(u64::from(native)) as usize)
 }
 
-/// Seconds of CPU per second of audio that `chain`'s convolution filter
-/// matrix adds to the audio thread at `rate` with blocks of `max_block`
-/// frames: one convolver per entry of the combined product of the enabled
-/// items ([`audivane_dsp_core::matrix::product_shape`], file lengths from
-/// their headers), plus the EQ before it on every channel. 0 without a
-/// cross term (per-channel convolution runs in the lanes), or when a file
-/// cannot be read or an entry is out of range (the config check refuses
-/// those).
-pub fn matrix_load(
+/// Callback load from the product of the enabled convolution items. A
+/// cross-channel matrix and its EQ run on the audio thread. A diagonal
+/// convolution follows the channel lanes when available.
+pub fn room_convolution_load(
     rates: &KernelRates,
     chain: &audivane_protocol::ChainConfig,
     rate: u32,
-    max_block: usize,
+    callback: CallbackPeriod,
+    lanes: usize,
 ) -> f64 {
     let enabled: Vec<_> = chain.convolution.iter().filter(|c| c.enabled).collect();
-    if !enabled.iter().any(|c| c.matrix.is_some()) {
+    if enabled.is_empty() {
         return 0.0;
     }
     let c = CHANNELS;
     let mut shapes = Vec::with_capacity(enabled.len());
     for conv in enabled {
+        let lead = conv.ir_lead.filter(|_| conv.calibration);
         let mut shape = vec![None; c * c];
         match &conv.matrix {
             None => {
-                let Some(taps) = wav_taps(&conv.ir_path, rate) else {
+                let Some(taps) = wav_taps(&conv.ir_path, rate, lead) else {
                     return 0.0;
                 };
                 for ch in 0..c {
@@ -182,7 +188,7 @@ pub fn matrix_load(
                     if e.input >= c || e.output >= c {
                         return 0.0;
                     }
-                    let Some(taps) = wav_taps(&e.ir_path, rate) else {
+                    let Some(taps) = wav_taps(&e.ir_path, rate, lead) else {
                         return 0.0;
                     };
                     shape[e.output * c + e.input] = Some(taps);
@@ -191,31 +197,43 @@ pub fn matrix_load(
         }
         shapes.push(shape);
     }
-    let lens = audivane_dsp_core::matrix::product_shape(&shapes, c);
+    let lens = audivane_dsp_core::convolution::matrix::product_shape(&shapes, c);
     let cross = lens
         .iter()
         .enumerate()
         .any(|(k, l)| l.is_some() && k / c != k % c);
+    let base = audivane_dsp_core::convolution::conv::ROOM_CONVOLUTION_BLOCK;
     if !cross {
-        return 0.0;
+        // One convolver per channel.
+        let paths = lens.iter().flatten().map(|&taps| {
+            design::budget::convolution_secs_for_period(rates, taps, rate, callback, base)
+        });
+        return if lanes > 1 {
+            paths.fold(0.0_f64, f64::max)
+        } else {
+            paths.sum::<f64>()
+        };
     }
-    let conv: f64 = lens
+    // A matrix shares its transforms across entries.
+    let entries: Vec<(usize, usize, usize)> = lens
         .iter()
-        .flatten()
-        .map(|&taps| design::budget::convolution_secs(rates, taps, rate, max_block))
-        .sum();
+        .enumerate()
+        .filter_map(|(k, l)| l.map(|taps| (k / c, k % c, taps)))
+        .collect();
+    let conv =
+        design::budget::matrix_convolution_secs_for_period(rates, &entries, rate, callback, base);
     let eq = chain
         .eq
         .as_ref()
-        .and_then(|p| audivane_dsp_core::biquad::Eq::new(p, f64::from(rate), c).ok())
+        .and_then(|p| audivane_dsp_core::eq::biquad::Eq::new(p, f64::from(rate), c).ok())
         .map_or(0.0, |eq| {
             c as f64 * design::budget::biquad_secs(rates, eq.sections(), rate)
         });
-    conv + eq
+    conv + eq * callback.linear_factor()
 }
 
-/// Seconds of CPU per second of audio the binaural crossfeed's four
-/// convolvers add to the audio thread at `rate` with blocks of `max_block`
+/// Seconds of CPU per second of audio the binaural crossfeed's 2x2 matrix
+/// of responses adds to the audio thread at `rate` with blocks of `max_block`
 /// (the stage stays whole before the lanes). 0 without one, or when the
 /// file's header cannot be read (the config check reports that).
 pub fn binaural_load(
@@ -223,6 +241,7 @@ pub fn binaural_load(
     chain: &audivane_protocol::ChainConfig,
     rate: u32,
     max_block: usize,
+    callback: CallbackPeriod,
 ) -> f64 {
     let Some(cf) = chain.crossfeed.as_ref().filter(|c| c.wants_binaural()) else {
         return 0.0;
@@ -234,6 +253,13 @@ pub fn binaural_load(
         return 0.0;
     }
     let taps = (taps as u64 * u64::from(rate)).div_ceil(u64::from(native)) as usize;
-    // Four paths: LL, LR, RL and RR, one single-channel convolver each.
-    4.0 * design::budget::convolution_secs(rates, taps, rate, max_block)
+    // Four paths, LL, LR, RL and RR, in one matrix.
+    let entries = [(0, 0, taps), (0, 1, taps), (1, 0, taps), (1, 1, taps)];
+    design::budget::matrix_convolution_secs_for_period(
+        rates,
+        &entries,
+        rate,
+        callback,
+        design::budget::engine_block(max_block),
+    )
 }

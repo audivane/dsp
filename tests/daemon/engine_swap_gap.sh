@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Regression test for Finding #6:
-# 65,536-tap 4x linear-phase upsampler + EQ, swap EQ preamp gain 5 times mid-playback.
+# 65,535-tap 4x linear-phase upsampler (lanczos65535) + EQ, swap EQ preamp gain 5 times mid-playback.
 # Capture must show ZERO gaps (no block dropping below expected level envelope) and
 # every gain step must land cleanly on target level with 0 xruns.
 
@@ -44,7 +44,7 @@ BIN="$ROOT_DIR/target/fastrel/examples/engine_rig"
 
 make_cfg() {
   local preamp="$1"
-  printf '{"device":"hw:Loopback,0,0","dsp_enabled":true,"chain":{"eq":{"name":"swap","preamp_db":%s,"bands":[{"kind":"peaking","freq_hz":1000.0,"gain_db":0.0,"q":1.0,"enabled":true}]},"upsampler":{"target":{"ratio":4},"taps":65536,"phase":"linear","kaiser_beta":14.0,"cutoff":1.0}},"rate":{"follow_source":false,"allowed_rates":[48000],"default_rate":48000},"quantum":1024}' "$preamp"
+  printf '{"device":"hw:Loopback,0,0","dsp_enabled":true,"chain":{"eq":{"name":"swap","preamp_db":%s,"bands":[{"kind":"peaking","freq_hz":1000.0,"gain_db":0.0,"q":1.0,"enabled":true}]},"upsampler":{"target":{"ratio":4},"preset":"lanczos65535"}},"rate":{"follow_source":false,"allowed_rates":[48000],"default_rate":48000},"quantum":1024}' "$preamp"
 }
 
 make_cfg "-6.0" > "$TMPDIR/cfg.json"
@@ -71,7 +71,7 @@ done
 wpctl set-volume "$SINK_ID" 1.0
 wpctl set-mute "$SINK_ID" 0
 
-echo "Capturing 16s 192kHz while applying 5 EQ gain swaps mid-playback on 65536-tap 4x chain..."
+echo "Capturing 16s 192kHz while applying 5 EQ gain swaps mid-playback on 65535-tap 4x chain..."
 arecord -D hw:Loopback,1,0 -f S32_LE -r 192000 -c 2 -t wav -d 16 "$TMPDIR/cap_swap.wav" \
   > "$TMPDIR/arecord.log" 2>&1 &
 REC_PID=$!; PIDS+=("$REC_PID")

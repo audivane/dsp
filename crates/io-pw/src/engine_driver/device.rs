@@ -15,7 +15,6 @@ use audivane_io_alsa::{
 use audivane_protocol::ipc::{DeviceCapabilities, EngineState, RatePolicy, SinkChoice};
 use audivane_protocol::{RateRatio, SampleFormat};
 use pipewire as pw;
-use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 
@@ -79,8 +78,9 @@ impl RealDeviceBackend {
             return Ok(());
         }
         self.invalidate_caps();
-        if test_unplugged() {
-            return Err(TEST_UNPLUGGED_MSG.into());
+        #[cfg(feature = "pipewire-test-faults")]
+        if self.shared.test_faults.unplugged() {
+            return Err(super::test_faults::UNPLUGGED_MSG.into());
         }
         let open = OpenPcm::open(device, true).map_err(|e| e.to_string())?;
         let caps = match open.probe(
@@ -133,8 +133,9 @@ impl DeviceBackend for RealDeviceBackend {
     }
 
     fn card_index(&mut self, device: &str) -> std::result::Result<u32, String> {
-        if test_unplugged() {
-            return Err(TEST_UNPLUGGED_MSG.into());
+        #[cfg(feature = "pipewire-test-faults")]
+        if self.shared.test_faults.unplugged() {
+            return Err(super::test_faults::UNPLUGGED_MSG.into());
         }
         card_index_from_device(device).map_err(|e| e.to_string())
     }
@@ -340,47 +341,6 @@ impl RealDeviceBackend {
             self.probed_device.as_ref().and(self.caps.as_ref()),
             &self.formats,
         )
-    }
-}
-
-pub(crate) fn flush_pending_rt_cmds(
-    pending: &mut VecDeque<RtControlCmd>,
-    tx: &mut rtrb::Producer<RtControlCmd>,
-    cmd_efd: &EventFd,
-) {
-    let mut pushed_any = false;
-    while let Some(cmd) = pending.pop_front() {
-        match tx.push(cmd) {
-            Ok(()) => pushed_any = true,
-            Err(rtrb::PushError::Full(returned)) => {
-                pending.push_front(returned);
-                break;
-            }
-        }
-    }
-    if pushed_any {
-        cmd_efd.signal();
-    }
-}
-
-pub(crate) fn push_or_queue_rt_cmd(
-    pending: &mut VecDeque<RtControlCmd>,
-    tx: &mut rtrb::Producer<RtControlCmd>,
-    cmd_efd: &EventFd,
-    cmd: RtControlCmd,
-) {
-    flush_pending_rt_cmds(pending, tx, cmd_efd);
-    if pending.is_empty() {
-        match tx.push(cmd) {
-            Ok(()) => cmd_efd.signal(),
-            Err(rtrb::PushError::Full(returned)) => {
-                pending.push_back(returned);
-                cmd_efd.signal();
-            }
-        }
-    } else {
-        pending.push_back(cmd);
-        cmd_efd.signal();
     }
 }
 
@@ -718,13 +678,14 @@ impl crate::lifecycle::BypassOpen for DeviceOpen<'_> {
             self.backend.device_rates(),
             &out.plan,
         )
-        .with_session(out.session);
+        .with_session(out.session)
+        .with_period(params.period_frames);
         // Rebuild the chain for (graph rate, ratio) off-RT before Resume.
         let negotiated = self
             .on_negotiated
             .map(|cb| {
                 cb(
-                    &self.config.device,
+                    self.config,
                     out.graph_rate,
                     out.actual_ratio,
                     self.sink,
@@ -868,13 +829,14 @@ impl crate::lifecycle::BypassOpen for StartupOpen<'_> {
             out.rate,
             DeviceRates::playable(self.caps, &self.config.formats),
             &out.plan,
-        );
+        )
+        .with_period(params.period_frames);
         self.negotiated |= self.on_negotiated.is_some();
         let negotiated = self
             .on_negotiated
             .map(|cb| {
                 cb(
-                    &self.config.device,
+                    self.config,
                     out.rate,
                     out.plan.ratio,
                     SinkChoice::Dsp,

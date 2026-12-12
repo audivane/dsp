@@ -3,11 +3,11 @@
 use crate::wavio::{self, Container, WavData};
 use crate::{ContainerArg, ProcessArgs};
 use anyhow::{Context, Result, bail};
-use audivane_dsp_core::biquad::Eq;
 use audivane_dsp_core::chain::{Chain, ChainSpec};
-use audivane_dsp_core::dither::ClipStats;
-use audivane_dsp_core::matrix::{ConvIrs, LoadedConv, combine_conv, load_conv};
-use audivane_dsp_core::resample::resample_ir;
+use audivane_dsp_core::convolution::matrix::{ConvIrs, LoadedConv, combine_conv, load_conv};
+use audivane_dsp_core::eq::biquad::Eq;
+use audivane_dsp_core::output::dither::ClipStats;
+use audivane_dsp_core::upsampling::resample::resample_ir;
 use audivane_protocol::{
     ChainConfig, ChannelEq, DitherKind, EqProfile, RateTarget, resolve_rate_ratio,
 };
@@ -98,9 +98,12 @@ pub fn run(args: ProcessArgs) -> Result<i32> {
         let kernel_frames = if ratio.is_unity() {
             0
         } else {
-            let taps = audivane_dsp_core::design::Named::of(&chain.config().upsampler)
+            let taps = audivane_dsp_core::upsampling::design::Named::of(&chain.config().upsampler)
                 .ok()
-                .and_then(|n| audivane_dsp_core::design::grid_taps(&n.design, wav.rate, ratio).ok())
+                .and_then(|n| {
+                    audivane_dsp_core::upsampling::design::grid_taps(&n.design, wav.rate, ratio)
+                        .ok()
+                })
                 .unwrap_or(65_536);
             (taps as f64 / per_in).ceil() as usize
         };
@@ -284,7 +287,10 @@ fn build_config(args: &ProcessArgs, wav: &WavData) -> Result<(ChainConfig, Conta
                 audivane_protocol::FilterDesign::Kernel(k)
                     if k.numerics.path == audivane_protocol::design::ArithmeticPath::Standard =>
                 {
-                    audivane_dsp_core::design::paths::standard::legacy_config(k, wav.rate).ok()
+                    audivane_dsp_core::upsampling::design::paths::standard::legacy_config(
+                        k, wav.rate,
+                    )
+                    .ok()
                 }
                 _ => None,
             })

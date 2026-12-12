@@ -17,7 +17,7 @@ impl BuilderState {
         mirror: &SharedMirror,
         waker: Option<&DriverWaker>,
     ) -> NegotiatedChain {
-        let generation = self.config_generation;
+        let generation = self.publication.config_generation();
         let key = bypass_design::DesignKey {
             output: crate::control::config::bypass_output(cfg.chain.output),
             quantum: cfg.quantum,
@@ -98,7 +98,7 @@ impl BuilderState {
     /// engine bypass resampler (the configured rates it lacks, to where
     /// they land), so a stream at one of them finds its design ready.
     pub(crate) fn prewarm_bypass_designs(&self, cfg: &EngineConfig) {
-        let Some(key) = self.negotiated_key else {
+        let Some(key) = self.landing.key else {
             return;
         };
         let desired = to_driver_config(cfg).desired_dsp(0);
@@ -132,10 +132,10 @@ impl BuilderState {
         let Some(p) = self.pending_resample.clone() else {
             return;
         };
-        let current = p.generation == self.config_generation
+        let current = p.generation == self.publication.config_generation()
             && p.negotiation == self.negotiation_seq
-            && p.key.input == self.last_rate
-            && p.key.ratio == self.last_ratio;
+            && p.key.input == self.landing.graph_rate
+            && p.key.ratio == self.landing.ratio;
         if !current {
             self.pending_resample = None;
             self.end_bypass_hold(waker);
@@ -160,7 +160,7 @@ impl BuilderState {
                 mirror.set_bypass_failure(None);
                 let has_effect = dsp_has_effect(&cfg, self.software_db);
                 let ab_gains = self.ab_gains;
-                let generation = self.config_generation;
+                let generation = self.publication.config_generation();
                 let _ = self.publish_built(
                     &cfg,
                     chain,

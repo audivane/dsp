@@ -3,8 +3,8 @@
 //! The modules below the line are plain Rust (no GTK) and are built and
 //! tested with the rest of the workspace. The Tauri shell (`app`) needs the
 //! `gui` feature (and WebKitGTK on Linux, WebView2 on Windows). The Linux
-//! desktop integration (D-Bus, XDG, systemd, AppImage) has Windows stand-ins
-//! in `win/` with the same functions.
+//! desktop integration in `linux/` (D-Bus, XDG, systemd, AppImage) has Windows
+//! stand-ins in `win/` with the same functions.
 
 pub mod client;
 pub mod eq;
@@ -21,17 +21,10 @@ pub mod volume_step;
 pub mod wheel;
 pub mod window_life;
 
-// Linux desktop integration (D-Bus, XDG, systemd, packages).
 #[cfg(target_os = "linux")]
-pub mod appimage;
+mod linux;
 #[cfg(target_os = "linux")]
-pub mod autostart;
-#[cfg(target_os = "linux")]
-pub mod dbus_util;
-#[cfg(target_os = "linux")]
-pub mod sni_watch;
-#[cfg(target_os = "linux")]
-pub mod systemd;
+pub use linux::{appimage, autostart, dbus_util, sni_watch, systemd};
 
 #[cfg(windows)]
 mod win;

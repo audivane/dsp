@@ -9,7 +9,9 @@
 
 mod policy;
 
-use crate::control::sessions::{Defaults, EndpointInfo, Role, SessionBackend, SessionInfo, Wake};
+use crate::control::sessions::{
+    Defaults, EndpointInfo, MixFormat, Role, SessionBackend, SessionInfo, Wake,
+};
 use audivane_io_wasapi::ComApartment;
 use policy::{IAudioPolicyConfigFactory, IPolicyConfig};
 use std::collections::HashMap;
@@ -45,6 +47,13 @@ const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
 
 /// `GetExitCodeProcess` for a process that is still running.
 const STILL_ACTIVE: u32 = 259;
+
+fn win_role(role: Role) -> ERole {
+    match role {
+        Role::Console => eConsole,
+        Role::Multimedia => eMultimedia,
+    }
+}
 
 /// Wakes the watcher on device changes.
 #[implement(IMMNotificationClient)]
@@ -236,8 +245,25 @@ impl ComBackend {
         })
     }
 
+    fn read_shared_format(&self, device: &IMMDevice, id: &str) -> Result<MixFormat, String> {
+        let mut mix = read_mix(device)?;
+        if let Ok(policy) = &self.policy
+            && let Ok(format) = policy.device_format(id)
+            && !format.is_null()
+        {
+            // SAFETY: PolicyConfig returned a CoTaskMemAlloc format. Its
+            // encoding can reveal a Settings override at the same rate.
+            unsafe {
+                let (_, _, encoding) = describe_format(format);
+                CoTaskMemFree(Some(format.cast()));
+                mix.format = encoding;
+            }
+        }
+        Ok(mix)
+    }
+
     /// Start watching an endpoint: its session manager and volume, with
-    /// their notifications, and its shared format (read once).
+    /// their notifications, and its shared format.
     fn watch(&self, device: &IMMDevice, id: &str) -> Watched {
         let mut info = EndpointInfo {
             id: id.to_string(),
@@ -245,19 +271,8 @@ impl ComBackend {
             name: friendly_name(device).unwrap_or_else(|| id.to_string()),
             ..EndpointInfo::default()
         };
-        // SAFETY: COM calls on the watcher thread; the mix format is freed
-        // after it is read.
-        unsafe {
-            if let Ok(client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None)
-                && let Ok(format) = client.GetMixFormat()
-                && !format.is_null()
-            {
-                let (channels, rate, name) = describe_format(format);
-                info.channels = Some(channels);
-                info.rate = Some(rate);
-                info.format = name;
-                CoTaskMemFree(Some(format as *const _));
-            }
+        if info.audivane.is_none() {
+            update_mix(&mut info, read_mix(device).unwrap_or_default());
         }
         // SAFETY: as above; registrations are undone in `Watched::drop`.
         let manager = unsafe {
@@ -433,6 +448,12 @@ impl SessionBackend for ComBackend {
                 continue;
             };
             let mut info = watched.info.clone();
+            if info.audivane.is_some() {
+                update_mix(
+                    &mut info,
+                    self.read_shared_format(&device, &id).unwrap_or_default(),
+                );
+            }
             if let Some((volume, _)) = &watched.volume {
                 // SAFETY: COM calls on the watcher thread.
                 unsafe {
@@ -446,6 +467,34 @@ impl SessionBackend for ComBackend {
             out.push(info);
         }
         out
+    }
+
+    fn set_shared_format(&mut self, id: &str, rate: u32) -> Result<MixFormat, String> {
+        let format = WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_EXTENSIBLE,
+                nChannels: 2,
+                nSamplesPerSec: rate,
+                nAvgBytesPerSec: rate * 8,
+                nBlockAlign: 8,
+                wBitsPerSample: 32,
+                cbSize: 22,
+            },
+            Samples: windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE_0 {
+                wValidBitsPerSample: 32,
+            },
+            dwChannelMask: 3,
+            SubFormat: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+        };
+        let policy = self.policy.as_ref().map_err(Clone::clone)?;
+        policy
+            .set_device_format(id, &format)
+            .map_err(|err| format!("Windows could not set the shared format ({err})."))?;
+        // SAFETY: the endpoint id lives across the COM call on this thread.
+        let endpoint = windows::core::HSTRING::from(id);
+        let device = unsafe { self.enumerator.GetDevice(PCWSTR(endpoint.as_ptr())) }
+            .map_err(|err| format!("The endpoint is unavailable for readback ({err})."))?;
+        self.read_shared_format(&device, id)
     }
 
     fn sessions(&mut self) -> Vec<SessionInfo> {
@@ -488,12 +537,8 @@ impl SessionBackend for ComBackend {
 
     fn set_default(&mut self, role: Role, endpoint: &str) -> Result<(), String> {
         let policy = self.policy.as_ref().map_err(Clone::clone)?;
-        let role = match role {
-            Role::Console => eConsole,
-            Role::Multimedia => eMultimedia,
-        };
         policy
-            .set_default_endpoint(endpoint, role)
+            .set_default_endpoint(endpoint, win_role(role))
             .map_err(|e| e.to_string())
     }
 
@@ -501,15 +546,22 @@ impl SessionBackend for ComBackend {
         self.factory.as_ref().map(|_| ()).map_err(Clone::clone)
     }
 
-    fn app_endpoint(&mut self, pid: u32) -> Result<Option<String>, String> {
-        let factory = self.factory.as_ref().map_err(Clone::clone)?;
-        factory.persisted(pid).map_err(|e| e.to_string())
-    }
-
-    fn set_app_endpoint(&mut self, pid: u32, endpoint: Option<&str>) -> Result<(), String> {
+    fn app_endpoint(&mut self, pid: u32, role: Role) -> Result<Option<String>, String> {
         let factory = self.factory.as_ref().map_err(Clone::clone)?;
         factory
-            .set_persisted(pid, endpoint)
+            .persisted(pid, win_role(role))
+            .map_err(|e| e.to_string())
+    }
+
+    fn set_app_endpoint(
+        &mut self,
+        pid: u32,
+        role: Role,
+        endpoint: Option<&str>,
+    ) -> Result<(), String> {
+        let factory = self.factory.as_ref().map_err(Clone::clone)?;
+        factory
+            .set_persisted(pid, win_role(role), endpoint)
             .map_err(|e| e.to_string())
     }
 
@@ -568,6 +620,35 @@ fn friendly_name(device: &IMMDevice) -> Option<String> {
         let value = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
         let text = PropVariantToStringAlloc(&value).ok()?;
         Some(take_pwstr(text)).filter(|s| !s.is_empty())
+    }
+}
+
+fn update_mix(info: &mut EndpointInfo, mix: MixFormat) {
+    info.channels = mix.channels;
+    info.rate = mix.rate;
+    info.format = mix.format;
+}
+
+fn read_mix(device: &IMMDevice) -> Result<MixFormat, String> {
+    // SAFETY: COM calls on the watcher thread. GetMixFormat returns a
+    // CoTaskMemAlloc buffer that belongs to the caller.
+    unsafe {
+        let client: IAudioClient = device
+            .Activate(CLSCTX_ALL, None)
+            .map_err(|err| format!("Could not open the endpoint for format readback ({err})."))?;
+        let format = client
+            .GetMixFormat()
+            .map_err(|err| format!("Could not read the Windows shared format ({err})."))?;
+        if format.is_null() {
+            return Err("Windows returned an empty shared format.".into());
+        }
+        let (channels, rate, name) = describe_format(format);
+        CoTaskMemFree(Some(format.cast()));
+        Ok(MixFormat {
+            rate: Some(rate),
+            channels: Some(channels),
+            format: name,
+        })
     }
 }
 

@@ -8,7 +8,6 @@ use audivane_protocol::{
 };
 
 use super::circuit::independent_auto_outputs;
-use super::landing::cheapest_upsampler;
 
 /// The upsampler-related part of a config, which a revert restores.
 #[derive(Clone, Debug, PartialEq)]
@@ -49,13 +48,13 @@ pub(super) enum Level {
     AbOff,
     SameRate {
         solver_hz: Option<u32>,
-        lighter_up: bool,
+        lighter_up: Option<Box<UpsamplerConfig>>,
         landing: (u32, u32),
     },
     Revert(HeavyPart),
     UpsamplerOff,
     Bypass,
-    LightUpsampler,
+    LightUpsampler(Box<UpsamplerConfig>),
 }
 
 impl Level {
@@ -72,7 +71,7 @@ impl Level {
             Self::Revert(_) => OverloadAction::Reverted,
             Self::UpsamplerOff => OverloadAction::UpsamplerOff,
             Self::Bypass => OverloadAction::Bypass,
-            Self::LightUpsampler => OverloadAction::LightUpsampler,
+            Self::LightUpsampler(_) => OverloadAction::LightUpsampler,
         }
     }
 
@@ -84,14 +83,14 @@ impl Level {
             Self::AbOff => 3,
             Self::SameRate {
                 solver_hz: Some(_),
-                lighter_up: true,
+                lighter_up: Some(_),
                 ..
             } => 5,
             Self::SameRate { .. } => 4,
             Self::Revert(_) => 6,
             Self::UpsamplerOff => 7,
             Self::Bypass => 8,
-            Self::LightUpsampler => 9,
+            Self::LightUpsampler(_) => 9,
         }
     }
 
@@ -135,11 +134,11 @@ impl Level {
                     c.solver_rate = CircuitSolverRate::Reduced;
                     eff.auto_solver_landing = Some(*landing);
                 }
-                if *lighter_up {
-                    if !requested.outputs.followers.is_empty() {
+                if let Some(up) = lighter_up {
+                    if !requested.outputs.playing().is_empty() {
                         eff.follower_upsampler = Some(requested.chain.upsampler.clone());
                     }
-                    eff.chain.upsampler = cheapest_upsampler(&requested.chain.upsampler);
+                    eff.chain.upsampler = up.as_ref().clone();
                 }
             }
             Self::Revert(good) => {
@@ -147,8 +146,8 @@ impl Level {
                 eff.chain.output = good.output;
             }
             Self::UpsamplerOff => eff.chain.upsampler.target = RateTarget::Off,
-            Self::LightUpsampler => {
-                eff.chain.upsampler = cheapest_upsampler(&requested.chain.upsampler);
+            Self::LightUpsampler(up) => {
+                eff.chain.upsampler = up.as_ref().clone();
             }
             Self::Bypass => eff.dsp_enabled = false,
         }
@@ -162,10 +161,12 @@ impl Level {
 /// Whether going from the request `from` to `to` ends a fallback at
 /// `level`.
 pub(super) fn ends(level: &Level, from: &EngineConfig, to: &EngineConfig) -> bool {
+    let outputs_changed = from.outputs.keep_dac_awake != to.outputs.keep_dac_awake
+        || from.outputs.playing() != to.outputs.playing();
     if matches!(
         level,
-        Level::Revert(_) | Level::UpsamplerOff | Level::Bypass | Level::LightUpsampler
-    ) && (from.outputs != to.outputs || from.chain.harmonics != to.chain.harmonics)
+        Level::Revert(_) | Level::UpsamplerOff | Level::Bypass | Level::LightUpsampler(_)
+    ) && (outputs_changed || from.chain.harmonics != to.chain.harmonics)
         && independent_auto_outputs(to)
     {
         return true;
@@ -182,7 +183,7 @@ pub(super) fn ends(level: &Level, from: &EngineConfig, to: &EngineConfig) -> boo
         Level::SameRate { .. } => {
             reopens(from, to)
                 || run_key(from) != run_key(to)
-                || from.outputs != to.outputs
+                || outputs_changed
                 || from.output_channels != to.output_channels
                 || from.quantum != to.quantum
                 || from.ab.as_ref().map(|ab| &ab.b) != to.ab.as_ref().map(|ab| &ab.b)

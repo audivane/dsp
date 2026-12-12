@@ -1,8 +1,8 @@
 //! Per-block helpers: input forms, silence, peaks and the interleaved
 //! output conversion.
 
-use crate::dither::{ClipStats, MAX_CLIP_CHANNELS};
-use crate::gain::StereoGainRamp;
+use crate::level::gain::StereoGainRamp;
+use crate::output::dither::{ClipStats, MAX_CLIP_CHANNELS};
 
 /// A block of digital silence (a stalled or poisoned split pipeline,
 /// [`super::Chain::attach_workers`]): `out_frames` frames of zeros out and into
@@ -110,7 +110,7 @@ impl BlockIn<'_> {
 }
 
 /// Planar `f64` holding `f32` values → interleaved left-justified `i32`,
-/// exactly as [`crate::bypass::f32_to_i32`] converts them, and the same
+/// exactly as [`crate::output::bypass::f32_to_i32`] converts them, and the same
 /// values as `f32` into `tap`.
 pub(super) fn planar_to_i32(
     input: &[&[f64]],

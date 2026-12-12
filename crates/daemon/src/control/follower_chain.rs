@@ -9,7 +9,9 @@
 
 use super::ab_side;
 use audivane_io_core::output_plan::{FORMAT_PREFERENCE, plan_modes};
-use audivane_protocol::ipc::{DeviceCapabilities, EngineConfig, FollowerConfig, OutputChannels};
+use audivane_protocol::ipc::{
+    DeviceCapabilities, EngineConfig, FollowerConfig, OutputChannels, OutputEqMode,
+};
 use audivane_protocol::{ChainConfig, RateRatio, SampleFormat};
 
 /// Where follower `i`'s patch sits in the config, for error messages.
@@ -35,7 +37,12 @@ fn inherited_chain(cfg: &EngineConfig) -> ChainConfig {
 }
 
 pub fn chain(cfg: &EngineConfig, f: &FollowerConfig, i: usize) -> Result<ChainConfig, String> {
-    let base = inherited_chain(cfg);
+    let mut base = inherited_chain(cfg);
+    // A complete profile omits absent tone, tilt and per-ear fields.
+    // Merging onto the main EQ would let those fields leak back in.
+    if f.eq_mode() == OutputEqMode::Own {
+        base.eq = None;
+    }
     match &f.chain_patch {
         None => Ok(base),
         Some(patch) => {
@@ -138,6 +145,33 @@ mod tests {
         f.chain_patch = patch;
         cfg.outputs.followers = vec![f];
         cfg
+    }
+
+    #[test]
+    fn a_complete_eq_stays_independent_of_later_main_edits() {
+        use audivane_protocol::{ChannelEq, EqProfile, ToneConfig};
+
+        let profile = EqProfile {
+            preamp_db: -4.0,
+            ..EqProfile::default()
+        };
+        let mut cfg = cfg_with(Some(json!({"eq": profile})));
+        cfg.chain.eq = Some(profile.clone());
+        cfg.outputs.followers[0].replace_eq = true;
+        let f = &cfg.outputs.followers[0];
+        assert_eq!(f.eq_mode(), OutputEqMode::Own);
+        assert!(differing(&cfg, f).is_empty());
+        let main = cfg.chain.eq.as_mut().unwrap();
+        main.tone = Some(ToneConfig {
+            bass_db: 2.0,
+            treble_db: 0.0,
+        });
+        main.left = Some(ChannelEq::default());
+        assert_eq!(chain(&cfg, f, 0).unwrap().eq, Some(profile));
+        let mut partial = f.clone();
+        partial.replace_eq = false;
+        assert_eq!(partial.eq_mode(), OutputEqMode::Custom);
+        assert_eq!(chain(&cfg, &partial, 0).unwrap().eq, cfg.chain.eq);
     }
 
     #[test]

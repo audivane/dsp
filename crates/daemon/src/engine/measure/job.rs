@@ -1,11 +1,19 @@
 //! The measurement job: what the control side builds and every device's
 //! thread reads.
 
+use super::OutputPairState;
 use audivane_protocol::ipc::MeasureChain;
 use std::sync::Arc;
 use std::sync::atomic::{
     AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
+
+const ARM_PENDING: u8 = 0;
+const ARM_CLAIMED: u8 = 1;
+const ARM_DISARMED: u8 = 2;
+const ROUTING_SHIFT: u32 = 2;
+const ARM_MASK: u8 = (1 << ROUTING_SHIFT) - 1;
+const ROUTING_MATCHES: u8 = (OutputPairState::Matching as u8) << ROUTING_SHIFT;
 
 /// Why the audio thread ended a measurement early.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +49,7 @@ pub enum MeasureFault {
     ChainSwap = 11,
     OverCeiling = 12,
     Precondition = 13,
+    OutputPair = 14,
 }
 
 impl MeasureFault {
@@ -59,6 +68,7 @@ impl MeasureFault {
             11 => Self::ChainSwap,
             12 => Self::OverCeiling,
             13 => Self::Precondition,
+            14 => Self::OutputPair,
             _ => Self::None,
         }
     }
@@ -89,6 +99,7 @@ impl MeasureFault {
             Self::Precondition => {
                 "the main device or calibration changed while the measurement was arming"
             }
+            Self::OutputPair => "the physical output pair did not match the confirmed routing",
             Self::ChainSwap => {
                 "a routed device's chain changed during the run (a chain swap: settings were edited)"
             }
@@ -207,6 +218,7 @@ pub struct MeasureDevice {
     /// The old PCM stream was dropped, so its queued samples cannot play.
     pub(crate) output_gone: AtomicBool,
     pub(super) chain_ready: AtomicBool,
+    pub(super) output_pair_state: AtomicU8,
     /// Its output frame carrying file frame 0 (`f64` bits; NaN unset).
     pub start_frame: AtomicU64,
     /// When that frame leaves the queue, `CLOCK_MONOTONIC_RAW` ns (0 unset).
@@ -256,6 +268,7 @@ impl MeasureDevice {
             done: AtomicBool::new(false),
             output_gone: AtomicBool::new(false),
             chain_ready: AtomicBool::new(false),
+            output_pair_state: AtomicU8::new(super::OutputPairState::Waiting as u8),
             start_frame: AtomicU64::new(f64::NAN.to_bits()),
             start_time_ns: AtomicU64::new(0),
             chain_frames: AtomicU64::new(0f64.to_bits()),
@@ -395,12 +408,14 @@ pub struct MeasureJob {
     pub ceiling: Option<i32>,
     pub(crate) expect_main: Option<String>,
     pub(crate) expect_calibration: Option<u64>,
+    pub(crate) output_pairs: Option<super::OutputPairGuard>,
     pub(crate) arm_guard: std::sync::OnceLock<super::ArmGuard>,
     pub devices: Vec<MeasureDevice>,
     /// The source frame file frame 0 plays at (`i64::MIN` until the
     /// master arms).
     pub s0: AtomicI64,
-    /// Pending, armed, or disarmed before either audio path could start.
+    /// The arm phase in the low bits and accepted routing in the high bits.
+    /// An edit and the master's arm CAS share this ordering point.
     arm_state: AtomicU8,
     /// Stop (the file fades out).
     pub cancel: Arc<AtomicBool>,
@@ -437,10 +452,11 @@ impl MeasureJob {
             ceiling: None,
             expect_main: None,
             expect_calibration: None,
+            output_pairs: None,
             arm_guard: std::sync::OnceLock::new(),
             devices,
             s0: AtomicI64::new(i64::MIN),
-            arm_state: AtomicU8::new(0),
+            arm_state: AtomicU8::new(ROUTING_MATCHES | ARM_PENDING),
             cancel: Arc::new(AtomicBool::new(false)),
             release: AtomicBool::new(false),
             released: AtomicBool::new(false),
@@ -456,14 +472,34 @@ impl MeasureJob {
 
     pub(super) fn try_arm(&self) -> bool {
         self.arm_state
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(
+                ROUTING_MATCHES | ARM_PENDING,
+                ROUTING_MATCHES | ARM_CLAIMED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok()
+    }
+
+    pub(crate) fn accepted_output_pairs(&self) -> OutputPairState {
+        OutputPairState::from_bits(self.arm_state.load(Ordering::Acquire) >> ROUTING_SHIFT)
+    }
+
+    pub(super) fn set_accepted_output_pairs(&self, state: OutputPairState) {
+        let bits = (state as u8) << ROUTING_SHIFT;
+        let _ = self
+            .arm_state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                Some((current & ARM_MASK) | bits)
+            });
     }
 
     pub(crate) fn disarm_unstarted(&self) -> bool {
         self.arm_state
-            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
-            != Err(1)
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current & ARM_MASK != ARM_CLAIMED).then_some((current & !ARM_MASK) | ARM_DISARMED)
+            })
+            .is_ok()
     }
 
     pub fn s0(&self) -> Option<u64> {

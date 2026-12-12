@@ -3,11 +3,13 @@
 
 import { IR_DIR, IR_FACTS, MOCK_APP_VERSION, clone } from "./fixtures";
 import { MockDaemon } from "./daemon";
+import type { Call } from "../generated/Call";
 import { convList } from "../../lib/chain";
 import { type IrInfo, type ParsedImpedance, type Transport, type TransportHandlers, DaemonError, ErrorCode } from "../transport";
 import { type KeysState, type MainViewMemory, type OsdPayload, type ShellEvent, type ShellView, type UiSettings, type WindowLabel, DEFAULT_UI_SETTINGS, snapVolumeStep } from "../shell";
+import { snapZoom } from "../../lib/appZoom";
 import type { DaemonEvent, EngineConfig, ResponseWindowRequest, Topic, UpsamplerConfig, UpsamplerResponse } from "../types";
-import type { OverlayData } from "../../lib/overlays";
+import type { OverlayData } from "../../lib/plot/overlays";
 
 /** Delays of the mock socket, in ms. */
 export interface MockLatency {
@@ -46,9 +48,12 @@ export class MockTransport implements Transport {
   }
 
   async call<T>(method: string, params?: unknown): Promise<T> {
-    if (method === "set_upsampler" && this.latency.build) return this.slowBuild<T>(params);
+    // Transport also speaks to older daemons. Keep its loose wire interface
+    // at this boundary and check the mock's dispatch against today's protocol.
+    const call = { method, params } as Call;
+    if (call.method === "set_upsampler" && this.latency.build) return this.slowBuild<T>(call);
     await new Promise((r) => setTimeout(r, this.latency.request));
-    const result = await this.daemon.handle(method, params === undefined ? undefined : clone(params));
+    const result = await this.daemon.handle(clone(call));
     if (this.latency.reply > 0) await new Promise((r) => setTimeout(r, this.latency.reply));
     return result as T;
   }
@@ -64,13 +69,13 @@ export class MockTransport implements Transport {
   }
 
   /** `set_upsampler` with [`MockLatency.build`]: designed, then applied, in turn. */
-  private slowBuild<T>(params: unknown): Promise<T> {
+  private slowBuild<T>(call: Extract<Call, { method: "set_upsampler" }>): Promise<T> {
     const build = this.latency.build ?? 0;
     const run = this.building.then(async () => {
       // Sent again unchanged (the app asking for the outcome): nothing to design.
-      const same = JSON.stringify(params) === JSON.stringify(this.daemon.config.chain.upsampler);
+      const same = JSON.stringify(call.params) === JSON.stringify(this.daemon.config.chain.upsampler);
       if (!same) await new Promise((r) => setTimeout(r, build));
-      return (await this.daemon.handle("set_upsampler", clone(params))) as T;
+      return (await this.daemon.handle(clone(call))) as T;
     });
     this.building = run.catch(() => undefined);
     const limit = this.latency.buildTimeout;
@@ -145,7 +150,7 @@ export class MockTransport implements Transport {
           if (this.latency.analysisTimeout) {
             throw new DaemonError(ErrorCode.TIMEOUT, "The engine did not answer in time.");
           }
-          const result = await this.daemon.handle("upsampler_response", clone(window ? { config, source_rate: sourceRate, window } : { config, source_rate: sourceRate }));
+          const result = await this.daemon.handle(clone({ method: "upsampler_response", params: { config, source_rate: sourceRate, window } }));
           if (this.latency.analysis === undefined && this.latency.reply > 0) {
             await new Promise((r) => setTimeout(r, this.latency.reply));
           }
@@ -293,7 +298,7 @@ export class MockTransport implements Transport {
     await new Promise((r) => setTimeout(r, this.latency.request));
     const step = snapVolumeStep(s.volume_step_db);
     const was = this.shell.settings.volume_keys;
-    this.shell.settings = { ...s, volume_step_db: step };
+    this.shell.settings = { ...s, volume_step_db: step, zoom: snapZoom(s.zoom) };
     if (s.volume_keys !== was) this.setKeys(s.volume_keys);
     const view = clone(this.shell);
     this.emitShell({ kind: "ui-settings", view });

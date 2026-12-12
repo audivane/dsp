@@ -1,0 +1,222 @@
+[
+  {
+    "name": "EQ allows frequencies over 100 kHz and Q over 100",
+    "call": { "method": "set_eq", "params": {"name": "Fixture", "version": 2, "preamp_db": 0, "linked_enabled": true, "bands": [{"kind": "peaking", "freq_hz": 1535999, "gain_db": 0, "q": 101, "enabled": true}]} },
+    "error": null
+  },
+  {
+    "name": "EQ rejects the exclusive frequency ceiling",
+    "call": { "method": "set_eq", "params": {"name": "Fixture", "version": 2, "preamp_db": 0, "linked_enabled": true, "bands": [{"kind": "peaking", "freq_hz": 1536000, "gain_db": 0, "q": 1, "enabled": true}]} },
+    "error": "freq_hz"
+  },
+  {
+    "name": "EQ rejects a zero frequency",
+    "call": { "method": "set_eq", "params": {"name": "Fixture", "version": 2, "preamp_db": 0, "linked_enabled": true, "bands": [{"kind": "peaking", "freq_hz": 0, "gain_db": 0, "q": 1, "enabled": true}]} },
+    "error": "freq_hz"
+  },
+  {
+    "name": "EQ rejects a zero Q",
+    "call": { "method": "set_eq", "params": {"name": "Fixture", "version": 2, "preamp_db": 0, "linked_enabled": true, "bands": [{"kind": "peaking", "freq_hz": 1000, "gain_db": 0, "q": 0, "enabled": true}]} },
+    "error": ".q"
+  },
+  {
+    "name": "EQ allows both gain limits",
+    "call": { "method": "set_eq", "params": {"name": "Fixture", "version": 2, "preamp_db": 60, "linked_enabled": true, "bands": [{"kind": "peaking", "freq_hz": 1000, "gain_db": -120, "q": 1, "enabled": true}, {"kind": "peaking", "freq_hz": 1000, "gain_db": 120, "q": 1, "enabled": true}]} },
+    "error": null
+  },
+  {
+    "name": "EQ validates gain on disabled bands",
+    "call": { "method": "set_eq", "params": {"name": "Fixture", "version": 2, "preamp_db": 0, "linked_enabled": true, "bands": [], "right": {"enabled": false, "preamp_db": 0, "bands": [{"kind": "peaking", "freq_hz": 1000, "gain_db": 120.01, "q": 1, "enabled": false}]}} },
+    "error": "gain_db"
+  },
+  {
+    "name": "EQ validates preamp on a disabled channel",
+    "call": { "method": "set_eq", "params": {"name": "Fixture", "version": 2, "preamp_db": 0, "linked_enabled": true, "bands": [], "left": {"enabled": false, "preamp_db": -120.01, "bands": []}} },
+    "error": "eq.left.preamp_db"
+  },
+  {
+    "name": "EQ accepts both tone limits",
+    "call": { "method": "set_eq", "params": {"name": "Fixture", "version": 2, "preamp_db": 0, "linked_enabled": true, "bands": [], "tone": {"bass_db": 6, "treble_db": -6}} },
+    "error": null
+  },
+  {
+    "name": "EQ rejects excess treble tone gain",
+    "call": { "method": "set_eq", "params": {"name": "Fixture", "version": 2, "preamp_db": 0, "linked_enabled": true, "bands": [], "tone": {"bass_db": 0, "treble_db": -6.01}} },
+    "error": "tone.treble_db"
+  },
+  {
+    "name": "EQ accepts a single tilt at its slope limit",
+    "call": { "method": "set_eq", "params": {"name": "Fixture", "version": 2, "preamp_db": 0, "linked_enabled": true, "bands": [], "tilt": {"enabled": false, "slope_db_per_oct": 6, "start_hz": 100, "end_hz": 200, "pivot": "start"}} },
+    "error": null
+  },
+  {
+    "name": "EQ rejects an orphan treble tilt",
+    "call": { "method": "set_eq", "params": {"name": "Fixture", "version": 2, "preamp_db": 0, "linked_enabled": true, "bands": [], "tilt_high": {"enabled": false, "slope_db_per_oct": 6, "start_hz": 100, "end_hz": 200, "pivot": "start"}} },
+    "error": "tilt_high needs tilt"
+  },
+  {
+    "name": "EQ checks the stored tilt slope before tolerance",
+    "call": { "method": "set_eq", "params": {"name": "Fixture", "version": 2, "preamp_db": 0, "linked_enabled": true, "bands": [], "tilt": {"enabled": false, "slope_db_per_oct": 6.0000000001, "start_hz": 100, "end_hz": 200, "pivot": "start"}} },
+    "error": "slope_db_per_oct"
+  },
+  {
+    "name": "Crossfeed accepts widths at the limit",
+    "call": { "method": "set_crossfeed", "params": {"width": 2, "width_corner_hz": 200} },
+    "error": null
+  },
+  {
+    "name": "Crossfeed checks preset cutoff even while disabled",
+    "call": { "method": "set_crossfeed", "params": {"mode": "bs2b_default", "enabled": false, "cutoff_hz": 299} },
+    "error": "crossfeed.cutoff_hz"
+  },
+  {
+    "name": "Crossfeed checks preset feed",
+    "call": { "method": "set_crossfeed", "params": {"mode": "bs2b_default", "feed_db": 15.01} },
+    "error": "crossfeed.feed_db"
+  },
+  {
+    "name": "Crossfeed checks the width while flat",
+    "call": { "method": "set_crossfeed", "params": {"width": 2.01} },
+    "error": "crossfeed.width"
+  },
+  {
+    "name": "Binaural crossfeed requires a path",
+    "call": { "method": "set_crossfeed", "params": {"mode": "binaural"} },
+    "error": "crossfeed.binaural_path"
+  },
+  {
+    "name": "Output accepts intermediate bit depths",
+    "call": { "method": "set_output", "params": {"bits": 18, "dither": "tpdf"} },
+    "error": null
+  },
+  {
+    "name": "Output rejects over 32 bits",
+    "call": { "method": "set_output", "params": {"bits": 33, "dither": "tpdf"} },
+    "error": "output.bits"
+  },
+  {
+    "name": "Rates accept an unlisted default and repeated allowed rates",
+    "call": { "method": "set_rate", "params": {"allowed_rates": [48000, 44100, 48000], "default_rate": 96000} },
+    "error": null
+  },
+  {
+    "name": "Rates reject unsupported graph rates",
+    "call": { "method": "set_rate", "params": {"allowed_rates": [48000, 32000], "default_rate": 48000} },
+    "error": "rate.allowed_rates"
+  },
+  {
+    "name": "Convolution safety accepts limits",
+    "call": { "method": "set_convolution_safety", "params": {"max_boost_db": 24, "binaural_max_boost_db": 30, "subsonic_hz": 5} },
+    "error": null
+  },
+  {
+    "name": "Convolution safety rejects excess binaural boost",
+    "call": { "method": "set_convolution_safety", "params": {"max_boost_db": 12, "binaural_max_boost_db": 30.01, "subsonic_hz": 20} },
+    "error": "convolution_safety.binaural_max_boost_db"
+  },
+  {
+    "name": "Disabled convolution matrix can omit IR paths",
+    "call": { "method": "set_convolution", "params": [{"enabled": false, "ir_path": "", "gain_db": 0, "matrix": [{"in": 0, "out": 1, "ir_path": "", "gain_db": 0}]}] },
+    "error": null
+  },
+  {
+    "name": "Enabled convolution matrix needs IR paths",
+    "call": { "method": "set_convolution", "params": [{"enabled": true, "ir_path": "", "gain_db": 0, "matrix": [{"in": 0, "out": 1, "ir_path": "", "gain_db": 0}]}] },
+    "error": "matrix[0].ir_path"
+  },
+  {
+    "name": "Disabled convolution matrix cannot repeat a route",
+    "call": { "method": "set_convolution", "params": [{"enabled": false, "ir_path": "", "gain_db": 0, "matrix": [{"in": 0, "out": 1, "ir_path": "", "gain_db": 0}, {"in": 0, "out": 1, "ir_path": "", "gain_db": 0}]}] },
+    "error": "given twice"
+  },
+  {
+    "name": "A follower can reset its period to the default",
+    "call": { "method": "set_follower", "params": {"device": "hw:CARD=USB,DEV=0", "period_ms": 0} },
+    "error": null
+  },
+  {
+    "name": "A follower rejects periods over the limit",
+    "call": { "method": "set_follower", "params": {"device": "hw:CARD=USB,DEV=0", "period_ms": 50.01} },
+    "error": "period_ms"
+  },
+  {
+    "name": "A follower rejects channel numbers above the protocol maximum",
+    "call": { "method": "set_follower", "params": {"device": "hw:CARD=USB,DEV=0", "output_channels": [0, 64]} },
+    "error": "output_channels"
+  },
+  {
+    "name": "Selected-apps routing allows an empty list",
+    "call": { "method": "set_routing_mode", "params": {"mode": "apps", "rules": []} },
+    "error": null
+  },
+  {
+    "name": "Routing rejects a whitespace-only app name",
+    "call": { "method": "set_routing_mode", "params": {"mode": "apps", "rules": [{"app": "  ", "sink": "dsp"}]} },
+    "error": "routing.rules[0].app"
+  },
+  {
+    "name": "A/B rejects crossfades above the limit",
+    "call": { "method": "ab_select", "params": {"side": "a", "crossfade_ms": 5001} },
+    "error": "crossfade_ms"
+  },
+  {
+    "name": "Preset names reject embedded control characters",
+    "call": {
+      "method": "set_config",
+      "params": {
+        "device": "hw:CARD=USB,DEV=0",
+        "formats": ["s32"],
+        "active_preset": "Bad\tName",
+        "quantum": 1024,
+        "rate": { "allowed_rates": [48000], "default_rate": 48000 },
+        "routing": { "mode": "system" },
+        "varispeed": { "enabled": false, "speed": 1, "ramp_ms": 200, "keep_pitch": false }
+      }
+    },
+    "error": "control characters"
+  },
+  {
+    "name": "Harmonics accepts positive Chebyshev drive",
+    "call": {
+      "method": "set_harmonics",
+      "params": {
+        "enabled": true,
+        "dc_block": true,
+        "devices": [
+          {"id": "source", "kind": "source", "channels": {"first": 0, "count": 2}, "inputs": [], "outputs": [{"id": "out", "level": "line", "nominal_peak_v": 2.8, "impedance_ohm": 0.0}]},
+          {"id": "amp", "kind": "amplifier", "channels": {"first": 0, "count": 2}, "inputs": [{"id": "in", "level": "line", "nominal_peak_v": 2.8, "impedance": {"kind": "resistor", "ohm": 100000}}], "outputs": [{"id": "out", "level": "line", "nominal_peak_v": 2.8, "impedance_ohm": 0.0}], "active_model": "approximation", "approximation": {"layers": [{"kind": "chebyshev", "enabled": true, "levels_db": [-60, -70, null, null, null, null, null, null], "signs": ["+", "-", "+", "+", "+", "+", "+", "+"], "drive_db": 24, "amount": 1}]}},
+          {"id": "load", "kind": "load", "channels": {"first": 0, "count": 2}, "inputs": [{"id": "in", "level": "line", "nominal_peak_v": 2.8, "impedance": {"kind": "resistor", "ohm": 100000}}], "outputs": [], "sections": [{"input": "in", "transfer": {"kind": "flat"}}]}
+        ],
+        "edges": [{"from": {"device": "source", "jack": "out"}, "to": {"device": "amp", "jack": "in"}}, {"from": {"device": "amp", "jack": "out"}, "to": {"device": "load", "jack": "in"}}]
+      }
+    },
+    "error": null
+  },
+  {
+    "name": "Harmonics rejects Chebyshev drive above 24 dB",
+    "call": {
+      "method": "set_harmonics",
+      "params": {
+        "enabled": true,
+        "dc_block": true,
+        "devices": [
+          {"id": "source", "kind": "source", "channels": {"first": 0, "count": 2}, "inputs": [], "outputs": [{"id": "out", "level": "line", "nominal_peak_v": 2.8, "impedance_ohm": 0.0}]},
+          {"id": "amp", "kind": "amplifier", "channels": {"first": 0, "count": 2}, "inputs": [{"id": "in", "level": "line", "nominal_peak_v": 2.8, "impedance": {"kind": "resistor", "ohm": 100000}}], "outputs": [{"id": "out", "level": "line", "nominal_peak_v": 2.8, "impedance_ohm": 0.0}], "active_model": "approximation", "approximation": {"layers": [{"kind": "chebyshev", "enabled": true, "levels_db": [-60, -70, null, null, null, null, null, null], "signs": ["+", "-", "+", "+", "+", "+", "+", "+"], "drive_db": 24.01, "amount": 1}]}},
+          {"id": "load", "kind": "load", "channels": {"first": 0, "count": 2}, "inputs": [{"id": "in", "level": "line", "nominal_peak_v": 2.8, "impedance": {"kind": "resistor", "ohm": 100000}}], "outputs": [], "sections": [{"input": "in", "transfer": {"kind": "flat"}}]}
+        ],
+        "edges": [{"from": {"device": "source", "jack": "out"}, "to": {"device": "amp", "jack": "in"}}, {"from": {"device": "amp", "jack": "out"}, "to": {"device": "load", "jack": "in"}}]
+      }
+    },
+    "error": "drive_db"
+  },
+  {
+    "name": "A/B allows a manual offset at the limit",
+    "call": { "method": "set_ab", "params": {"b": {"patch": {}}, "level": {"mode": "manual", "offset_db": -60}} },
+    "error": null
+  },
+  {
+    "name": "A/B rejects fixed headroom above the limit",
+    "call": { "method": "set_ab", "params": {"b": {"patch": {}}, "headroom": {"mode": "fixed", "db": 12.01}} },
+    "error": "ab.headroom"
+  }
+]

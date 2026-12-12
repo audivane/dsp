@@ -9,7 +9,7 @@ use super::{
 };
 use crate::lifecycle::BypassNote;
 use crate::sink_volume::{SinkVolumeRequest, SinkVolumeView};
-use crate::varispeed_rt::VarispeedHold;
+use crate::varispeed::rt::VarispeedHold;
 use audivane_protocol::ipc::EngineState;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -47,11 +47,21 @@ pub trait DriverHandle: Sized + Send + Sync + 'static {
         before_release: Option<ReleaseHook>,
     ) -> Result<Self, Self::Error>;
     fn snapshot(&self) -> EngineDriverSnapshot;
+    fn open_endpoint_id(&self) -> Option<std::sync::Arc<str>> {
+        None
+    }
     fn direct_precision_limited(&self) -> bool {
         false
     }
     fn windows_endpoint_status(&self) -> Option<audivane_protocol::ipc::WindowsEndpointStatus> {
         None
+    }
+    /// Windows: hear this input instead of the one playing.
+    fn play_windows_input(
+        &self,
+        _sink: audivane_protocol::ipc::SinkChoice,
+        _source: audivane_protocol::ipc::WindowsInputSource,
+    ) {
     }
     fn update_config(&self, config: EngineDriverConfig, force_reopen: bool);
     fn release_device(&self) -> Result<(), Self::Error>;

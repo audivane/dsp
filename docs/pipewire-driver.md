@@ -1,7 +1,13 @@
 # PipeWire driver mode
 
 Audivane DSP drives the PipeWire audio graph directly from the output DAC's
-ALSA hardware clock (`crates/io-alsa`, `crates/io-pw`).
+ALSA hardware clock (`crates/io-alsa`, `crates/io-pw`). The PipeWire loop
+handles readiness and reconnect in
+[`pw/loop.rs`](../crates/io-pw/src/engine_driver/pw/loop.rs).
+[`pw/session.rs`](../crates/io-pw/src/engine_driver/pw/session.rs) owns
+the connection, sink streams and clock settings, and
+[`pw/registry.rs`](../crates/io-pw/src/engine_driver/pw/registry.rs) handles
+discovery and stream registration.
 
 ## Driver architecture
 
@@ -42,7 +48,8 @@ client matches the graph rate.
 
 Triggering `pw_stream_trigger_process()` before the previous cycle completes
 causes PipeWire's profiler to count cycle errors (`pw-top ERR`).
-[`rt.rs`](../crates/io-pw/src/engine_driver/rt.rs) avoids overlap:
+The [real-time loop](../crates/io-pw/src/engine_driver/rt) avoids overlap
+through priming and steady playback:
 
 - During prefill (`!alsa_running`), each trigger waits synchronously on an
   `eventfd` (`data_efd`) and a `cycles_completed` atomic before firing the next
@@ -72,7 +79,7 @@ When a client stops or reaches EOF (for example `pw-play`), PipeWire moves
 `!want_active` would truncate the final ~4096 frames still queued in the `rtrb`
 ring, DSP stages and ALSA DMA buffer.
 
-`drain_alsa_tail()` in `engine_driver/rt_graph.rs` flushes remaining ring audio
+`drain_alsa_tail()` in `engine_driver/rt/graph.rs` flushes remaining ring audio
 to ALSA, then feeds silence through DSP for the remaining internal tail:
 varispeed tail, multi-device alignment line and `chain_tail_frames`
 (`Chain::tail_out_frames`: upsampler, convolution and limiter look-ahead delay
@@ -116,9 +123,10 @@ error.
 - **Manual ALSA start:** Setting `sw_params.set_start_threshold(buffer_frames)`
   causes ALSA to auto-start on the final prefill write, making an explicit
   `snd_pcm_start()` fail with `EBADFD (-77)`.
-  [`pcm.rs`](../crates/io-alsa/src/pcm.rs) sets
-  `swp.set_start_threshold(swp.get_boundary()?)` and guards
-  `AlsaOutput::start()` on `self.pcm.state() != State::Running`.
+  [PCM negotiation](../crates/io-alsa/src/pcm/negotiate.rs) sets the
+  threshold to the ALSA boundary to disable auto-start.
+  [`AlsaOutput::start()`](../crates/io-alsa/src/pcm/output.rs) checks whether
+  the PCM is already running.
 - **Real-time scheduling:** `audivane-alsa-rt` sets `RLIMIT_RTTIME` to
   `RTTimeUSecMax` and calls `org.freedesktop.RealtimeKit1.MakeThreadRealtime`
   to promote to `SCHED_RR` priority 20, falling back to normal scheduling if
@@ -126,8 +134,8 @@ error.
 
 ## Spike measurements
 
-Verified unattended against ALSA loopback (`hw:Loopback,0,0` playback,
-`hw:Loopback,1,0` capture) with PipeWire 1.6.8 and WirePlumber:
+The driver-mode spike used the playback and capture sides of ALSA loopback
+with PipeWire 1.6.8 and WirePlumber.
 
 | Test | Setup | Result |
 | --- | --- | --- |
@@ -186,10 +194,9 @@ retiring stale holds (`BypassHeld::retire`, matched against
 PipeWire `core.sync` teardown and `ReserveDevice1` release finish.
 `acquire_device()` serializes behind pending teardown and waits for
 `RtEvent::Resumed` (returning an error on timeout). Cross-card switches close
-and release card A before reserving card B; same-card substream changes (for
-example `hw:Loopback,0,0` to `hw:Loopback,0,1`) keep the card reservation. Open
-or reserve failures transition to `EngineState::Error` without retaining the
-old device.
+and release card A before reserving card B. A same-card substream change
+keeps the card reservation. Open or reserve failures transition to
+`EngineState::Error` and release the old device.
 
 `RatioNegotiator` and `ReleaseHook` carry their target device. If config moves
 to another device while an open is in flight (`NegotiatedChain::superseded`),
@@ -205,7 +212,10 @@ to `Idle` and retries when `UpdateConfig` arrives.
 sink's `node.latency`). Original values persist atomically (`tmp`, `fsync`,
 `rename`) to `$XDG_RUNTIME_DIR/audivane-dsp/settings-restore.json` before
 modification, recovering after `SIGKILL` on next startup and restoring only
-keys still owned on teardown so external edits are preserved.
+keys still owned on teardown so external edits are preserved. Teardown
+suppresses further clock-policy writes and fences pending snapshot callbacks.
+If a reconnect times out while registering sinks on a live connection, that
+session attempts the same clock-policy restore before reporting the failure.
 
 ### Bounded `SynchronizedIo` quiesce and zero-drop RT recycling
 
@@ -215,7 +225,9 @@ on stall. `DaemonProcessor`
 ([`processor`](../crates/daemon/src/engine/processor/mod.rs)) receives new
 chains on `swap_rx`, holds up to 4 retired chains in an RT-owned
 `recycle_stash` if `recycle_tx` is full, and pauses popping `swap_rx` rather
-than dropping memory on the RT thread.
+than dropping memory on the RT thread. Control events use the separate
+bounded ring and a [16-entry RT stash](../crates/io-pw/src/engine_driver/rt/event_stash.rs)
+with allocation-free overflow handling.
 
 ### Chain warm-up and swap cost
 
@@ -266,5 +278,7 @@ block. `DriverGapCounters` tracks zero-block telemetry (`direct_zero_buffers`,
 `direct_drained_prime`, `_idle` and `_unused`, `stream_starts_*` and
 `stream_pauses_*`, and `reopens`, `resumes` and `rate_switches`.
 
-Repro: `tests/stress/direct_start.sh 30` (fresh rig, 44.1 kHz rate switch and
-Direct playback per iteration under CPU load).
+`tests/stress/direct_start.sh 30` starts a fresh rig, switches to 44.1 kHz
+and checks Direct playback under CPU load on each iteration. The script
+builds with `pipewire-test-faults` when `AUDIVANE_TEST_STALL_MS` or
+`AUDIVANE_TEST_UNPLUG` is set. An ordinary build excludes those hooks.

@@ -26,22 +26,32 @@ impl Service {
     }
 
     /// `bundle_load`: read and check the manifest, then install it as one
-    /// config edit (validated, CPU-admitted, applied, persisted); on any
-    /// error nothing changes. The reply is the calibration's status, the
-    /// load's own warnings added to `warnings`.
+    /// config edit. Validation checks the limit after replacement has freed
+    /// any old slots. On error nothing changes. The reply includes the
+    /// calibration status and any warnings from the load.
     pub(super) fn bundle_load(&self, path: &str) -> Result<Value, RpcError> {
         let _mutation = self.lock_mutation();
         let current = self.config();
         let loaded =
             crate::control::calibration::read(path, &current, crate::engine::DEFAULT_CHANNELS)
                 .map_err(|e| invalid_params(format!("bundle_load: {e}")))?;
-        let cal = loaded.calibration.clone();
+        let mut cal = loaded.calibration.clone();
+        let cards = self.cards_if(
+            !cal.followers.is_empty()
+                && current
+                    .calibration
+                    .as_ref()
+                    .is_some_and(|old| !old.followers.is_empty()),
+        );
+        crate::control::calibration::bind_replacement(&mut cal, &current, &cards)
+            .map_err(|e| invalid_params(format!("bundle_load: nothing changed: {e}")))?;
         let master_db = self.master_level_db(&current);
         let cfg = self
             .edit_locked_kind(
                 |cfg| crate::control::calibration::install(cfg, cal, master_db),
                 None,
                 ApplyKind::CalibrationReload,
+                |_| {},
             )
             .map_err(|e| RpcError {
                 code: e.code,
@@ -133,8 +143,8 @@ impl Service {
     /// `bundle_enable`: the loaded calibration on or off, as one config
     /// edit: off, its items are placed disabled and each calibrated
     /// follower is muted at runtime (its own `enabled` kept); on, they play
-    /// again. The guards hold the edit (a level raised while off can be over
-    /// the cap, and then nothing changes). The reply is the calibration's
+    /// again if enabled individually. Parked parts block switching on, and
+    /// returning parts stay muted. The reply is the calibration's
     /// status, the guards' warnings in `notes`.
     pub(super) fn bundle_enable(&self, on: bool) -> Result<Value, RpcError> {
         let _mutation = self.lock_mutation();

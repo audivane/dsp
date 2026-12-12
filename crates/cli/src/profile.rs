@@ -19,7 +19,7 @@ pub fn load(path: &Path) -> Result<EqProfile> {
             .with_context(|| format!("cannot parse JSON profile {}", path.display()))?;
         return Ok(profile);
     }
-    let parsed = audivane_dsp_core::eq_apo::parse(&text)
+    let parsed = audivane_dsp_core::eq::apo::parse(&text)
         .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
     for warning in &parsed.warnings {
         eprintln!("{}: {warning}", path.display());

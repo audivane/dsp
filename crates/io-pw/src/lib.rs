@@ -15,9 +15,7 @@ pub mod sink_volume;
 
 // The hardware-free half lives in `audivane-io-core`; re-exported under the
 // old paths.
-pub use audivane_io_core::{
-    lifecycle, rate_arbiter, rate_caps, varispeed_loop, varispeed_rt, varispeed_sched,
-};
+pub use audivane_io_core::{lifecycle, rate_arbiter, rate_caps};
 
 pub use engine_driver::{
     BypassNotifier, DriverGapCounters, DriverWaker, DspLanding, EngineAudioProcessor,

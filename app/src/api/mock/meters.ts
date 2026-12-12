@@ -1,6 +1,6 @@
 // Meters and spectrum, simulated at 30 Hz.
 
-import { profileChannelResponseDb } from "../../lib/eqmath";
+import { profileChannelResponseDb } from "../../lib/eq/eqmath";
 import type { Meters, Spectrum } from "../types";
 import type { MockDaemon } from "./daemon";
 

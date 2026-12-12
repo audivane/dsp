@@ -1,10 +1,9 @@
 //! Commands for daemon requests, the engine's systemd service, overlay
-//! files, EQ maths and impedance imports.
+//! files and impedance imports.
 
 use super::shared::AppState;
 use crate::client::CallError;
-use crate::{eq, irinfo, overlays, systemd};
-use audivane_protocol::Band;
+use crate::{irinfo, overlays, systemd};
 use serde_json::Value;
 use tauri::{State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
@@ -118,23 +117,6 @@ pub(crate) async fn overlay_delete(name: String) -> Result<(), CallError> {
         code: -32603,
         message: e.to_string(),
     })?
-}
-
-/// Same maths as the engine (dsp-core). The webview draws with an identical
-/// TS port; this is here for exact checks.
-#[tauri::command]
-pub(crate) fn eq_response(
-    bands: Vec<Band>,
-    preamp_db: f64,
-    sample_rate: f64,
-    freqs: Vec<f64>,
-) -> Vec<f64> {
-    eq::response_db(&bands, preamp_db, sample_rate, &freqs)
-}
-
-#[tauri::command]
-pub(crate) fn eq_auto_preamp(bands: Vec<Band>, sample_rate: f64) -> f64 {
-    eq::auto_preamp_db(&bands, sample_rate)
 }
 
 /// An impedance curve parsed from text (REW, ZMA, CSV), for the harmonics

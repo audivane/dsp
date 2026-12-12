@@ -4,9 +4,10 @@ import type { AppStore } from "../store";
 import type { KeyAction, OsdPayload } from "../../api/shell";
 import { DaemonError, ErrorCode, isUnknownMethod } from "../../api/transport";
 import type { Status, VolumeConfig, VolumeStatus } from "../../api/types";
-import { keyPatch, osdPayload } from "../../lib/volumeKeys";
-import { guardRiseLimit, volumeSettingsProblem } from "../../lib/volumeSettings";
-import { errorText, stash } from "../shared";
+import { type Throttle, throttleLatest } from "../../lib/throttle";
+import { keyPatch, osdPayload } from "../../lib/volume/volumeKeys";
+import { guardRiseLimit, volumeSettingsProblem } from "../../lib/volume/volumeSettings";
+import { errorText, stash, VOLUME_INTERVAL_MS } from "../shared";
 import type { VolumeDraft } from "../types";
 
 /** What a volume control shows: the level and the level state it came
@@ -79,6 +80,28 @@ interface VolumeBase {
  *  revision. A daemon that predates them gets no volume writes. */
 export function volumeWritable(v: VolumeStatus | null | undefined): v is VolumeStatus & VolumeBase {
   return !!v && typeof v.instance === "string" && v.instance.length > 0 && typeof v.revision === "number";
+}
+
+export class VolumeGestureState {
+  readonly throttle: Throttle<VolumeJob>;
+  /** The chain whose throttled value is pending, if any. */
+  throttleChain: VolumeChain | null = null;
+  /** The value in the throttle, if any. */
+  pending: VolumeJob | null = null;
+  /** The chain the shown draft belongs to. */
+  draftChain: VolumeChain | null = null;
+  /** The last gesture begun: what a change without a gesture continues. */
+  last: Gesture | null = null;
+  seq = 0;
+  refreshing = false;
+
+  constructor(store: AppStore) {
+    this.throttle = throttleLatest((job) => {
+      this.throttleChain = null;
+      this.pending = null;
+      store.sendVolume(job);
+    }, VOLUME_INTERVAL_MS);
+  }
 }
 
 export const volumeMethods = {
@@ -157,7 +180,7 @@ export const volumeMethods = {
     const v = this.state.status?.volume;
     if (!this.state.volumeFresh || !volumeWritable(v)) return null;
     const epoch = this.state.connEpoch;
-    const chain = this.volDraftChain;
+    const chain = this.volumeGestures.draftChain;
     if (this.state.volumeDraft && chain && !chain.dead && chain.epoch === epoch) {
       return { level: this.state.volumeDraft, from: chain, epoch };
     }
@@ -168,26 +191,55 @@ export const volumeMethods = {
     };
   },
 
+  /** Begin a gesture from what a control rendered (`view`), captured when
+   *  the gesture starts (pointer-down, the first wheel step, a key or a
+   *  click), even if its value never changes. Null when there is nothing
+   *  to write from. */
+  beginVolumeGesture(this: AppStore, view: VolumeView | null = this.volumeView()): VolumeGesture | null {
+    if (!view || view.epoch !== this.state.connEpoch) return null;
+    const gestures = this.volumeGestures;
+    let chain: VolumeChain;
+    if (isBase(view.from)) {
+      chain = { id: ++gestures.seq, epoch: view.epoch, base: { ...view.from }, dead: false, jobs: 0, held: new Set() };
+    } else {
+      if (view.from.dead) return null;
+      chain = view.from;
+    }
+    const g: Gesture = { id: ++gestures.seq, chain, start: { ...view.level }, edits: {}, written: {}, done: false };
+    gestures.last = g;
+    return g;
+  },
+
   /** A connection change ends every volume gesture; the sliders remount on
    *  the new epoch, so the old pointer is gone. */
   endVolumeGesture() {
-    this.volThrottle.cancel();
-    this.volThrottleChain = null;
-    this.volPending = null;
-    this.volDraftChain = null;
-    this.volLast = null;
+    const gestures = this.volumeGestures;
+    gestures.throttle.cancel();
+    gestures.throttleChain = null;
+    gestures.pending = null;
+    gestures.draftChain = null;
+    gestures.last = null;
     this.set({ volumeDraft: null, connEpoch: this.state.connEpoch + 1, volumeFresh: false });
+  },
+
+  flushVolumeThrottle() {
+    const { throttle } = this.volumeGestures;
+    if (throttle.pending) throttle.flush();
+  },
+
+  volumeThrottlePending(): boolean {
+    return this.volumeGestures.throttle.pending;
   },
 
   /** True while `chain` has a change on its way or a gesture held. */
   chainBusy(chain: VolumeChain) {
-    return chain.jobs > 0 || chain.held.size > 0 || this.volThrottleChain === chain;
+    return chain.jobs > 0 || chain.held.size > 0 || this.volumeGestures.throttleChain === chain;
   },
 
   /** Once its chain is idle, the draft gives way to the reported level. */
   settleVolume(chain: VolumeChain) {
-    if (this.volDraftChain === chain && !this.chainBusy(chain)) {
-      this.volDraftChain = null;
+    if (this.volumeGestures.draftChain === chain && !this.chainBusy(chain)) {
+      this.volumeGestures.draftChain = null;
       this.set({ volumeDraft: null });
     }
   },
@@ -198,13 +250,14 @@ export const volumeMethods = {
   refuseChain(chain: VolumeChain) {
     if (chain.dead) return;
     chain.dead = true;
-    if (this.volThrottleChain === chain) {
-      this.volThrottle.cancel();
-      this.volThrottleChain = null;
-      this.volPending = null;
+    const gestures = this.volumeGestures;
+    if (gestures.throttleChain === chain) {
+      gestures.throttle.cancel();
+      gestures.throttleChain = null;
+      gestures.pending = null;
     }
-    if (this.volDraftChain === chain) {
-      this.volDraftChain = null;
+    if (gestures.draftChain === chain) {
+      gestures.draftChain = null;
       this.set({ volumeDraft: null });
     }
     this.set({ volumeFresh: false });
@@ -216,7 +269,7 @@ export const volumeMethods = {
   sendVolume(job: VolumeJob) {
     const { chain } = job;
     chain.jobs++;
-    void this.queue
+    void this.controlsQueue
       .latest(
         `volume:${chain.id}`,
         job,
@@ -258,8 +311,9 @@ export const volumeMethods = {
    *  again with a bounded backoff, so the controls never stay disabled
    *  while the daemon answers. Stops for a daemon without revisions. */
   async refreshVolume() {
-    if (this.volumeRefreshing) return;
-    this.volumeRefreshing = true;
+    const gestures = this.volumeGestures;
+    if (gestures.refreshing) return;
+    gestures.refreshing = true;
     try {
       let delay = 50;
       while (this.state.conn === "up" && !this.state.volumeFresh) {
@@ -276,7 +330,7 @@ export const volumeMethods = {
         delay = Math.min(delay * 2, 1000);
       }
     } finally {
-      this.volumeRefreshing = false;
+      gestures.refreshing = false;
     }
   },
 
@@ -288,9 +342,10 @@ export const volumeMethods = {
    * was refused, or there is nothing to write from).
    */
   setVolume(patch: Partial<VolumeDraft>, mode: "drag" | "commit" = "commit", gesture?: VolumeGesture | null): boolean {
+    const gestures = this.volumeGestures;
     let g = gesture as Gesture | null | undefined;
     if (g === undefined) {
-      const last = this.volLast;
+      const last = gestures.last;
       g = last && !last.done && last.chain.epoch === this.state.connEpoch ? last : (this.beginVolumeGesture() as Gesture | null);
     }
     if (!g) return false;
@@ -323,25 +378,25 @@ export const volumeMethods = {
       // A release whose final step is still in the throttle sends it now,
       // ahead of anything queued after the release (once: the throttle
       // holds it only once).
-      if (mode === "commit" && this.volThrottleChain === chain) this.volThrottle.flush();
+      if (mode === "commit" && gestures.throttleChain === chain) gestures.throttle.flush();
       this.settleVolume(chain);
       return true;
     }
     g.written = { ...g.written, ...changed };
     // Another chain's pending value goes out first, on its own base.
-    if (this.volThrottleChain && this.volThrottleChain !== chain) this.volThrottle.flush();
+    if (gestures.throttleChain && gestures.throttleChain !== chain) gestures.throttle.flush();
     // The draft is what is shown plus this change; other gestures' fields
     // stay as they are.
     const shown = this.volumeView()?.level ?? g.start;
-    this.volDraftChain = chain;
+    gestures.draftChain = chain;
     this.set({ volumeDraft: { ...shown, ...changed } });
     // A pending value of this chain is merged with, not replaced by, this
     // one: each carries only its own fields.
-    const v = this.volThrottleChain === chain && this.volPending ? { ...this.volPending.v, ...changed } : changed;
-    this.volThrottleChain = chain;
-    this.volPending = { chain, v };
-    this.volThrottle.push(this.volPending);
-    if (mode === "commit") this.volThrottle.flush();
+    const v = gestures.throttleChain === chain && gestures.pending ? { ...gestures.pending.v, ...changed } : changed;
+    gestures.throttleChain = chain;
+    gestures.pending = { chain, v };
+    gestures.throttle.push(gestures.pending);
+    if (mode === "commit") gestures.throttle.flush();
     return true;
   },
 

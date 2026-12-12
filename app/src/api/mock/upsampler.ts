@@ -1,15 +1,15 @@
 // Upsampling: the mock's filter design model, response plots and rate admissions.
 
 import { MOCK_LIMITS } from "./fixtures";
-import { bandRate, chainMaxBlock, upsamplerEngineBlock } from "../../lib/filterDesign";
-import { catalogueDesign } from "../mockCatalogue";
-import { kaiserAttenuationDb, nyquistStopCutoff } from "../../lib/upsamplerLimits";
+import { bandRate, chainMaxBlock, upsamplerEngineBlock } from "../../lib/upsampling/filterDesign";
+import { catalogueDesign } from "./mockCatalogue";
+import { kaiserAttenuationDb, nyquistStopCutoff } from "../../lib/upsampling/upsamplerLimits";
 import { modelPreset, outRate } from "./model";
-import { presetCutoffFraction, presetEntry, presetRationalTaps, presetTapsPerInput, rationalPipelines } from "../../lib/filterPresets";
-import { rateAdmissions } from "../../lib/cpuBudget";
-import { resolveRateRatio } from "../../lib/upsamplerRate";
-import { type LegacyUpsampler, RECOMMENDED_PRESET, fromUpsamplerConfig } from "../../lib/upsamplerAdapter";
-import { type MockCheckContext, bandPassbandEnd, checkDesign as mockCheckDesign, designFallbacks as mockDesignFallbacks } from "../mockDesignCheck";
+import { presetCutoffFraction, presetEntry, presetRationalTaps, presetTapsPerInput, rationalPipelines } from "../../lib/upsampling/filterPresets";
+import { rateAdmissions } from "./cpuBudget";
+import { resolveRateRatio } from "../../lib/upsampling/upsamplerRate";
+import { type LegacyUpsampler, RECOMMENDED_PRESET, fromUpsamplerConfig } from "./upsamplerAdapter";
+import { type MockCheckContext, bandPassbandEnd, checkDesign as mockCheckDesign, designFallbacks as mockDesignFallbacks } from "./mockDesignCheck";
 import type { DesignPlan, FilterDesign, FilterPhase, FilterPreset, RateAdmission, RateRatio, UpsamplerConfig, UpsamplerResponse } from "../types";
 import type { MockDaemon } from "./daemon";
 
