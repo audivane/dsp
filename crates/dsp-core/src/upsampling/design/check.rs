@@ -140,8 +140,75 @@ pub fn check_all(d: &FilterDesign) -> Vec<FieldError> {
             }
         },
         FilterDesign::Cascade(_) | FilterDesign::Interpolator(_) => {}
+        FilterDesign::TunableCascade(t) => tunable(&mut c, t),
     }
     c.errors
+}
+
+/// The passband end range of a tunable stage, fraction of its input
+/// Nyquist.
+pub const TUNABLE_PASSBAND_END: (f64, f64) = (0.5, 0.98);
+/// The pinned passband end range of a tunable stage, Hz.
+pub const TUNABLE_PASSBAND_END_HZ: (f64, f64) = (1_000.0, 750_000.0);
+/// The image depth range of a tunable stage, dB.
+pub const TUNABLE_STOP_DB: (f64, f64) = (60.0, 140.0);
+/// The order range of a recursive tunable stage.
+pub const TUNABLE_ORDER: (usize, usize) = (2, 32);
+/// The ripple range of a recursive tunable stage, dB.
+pub const TUNABLE_RIPPLE_DB: (f64, f64) = (0.001, 0.1);
+
+fn tunable(c: &mut Checker, t: &super::TunableCascade) {
+    use super::TunableStage as S;
+    let max = audivane_protocol::design::TUNABLE_MAX_STAGES;
+    if !(1..=max).contains(&t.stages.len()) {
+        c.fail(
+            "stages",
+            format!(
+                "needs 1 to {max} x2 stages, one per doubling of the rate (got {})",
+                t.stages.len()
+            ),
+        );
+    }
+    for (i, row) in t.stages.iter().enumerate() {
+        let p = |f: &str| format!("stages[{i}].{f}");
+        let (pe, hz, stop) = match *row {
+            S::Fixed { .. } => continue,
+            S::Kaiser {
+                passband_end,
+                passband_end_hz,
+                stop_db,
+                ..
+            } => (passband_end, passband_end_hz, stop_db),
+            S::Elliptic {
+                order,
+                passband_end,
+                passband_end_hz,
+                ripple_db,
+                stop_db,
+            }
+            | S::InverseChebyshev {
+                order,
+                passband_end,
+                passband_end_hz,
+                ripple_db,
+                stop_db,
+            } => {
+                c.count(
+                    &p("order"),
+                    order as usize,
+                    TUNABLE_ORDER.0,
+                    TUNABLE_ORDER.1,
+                );
+                c.range(&p("ripple_db"), ripple_db, TUNABLE_RIPPLE_DB);
+                (passband_end, passband_end_hz, stop_db)
+            }
+        };
+        c.range(&p("passband_end"), pe, TUNABLE_PASSBAND_END);
+        if let Some(hz) = hz {
+            c.range(&p("passband_end_hz"), hz, TUNABLE_PASSBAND_END_HZ);
+        }
+        c.range(&p("stop_db"), stop, TUNABLE_STOP_DB);
+    }
 }
 
 /// The field a refusal of `d` is about, as a [`FieldError`]: a bound's
@@ -159,6 +226,7 @@ pub fn refusal(e: &super::DesignError, d: &FilterDesign) -> FieldError {
         }) => "design.lobes",
         FilterDesign::Kernel(_) => "design.length",
         FilterDesign::BlockFft(_) => "design.block",
+        FilterDesign::TunableCascade(_) => "design.stages",
         _ => "design",
     };
     let optimal = matches!(

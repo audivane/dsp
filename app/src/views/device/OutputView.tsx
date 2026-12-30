@@ -8,7 +8,9 @@ import { Seg } from "../../components/Seg";
 import { ClipWarning } from "../../components/ClipWarning";
 import { DITHERS, ditherInfo, ditherRateWarning } from "../../lib/effects";
 import { PresetControl } from "../../components/PresetMenu";
-import { onWindows } from "../../lib/platform";
+import { windowsEngine } from "../../lib/device/windowsEngine";
+import { Hint } from "../../components/Hint";
+import { isEngineUi } from "../../lib/engineUi";
 
 const ORIGINAL_DITHERS: readonly DitherKind[] = ["none", "tpdf", "shaped"];
 
@@ -18,6 +20,9 @@ export function OutputView() {
   const negotiated = useApp((s) => s.status?.format ?? null);
   const caps = useApp((s) => s.status?.device_caps ?? null);
   const outputRate = useApp((s) => s.status?.output_rate ?? null);
+  const browser = isEngineUi(useApp((s) => s.transport));
+  // Keep-awake is a Linux engine option; any Windows engine hides it.
+  const win = useApp((s) => windowsEngine(s.status)) && !browser;
   const statusDitherBits = useApp((s) => s.status?.dither_bits ?? null);
   const ab = useApp((s) => s.config?.ab ?? null);
   const [cmpBits, setCmpBits] = useState<number | null>(null);
@@ -44,8 +49,6 @@ export function OutputView() {
       return [d.kind, d.label, unavailable ? "This engine version does not have this dither. Update the engine." : d.text + (d.rateNote ? ` ${d.rateNote}` : ""), unavailable];
     });
   const rateWarning = ditherRateWarning(out.dither, outputRate);
-  // The newer modes run the quantizer on their own (control-plane.md, "Output format and dither").
-  const explicit = !ORIGINAL_DITHERS.includes(out.dither);
   const preferred = cfg.formats[0] ?? null;
   // Formats the device takes at no rate at all are greyed out.
   const fmtOption = (f: SampleFormat, text: string, title: string): [SampleFormat, string, string, boolean] =>
@@ -64,7 +67,7 @@ export function OutputView() {
       ? [bits, text, `${title} Not available: the DAC format in use (${fmtSampleFormat(negotiated)}) carries ${maxBits} bits.`, true]
       : [bits, text, title, false];
   return (
-    <section className="view" aria-labelledby="out-title">
+    <section className="view stack-rows" aria-labelledby="out-title">
       <div className="view-head">
         <h1 id="out-title">Output</h1>
         {isComparingOut && runningOut?.bits !== undefined && runningOut?.dither !== undefined && (
@@ -83,45 +86,47 @@ export function OutputView() {
       </div>
       <ClipWarning />
       <div className="panel">
-        <div className="row">
-          <span className="k" title="The sample format the engine asks the DAC for. The first one the DAC accepts is used.">
-            DAC format
-          </span>
-          <Seg<SampleFormat>
-            label="Preferred DAC format"
-            value={cfg.formats[0] ?? null}
-            onChange={(f) => st.setPreferredFormat(f)}
-            options={[
-              fmtOption("s32", "S32", "32-bit samples in 4 bytes. Most USB DACs take this; many convert only the top 24 bits."),
-              fmtOption("s24", "S24", "24-bit samples padded into 4 bytes (24 bits of audio, 8 unused)."),
-              fmtOption("s24_3", "S24 3-byte", "24-bit samples packed into 3 bytes. Some older USB DACs only accept this."),
-              fmtOption("s16", "S16", "16-bit samples (CD resolution). Use only for DACs that offer nothing better."),
-            ]}
-          />
-          <span className="hint">
-            In use: {fmtSampleFormat(negotiated)}
-            {used !== null && negotiated && used < formatBits(negotiated) ? `, the DAC converts ${used} of its ${formatBits(negotiated)} bits` : ""}
-            {used !== null && negotiated && used >= formatBits(negotiated) ? `, all ${used} bits used` : ""}
-            {whyNot ? ` (${whyNot})` : ""}
-          </span>
-        </div>
-        {!onWindows() && cfg.outputs?.keep_dac_awake !== undefined && (
+        {browser ? (
           <div className="row">
-            <label className="k" htmlFor="keep-dac-awake">Keep DACs awake</label>
+            <Hint className="k" text="The browser mixer takes 32-bit float samples; the system's own output depth follows it. The engine's bit depth and dither below still apply before the mixer." name="About Format">
+              Format
+            </Hint>
+            <span className="mono">32-bit float (24-bit)</span>
+          </div>
+        ) : (
+          <div className="row">
+            <Hint className="k" text="The sample format the engine asks the DAC for. The first one the DAC accepts is used." name="About DAC format">
+              DAC format
+            </Hint>
+            <Seg<SampleFormat>
+              label="Preferred DAC format"
+              value={cfg.formats[0] ?? null}
+              onChange={(f) => st.setPreferredFormat(f)}
+              options={[
+                fmtOption("s32", "S32", "32-bit samples in 4 bytes. Most USB DACs take this; many convert only the top 24 bits."),
+                fmtOption("s24", "S24", "24-bit samples padded into 4 bytes (24 bits of audio, 8 unused)."),
+                fmtOption("s24_3", "S24 3-byte", "24-bit samples packed into 3 bytes. Some older USB DACs only accept this."),
+                fmtOption("s16", "S16", "16-bit samples (CD resolution). Use only for DACs that offer nothing better."),
+              ]}
+            />
+            {whyNot && <span className="hint">Using {fmtSampleFormat(negotiated)} ({whyNot})</span>}
+          </div>
+        )}
+        {!win && cfg.outputs?.keep_dac_awake !== undefined && (
+          <div className="row">
+            <label className="k" htmlFor="keep-dac-awake">{browser ? "Keep audio awake" : "Keep DACs awake"}</label>
             <input
               id="keep-dac-awake"
               type="checkbox"
               checked={cfg.outputs.keep_dac_awake}
               onChange={(e) => void st.setKeepDacAwake(e.target.checked)}
-              aria-describedby="keep-dac-awake-hint"
             />
-            <span className="hint" id="keep-dac-awake-hint">Sends silence between tracks. Can use more power.</span>
           </div>
         )}
         <div className="row">
-          <span className="k" title="The resolution the 64-bit processed signal is rounded to. Dither noise sits at this bit depth, below the DAC's own noise when it matches what the DAC really resolves.">
+          <Hint className="k" text="The resolution the 64-bit processed signal is rounded to. Dither noise sits at this bit depth, below the DAC's own noise when it matches what the DAC really resolves." name="About Dither to">
             Dither to
-          </span>
+          </Hint>
           <Seg<number>
             label="Dither target"
             value={out.bits}
@@ -138,24 +143,16 @@ export function OutputView() {
               Dithering to {ditherBits} bits (DAC format is {fmtSampleFormat(negotiated)})
             </span>
           )}
-          {advice && (
-            <span className="hint" title={advice.title}>
-              {advice.text}
-              {advice.offer !== null && (
-                <>
-                  {" "}
-                  <button className="link-btn" onClick={() => advice.offer !== null && st.setOutput({ bits: advice.offer })}>
-                    Use {advice.offer} bits
-                  </button>
-                </>
-              )}
-            </span>
+          {advice && advice.offer !== null && (
+            <button className="link-btn" title={advice.title} onClick={() => advice.offer !== null && st.setOutput({ bits: advice.offer })}>
+              Use {advice.offer} bits
+            </button>
           )}
         </div>
         <div className="row">
-          <span className="k" title="Dither adds a tiny amount of noise before rounding so the rounding error becomes plain, steady noise instead of distortion that follows the music.">
+          <Hint className="k" text="Dither adds a tiny amount of noise before rounding so the rounding error becomes plain, steady noise instead of distortion that follows the music." name="About Dither">
             Dither
-          </span>
+          </Hint>
           <Seg<DitherKind>
             label="Dither"
             value={dither?.group === "dither" ? out.dither : null}
@@ -164,9 +161,9 @@ export function OutputView() {
           />
         </div>
         <div className="row">
-          <span className="k" title="Noise shaping feeds the rounding error back so its noise moves out of the audio band, to where hearing is least sensitive or above 20 kHz. Most of these need a high output rate (upsampling).">
+          <Hint className="k" text="Noise shaping feeds the rounding error back so its noise moves out of the audio band, to where hearing is least sensitive or above 20 kHz. Most of these need a high output rate (upsampling)." name="About Noise shaping">
             Noise shaping
-          </span>
+          </Hint>
           <Seg<DitherKind>
             label="Noise shaping"
             value={dither?.group === "shaping" ? out.dither : null}
@@ -174,25 +171,11 @@ export function OutputView() {
             options={ditherOptions("shaping")}
           />
         </div>
+        {rateWarning && <span className="dither-desc warn" role="status">{rateWarning}</span>}
         <div className="row">
-          <span className="k" />
-          <div className="dither-notes">
-            <span className="dither-desc">
-              {dither ? `${dither.label}: ${dither.text}` : out.dither}
-              {dither?.rateNote && !rateWarning ? ` ${dither.rateNote}` : ""}
-              {explicit ? " Turns the quantizer on even when no other stage runs, so the output is not bit-perfect." : ""}
-            </span>
-            {rateWarning && (
-              <span className="dither-desc warn" role="status">
-                {rateWarning}
-              </span>
-            )}
-          </div>
-        </div>
-        <div className="row">
-          <span className="k" title="Compare A with side B using another bit depth or dither mode. Both quantizers run at once.">
+          <Hint className="k" text="Compare A with side B using another bit depth or dither mode. Both quantizers run at once." name="About Compare B">
             Compare B
-          </span>
+          </Hint>
           <label className="chip compare-chip">
             <span>Bits</span>
             <select
@@ -247,7 +230,6 @@ export function OutputView() {
           )}
         </div>
       </div>
-      <p className="lede">Dither is applied once, at the final conversion to the DAC format, and only when processing is on. Bypass and Direct playback are never dithered. Many 32-bit DACs resolve about 24 bits, so 24 is a good target.</p>
     </section>
   );
 }

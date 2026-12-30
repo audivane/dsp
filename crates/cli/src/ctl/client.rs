@@ -3,8 +3,6 @@
 use super::*;
 use audivane_platform::paths::socket_path;
 
-// ---------------------------------------------------------------- errors
-
 pub(crate) enum CtlError {
     Rpc(audivane_protocol::ipc::RpcError),
     Other(anyhow::Error),
@@ -29,8 +27,6 @@ impl From<std::io::Error> for CtlError {
 }
 
 pub(crate) type CtlResult<T> = std::result::Result<T, CtlError>;
-
-// ---------------------------------------------------------------- client
 
 pub(crate) struct Client {
     pub(crate) stream: UnixStream,

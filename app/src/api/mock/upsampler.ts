@@ -12,6 +12,7 @@ import { type LegacyUpsampler, RECOMMENDED_PRESET, fromUpsamplerConfig } from ".
 import { type MockCheckContext, bandPassbandEnd, checkDesign as mockCheckDesign, designFallbacks as mockDesignFallbacks } from "./mockDesignCheck";
 import type { DesignPlan, FilterDesign, FilterPhase, FilterPreset, RateAdmission, RateRatio, UpsamplerConfig, UpsamplerResponse } from "../types";
 import type { MockDaemon } from "./daemon";
+import { tunableMagnitude, tunableMockDesign } from "./mockTunable";
 
 /** A design as the mock pictures it (see `MockDaemon.design`). */
 export interface MockDesign {
@@ -68,6 +69,7 @@ export const upsamplerMethods = {
       : 0;
     const latencyFor = (taps: number, phase: FilterPhase) =>
       (phase === "linear" ? Math.floor((taps - 1) / 2 / ratio.down) : phase === "intermediate" ? Math.floor((0.375 * taps) / ratio.down) : 0) + block;
+    if (cfg.design?.kind === "tunable_cascade" && !modelPreset(cfg.design)) return tunableMockDesign(cfg.design, sourceRate, block);
     const modelled = cfg.preset ?? modelPreset(cfg.design);
     if (modelled && modelled !== RECOMMENDED_PRESET) {
       const preset = modelled as FilterPreset;
@@ -110,6 +112,7 @@ export const upsamplerMethods = {
     const src = Math.max(1, Math.round(sourceRate));
     const ratio = resolveRateRatio(cfg.target, src);
     if (ratio.up === ratio.down) return () => 0;
+    if (cfg.design?.kind === "tunable_cascade" && !modelPreset(cfg.design)) return tunableMagnitude(cfg.design, src);
     const d = this.design(cfg, src, ratio);
     const edge = Math.min(src, outRate(src, ratio)) / 2;
     const fc = d.cutoff * edge;

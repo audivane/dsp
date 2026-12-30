@@ -46,6 +46,7 @@ pub(super) fn source_resistance(wiring: &FitWiring<'_>, bench: &mut Bench) -> (f
         ((nominal * 0.5).max(1.0), (nominal * 2.0).max(4.0))
     };
     let probe = |bench: &mut Bench, ohm| {
+        bench.check_cancelled()?;
         let mut amp = wiring
             .reference(Some(LoadRef::Resistor { ohm }), FIT_RATE_HZ)
             .map_err(display_error)?;
@@ -294,7 +295,7 @@ pub(super) fn fit_curve(
             amp.supply,
             voltage,
             nominal,
-            wiring.device.channels.count as usize,
+            wiring.device.fitted_supply_channels(),
         )?;
         measured_sag(recovery, edge, anchor.tone.gain_db, burst, Some(seed))
     } else {

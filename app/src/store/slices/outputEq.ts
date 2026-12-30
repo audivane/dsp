@@ -53,8 +53,7 @@ const STALE_TEXT = "This device's EQ changed elsewhere, so the change was not ap
 const NOT_OWN_TEXT = "This device no longer has its own EQ, so the change was not applied.";
 const UPDATE_TEXT = "This engine cannot set an EQ per device. Update the engine to use it.";
 
-/** Why a follower's EQ cannot be edited now, or null when it can. */
-export function outputEqLockedReason(entry: OutputEqEntry | null | undefined, cap: boolean | null): string | null {
+function outputEqLockedReason(entry: OutputEqEntry | null | undefined, cap: boolean | null): string | null {
   if (cap === false) return UPDATE_TEXT;
   if (cap === null) return "Reading this device's EQ.";
   if (!entry) return "This device is no longer in the list. Pick another device or the main output.";
@@ -102,14 +101,12 @@ export const outputEqMethods = {
     return this.outputEqEntry(id)?.profile ?? null;
   },
 
-  /** Whether edits of this target go through (the main output's always do). */
   eqEditable(of?: string | null): boolean {
     const target = of === undefined ? this.state.eqTarget : of;
     if (target === null) return true;
     return this.state.outputEqCap === true && this.outputEqEntry(target)?.mode === "own";
   },
 
-  /** Why the targeted EQ cannot be edited, or null. */
   eqLockedReason(of?: string | null): string | null {
     const target = of === undefined ? this.state.eqTarget : of;
     if (target === null) return null;
@@ -125,7 +122,6 @@ export const outputEqMethods = {
     return g;
   },
 
-  /** The undo history of a target. */
   eqHistoryOf(target: string | null): History<EqProfile | null> {
     return target === null ? this.eqGestures.history : this.outputEqGesture(target).history;
   },
@@ -150,13 +146,12 @@ export const outputEqMethods = {
     if (target !== null) void this.refreshOutputEq();
   },
 
-  /** Open the EQ page on a follower (its card's EQ button). */
   openOutputEq(id: string) {
     this.setEqTarget(id);
     this.setView("eq");
   },
 
-  /** Read the followers' EQ again (one read at a time; a request during one reads once more after it). */
+  /** Coalesced refresh: at most one in flight, re-runs once if requested mid-flight. */
   refreshOutputEq(): Promise<void> {
     if (this.state.outputEqCap === false) return Promise.resolve();
     if (this.outputEqRefresh) {

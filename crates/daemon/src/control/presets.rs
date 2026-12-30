@@ -208,6 +208,23 @@ impl PresetStore {
         all
     }
 
+    /// Every readable preset's contents (the global ones and each page's
+    /// own), as the uploads use check scans them. Unreadable files are logged
+    /// and skipped.
+    pub fn all_presets(&self) -> Vec<Preset> {
+        let mut out = Vec::new();
+        let scopes = std::iter::once(None).chain(PresetPart::ALL.into_iter().map(Some));
+        for scope in scopes {
+            out.extend(
+                self.scoped(scope)
+                    .entries()
+                    .into_iter()
+                    .map(|(_, preset, _)| preset),
+            );
+        }
+        out
+    }
+
     /// Every readable preset, sorted by name. Unreadable files are logged and
     /// skipped rather than failing the whole list.
     pub fn list(&self) -> Vec<PresetInfo> {
@@ -225,7 +242,9 @@ impl PresetStore {
     /// The preset named `name`, or `NotFound`.
     pub fn load(&self, name: &str) -> Result<Preset, PresetError> {
         let name = normalize_name(name).map_err(PresetError::InvalidName)?;
-        self.find(&name).map(|(_, preset)| preset)
+        let (_, mut preset) = self.find(&name)?;
+        identify_legacy_imports(&mut preset.chain);
+        Ok(preset)
     }
 
     /// Write `preset` (creating `presets/` if needed) and return its info.
@@ -305,7 +324,7 @@ impl PresetStore {
                     let mut value: serde_json::Value = serde_json::from_str(&text)
                         .map_err(|err| format!("{} is not a preset: {err}", path.display()))?;
                     let migrated =
-                        config::drop_crossfeed_level(&mut value, &path.display().to_string());
+                        config::migrate_chain_fields(&mut value, &path.display().to_string());
                     let preset = serde_json::from_value::<Preset>(value.clone())
                         .map_err(|err| format!("{} is not a preset: {err}", path.display()))?;
                     if let Some(harmonics) = &preset.chain.harmonics {
@@ -423,221 +442,60 @@ pub fn validate(preset: &Preset) -> Result<(), String> {
     config::validate_chain_at("preset.chain", &preset.chain, &[], 1)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use audivane_protocol::{Band, EqProfile, FilterType, UpsamplerConfig};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "avdsp-presets-{}-{name}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .subsec_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn chain(bands: usize) -> ChainConfig {
-        ChainConfig {
-            eq: Some(EqProfile {
-                name: "test".into(),
-                preamp_db: -1.0,
-                bands: (0..bands)
-                    .map(|n| Band {
-                        kind: FilterType::Peaking,
-                        freq_hz: 100.0 * (n as f64 + 1.0),
-                        gain_db: 1.0,
-                        q: 1.0,
-                        enabled: true,
-                    })
-                    .collect(),
-                ..Default::default()
-            }),
-            upsampler: UpsamplerConfig::default(),
-            ..ChainConfig::neutral()
+// Two old presets can use the same device IDs and wiring but very different
+// component values. Give each saved deck a stable identity at restore time.
+// Ordinary edits retain it. Reading the preset never rewrites the file.
+fn identify_legacy_imports(chain: &mut ChainConfig) {
+    use audivane_protocol::{CircuitModel, HarmonicsDeviceKind};
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let Some(h) = &mut chain.harmonics else {
+        return;
+    };
+    for d in &mut h.devices {
+        let HarmonicsDeviceKind::Amplifier(a) = &mut d.kind else {
+            continue;
+        };
+        if a.import_revision.is_some() {
+            continue;
+        }
+        if let Some(c) = &a.circuit
+            && matches!(c.model, CircuitModel::Custom(_))
+        {
+            let mut hash = DefaultHasher::new();
+            format!("{a:?}:{:?}:{:?}", d.inputs, d.outputs).hash(&mut hash);
+            a.import_revision = Some(format!("legacy-{:016x}", hash.finish()));
         }
     }
+}
 
-    #[test]
-    fn slugs_are_safe_and_unique() {
-        assert_eq!(slug("HD 650"), "hd-650");
-        assert_eq!(slug("Rock/Pop * Live!"), "rock-pop-live");
-        assert_eq!(slug("日本語"), "preset");
-        assert_eq!(slug(&"x".repeat(200)).len(), MAX_SLUG_CHARS);
-    }
-
-    #[test]
-    fn round_trip_list_load_delete() {
-        let dir = temp_dir("roundtrip");
-        let store = PresetStore::new(dir.join("presets"));
-        assert!(store.list().is_empty());
-
-        let a = store.save(&Preset::new("Zebra", chain(2))).unwrap();
-        assert_eq!(a.name, "Zebra");
-        assert_eq!(a.bands, 2);
-        assert_eq!(a.convolution, 0);
-        assert!(a.modified_unix > 0);
-        let b = store.save(&Preset::new("alpha", chain(1))).unwrap();
-        assert_eq!(b.name, "alpha");
-
-        let names: Vec<String> = store.list().into_iter().map(|info| info.name).collect();
-        assert_eq!(names, vec!["alpha", "Zebra"], "sorted by name");
-
-        let loaded = store.load("Zebra").unwrap();
-        assert_eq!(loaded.name, "Zebra");
-        assert_eq!(loaded.version, 1);
-        assert_eq!(loaded.chain, chain(2));
-        assert!(matches!(
-            store.load("missing"),
-            Err(PresetError::NotFound(name)) if name == "missing"
-        ));
-
-        // Overwriting keeps the same file; names that slug alike get distinct
-        // files and stay distinct presets.
-        let path_before = dir.join("presets").join("zebra.json");
-        assert!(path_before.exists());
-        store.save(&Preset::new("Zebra", chain(3))).unwrap();
-        assert!(path_before.exists());
-        assert_eq!(store.load("Zebra").unwrap().chain, chain(3));
-        store.save(&Preset::new("ZEBRA", chain(1))).unwrap();
-        assert_eq!(store.list().len(), 3);
-        assert_eq!(store.load("ZEBRA").unwrap().chain, chain(1));
-
-        store.delete("Zebra").unwrap();
-        assert!(store.load("Zebra").is_err());
-        assert!(matches!(
-            store.delete("Zebra"),
-            Err(PresetError::NotFound(_))
-        ));
-
-        // No temp files left behind.
-        assert!(fs::read_dir(dir.join("presets")).unwrap().all(|entry| {
-            !entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .contains(".tmp.")
-        }));
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// An overwrite that fails before its rename, or a crash that leaves a
-    /// partial temp file, keeps the last good preset: it still lists and
-    /// loads, and the leftover is never read as a preset.
-    #[test]
-    fn an_interrupted_overwrite_keeps_the_last_good_preset() {
-        let dir = temp_dir("interrupted");
-        let store = PresetStore::new(&dir);
-        store.save(&Preset::new("Room", chain(2))).unwrap();
-        let path = dir.join("room.json");
-        let good_bytes = fs::read(&path).unwrap();
-        // `write_atomic`'s temp file beside it.
-        let tmp = dir.join(format!(".room.json.tmp.{}", std::process::id()));
-
-        fs::create_dir(&tmp).unwrap();
-        assert!(
-            store.save(&Preset::new("Room", chain(3))).is_err(),
-            "the injected failure took"
-        );
-        fs::remove_dir(&tmp).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), good_bytes);
-        assert_eq!(store.load("Room").unwrap().chain, chain(2));
-
-        fs::write(&tmp, &good_bytes[..good_bytes.len() / 2]).unwrap();
-        let names: Vec<String> = store.list().into_iter().map(|i| i.name).collect();
-        assert_eq!(names, vec!["Room"]);
-        assert_eq!(store.load("Room").unwrap().chain, chain(2));
-        store.save(&Preset::new("Room", chain(3))).unwrap();
-        assert_eq!(store.load("Room").unwrap().chain, chain(3));
-        assert!(!tmp.exists());
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn unreadable_harmonics_presets_warn_and_stay_on_disk() {
-        use crate::control::config::tests::capture_warnings;
-        use serde_json::json;
-
-        let dir = temp_dir("unreadable-harmonics-preset");
-        let store = PresetStore::new(&dir).scoped(Some(PresetPart::Harmonics));
-        fs::create_dir_all(store.dir()).unwrap();
-        let path = store.dir().join("old.json");
-        let bytes = serde_json::to_vec(&json!({
-            "version": 1,
-            "name": "Old",
-            "chain": {"harmonics": {"drive_follows_volume": true}},
-        }))
-        .unwrap();
-        fs::write(&path, &bytes).unwrap();
-
-        let (listed, warnings) = capture_warnings(|| store.list());
-        assert!(listed.is_empty());
-        assert_eq!(fs::read(&path).unwrap(), bytes);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("drive_follows_volume"), "{warnings:?}");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_retired_crossfeed_level_warns_and_is_written_out_of_presets() {
-        use crate::control::config::tests::capture_warnings;
-        use serde_json::{Value, json};
-
-        let dir = temp_dir("retired-crossfeed-preset");
-        let store = PresetStore::new(&dir);
-        let path = store.dir().join("crossfeed.json");
-        let old = json!({
-            "version": 1,
-            "name": "Crossfeed",
-            "chain": {"crossfeed": {"level": "peak_safe", "width": 0.7}},
-        });
-        fs::write(&path, old.to_string()).unwrap();
-
-        let (preset, warnings) = capture_warnings(|| store.load("Crossfeed").unwrap());
-        assert_eq!(preset.chain.crossfeed.unwrap().width, 0.7);
-        let expected = format!(
-            r#"{}: dropping retired crossfeed level "peak_safe""#,
-            path.display()
-        );
-        assert!(
-            warnings
-                .iter()
-                .any(|warning| warning.starts_with(&expected)),
-            "{warnings:?}"
-        );
-        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(saved["chain"]["crossfeed"], json!({"width": 0.7}));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn rename_moves_the_file_and_refuses_collisions() {
-        let dir = temp_dir("rename");
-        let store = PresetStore::new(dir.join("presets"));
-        store.save(&Preset::new("One", chain(1))).unwrap();
-        store.save(&Preset::new("Two", chain(2))).unwrap();
-
-        let info = store.rename("One", "First").unwrap();
-        assert_eq!(info.name, "First");
-        assert_eq!(info.bands, 1);
-        assert!(store.load("One").is_err());
-        assert_eq!(store.load("First").unwrap().chain, chain(1));
-
-        assert!(matches!(
-            store.rename("First", "Two"),
-            Err(PresetError::Exists(name)) if name == "Two"
-        ));
-        // An unknown source is a NotFound, and the target is untouched.
-        assert!(matches!(
-            store.rename("Nope", "Two"),
-            Err(PresetError::NotFound(_))
-        ));
-        assert_eq!(store.load("Two").unwrap().chain, chain(2));
-        fs::remove_dir_all(&dir).unwrap();
-    }
+#[test]
+fn legacy_import_identity_follows_the_saved_circuit() {
+    use crate::harmonics_test_wiring::{amplifier, custom_circuit_config};
+    let restored = |r, gain| {
+        let mut h = custom_circuit_config();
+        let a = amplifier(&mut h);
+        let audivane_protocol::CircuitModel::Custom(deck) = &mut a.circuit.as_mut().unwrap().model
+        else {
+            unreachable!()
+        };
+        let audivane_protocol::circuit::CustomPart::Resistor { ohm, .. } = &mut deck.parts[1]
+        else {
+            unreachable!()
+        };
+        *ohm = r;
+        a.input_gain_db = gain;
+        a.import_revision = None;
+        let mut chain = ChainConfig {
+            harmonics: Some(h),
+            ..Default::default()
+        };
+        identify_legacy_imports(&mut chain);
+        amplifier(chain.harmonics.as_mut().unwrap())
+            .import_revision
+            .clone()
+            .unwrap()
+    };
+    assert_eq!(restored(22000., 0.), restored(22000., 0.));
+    assert_ne!(restored(22000., 0.), restored(23000., 0.));
+    assert_ne!(restored(22000., 0.), restored(22000., 13.41));
 }

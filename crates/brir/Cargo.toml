@@ -1,6 +1,6 @@
 [package]
 name = "audivane-dsp-brir"
-description = "SOFA and HeSuVi/Impulcifer binaural impulse response loading for Audivane DSP"
+description = "SOFA and WAV binaural impulse response loading for Audivane DSP"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

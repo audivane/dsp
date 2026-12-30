@@ -11,6 +11,7 @@ import type { PresetPart } from "./PresetPart";
 import type { RatePolicy } from "./RatePolicy";
 import type { RoutingMode } from "./RoutingMode";
 import type { SampleFormat } from "./SampleFormat";
+import type { StemsConfig } from "./StemsConfig";
 import type { VarispeedConfig } from "./VarispeedConfig";
 import type { VolumeConfig } from "./VolumeConfig";
 
@@ -41,6 +42,10 @@ output_channels?: OutputChannels,
  */
 formats: Array<SampleFormat>, dsp_enabled: boolean, 
 /**
+ * Machine-local opt-in, independent of any preset's Expert request.
+ */
+custom_circuit_expert?: boolean, 
+/**
  * Chain A (the normal chain).
  */
 chain: ChainConfig, 
@@ -57,12 +62,22 @@ active_part_presets?: { [key in PresetPart]?: string }, ab: AbConfig | null, rat
  * engine requests the nearest power of two in frames. Larger = more
  * efficient long filters, more latency.
  */
-quantum: number, routing: RoutingMode, volume: VolumeConfig, 
+quantum: number,
+/**
+ * Main ALSA output queue depth. Two periods prioritize latency, three
+ * allow more scheduling margin. Independent of extra output buffers.
+ */
+alsa_periods?: number, routing: RoutingMode, volume: VolumeConfig,
 /**
  * Variable-speed playback stage (before the chains; one stage feeds
  * both A/B sides).
  */
 varispeed: VarispeedConfig, 
+/**
+ * Stem playback: one shared separation and remix before the chains
+ * (off by default; not part of presets).
+ */
+stems?: StemsConfig, 
 /**
  * What the music does while the output device is gone (unplugged).
  */

@@ -286,6 +286,15 @@ impl ChebyshevBank {
         self.tilt_state.fill(TiltState::default());
     }
 
+    /// Channel `c`'s filter states from `from`, a bank of the same build.
+    /// No allocation.
+    pub(super) fn copy_channel_from(&mut self, c: usize, from: &Self) {
+        self.dc_state[c] = from.dc_state[c];
+        let n = self.tilt.len();
+        let range = c * n..(c + 1) * n;
+        self.tilt_state[range.clone()].copy_from_slice(&from.tilt_state[range]);
+    }
+
     /// One single-channel bank per channel, from its state; `self` is left
     /// without channel states.
     pub(super) fn split_channels(&mut self) -> Vec<ChebyshevBank> {

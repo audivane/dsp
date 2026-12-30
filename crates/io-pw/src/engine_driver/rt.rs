@@ -241,7 +241,6 @@ impl<P: EngineAudioProcessor> RtThread<P> {
     fn iteration(&mut self) -> RtStep {
         self.begin_iteration();
 
-        // 1. Drain control commands.
         self.drain_control_commands();
         self.park_if_pipewire_lost();
         // A device edit can arrive while the replacement stream is queued.
@@ -261,7 +260,6 @@ impl<P: EngineAudioProcessor> RtThread<P> {
         // and in the daemon's predictions (`NegotiatedKey::in_session`).
         let live_key = self.observe_session();
 
-        // Poll lock-free DSP updates (chain swaps, A/B side, self-tests) on RT thread.
         self.poll_processor();
 
         if self.pipewire_parked || self.released_idle || self.suspended || self.alsa_opt.is_none() {
@@ -269,7 +267,6 @@ impl<P: EngineAudioProcessor> RtThread<P> {
             return RtStep::Continue;
         }
 
-        // Determine active sink under v1 policy:
         // Direct owns the DAC exclusively while a running client feeds it
         // (`SharedEngineState::pick_sink`), otherwise the DSP sink while it
         // streams.

@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 /// included) when workers are on: one per channel, as far as the machine
 /// has cores.
 pub(crate) fn planned_lanes() -> usize {
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let cores = crate::platform::cpus();
     super::DEFAULT_CHANNELS.min(cores).max(1)
 }
 
@@ -43,8 +43,80 @@ pub(crate) fn available_lanes() -> usize {
     }
 }
 
+/// Admission needs a started worker, not a projected core count.
+pub(crate) fn expert_ready() -> bool {
+    pool().is_some_and(|p| p.workers() > 0 && p.wait_started(Duration::from_secs(1)))
+}
+
 static POOL: OnceLock<Option<Arc<LanePool>>> = OnceLock::new();
 static UPSAMPLER_POOL: OnceLock<Option<Arc<LanePool>>> = OnceLock::new();
+
+/// Automatic chain rebuilds allowed for one chain before retrying stops.
+/// The count starts over after [`PANIC_REBUILD_WINDOW`] of playback without
+/// another panic; a panic that keeps recurring sooner stops retrying and is
+/// reported instead.
+pub(crate) const PANIC_REBUILD_LIMIT: usize = 3;
+/// Playback time without a worker panic that clears the rebuild count.
+pub(crate) const PANIC_REBUILD_WINDOW: Duration = Duration::from_secs(60);
+
+/// Bounds automatic chain rebuilds after worker panics for one chain.
+#[derive(Debug, Default)]
+pub(crate) struct PanicRetry {
+    attempts: Vec<Instant>,
+    stopped: bool,
+}
+
+impl PanicRetry {
+    /// Record one rebuild attempt at `now`. False once
+    /// [`PANIC_REBUILD_LIMIT`] rebuilds happened without at least
+    /// [`PANIC_REBUILD_WINDOW`] of playback after the previous panic: retries
+    /// stop until [`Self::reset`] (a fresh chain from an edit or a new device
+    /// open).
+    pub(crate) fn allow(&mut self, now: Instant) -> bool {
+        if self.stopped {
+            return false;
+        }
+        if let Some(&last) = self.attempts.last()
+            && now.saturating_duration_since(last) >= PANIC_REBUILD_WINDOW
+        {
+            self.attempts.clear();
+        }
+        if self.attempts.len() >= PANIC_REBUILD_LIMIT {
+            self.stopped = true;
+            return false;
+        }
+        self.attempts.push(now);
+        true
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.attempts.clear();
+        self.stopped = false;
+    }
+}
+
+/// Lane panics counted by the master's channel-worker pool and the
+/// stage-overlap upsampling pool (monotonic counters).
+pub(crate) fn master_worker_panics() -> u64 {
+    let mut total = 0u64;
+    for pool in [&POOL, &UPSAMPLER_POOL]
+        .into_iter()
+        .filter_map(|pool| pool.get().and_then(Option::as_ref))
+    {
+        total = total.wrapping_add(pool.stats().panics.load(Ordering::Relaxed));
+    }
+    total
+}
+
+/// The master's worker pool (tests).
+#[cfg(test)]
+pub(crate) fn master_pool() -> Option<&'static Arc<LanePool>> {
+    pool()
+}
 
 /// Most workers whose priority [`tick`] follows, including the two
 /// optional upsampling workers.
@@ -85,13 +157,18 @@ fn pool() -> Option<&'static Arc<LanePool>> {
 fn upsampler_pool() -> Option<&'static Arc<LanePool>> {
     UPSAMPLER_POOL
         .get_or_init(|| {
-            if std::thread::available_parallelism().map_or(1, |n| n.get()) < 4 {
+            if crate::platform::cpus() < 4 {
                 log::info!("stage overlap needs four available CPU threads");
                 return None;
             }
             // Index 0 is the right-channel stage worker.
             match LanePool::spawn(2, |index| start(index + 1)) {
-                Ok(pool) => Some(pool),
+                Ok(pool) => {
+                    if cfg!(test) {
+                        pool.set_min_wait(Duration::from_secs(60));
+                    }
+                    Some(pool)
+                }
                 Err(e) => {
                     log::warn!("stage overlap: cannot start upsampling workers ({e})");
                     None
@@ -179,9 +256,14 @@ pub(crate) fn attach(chain: &mut ActiveChain, cfg: &EngineConfig) -> bool {
     if !cfg.channel_workers {
         return false;
     }
+    let expert = chain.expert_active();
     let attached = match chain {
         ActiveChain::Single(c) if c.channels() >= 2 && !c.is_bit_transparent() => {
             let attached = pool().is_some_and(|p| c.attach_workers(p));
+            if expert {
+                c.require_custom_worker();
+                return attached && c.custom_worker_attached();
+            }
             if attached
                 && c.channels() == 2
                 && c.has_harmonics()
@@ -194,7 +276,16 @@ pub(crate) fn attach(chain: &mut ActiveChain, cfg: &EngineConfig) -> bool {
             }
             attached
         }
-        ActiveChain::Ab(ab) if ab.channels() >= 2 => pool().is_some_and(|p| ab.attach_workers(p)),
+        ActiveChain::Ab(ab) if ab.channels() >= 2 => pool().is_some_and(|p| {
+            if ab.channels() == 2
+                && parallel_ab(cfg, crate::platform::cpus())
+                && let Some(aux) = upsampler_pool()
+            {
+                ab.attach_parallel_workers(p, aux)
+            } else {
+                ab.attach_workers(p)
+            }
+        }),
         _ => false,
     };
     if attached {
@@ -321,11 +412,30 @@ fn log_changes() {
     }
     if new[2] > 0 {
         log::error!(
-            "channel workers: {} lane run(s) panicked; that chain stays silent until it is \
-             rebuilt",
+            "channel workers: {} lane run(s) panicked; rebuilding the affected chain",
             new[2]
         );
     }
+}
+
+/// Follower and stem edits can leave the master running unchanged. Keep
+/// reserving its potential helpers across such edits, even when a fresh
+/// build would decline them.
+fn circuit_pair(cfg: &EngineConfig, cores: usize) -> bool {
+    let Some(ab) = &cfg.ab else { return false };
+    cfg.dsp_enabled
+        && cfg.channel_workers
+        && cores >= 4
+        && [&cfg.chain, &ab.chain_b].iter().all(|chain| {
+            chain
+                .harmonics
+                .as_ref()
+                .is_some_and(|h| h.active_circuit().is_some())
+        })
+}
+
+fn parallel_ab(cfg: &EngineConfig, cores: usize) -> bool {
+    circuit_pair(cfg, cores) && !cfg.stems.enabled && cores >= 4 + cfg.outputs.playing().len()
 }
 
 /// The master may use these threads at a compatible landing even when
@@ -334,20 +444,42 @@ pub(crate) fn master_worker_reservation(cfg: &EngineConfig, cores: usize) -> usi
     if !cfg.dsp_enabled || !cfg.channel_workers || cores < 2 {
         return 0;
     }
-    1 + if cfg.stage_overlap_frames > 0 && cfg.ab.is_none() && cores >= 4 {
+    1 + if (cfg.stage_overlap_frames > 0 && cfg.ab.is_none() && cores >= 4)
+        || circuit_pair(cfg, cores)
+    {
         2
     } else {
         0
     }
 }
 
-pub(super) fn follower_worker_devices(
+/// Cores the stem stage may use without taking a follower's worker: what
+/// the audio thread, `reserved` helpers (the master's workers and the stem
+/// threads the followers already make room for), the followers' loops and
+/// the `follower_workers` they hold leave free, plus the stems' own
+/// share. A stage built while playing (a live `set_stems`) stays inside
+/// it, so followers never lose a worker (which would reopen them): a split
+/// model runs on one thread (Balanced only) when fewer than three cores
+/// are free. Followers make room for the stage's threads at their next
+/// sync (engine start, a config apply).
+pub(super) fn stems_thread_budget(
     cfg: &EngineConfig,
     cores: usize,
     master_workers: usize,
+    follower_workers: usize,
+) -> usize {
+    cores.saturating_sub(1 + master_workers + cfg.outputs.playing().len() + follower_workers)
+}
+
+/// The followers that get a worker. `reserved`: helper threads beside the
+/// master's audio thread (its workers and the stem stage's threads).
+pub(super) fn follower_worker_devices(
+    cfg: &EngineConfig,
+    cores: usize,
+    reserved: usize,
 ) -> impl Iterator<Item = &str> {
     let playing = cfg.outputs.playing();
-    let reserved = 1 + master_workers + playing.len();
+    let reserved = 1 + reserved + playing.len();
     let spare = if cfg.dsp_enabled && cfg.channel_workers {
         cores.saturating_sub(reserved)
     } else {
@@ -524,11 +656,6 @@ impl FollowerWorker {
         }
     }
 
-    #[cfg(test)]
-    pub(in crate::engine) fn pending_pickup(&self) -> bool {
-        self.reservation.load(Ordering::Acquire) & PICKUP != 0
-    }
-
     pub(super) fn attach(&self, chain: &mut audivane_dsp_core::chain::Chain) -> bool {
         self.assigned.load(Ordering::Acquire)
             && chain.attach_follower_workers(&self.pool, &self.assigned)
@@ -575,6 +702,11 @@ impl FollowerWorker {
         Arc::strong_count(&self.pool) == 1 && self.pool.is_idle(0)
     }
 
+    /// Lane panics this follower's pool has caught (monotonic).
+    pub(super) fn panics(&self) -> u64 {
+        self.pool.stats().panics.load(Ordering::Relaxed)
+    }
+
     fn tick(&self) {
         let mut state = self.priority.lock().unwrap();
         let now = Instant::now();
@@ -590,7 +722,7 @@ impl FollowerWorker {
         }
         if panics > 0 {
             log::error!(
-                "follower channel worker: {panics} lane panic(s), chain silent until rebuilt"
+                "follower channel worker: {panics} lane panic(s); rebuilding the affected chain"
             );
         }
         state.seen = counts;
@@ -714,7 +846,90 @@ mod tests {
         cfg.outputs.max_followers = 0;
         assert!(follower_worker_devices(&cfg, 10, 1).next().is_none());
         cfg.outputs.max_followers = u32::MAX;
+        // Stem threads the followers make room for.
+        assert!(follower_has_worker(&cfg, a, 7) && follower_has_worker(&cfg, a, 6));
+        let stems = |cfg: &EngineConfig, d: &str, cores: usize| {
+            follower_worker_devices(cfg, cores, master_worker_reservation(cfg, cores) + 3)
+                .any(|x| x == d)
+        };
+        // 1 + master 1 + 3 followers + 3 stems: one spare at 9 cores.
+        assert!(stems(&cfg, a, 9));
+        assert!(!stems(&cfg, a, 8));
+        // A stage built while they play takes only what they leave.
+        assert_eq!(stems_thread_budget(&cfg, 9, 1, 1), 3);
+        assert_eq!(stems_thread_budget(&cfg, 8, 1, 2), 1);
+        assert_eq!(stems_thread_budget(&cfg, 4, 1, 0), 0);
         cfg.channel_workers = false;
         assert!(!follower_has_worker(&cfg, a, 10));
+    }
+
+    #[test]
+    fn circuit_pair_reserves_helpers_before_follower_and_stem_workers() {
+        use audivane_protocol::ipc::{AbB, AbConfig};
+        let mut cfg = EngineConfig {
+            dsp_enabled: true,
+            channel_workers: true,
+            ..Default::default()
+        };
+        cfg.chain.harmonics = Some(
+            audivane_protocol::harmonics_system("tube_output_stage")
+                .unwrap()
+                .to_config(),
+        );
+        let mut ab = AbConfig::new(AbB::Chain(Box::new(cfg.chain.clone())));
+        ab.chain_b = cfg.chain.clone();
+        cfg.ab = Some(ab);
+        assert_eq!(master_worker_reservation(&cfg, 3), 1);
+        assert_eq!(master_worker_reservation(&cfg, 4), 3);
+        let device = "hw:CARD=USB,DEV=1";
+        cfg.outputs.followers.push(FollowerConfig::new(device));
+        assert!(!parallel_ab(&cfg, 4));
+        assert!(parallel_ab(&cfg, 5));
+        assert_eq!(master_worker_reservation(&cfg, 4), 3);
+        assert!(!follower_has_worker(&cfg, device, 5));
+        assert!(follower_has_worker(&cfg, device, 6));
+        assert_eq!(
+            stems_thread_budget(&cfg, 6, master_worker_reservation(&cfg, 6), 1),
+            0
+        );
+        cfg.stems.enabled = true;
+        assert!(!parallel_ab(&cfg, 6));
+        assert_eq!(master_worker_reservation(&cfg, 6), 3);
+        cfg.stems.enabled = false;
+        cfg.chain.harmonics = None;
+        assert_eq!(master_worker_reservation(&cfg, 6), 1);
+    }
+
+    #[test]
+    fn panic_retry_stops_a_panic_every_four_seconds_until_a_quiet_minute() {
+        let t0 = Instant::now();
+        let mut retry = PanicRetry::default();
+        for attempt in 0..PANIC_REBUILD_LIMIT {
+            assert!(
+                retry.allow(t0 + Duration::from_secs(4 * attempt as u64)),
+                "rebuild {attempt}"
+            );
+        }
+        assert!(
+            !retry.allow(t0 + Duration::from_secs(4 * PANIC_REBUILD_LIMIT as u64)),
+            "a panic every 4 s must stop after the limit"
+        );
+        assert!(retry.stopped());
+        assert!(!retry.allow(t0 + Duration::from_secs(4 * PANIC_REBUILD_LIMIT as u64 + 3600)));
+        retry.reset();
+        assert!(retry.allow(t0));
+
+        let mut quiet = PanicRetry::default();
+        assert!(quiet.allow(t0));
+        assert!(quiet.allow(t0 + Duration::from_secs(4)));
+        // A full quiet window after the last panic starts the count over.
+        let after_quiet = t0 + Duration::from_secs(4) + PANIC_REBUILD_WINDOW;
+        assert!(quiet.allow(after_quiet));
+        assert!(!quiet.stopped());
+        for attempt in 1..PANIC_REBUILD_LIMIT {
+            assert!(quiet.allow(after_quiet + Duration::from_secs(attempt as u64)));
+        }
+        assert!(!quiet.allow(after_quiet + Duration::from_secs(4)));
+        assert!(quiet.stopped());
     }
 }

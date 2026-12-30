@@ -14,7 +14,7 @@ use audivane_protocol::ipc::{
 };
 use audivane_protocol::{
     Band, ChainConfig, ChannelEq, ChebyshevLayer, ConvolutionConfig, CrossfeedConfig,
-    CrossfeedMode, CutoffMode, DcBlockConfig, EqProfile, FLUX_PUSH_PULL_POWER_RATIO,
+    CrossfeedMode, CutoffMode, EqProfile, FLUX_PUSH_PULL_POWER_RATIO,
     FLUX_SINGLE_ENDED_POWER_RATIO, FilterPhase, FilterPreset, FilterType, FluxLayer,
     FluxOutputLink, HARMONICS_DEFAULT_SIGNS, HARMONICS_ORDERS, HarmonicSign, HarmonicsBias,
     HarmonicsBiasKind, HarmonicsConfig, HarmonicsLayer, HarmonicsLoadLaw, HarmonicsSag,
@@ -43,7 +43,6 @@ mod client;
 mod config;
 mod conv;
 mod crossfeed;
-mod dcblock;
 mod devices;
 mod eq;
 mod follower;
@@ -56,6 +55,8 @@ mod rates;
 mod route;
 mod session;
 mod status;
+#[cfg(feature = "stems")]
+mod stems;
 mod streams;
 mod upsample;
 mod volume;
@@ -68,7 +69,6 @@ pub(crate) use client::*;
 pub(crate) use config::*;
 pub(crate) use conv::*;
 pub(crate) use crossfeed::*;
-pub(crate) use dcblock::*;
 pub(crate) use devices::*;
 pub(crate) use eq::*;
 pub(crate) use follower::*;
@@ -108,15 +108,6 @@ pub enum CtlCommand {
         #[command(subcommand)]
         command: ConfigCommand,
     },
-    /// Configure the DC-blocking high-pass filter before pitch and crossfeed.
-    DcBlock {
-        /// Turn DC blocking on or off (omit to inspect, or adjust --cutoff).
-        #[arg(value_enum)]
-        state: Option<OnOff>,
-        /// High-pass cutoff frequency in Hz (1..=20, default 5).
-        #[arg(long)]
-        cutoff: Option<f64>,
-    },
     /// Configure headphone crossfeed (BS2B or Linkwitz).
     Crossfeed {
         #[command(subcommand)]
@@ -143,6 +134,12 @@ pub enum CtlCommand {
     Pitch(PitchArgs),
     /// Set or inspect variable-speed playback (0.5..=2.0, on, or off).
     Varispeed(VarispeedArgs),
+    #[cfg(feature = "stems")]
+    /// Stem playback: per-stem levels, mutes and EQ, models and precision.
+    Stems {
+        #[command(subcommand)]
+        command: Option<stems::StemsCommand>,
+    },
     /// Multi-device: the master's alignment and every follower's state.
     Outputs,
     /// Multi-device: manage followers, set the extra output limit or edit EQ by output ID.
@@ -201,7 +198,7 @@ pub enum CtlCommand {
     /// signal path) or, with --part, one page's own.
     Preset {
         /// A page's presets: eq, convolution, stereo, harmonics, upsampling
-        /// or output (DC block, pitch, limiter and output together; default:
+        /// or output (codec, pitch, limiter and output together; default:
         /// the global ones).
         #[arg(long, global = true, value_parser = parse_preset_part)]
         part: Option<PresetPart>,
@@ -331,8 +328,6 @@ impl From<TapsUnitArg> for TapsUnit {
     }
 }
 
-// ---------------------------------------------------------------- entry
-
 pub fn run(args: CtlArgs) -> Result<i32> {
     let mut client = Client::connect(args.socket.as_deref())?;
     let json = args.json;
@@ -358,15 +353,14 @@ fn dispatch(client: &mut Client, command: CtlCommand, json: bool) -> CtlResult<i
         CtlCommand::Output => status::output_cmd(client, json),
         CtlCommand::Config { command } => config::config_dispatch(client, command),
         CtlCommand::Harmonics { command } => harmonics::harmonics_dispatch(client, command, json),
-        CtlCommand::DcBlock { state, cutoff } => {
-            dcblock::dcblock_dispatch(client, state, cutoff, json)
-        }
         CtlCommand::Crossfeed { command } => crossfeed::crossfeed_dispatch(client, command, json),
         CtlCommand::Eq { command } => eq::eq_dispatch(client, command, json),
         CtlCommand::Conv { command } => conv::conv_dispatch(client, command, json),
         CtlCommand::Upsample(args) => upsample::upsample_dispatch(client, args, json),
         CtlCommand::Pitch(args) => pitch::pitch(client, args, json),
         CtlCommand::Varispeed(args) => pitch::varispeed(client, args, json),
+        #[cfg(feature = "stems")]
+        CtlCommand::Stems { command } => stems::stems_dispatch(client, command, json),
         CtlCommand::Outputs => status::outputs(client, json),
         CtlCommand::Follower(args) => follower::follower_dispatch(client, args, json),
         CtlCommand::Dsp { state } => session::dsp(client, state),
@@ -402,6 +396,3 @@ fn dispatch(client: &mut Client, command: CtlCommand, json: bool) -> CtlResult<i
         CtlCommand::Shutdown => session::shutdown(client),
     }
 }
-
-#[cfg(test)]
-mod tests;

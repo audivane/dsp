@@ -490,9 +490,6 @@ fn a_moved_band_with_a_long_reflection_stays_bounded() {
     assert!(got <= bound + 1e-6, "peak {got} over the settings' {bound}");
 }
 
-// ---------------------------------------------------------------------------
-// The fade bound against random IRs and edits.
-
 /// A small seeded generator.
 struct Rng(u64);
 

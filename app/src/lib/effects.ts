@@ -3,7 +3,6 @@
 
 import type {
   ChainConfig,
-  DcBlockConfig,
   DitherKind,
   EngineState,
   LimiterConfig,
@@ -23,6 +22,8 @@ export {
   CROSSFEED_CUTOFF,
   CROSSFEED_FEED,
   STEREO_WIDTH,
+  MONO_BASS_HZ,
+  monoBassHz,
   CROSSFEED_MODES,
   CROSSFEED_MATCHED_CORRELATION,
   defaultCrossfeed,
@@ -41,6 +42,7 @@ export {
   crossfeedPeakDb,
   crossfeedLoudnessDb,
   crossfeedResponse,
+  crossfeedTypicalPeakDb,
 } from "./crossfeedEffects";
 
 export {
@@ -81,7 +83,6 @@ export {
   SAG_DB,
   BIAS_DEPTH,
   ENVELOPE_MS,
-  HARMONIC_DEFAULT_SIGNS,
   DEFAULT_HARMONICS_PRESET,
   defaultHarmonics,
   layerFromPreset,
@@ -91,7 +92,6 @@ export {
   rememberLoads,
   stageSystem,
   layerPresetId,
-  layerDiffers,
   stageModified,
   systemChain,
   defaultTilt,
@@ -111,7 +111,6 @@ export {
   LOAD_EXPONENT,
   DEFAULT_LOAD_EXPONENT,
   LOAD_LAW_PROFILES,
-  loadLawOn,
   loadLawEffectiveLow,
   matchLoadLawProfile,
   withLoadLaw,
@@ -131,7 +130,6 @@ export {
   layerName,
   withLayer,
   removeLayer,
-  moveLayer,
   movedIndex,
   withOrderLevel,
   withOrderSign,
@@ -146,36 +144,13 @@ export {
   CIRCUIT_KINDS,
   harmonicsDeviceName,
   harmonicsSummary,
-  sameJson,
 } from "./harmonics/harmonicsEffects";
 export type { KeptLoads, LoadLawProfile } from "./harmonics/harmonicsEffects";
 
-// ---------------------------------------------------------------- ranges
-
-export const DC_CUTOFF = { min: 1, max: 20, def: 5 } as const;
 export const PITCH_CENTS = { min: -1200, max: 1200 } as const;
 export const LIMITER_CEILING = { min: -6, max: 0, def: -0.5 } as const;
 export const LIMITER_LOOKAHEAD = { min: 5, max: 20, def: 5 } as const;
 export const LIMITER_RELEASE = { min: 10, max: 2000, def: 100 } as const;
-
-// ---------------------------------------------------------------- DC block
-
-export function dcBlockOn(c: DcBlockConfig | null | undefined): boolean {
-  return !!c && (c.enabled ?? true);
-}
-
-export function dcBlockSummary(c: DcBlockConfig | null | undefined): string {
-  if (!dcBlockOn(c)) return "Off";
-  return `${fmtTrimmedFixed(c!.cutoff_hz)} Hz high-pass`;
-}
-
-/** Magnitude of the 2nd-order Butterworth high-pass at `f` (analog prototype; the engine prewarps), dB. */
-export function dcBlockDb(cutoffHz: number, f: number): number {
-  const r = Math.pow(f / cutoffHz, 4);
-  return 10 * Math.log10(r / (1 + r));
-}
-
-// ---------------------------------------------------------------- pitch
 
 export const PITCH_QUALITY: Record<PitchQuality, { label: string; latencyMs: number; title: string }> = {
   low: { label: "Low", latencyMs: 120, title: "Fastest: 120 ms window, 30 ms hop, least CPU. Adds an audible warble on pure tones (faint sidebands about 33 Hz either side, around −50 dB, and a few cents of pitch drift) and can smear transients. Fine for speech or a quick preview; High and Max are far cleaner." },
@@ -209,7 +184,6 @@ export function pitchUsesTuning(p: PitchConfig | null | undefined): boolean {
   return !!p && p.reference_hz != null && p.target_hz != null;
 }
 
-/** "+3 st −14 ¢", "−50 ¢", "0". */
 export function fmtCents(cents: number): string {
   const c = Math.round(cents * 10) / 10;
   if (c === 0) return "0 ¢";
@@ -221,15 +195,27 @@ export function fmtCents(cents: number): string {
   return parts.join(" ");
 }
 
-/** A shift as cents only (the other ways of stating it cleared). */
 export function pitchWithCents(p: PitchConfig, cents: number): PitchConfig {
   const c = Math.max(PITCH_CENTS.min, Math.min(PITCH_CENTS.max, Math.round(cents * 10) / 10));
   return { ...p, cents: c, semitones: null, reference_hz: null, target_hz: null };
 }
 
-/** A shift as a tuning change, reference → target Hz. */
 export function pitchWithTuning(p: PitchConfig, referenceHz: number, targetHz: number): PitchConfig {
   return { ...p, cents: 0, semitones: null, reference_hz: referenceHz, target_hz: targetHz };
+}
+
+export function tuningA(cents: number): number {
+  return 440 * Math.pow(2, cents / 1200);
+}
+
+/**
+ * "Apply to 440 Hz" for a tuning scan's estimate (`cents` from A = 440):
+ * the recording's A as the reference and 440 Hz as the target, on, with
+ * the other ways of stating a shift cleared. Quality and formants stay. A
+ * track tuned to 432 Hz (−31.8 cents) is raised by 31.8 cents.
+ */
+export function pitchForTuning(p: PitchConfig, cents: number): PitchConfig {
+  return { ...p, enabled: true, cents: 0, semitones: null, reference_hz: tuningA(cents), target_hz: 440 };
 }
 
 /**
@@ -254,10 +240,10 @@ export function pitchAsCents(p: PitchConfig): PitchConfig {
 export function pitchSummary(p: PitchConfig | null | undefined): string {
   if (!p || !p.enabled) return "Off";
   const c = pitchCents(p);
-  if (c === 0) return "On · no shift";
-  const q = PITCH_QUALITY[p.quality]?.label ?? p.quality;
-  if (pitchUsesTuning(p)) return `${fmtTrimmedFixed(p.reference_hz!)} → ${fmtTrimmedFixed(p.target_hz!)} Hz · ${q.toLowerCase()}`;
-  return `${fmtCents(c)} · ${q.toLowerCase()}`;
+  if (c === 0) return "On / no shift";
+  const q = (PITCH_QUALITY[p.quality]?.label ?? p.quality).toLowerCase() + (p.preserve_formants ? ", character kept" : "");
+  if (pitchUsesTuning(p)) return `${fmtTrimmedFixed(p.reference_hz!)} → ${fmtTrimmedFixed(p.target_hz!)} Hz / ${q}`;
+  return `${fmtCents(c)} / ${q}`;
 }
 
 /** The Pitch page's one switch reads on when either pitch shift or varispeed is on. */
@@ -265,49 +251,42 @@ export function pitchPageOn(p: PitchConfig | null | undefined, v: VarispeedConfi
   return !!p?.enabled || !!v?.enabled;
 }
 
-/** The sidebar line for the Pitch page: the shift and the speed, when set. */
 export function pitchPageSummary(p: PitchConfig | null | undefined, v: VarispeedConfig | null | undefined): string {
   if (!pitchPageOn(p, v)) return "Off";
   const parts: string[] = [];
   if (p?.enabled && pitchCents(p) !== 0) parts.push(pitchSummary(p));
   if (v?.enabled && Math.abs(v.speed - 1) > 1e-9) parts.push(`${parts.length ? "speed" : "Speed"} ${fmtSpeedPercent(v.speed)}`);
-  return parts.length ? parts.join(" · ") : "On · no shift";
+  return parts.length ? parts.join(" / ") : "On / no shift";
 }
-
-// ---------------------------------------------------------------- limiter
 
 export function defaultLimiter(): LimiterConfig {
   return { mode: "auto_headroom", ceiling_dbfs: LIMITER_CEILING.def, lookahead_ms: LIMITER_LOOKAHEAD.def, release_ms: LIMITER_RELEASE.def };
 }
 
-/** The Limiter line: the ceiling and the virtual DAC headroom ("−0.5 dBTP, headroom Auto"). The limiter always runs: a missing config is the default, `off` plays as `limit`. */
 export function limiterSummary(c: LimiterConfig | null | undefined): string {
   const lim = c ?? defaultLimiter();
+  if (lim.mode === "off") return "Off";
   return `${fmtSignedFixed(lim.ceiling_dbfs)} dBTP, headroom ${lim.mode === "auto_headroom" ? "Auto" : "Off"}`;
 }
 
-/** The look-ahead delay the engine adds at an output rate: whole frames, rounded up. */
+/** Whole-frame look-ahead delay at `outputRate`, rounded up. */
 export function limiterDelay(lookaheadMs: number, outputRate: number): { frames: number; ms: number } {
   if (!(outputRate > 0)) return { frames: 0, ms: lookaheadMs };
   const frames = Math.ceil((outputRate * lookaheadMs) / 1000 - 1e-9);
   return { frames, ms: (frames / outputRate) * 1000 };
 }
 
-/** "onsets" in limit mode, "headroom steps" in auto mode. */
 export function limiterEventLabel(mode: LimiterMode): string {
   return mode === "auto_headroom" ? "headroom steps" : "onsets";
 }
-
-// ---------------------------------------------------------------- dither
 
 export interface DitherInfo {
   kind: DitherKind;
   label: string;
   group: "dither" | "shaping";
   text: string;
-  /** Lowest output rate the mode is meant for, Hz, or null for any. */
+  /** Minimum recommended output rate in Hz, or null. */
   minRate: number | null;
-  /** Rate advice in words, or null. */
   rateNote: string | null;
 }
 
@@ -365,19 +344,14 @@ export function ditherInfo(kind: DitherKind): DitherInfo | undefined {
   return DITHERS.find((d) => d.kind === kind);
 }
 
-/** Advice when the output runs below the rate a mode is made for, or null. */
 export function ditherRateWarning(kind: DitherKind, outputRate: number | null | undefined): string | null {
   const d = ditherInfo(kind);
   if (!d?.minRate || !outputRate || outputRate >= d.minRate) return null;
   return `${d.rateNote} The output runs at ${fmtRate(outputRate)} now.`;
 }
 
-// ---------------------------------------------------------------- the chain
-
-/** Whether each new stage is doing anything (for the sidebar power buttons). */
 export function stagesOn(chain: ChainConfig) {
   return {
-    dc_block: dcBlockOn(chain.dc_block),
     // The power button shows `enabled`: on at 0 cents is on, as a no-op.
     pitch: !!chain.pitch?.enabled,
     crossfeed: crossfeedOn(chain.crossfeed),
@@ -386,15 +360,10 @@ export function stagesOn(chain: ChainConfig) {
   };
 }
 
-// ---------------------------------------------------------------- telemetry
-
 /**
- * State text for the Limiter view's gain-reduction meter.
- *
  * The engine's `MeterBank` retains `limiter.active` from the last processed
  * block after playback stops, so pair it with `status.state === "playing"`
- * (when status is known) to distinguish audio flowing through the limiter
- * from stopped/idle states.
+ * (when status is known) to distinguish active audio from idle states.
  */
 export function limiterMeterState(
   lim: LimiterStatus | undefined,

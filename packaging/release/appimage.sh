@@ -45,13 +45,21 @@ mkdir -p "$out"
 out=$(cd "$out" && pwd)
 
 # AppDir: the staged /usr tree (binaries, user unit, desktop entry, icons,
-# licences) plus the entry point, the setup script and the AppImage's own
+# licences) without the web gateway, plus the entry point, the setup script and the AppImage's own
 # top-level desktop entry and icon.
 app=$stage/AppDir
 rm -rf "$app"
 mkdir -p "$app"
 cp -a "$stage/root/usr" "$app/usr"
 rm -rf "$app/usr/share/doc"
+# No web gateway in the AppImage: it is a systemd user service with its own
+# setup (`avdsp web setup`) that the AppImage's setup does not install. Nor
+# its firewall helper and polkit action: a program run as root never comes
+# from a file the user controls.
+rm -rf "$app/usr/bin/audivane-web" "$app/usr/lib/systemd/user/audivane-web.service" \
+  "$app/usr/share/audivane-dsp/web" "$app/usr/lib/audivane-dsp/audivane-web-firewall" \
+  "$app/usr/share/polkit-1"
+rmdir "$app/usr/share/audivane-dsp" 2>/dev/null || true
 install -m755 "$src/AppRun" "$app/AppRun"
 install -Dm755 "$src/setup.sh" "$app/usr/lib/audivane-dsp/setup.sh"
 printf '%s\n' "$version" > "$app/usr/lib/audivane-dsp/VERSION"

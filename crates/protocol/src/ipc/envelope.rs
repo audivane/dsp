@@ -2,8 +2,6 @@
 
 use super::*;
 
-// ---------------------------------------------------------------- envelope
-
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct Request {
@@ -26,8 +24,8 @@ pub enum Call {
     GetConfig,
     /// Replace the whole config (validated, persisted, applied). → `null`
     SetConfig(EngineConfig),
-    /// Set or clear the DC-blocking high-pass filter of chain A. → `null`
-    SetDcBlock(Option<DcBlockConfig>),
+    /// Set or clear chain A's live codec stage. → `null`
+    SetCodec(Option<crate::CodecConfig>),
     /// Set or clear the headphone crossfeed of chain A. → `null`
     SetCrossfeed(Option<CrossfeedConfig>),
     /// Set or clear the EQ of chain A. → `null`
@@ -46,6 +44,13 @@ pub enum Call {
     SetUpsampler(UpsamplerConfig),
     /// Set pitch shifting for chain A. → `null`
     SetPitch(PitchConfig),
+    /// Select a local Speaker Lab export or clear the stage. → `null`
+    SetSpeaker(Option<crate::SpeakerConfig>),
+    /// Start a tuning scan of the playing source, or restart the one
+    /// running: it listens to the source ahead of Stems and speed and
+    /// reports in [`Status::tuning`]. Nothing is applied. → the new scan
+    /// id (a number)
+    DetectTuning,
     /// Set or clear the harmonic distortion stage of chain A. → `null`
     SetHarmonics(Option<HarmonicsConfig>),
     /// The built-in harmonics layer presets. → `Vec<HarmonicsPreset>`
@@ -75,6 +80,44 @@ pub enum Call {
     HarmonicsFitCancel { job: String },
     /// Install the fit if its source and previous approximation still match.
     HarmonicsFitApply { job: String },
+    /// Import custom circuit deck text into a checked draft, off the
+    /// control thread: parse, build and run the offline gate at the
+    /// solver rate and double rate. Nothing in the live config changes.
+    /// A newer import on the same connection stops this one, which then
+    /// answers `SUPERSEDED`. →
+    /// [`CustomCircuitDraft`]
+    HarmonicsCustomImport {
+        /// Request a v2 circuit with this drive policy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        expert: Option<crate::CustomCircuitExpert>,
+        /// Measure a fit-only draft on the larger offline solver. No live admission.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        quick_fit: Option<bool>,
+        /// The deck (ASCII, at most 16 KiB, 256 lines of 256 bytes).
+        text: String,
+        /// The tier to admit at (default Standard). Custom circuits
+        /// require Standard or higher.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        solver_rate: Option<crate::CircuitSolverRate>,
+        /// The output rate the tier resolves against, Hz (default: the
+        /// current output rate, else 48000).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        output_rate: Option<u32>,
+        /// What `.out` drives (default: 100 kOhm for a line output, the
+        /// default speaker archetype for a speaker output).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        load: Option<crate::LoadRef>,
+    },
+    /// Clear the latch of every playing custom circuit muted as unstable
+    /// ([`crate::ipc::Status::custom_circuit_faults`]), with the config
+    /// unchanged: each lane starts again from its settled rest on its next
+    /// tick. → the number of devices that were latched (`u32`).
+    HarmonicsCustomReset,
     /// Readouts of a harmonics config (default: chain A's; off when it has
     /// none) at the current output rate (else 96 kHz): level change, peak
     /// gain, and harmonics, THD and GedLee Gm at 0 and −18 dBFS (with
@@ -86,6 +129,10 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "ts", ts(optional))]
         config: Option<HarmonicsConfig>,
+        /// Only measure clip calibration, returning HarmonicsClipReadout.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+        clip_only: bool,
         /// Also read sines every 2 dB from -40 to 0 dBFS (`sweep`), and
         /// harmonics against frequency (`freq_sweep`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -145,6 +192,10 @@ pub enum Call {
     SetFormats(Vec<SampleFormat>),
     /// Feed PCM zeros to the owned DACs while idle (Linux). → `null`
     SetKeepDacAwake { enabled: bool },
+    /// Set the browser output ring's lead mode (Live, Safe or render ahead)
+    /// and reopen the ring at the new depth. Only the browser output driver
+    /// (wasm) supports it. → `null`
+    SetLeadMode(LeadMode),
     /// Set the rate policy (`rate`: allowed rates, default rate, following,
     /// conflicts). → `null`
     SetRate(RatePolicy),
@@ -278,6 +329,108 @@ pub enum Call {
         #[cfg_attr(feature = "ts", ts(optional))]
         keep_pitch: Option<bool>,
     },
+    /// Stem playback: enable, choose the model, layout and precision, or
+    /// edit the mix live (no chain rebuild). Omitted fields keep their value;
+    /// explicit `null` values are rejected. An empty `model` chooses none. `controls` replaces the listed
+    /// stems' controls in `bank` (default: the layout's bank); `reset`
+    /// first returns that bank to neutral. `residual` and `fallback` set
+    /// those fields. `retry` loads again a stage that stopped (overloaded,
+    /// an error, or a model held back after the engine stopped
+    /// unexpectedly); without it such a stage stays off through mix edits
+    /// (turning on, or another model, layout or precision, also loads
+    /// again). Unknown fields (such as an older client's `practice`) are
+    /// ignored. → [`StemsStatus`]
+    SetStems {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_some"
+        )]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        enabled: Option<bool>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_some"
+        )]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        model: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_some"
+        )]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        layout: Option<StemsLayout>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_some"
+        )]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        precision: Option<StemsPrecision>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_some"
+        )]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        bank: Option<StemsLayout>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_some"
+        )]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        controls: Option<std::collections::BTreeMap<StemName, StemControl>>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_some"
+        )]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        reset: Option<bool>,
+        /// The residual's gain and mute (`StemsConfig.residual`).
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_some"
+        )]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        residual: Option<StemControl>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_some"
+        )]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        fallback: Option<StemsFallback>,
+        /// Load again a stage that stopped (the Retry button).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+        retry: bool,
+    },
+    /// Installed stem models. → `Vec<`[`StemsModelInfo`]`>`
+    ListStemsModels,
+    /// Import a model from a folder (an Audivane stems package: ONNX graphs
+    /// plus their JSON description). Only `.onnx` and `.json` files are
+    /// read; nothing in the folder is executed. Runs in the background:
+    /// progress and the result are in `Status.stems.import`. → `{"import": n}`
+    ImportStemsModel { path: String },
+    /// Remove an installed model. Refused while it is selected. → `null`
+    RemoveStemsModel { id: String },
+    /// The uploaded files in the box's uploads folder and what keeps each
+    /// needed. Read-only, beyond a config snapshot. → [`UploadsList`]
+    UploadsList,
+    /// Remove one uploaded file or room bundle by its path in the uploads
+    /// folder. Refused while live configuration references it or while a
+    /// filter builds; presets need `ignore_presets`. → `null`
+    UploadsRemove {
+        path: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+        ignore_presets: bool,
+    },
     /// Current limit and any CPU recommendation. → [`FollowerLimit`]
     GetFollowerLimit,
     /// Park excess followers in saved order. Returning slots stay muted. → [`FollowerLimit`]
@@ -345,7 +498,7 @@ pub enum Call {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_some"
+            deserialize_with = "deserialize_patch_edit"
         )]
         #[cfg_attr(feature = "ts", ts(optional, type = "Record<string, unknown>"))]
         chain_patch: Option<serde_json::Value>,
@@ -480,7 +633,8 @@ pub enum Call {
     /// Load a room-calibration bundle (a manifest of per-device filter
     /// matrices, gains and trims), replacing the loaded one: everything is
     /// checked first and applied as one config edit; on any error nothing
-    /// changes. → [`CalibrationStatus`] (plus `notes`)
+    /// changes. → [`CalibrationStatus`], its `warnings` including the load's
+    /// notes and the convolution warnings
     BundleLoad { path: String },
     /// Remove the loaded calibration: exactly what it installed, the
     /// followers' trims and patches put back. → `null`
@@ -498,7 +652,8 @@ pub enum Call {
     /// gain, dB (`-60..=24`; `null`: back to the manifest's). `device`
     /// names a follower part; left out (or `"master"`), the master's. A
     /// chain edit: the boost cap counts it, and over it nothing changes.
-    /// → [`CalibrationStatus`] (plus `notes`)
+    /// → [`CalibrationStatus`], its `warnings` including the convolution
+    /// warnings
     BundleGain {
         #[serde(default)]
         device: Option<String>,
@@ -508,7 +663,8 @@ pub enum Call {
     /// placed disabled and each calibrated follower is muted (its own
     /// `enabled` is kept); on, they play again. One config edit: the
     /// convolution guards hold it, and on an error nothing changes. →
-    /// [`CalibrationStatus`] (plus `notes`)
+    /// [`CalibrationStatus`], its `warnings` including the convolution
+    /// warnings
     BundleEnable { on: bool },
     /// The frequency response of a chain's convolution items, each alone
     /// and combined per output, from the IRs the engine plays (resampled to
@@ -539,6 +695,14 @@ pub enum Call {
         /// impulse (zoom). Reuses the cached measurement.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         window: Option<ResponseWindowRequest>,
+        /// For a tunable cascade: measure this stage alone (0 = the input
+        /// side), its own design as the whole list at `source_rate` uses
+        /// it, at the rates it runs at (input `source_rate x 2^stage`,
+        /// output twice that). The window then runs to that stage's
+        /// output Nyquist. Left out: the whole list.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        stage: Option<u32>,
     },
     /// The filter design a catalogue preset (or `recommended`) expands
     /// to, with `based_on` set to the name: the starting point of "Edit as
@@ -713,6 +877,9 @@ pub enum OverloadAction {
     /// Played the bypass path (DSP off; through the engine bypass
     /// resampler where the device lacks the rate).
     Bypass,
+    /// Raised the browser output ring's lead (Live to Safe, or Safe to
+    /// render ahead) before shedding DSP stages. Wasm output only.
+    RaiseLead,
     /// Nothing lighter is left (already bypassing).
     None,
     /// A circuit already at its minimum solver tier was over budget. It
@@ -738,8 +905,9 @@ pub enum OverloadAction {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct OverloadReport {
     /// The stage the step acts on: `"varispeed"` (its budget pinned, its
-    /// speed capped at 1×, or the stage retired), `"upsampler"`, or
-    /// `"chain"` when it ran without one.
+    /// speed capped at 1×, or the stage retired), `"upsampler"`,
+    /// `"output"` (the browser output lead raised), or `"chain"` when it
+    /// ran without one.
     pub stage: String,
     /// Output rate when it happened, Hz.
     pub output_rate: u32,
@@ -841,4 +1009,11 @@ pub enum Topic {
     Spectrum,
     /// The playback device list, on change (checked once a second).
     Devices,
+}
+
+// A present empty patch clears the follower override.
+fn deserialize_patch_edit<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    deserialize_chain_patch(deserializer).map(Some)
 }

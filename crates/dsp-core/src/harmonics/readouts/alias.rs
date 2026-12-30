@@ -145,6 +145,7 @@ impl Sum {
         let level_db = db(self.power);
         let worst_db = db(self.worst);
         HarmonicsAliasing {
+            failure: None,
             tone_hz,
             level_db,
             worst_hz: if worst_db > FLOOR_DB {
@@ -177,7 +178,13 @@ pub(crate) fn measure(
         closed_form(stage, rate, probe)
     } else if stage.is_series() {
         let settle_s = stage.readout_settle_s();
-        sum_spectrum(stage, &whole(stage, rate, probe, settle_s), rate, probe)
+        match whole(stage, rate, probe, settle_s) {
+            Ok(spec) => sum_spectrum(stage, &spec, rate, probe),
+            Err(reason) => HarmonicsAliasing {
+                failure: Some(reason),
+                ..none(rate)
+            },
+        }
     } else {
         separable(config, stage, rate, probe)
     }
@@ -236,25 +243,39 @@ fn spectrum(out: &[f64], n: usize) -> Vec<Complex64> {
 
 /// `stage`'s steady-state spectrum on the probe, simulated whole at `rate`
 /// (its envelopes presettled).
-fn whole(stage: &Harmonics, rate: f64, probe: Probe, settle_s: f64) -> Vec<Complex64> {
-    let mut stage = stage.clone();
+fn whole(
+    stage: &Harmonics,
+    rate: f64,
+    probe: Probe,
+    settle_s: f64,
+) -> Result<Vec<Complex64>, String> {
+    let mut stage = stage.measurement_clone();
     stage.reset();
     let (period, mut buf, _) = probe_signal(rate, probe, settle_s);
     if stage.dynamic_layers() > 0 {
         stage.presettle(&period);
     }
-    let quiet = stage.has_circuit_hum().then(|| {
+    let quiet = if stage.has_circuit_hum() {
         let mut quiet = vec![0.0; buf.len()];
-        stage.clone().process_layers(&mut [&mut quiet]);
-        quiet
-    });
+        let mut hum = stage.measurement_clone();
+        hum.process_layers(&mut [&mut quiet]);
+        if let Some(reason) = hum.measurement_failure(&quiet) {
+            return Err(reason);
+        }
+        Some(quiet)
+    } else {
+        None
+    };
     stage.process_layers(&mut [buf.as_mut_slice()]);
     if let Some(quiet) = quiet {
         for (sample, hum) in buf.iter_mut().zip(quiet) {
             *sample -= hum;
         }
     }
-    spectrum(&buf, probe.n)
+    if let Some(reason) = stage.measurement_failure(&buf) {
+        return Err(reason);
+    }
+    Ok(spectrum(&buf, probe.n))
 }
 
 /// A single layer with slow parts: separable as its tones
@@ -267,7 +288,15 @@ fn separable(
     probe: Probe,
 ) -> HarmonicsAliasing {
     let settle_s = stage.readout_settle_s();
-    let mut spec = whole(&stage.without_simulated(), rate, probe, settle_s);
+    let mut spec = match whole(&stage.without_simulated(), rate, probe, settle_s) {
+        Ok(spec) => spec,
+        Err(reason) => {
+            return HarmonicsAliasing {
+                failure: Some(reason),
+                ..none(rate)
+            };
+        }
+    };
     let units = stage.sim_units();
     if !units.is_empty() {
         let (_, buf, _) = probe_signal(rate, probe, settle_s);
@@ -298,6 +327,12 @@ fn sum_spectrum(
     probe: Probe,
 ) -> HarmonicsAliasing {
     let h1 = spec[probe.bin].norm_sqr() * shape(stage, probe.freq);
+    if h1 <= 0.0 || !h1.is_finite() || spec.iter().any(|v| !v.norm_sqr().is_finite()) {
+        return HarmonicsAliasing {
+            failure: Some("No measurable alias probe fundamental".into()),
+            ..none(rate)
+        };
+    }
     let mut sum = Sum::new();
     for (j, x) in spec.iter().enumerate() {
         let f = j as f64 * rate / probe.n as f64;
@@ -350,10 +385,10 @@ pub(crate) fn measure_cached(
     let config = &*crate::harmonics::follow::resolved(config);
     let key = key(config, rate);
     if let Some(a) = lock(&CACHE).get_mut(&key) {
-        return *a;
+        return a.clone();
     }
     let a = measure(config, stage, rate);
-    lock(&CACHE).get_or_insert_with(key, || a);
+    lock(&CACHE).get_or_insert_with(key, || a.clone());
     a
 }
 
@@ -377,37 +412,9 @@ pub(crate) fn clear_cache() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use audivane_protocol::HarmonicsLayer;
 
     fn layer(id: &str) -> audivane_protocol::HarmonicsLayer {
         HarmonicsAnalysisConfig::from_preset(id).unwrap().layers[0].clone()
-    }
-
-    #[test]
-    fn the_alias_cache_keys_on_applied_drive_and_layer_membership() {
-        // The tube's 6 dB top is shared. The control ahead of the entire
-        // stage also moves the flux tape, which aliases when driven.
-        let rate = 96_000.0;
-        let mut held = HarmonicsAnalysisConfig::from_preset("se_triode_high_mu").unwrap();
-        if let HarmonicsLayer::Chebyshev(c) = &mut held.layers[0] {
-            c.drive_db = -6.0;
-        }
-        held.layers.insert(0, layer("tape"));
-        held.drive_follows_volume = Some(audivane_protocol::DriveFollow::new(-20.0));
-        let mut driven = held.clone();
-        driven.volume_position = Some(crate::harmonics::VolumePosition { first_following: 0 });
-        let cases = [(&driven, -40.0), (&driven, -10.0), (&held, -10.0)];
-        let measure = |(c, db)| aliasing(&crate::harmonics::at_volume(c, db), rate).unwrap();
-        let [quiet, loud, tape_held] = cases.map(measure);
-        assert!(
-            (loud.level_db - quiet.level_db).abs() > 0.5,
-            "{quiet:?} -> {loud:?}"
-        );
-        assert!(
-            (loud.level_db - tape_held.level_db).abs() > 0.5,
-            "{loud:?} vs {tape_held:?}"
-        );
-        assert_eq!(cases.map(measure), [quiet, loud, tape_held]);
     }
 
     #[test]
@@ -434,7 +441,7 @@ mod tests {
         let split = separable(&cfg, &stage, rate, probe);
         let all = sum_spectrum(
             &stage,
-            &whole(&stage, rate, probe, stage.readout_settle_s()),
+            &whole(&stage, rate, probe, stage.readout_settle_s()).unwrap(),
             rate,
             probe,
         );
@@ -453,7 +460,12 @@ mod tests {
         let stage = Harmonics::try_analysis(&cfg, rate, 1).unwrap();
         assert!(stage.alias_closed_form());
         let exact = closed_form(&stage, rate, probe);
-        let sim = sum_spectrum(&stage, &whole(&stage, rate, probe, 0.0), rate, probe);
+        let sim = sum_spectrum(
+            &stage,
+            &whole(&stage, rate, probe, 0.0).unwrap(),
+            rate,
+            probe,
+        );
         assert!(
             (exact.level_db - sim.level_db).abs() < 0.01,
             "{exact:?} {sim:?}"

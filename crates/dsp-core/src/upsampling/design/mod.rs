@@ -15,7 +15,8 @@
 //! builders, each kept with its exact arithmetic), [`auto`] (the measured
 //! automatic length of the `standard` path), [`phase`] (the minimum- and
 //! intermediate-phase transforms), [`budget`] (the design limits and the
-//! [`Plan`]), [`safety`] (the post-build safety gate), [`upsampler()`] (the
+//! [`Plan`]), [`safety`] (the post-build safety gate), [`tunable`] (the
+//! tunable cascades' stage designs and gates), [`upsampler()`] (the
 //! engine's upsampler from its config).
 //!
 //! Building, all off the real-time thread, in three steps with one
@@ -46,6 +47,7 @@ pub mod phase;
 pub mod rates;
 pub mod safety;
 pub mod search;
+pub mod tunable;
 pub mod upsampler;
 pub mod window_model;
 
@@ -58,7 +60,8 @@ pub use audivane_protocol::design::{
     Accept, ArithmeticPath, BlockFftDesign, BlockSize, CascadeStage, Cutoff, Decimation, Fallback,
     FallbackWhen, FilterDesign, FlattopSet, GridCutoff, InterpMethod, KernelDesign, Length,
     Numerics, OddRule, OptimalMethod, Overlap, Phase, PhaseMethod, RECOMMENDED_PRESET, Rates,
-    Sampling, Shape, Span, Stepped, StoredDesign, Window,
+    Sampling, Shape, Span, Stepped, StoredDesign, TunableCascade, TunablePhase, TunableStage,
+    Window,
 };
 pub use audivane_protocol::{BandSpec, FilterErrorBudget, FilterPreset};
 pub use grid::Grid;
@@ -223,8 +226,14 @@ pub fn band_of(d: &FilterDesign) -> Option<&BandSpec> {
 /// What a design does instead of its pinned passband end from
 /// `source_rate` at `ratio` when the pin does not fit the band there
 /// ([`band_pin_misfit`]), for the design check's notes; `None` when it fits
-/// or there is no pin. The band is of the lower Nyquist ([`band_rate`]).
+/// or there is no pin. The band is of the lower Nyquist ([`band_rate`]); a
+/// tunable cascade's pins are of each stage's own input Nyquist.
 pub fn band_pin_note(d: &FilterDesign, source_rate: u32, ratio: RateRatio) -> Option<String> {
+    // A tunable cascade's pins, each of its own stage ([`tunable::notes`]).
+    if let FilterDesign::TunableCascade(t) = d {
+        let notes = tunable::notes(t, source_rate);
+        return (!notes.is_empty()).then(|| notes.join("; "));
+    }
     let b = band_of(d)?;
     let band_rate = band_rate(source_rate, ratio);
     let f = band_pin_misfit(b, band_rate)?;
@@ -387,6 +396,9 @@ pub fn grid_taps(
 /// (`paths::standard::feasibility`). An automatic `match_output` budget
 /// is resolved against `cx.output` first.
 pub fn feasibility(d: &FilterDesign, cx: &BuildContext) -> Result<Plan, DesignError> {
+    if let FilterDesign::TunableCascade(t) = d {
+        return tunable::feasibility(d, t, cx);
+    }
     if !cx.ratio.is_integer() {
         return fractional::plan(d, cx, false, None);
     }
@@ -394,6 +406,9 @@ pub fn feasibility(d: &FilterDesign, cx: &BuildContext) -> Result<Plan, DesignEr
 }
 
 pub fn feasibility_single(d: &FilterDesign, cx: &BuildContext) -> Result<Plan, DesignError> {
+    if let FilterDesign::TunableCascade(t) = d {
+        return tunable::feasibility(d, t, cx);
+    }
     let d = &d.with_output(&cx.output);
     if let Some(k) = standard(d) {
         return paths::standard::feasibility(d, k, cx);
@@ -484,6 +499,9 @@ pub(crate) fn kernel(
 /// The same as [`feasibility`] for a design without an automatic length.
 /// Off the real-time thread.
 pub fn searched_feasibility(d: &FilterDesign, cx: &BuildContext) -> Result<Plan, DesignError> {
+    if let FilterDesign::TunableCascade(t) = d {
+        return tunable::feasibility(d, t, cx);
+    }
     if !cx.ratio.is_integer() {
         return fractional::plan(d, cx, true, None);
     }
@@ -582,6 +600,9 @@ pub fn prototype(
 /// Check `d` in `cx` ([`feasibility`]) and design its kernel. Off the
 /// real-time thread.
 pub fn prepare(d: &FilterDesign, cx: &BuildContext) -> Result<Prepared, DesignError> {
+    if let FilterDesign::TunableCascade(t) = d {
+        return tunable::prepare(d, t, cx);
+    }
     if !cx.ratio.is_integer() {
         return fractional::prepare(d, cx);
     }
@@ -589,6 +610,9 @@ pub fn prepare(d: &FilterDesign, cx: &BuildContext) -> Result<Prepared, DesignEr
 }
 
 pub fn prepare_single(d: &FilterDesign, cx: &BuildContext) -> Result<Prepared, DesignError> {
+    if let FilterDesign::TunableCascade(t) = d {
+        return tunable::prepare(d, t, cx);
+    }
     let d = d.with_output(&cx.output);
     let (plan, kernel) = if let Some(k) = standard(&d) {
         let (plan, kernel) = paths::standard::prepare(&d, k, cx)?;
@@ -633,6 +657,17 @@ fn runtime_kind(
     channels: usize,
     max_block: usize,
 ) -> Result<Box<dyn UpsamplerRuntime>, DesignError> {
+    // A list of identical fixed rows is its cascade preset.
+    let d = &*tunable::resolve(d);
+    if let FilterDesign::TunableCascade(t) = d {
+        tunable::check_ratio(t, ratio)?;
+        let designed = tunable::designed(t, source_rate)?;
+        return Ok(Box::new(
+            crate::upsampling::presets::cascade::TunableRuntime::new(
+                &designed, channels, max_block,
+            ),
+        ));
+    }
     let Some(preset) = catalogue::runtime_preset(d) else {
         // Any block FFT geometry within the bounds; the stage
         // filters of the other kinds are fixed (one per catalogue design).

@@ -43,7 +43,9 @@ pub fn bind_replacement(
             .iter()
             .enumerate()
             .filter(|(_, previous)| match previous.manifest_device.as_deref() {
-                Some(slot) => slot == part.device,
+                // A Windows name may have resolved to a different id since
+                // installation. Match the original slot before the new id.
+                Some(slot) => slot == part.manifest_device.as_deref().unwrap_or(&part.device),
                 // A same-file reload can recover a slot even if the
                 // original manifest was unavailable at startup.
                 None => cal.path == old.path && same_matrix(&previous.item, &part.item),
@@ -92,7 +94,12 @@ pub fn bind_replacement(
         if let Some(previous) = previous {
             part.removed.clone_from(&previous.removed);
             part.follow_on_rejoin = previous.follow_on_rejoin;
-            if binding(cfg, previous).is_some() || part.removed.is_some() {
+            // A Windows endpoint id is itself the binding: the part stays
+            // on it even if the manifest's name now resolves elsewhere.
+            if binding(cfg, previous).is_some()
+                || part.removed.is_some()
+                || device_identity::endpoints::is_endpoint_id(&previous.device)
+            {
                 part.device.clone_from(&previous.device);
             }
             if part.removed.is_none()
@@ -113,15 +120,16 @@ pub fn bind_replacement(
 }
 
 fn check_install_outputs(cal: &CalibrationConfig, main: &str) -> Result<(), String> {
-    let mut installed = Vec::new();
+    use device_identity::same_output;
+    let mut installed: Vec<&str> = Vec::new();
     for part in cal.followers.iter().filter(|part| part.removed.is_none()) {
         let device = part.device.as_str();
-        if device == main {
+        if same_output(device, main) {
             return Err(format!(
                 "{device}: conflicting calibration output, the follower resolves to the main device"
             ));
         }
-        if installed.contains(&device) {
+        if installed.iter().any(|d| same_output(d, device)) {
             return Err(format!("{device}: conflicting calibration output"));
         }
         installed.push(device);

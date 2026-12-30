@@ -1,5 +1,7 @@
 //! A/B side configuration, selection, blind tests and level measurement.
 
+mod profile;
+
 use super::chain_edit::Landing;
 use super::helpers::*;
 use super::*;
@@ -8,16 +10,45 @@ use super::*;
 const LIMITED: &str = "not locked: the output limiter was reducing the level while measuring, and an offset cannot match a limited side. Turn the volume down and measure again";
 
 impl Service {
-    // ------------------------------------------------------------ A/B
-
     /// Configure or clear side B. A patch that does not apply to chain A, or
     /// touches a field both sides share, is refused with the field named. A
     /// full chain's upsampler target, limiter and output are realigned with
     /// chain A (the reply says so) rather than rejected: a stored preset
     /// carries its own, and a rejection would make `ab set` fail after any
     /// chain A change.
-    pub(super) fn set_ab(&self, ab: Option<AbConfig>) -> Result<(AbStatus, Vec<String>), RpcError> {
-        self.replace_filters(
+    pub(super) fn set_ab(
+        &self,
+        mut ab: Option<AbConfig>,
+    ) -> Result<(AbStatus, Vec<String>), RpcError> {
+        // Snapshot side B's files (its chain or patch and its own
+        // calibration) before the edit builds from them; the tracker
+        // spans the whole edit, whose build runs off the mutation lock,
+        // and rollback re-checks references under that lock.
+        let mut tracker = self.snapshot_tracker();
+        let mut selected_profile = false;
+        if let Some(ab) = ab.as_mut() {
+            let snap = (|| {
+                match &mut ab.b {
+                    audivane_protocol::ipc::AbB::Patch(patch) => {
+                        crate::control::uploads::snapshot_patch(&mut tracker, patch)
+                    }
+                    audivane_protocol::ipc::AbB::Chain(chain) => {
+                        crate::control::uploads::snapshot_chain(&mut tracker, chain)
+                    }
+                }?;
+                if let Some(side) = ab.calibration_b.as_mut() {
+                    crate::control::uploads::snapshot_ab_calibration(&mut tracker, side)?;
+                }
+                selected_profile =
+                    profile::resolve(&self.config().chain, &mut ab.b).map_err(invalid_params)?;
+                Ok::<(), RpcError>(())
+            })();
+            if let Err(e) = snap {
+                self.rollback_snapshot(tracker);
+                return Err(e);
+            }
+        }
+        match self.replace_filters(
             || {
                 let old = self.config();
                 let mut next = old.clone();
@@ -35,7 +66,12 @@ impl Service {
                 if landing == Landing::Full {
                     config::validate(&next).map_err(invalid_params)?;
                     self.validate_live(old, &next)?;
-                    self.engine_apply(&next, ApplyKind::Edit)?;
+                    let kind = if selected_profile && old.ab == next.ab {
+                        ApplyKind::SpeakerReload
+                    } else {
+                        ApplyKind::Edit
+                    };
+                    self.engine_apply(&next, kind)?;
                 }
                 self.remember_edit(&next, None);
                 self.ab_blind.store(false, Ordering::Relaxed);
@@ -44,7 +80,13 @@ impl Service {
                 notes.extend(self.engine.conv_warnings().into_iter().map(|w| w.message));
                 Ok((self.ab_status(), notes))
             },
-        )
+        ) {
+            Ok(ok) => Ok(ok),
+            Err(e) => {
+                self.rollback_snapshot(tracker);
+                Err(e)
+            }
+        }
     }
 
     pub(super) fn ab_select(&self, side: AbSide, crossfade_ms: f64) -> Result<AbStatus, RpcError> {
@@ -80,6 +122,11 @@ impl Service {
                     code: RpcError::INVALID_PARAMS,
                     message: "A/B is not configured".into(),
                 });
+            }
+            if self.ab_stage_fault() {
+                return Err(invalid_params(
+                    "Resolve the failed audio stage before starting a blind test",
+                ));
             }
             // The level stays where it is for the whole run.
             if self.lock_ab_measure().is_some() {
@@ -245,7 +292,10 @@ impl Service {
         let (track, rates) = self.ab_measure_context();
         let mut run = self.lock_ab_measure();
         let r = run.as_mut()?;
-        if let Some(reason) = r.changed(track, rates) {
+        if let Some(reason) = r
+            .changed(track, rates)
+            .or_else(|| self.ab_stage_fault().then_some("an audio stage failed"))
+        {
             drop(run);
             let reason = format!("cancelled: {reason}");
             self.ab_measure_end(Some(reason.clone()));
@@ -275,7 +325,14 @@ impl Service {
         None
     }
 
+    fn ab_stage_fault(&self) -> bool {
+        self.engine.codec_fault().is_some() || self.engine.speaker_fault().is_some()
+    }
+
     fn measure_pair_audible(&self, run: &MeasureRun) -> bool {
+        if self.ab_stage_fault() {
+            return false;
+        }
         let (requested, audible) = self.engine.ab_measure_pair();
         run.swap_seq.is_some() && run.swap_seq == requested && requested == audible
     }
@@ -475,6 +532,19 @@ impl Service {
             return Err(
                 "A/B gains with a binaural crossfeed are measured when the pair builds".into(),
             );
+        }
+        // Config alone cannot distinguish a single driver from a two-way
+        // model. Never publish an invented offset before profile validation.
+        if matches!(
+            level.offset,
+            audivane_dsp_core::level::ab_level::AbOffset::Analytic(_)
+        ) && [a, b].iter().any(|chain| {
+            chain
+                .speaker
+                .as_ref()
+                .is_some_and(|s| s.enabled && s.woofer_db != s.tweeter_db)
+        }) {
+            return Err("Waiting for the virtual speaker profiles to load".into());
         }
         let mut cache = self
             .ab_offset_cache

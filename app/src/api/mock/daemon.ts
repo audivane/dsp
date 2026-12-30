@@ -1,3 +1,4 @@
+import { DEFAULT_ALSA_PERIODS, DEFAULT_QUANTUM } from "../../lib/device/bufferSize";
 // The in-memory daemon's state, constructor and plumbing. Its methods live in
 // the modules beside this one and are installed on the prototype below.
 
@@ -8,6 +9,17 @@ import { FLAT_PATCH } from "../../lib/ab/abPatch";
 import { abMethods, type AbSlice } from "./ab";
 import { eventsMethods, type EventsSlice } from "./events";
 import { handleMethods, type HandleSlice } from "./handle";
+import { abHandleMethods, type AbHandleSlice } from "./handleAb";
+import { bundleHandleMethods, type BundleHandleSlice } from "./handleBundle";
+import { chainHandleMethods, type ChainHandleSlice } from "./handleChain";
+import { configHandleMethods, type ConfigHandleSlice } from "./handleConfig";
+import { designHandleMethods, type DesignHandleSlice } from "./handleDesign";
+import { devicesHandleMethods, type DevicesHandleSlice } from "./handleDevices";
+import { harmonicsHandleMethods, type HarmonicsHandleSlice } from "./handleHarmonics";
+import { miscHandleMethods, type MiscHandleSlice } from "./handleMisc";
+import { presetsHandleMethods, type PresetsHandleSlice } from "./handlePresets";
+import { streamsHandleMethods, type StreamsHandleSlice } from "./handleStreams";
+import { volumeHandleMethods, type VolumeHandleSlice } from "./handleVolume";
 import { MockHarmonicsFits } from "./harmonicsFit";
 import { metersMethods, type MetersSlice } from "./meters";
 import { outputEqMethods, type OutputEqMockSlice } from "./outputEq";
@@ -22,6 +34,9 @@ import { type OverlayData, BUILTIN_TARGETS, OVERLAY_COLOURS } from "../../lib/pl
 import { upsamplerMethods, type UpsamplerSlice } from "./upsampler";
 import { validationMethods, type ValidationSlice } from "./validation";
 import { volumeMethods, type VolumeSlice } from "./volume";
+import { musicMethods, type MusicSaved, type MusicSlice } from "./music";
+import type { MusicDelegate } from "../musicMode";
+import { demoStems } from "./stems";
 
 export type Listener = (e: DaemonEvent) => void;
 
@@ -100,8 +115,12 @@ export class MockDaemon {
   engineError: string | null = null;
   /** `Status.xruns`: dropouts since the engine started. */
   xruns = 0;
+  /** "Your music" (browser demo): the attached engine, null when the demo is simulated. */
+  music: MusicDelegate | null = null;
+  /** What entering "Your music" set aside. */
+  musicSaved: MusicSaved | null = null;
 
-  constructor(opts: { running?: boolean; apps?: boolean; split?: boolean; overlays?: boolean | "none"; device?: string; engineVersion?: string; playRate?: number; legacyStreamVolume?: boolean; followers?: string[]; legacyFollowers?: boolean } = {}) {
+  constructor(opts: { running?: boolean; apps?: boolean; split?: boolean; overlays?: boolean | "none"; device?: string; engineVersion?: string; playRate?: number; legacyStreamVolume?: boolean; followers?: string[]; legacyFollowers?: boolean; stemsDemo?: boolean } = {}) {
     this.legacyStreamVolume = opts.legacyStreamVolume ?? false;
     this.legacyFollowers = opts.legacyFollowers ?? false;
     this.running = opts.running ?? true;
@@ -126,7 +145,8 @@ export class MockDaemon {
       chain,
       ab: { b: { patch: FLAT_PATCH }, label: "Flat", chain_b: flatChain(), level: { mode: "analytic", weighting: "k" }, headroom: { mode: "auto" } },
       rate: { follow_source: true, allowed_rates: [44100, 48000, 88200, 96000, 176400, 192000], default_rate: 48000, conflict: "keep_current", bypass_resampler: "engine" },
-      quantum: 1024,
+      quantum: DEFAULT_QUANTUM,
+      alsa_periods: DEFAULT_ALSA_PERIODS,
       routing: opts.apps ? { mode: "apps", rules: [{ app: "Strawberry", sink: "dsp" }] } : { mode: "system" },
       volume: {
         volume_db: -12, balance_db: 0, muted: false, max_volume_db: null,
@@ -136,9 +156,11 @@ export class MockDaemon {
       device_lost: "pause",
       outputs: { followers: [], keep_dac_awake: false, max_followers: DEFAULT_MAX_FOLLOWERS },
       channel_workers: true,
+      custom_circuit_expert: false,
       active_preset: "HD650 AutoEQ",
       active_part_presets: { eq: "HD650 AutoEQ" },
     };
+    if (opts.stemsDemo) this.config.stems = demoStems();
     if (this.legacyFollowers) Reflect.deleteProperty(this.config.outputs, "max_followers");
     // Preloaded followers (`?followers=USB,SPK`): cards other than the main one.
     const { followers } = this.config.outputs;
@@ -325,6 +347,7 @@ export interface MockDaemon {
   setStreamVolume: StreamsSlice["setStreamVolume"];
 
   crossfeedAsStored: ValidationSlice["crossfeedAsStored"];
+  validateLiveStages: ValidationSlice["validateLiveStages"];
   validateRate: ValidationSlice["validateRate"];
   validateOutputChannels: ValidationSlice["validateOutputChannels"];
   validateConvolutionSafety: ValidationSlice["validateConvolutionSafety"];
@@ -338,6 +361,17 @@ export interface MockDaemon {
   normalizeB: ValidationSlice["normalizeB"];
 
   handle: HandleSlice["handle"];
+  handleConfig: ConfigHandleSlice["handleConfig"];
+  handleBundle: BundleHandleSlice["handleBundle"];
+  handleChain: ChainHandleSlice["handleChain"];
+  handleHarmonics: HarmonicsHandleSlice["handleHarmonics"];
+  handleDevices: DevicesHandleSlice["handleDevices"];
+  handleAb: AbHandleSlice["handleAb"];
+  handleStreams: StreamsHandleSlice["handleStreams"];
+  handleVolume: VolumeHandleSlice["handleVolume"];
+  handlePresets: PresetsHandleSlice["handlePresets"];
+  handleDesign: DesignHandleSlice["handleDesign"];
+  handleMisc: MiscHandleSlice["handleMisc"];
 
   newOutputId: OutputEqMockSlice["newOutputId"];
   newFollower: OutputEqMockSlice["newFollower"];
@@ -345,6 +379,16 @@ export interface MockDaemon {
   outputEqRevision: OutputEqMockSlice["outputEqRevision"];
   outputEqState: OutputEqMockSlice["outputEqState"];
   setOutputEq: OutputEqMockSlice["setOutputEq"];
+
+  musicEnter: MusicSlice["musicEnter"];
+  musicLeave: MusicSlice["musicLeave"];
+  musicPairChanged: MusicSlice["musicPairChanged"];
+  musicGuard: MusicSlice["musicGuard"];
+  musicSetAb: MusicSlice["musicSetAb"];
+  musicMeasure: MusicSlice["musicMeasure"];
+  musicBlind: MusicSlice["musicBlind"];
+  musicAbStatus: MusicSlice["musicAbStatus"];
+  musicStatus: MusicSlice["musicStatus"];
 }
 
 Object.assign(
@@ -360,5 +404,17 @@ Object.assign(
   streamsMethods,
   validationMethods,
   handleMethods,
+  configHandleMethods,
+  bundleHandleMethods,
+  chainHandleMethods,
+  harmonicsHandleMethods,
+  devicesHandleMethods,
+  abHandleMethods,
+  streamsHandleMethods,
+  volumeHandleMethods,
+  presetsHandleMethods,
+  designHandleMethods,
+  miscHandleMethods,
   outputEqMethods,
+  musicMethods,
 );

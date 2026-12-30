@@ -135,7 +135,7 @@ fn auto_reduces_qualified_solver_after_sustained_playback_pressure() {
         assert_eq!(rig.running.as_ref().unwrap().chain.upsampler, upsampler);
 
         let mut b = audivane_protocol::ChainConfig::neutral();
-        b.dc_block = Some(Default::default());
+        b.crossfeed = Some(Default::default());
         cfg.ab = Some(AbConfig::chain(b));
         assert!(rig.edit(&cfg).unwrap());
         assert_eq!(rig.running.as_ref(), Some(&cfg));
@@ -682,6 +682,7 @@ impl Rig {
                     self.exhausted += 1;
                     return;
                 }
+                Step::HoldCustom { .. } => panic!("unexpected custom hold"),
                 Step::CircuitFloor { .. } => {
                     self.reports.push(self.sup.floor_report().cloned().unwrap());
                     return;
@@ -835,6 +836,85 @@ fn varispeed_steps_come_before_the_chain_s() {
             .ends_with("Varispeed stays off while this runs.")
     );
     assert!(!rig.runs().dsp_enabled);
+}
+
+#[test]
+fn overload_never_drops_the_speaker_trim_or_destination() {
+    let mut cfg = heavy();
+    cfg.chain.speaker = Some(audivane_protocol::SpeakerConfig {
+        enabled: true,
+        path: "monitor.json".into(),
+        drive_db: -6.,
+        trim_db: -24.,
+        woofer_db: 0.0,
+        tweeter_db: 0.0,
+        compensated: true,
+    });
+    let mut rig = Rig::new(&cfg);
+    rig.feed(&cfg, SETTLE / 2 + LOADED_SAMPLES, 1.4, 0, everything_plays);
+    rig.feed(&cfg, 2 * NEXT, 1.4, 0, everything_plays);
+    assert_eq!(rig.actions(), [OverloadAction::UpsamplerOff]);
+    assert_eq!(rig.exhausted, 1);
+    assert!(rig.runs().dsp_enabled);
+    assert_eq!(rig.runs().chain.speaker, cfg.chain.speaker);
+}
+
+#[test]
+fn an_existing_ab_off_hold_ends_when_b_inherits_a_live_stage() {
+    use audivane_protocol::ipc::{AbB, AbConfig};
+    let mut cfg = heavy();
+    cfg.ab = Some(AbConfig::new(AbB::Patch(serde_json::json!({}))));
+    crate::control::config::normalize_ab(&mut cfg);
+    let mut rig = Rig::new(&cfg);
+    rig.feed(&cfg, SETTLE / 2 + LOADED_SAMPLES, 1.4, 0, everything_plays);
+    assert!(rig.runs().ab.is_none());
+    cfg.chain.codec = Some(audivane_protocol::CodecConfig {
+        kind: audivane_protocol::LiveCodec::Opus,
+        enabled: true,
+        kbps: 128,
+    });
+    crate::control::config::normalize_ab(&mut cfg);
+    assert!(rig.sup.plan(&cfg).ab.is_some());
+    cfg.ab = Some(AbConfig::chain(audivane_protocol::ChainConfig::neutral()));
+    assert!(super::ladder::Level::AbOff.drops_protected_stage(&cfg));
+}
+
+#[test]
+fn overload_never_substitutes_dry_a_for_b_only_opus() {
+    let mut cfg = heavy();
+    let mut b = cfg.chain.clone();
+    b.codec = Some(audivane_protocol::CodecConfig {
+        kind: audivane_protocol::LiveCodec::Opus,
+        enabled: true,
+        kbps: 96,
+    });
+    cfg.ab = Some(audivane_protocol::ipc::AbConfig::chain(b));
+    let mut rig = Rig::new(&cfg);
+    rig.feed(&cfg, SETTLE / 2 + LOADED_SAMPLES, 1.4, 0, everything_plays);
+    rig.feed(&cfg, 2 * NEXT, 1.4, 0, everything_plays);
+    assert!(rig.runs().dsp_enabled);
+    assert_eq!(rig.runs().ab, cfg.ab);
+}
+
+#[test]
+fn overload_keeps_a_b_only_speaker_and_its_trim() {
+    let mut cfg = heavy();
+    let mut b = cfg.chain.clone();
+    b.speaker = Some(audivane_protocol::SpeakerConfig {
+        enabled: true,
+        path: "monitor.json".into(),
+        drive_db: -6.,
+        trim_db: -24.,
+        woofer_db: 0.0,
+        tweeter_db: 0.0,
+        compensated: true,
+    });
+    cfg.ab = Some(audivane_protocol::ipc::AbConfig::chain(b));
+    let mut rig = Rig::new(&cfg);
+    rig.feed(&cfg, SETTLE / 2 + LOADED_SAMPLES, 1.4, 0, everything_plays);
+    rig.feed(&cfg, 2 * NEXT, 1.4, 0, everything_plays);
+    assert!(rig.runs().dsp_enabled);
+    assert_eq!(rig.runs().ab, cfg.ab);
 }
 
 #[test]
@@ -1089,4 +1169,196 @@ fn a_replan_tries_every_step_once_then_ends_and_retries_a_refused_end() {
     assert_eq!(rig.sup.observe(rig.s, &bad, &only_the_request), Step::End);
     assert!(!rig.sup.end_refused(), "logged once in a row");
     assert!(rig.sup.report().is_some());
+}
+
+fn custom_fixture(rate: audivane_protocol::CircuitSolverRate) -> (EngineConfig, Sample) {
+    let mut cfg = heavy();
+    let mut h = crate::harmonics_test_wiring::custom_circuit_config();
+    h.active_circuits_mut().next().unwrap().solver_rate = rate;
+    cfg.chain.harmonics = Some(h);
+    cfg.chain.upsampler.target = RateTarget::Ratio(4);
+    let mut s = circuit_rig(&cfg).s;
+    s.running = true;
+    s.custom_hold_token = 42;
+    s.periods = 0;
+    s.chain_swap_seq = 1;
+    s.load = 1.1;
+    (cfg, s)
+}
+
+fn custom_window(sup: &mut Supervisor, cfg: &EngineConfig, s: &mut Sample) -> Step {
+    if s.periods == 0 {
+        assert_eq!(sup.observe(*s, cfg, &everything_plays), Step::Nothing);
+    }
+    for _ in 1..LOADED_SAMPLES {
+        s.periods += 10;
+        assert_eq!(sup.observe(*s, cfg, &everything_plays), Step::Nothing);
+    }
+    s.periods += 10;
+    sup.observe(*s, cfg, &everything_plays)
+}
+
+#[test]
+fn custom_hold_requires_two_disjoint_attributed_windows() {
+    use audivane_protocol::CircuitSolverRate::{Auto, Standard};
+    for rate in [Standard, Auto] {
+        let (cfg, mut s) = custom_fixture(rate);
+        let mut sup = Supervisor::default();
+        assert!(matches!(
+            custom_window(&mut sup, &cfg, &mut s),
+            Step::CircuitFloor { .. }
+        ));
+        assert!(sup.floor_report().is_some());
+        assert_eq!(
+            custom_window(&mut sup, &cfg, &mut s),
+            Step::HoldCustom { token: 42 }
+        );
+        assert!(sup.floor_report().is_none());
+        assert!(sup.report().is_none());
+    }
+}
+
+#[test]
+fn custom_warning_resets_on_calm_stop_stale_timing_or_replacement() {
+    for change in 0..6 {
+        let (cfg, mut s) = custom_fixture(audivane_protocol::CircuitSolverRate::Standard);
+        let mut sup = Supervisor::default();
+        assert!(matches!(
+            custom_window(&mut sup, &cfg, &mut s),
+            Step::CircuitFloor { .. }
+        ));
+        let mut interrupted = s;
+        match change {
+            0 => interrupted.load = 0.1,
+            1 => interrupted.running = false,
+            2 => interrupted.stage_load = None,
+            3 => interrupted.custom_hold_token += 1,
+            4 => interrupted.device += 1,
+            _ => interrupted.chain_swap_seq += 1,
+        }
+        for _ in 0..if change == 0 { sample::WINDOW } else { 1 } {
+            interrupted.periods += 10;
+            assert_eq!(
+                sup.observe(interrupted, &cfg, &everything_plays),
+                Step::Nothing
+            );
+        }
+        assert!(sup.floor_report().is_none());
+    }
+}
+
+#[test]
+fn custom_spike_or_unattributed_load_cannot_hold() {
+    let (cfg, mut s) = custom_fixture(audivane_protocol::CircuitSolverRate::Standard);
+    let mut sup = Supervisor::default();
+    assert_eq!(sup.observe(s, &cfg, &everything_plays), Step::Nothing);
+    s.load = 0.1;
+    for _ in 0..sample::WINDOW {
+        s.periods += 10;
+        assert_eq!(sup.observe(s, &cfg, &everything_plays), Step::Nothing);
+    }
+    assert!(sup.floor_report().is_none());
+    s.load = 1.1;
+    s.stage_load = None;
+    assert!(matches!(
+        custom_window(&mut sup, &cfg, &mut s),
+        Step::Try(_)
+    ));
+}
+
+#[test]
+fn custom_hold_needs_fresh_dominant_work_and_never_bypasses_while_held() {
+    let (cfg, mut s) = custom_fixture(audivane_protocol::CircuitSolverRate::Standard);
+    let mut sup = Supervisor::default();
+    assert!(matches!(
+        custom_window(&mut sup, &cfg, &mut s),
+        Step::CircuitFloor { .. }
+    ));
+    for _ in 0..2 * sample::WINDOW {
+        assert_eq!(sup.observe(s, &cfg, &everything_plays), Step::Nothing);
+    }
+    assert!(sup.floor_report().is_none());
+    s.stage_load.as_mut().unwrap().circuit = 0.12;
+    assert!(matches!(
+        custom_window(&mut sup, &cfg, &mut s),
+        Step::Try(_)
+    ));
+    let mut sup = Supervisor::default();
+    s.custom_hold_token = crate::api::CUSTOM_HELD;
+    for _ in 0..3 * sample::WINDOW {
+        s.periods += 10;
+        s.xrun_events += 3;
+        assert_eq!(sup.observe(s, &cfg, &everything_plays), Step::Nothing);
+    }
+}
+
+fn replan_request() -> EngineConfig {
+    let mut config = EngineConfig {
+        device: "hw:CARD=USB,DEV=0".into(),
+        ..EngineConfig::default()
+    };
+    config.chain.upsampler.target = RateTarget::Ratio(32);
+    config
+}
+
+fn replan_off_confirmed(cfg: &EngineConfig) -> (Supervisor, Sample) {
+    let mut supervisor = Supervisor::default();
+    supervisor.seed(cfg, 1);
+    let mut sample = Sample {
+        running: true,
+        device: 1,
+        load: 1.4,
+        output_rate: 768_000,
+        ratio: RateRatio::integer(16),
+        chain_generation: 1,
+        ..Sample::default()
+    };
+    for _ in 0..40 {
+        if let Step::Try(t) = supervisor.observe(sample, cfg, &everything_plays) {
+            assert_eq!(
+                supervisor.config_for(&t, cfg).chain.upsampler.target,
+                RateTarget::Off
+            );
+            supervisor.commit(t, cfg, 2);
+            sample.chain_generation = 2;
+            sample.load = 0.25;
+            assert_eq!(
+                supervisor.observe(sample, cfg, &everything_plays),
+                Step::Confirmed
+            );
+            return (supervisor, sample);
+        }
+    }
+    panic!("failed to establish a confirmed fallback");
+}
+
+#[test]
+fn confirmed_fallback_times_out_if_format_reopen_hangs() {
+    let mut cfg = replan_request();
+    let (mut sup, mut s) = replan_off_confirmed(&cfg);
+    cfg.formats.reverse();
+    sup.commit_request(&cfg, 3);
+    s.running = false;
+    s.switching = true;
+    s.wanted = true;
+    let advanced =
+        (0..110).any(|_| matches!(sup.observe(s, &cfg, &everything_plays), Step::Try(_)));
+    assert!(
+        advanced,
+        "confirmed fallback never times out when its reopen stalls"
+    );
+}
+
+#[test]
+fn changing_master_period_count_ends_same_rate_fallback() {
+    let cfg = circuit_auto("line_stage");
+    let level = ladder::Level::SameRate {
+        solver_hz: Some(96_000),
+        lighter_up: None,
+        landing: (48_000, 192_000),
+    };
+    assert!(!ladder::ends(&level, &cfg, &cfg));
+    let mut edited = cfg.clone();
+    edited.alsa_periods = 2;
+    assert!(ladder::ends(&level, &cfg, &edited));
 }

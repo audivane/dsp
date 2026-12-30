@@ -1,8 +1,6 @@
-//! Chain configuration: convolution stages and DC blocking.
+//! Chain configuration and convolution stages.
 
 use super::*;
-
-// ---------------------------------------------------------------- Convolution
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
@@ -80,47 +78,61 @@ pub struct MatrixEntry {
     pub ir_digest: Option<String>,
 }
 
-// ---------------------------------------------------------------- DC block
-
-pub const DC_BLOCK_CUTOFF_MIN_HZ: f64 = 1.0;
-pub const DC_BLOCK_CUTOFF_MAX_HZ: f64 = 20.0;
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+/// Desktop Speaker Lab playback. The daemon derives `compensated` from
+/// the coefficient file so a baked destination cannot be applied twice.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
-pub struct DcBlockConfig {
-    #[serde(default = "yes")]
+pub struct SpeakerConfig {
     pub enabled: bool,
-    /// High-pass cutoff frequency in Hz (1..=20).
-    #[serde(default = "default_dc_block_cutoff_hz")]
-    pub cutoff_hz: f64,
+    pub path: String,
+    pub drive_db: f64,
+    pub trim_db: f64,
+    #[serde(default, skip_serializing_if = "unity_db")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<f64>", optional))]
+    pub woofer_db: f64,
+    #[serde(default, skip_serializing_if = "unity_db")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<f64>", optional))]
+    pub tweeter_db: f64,
+    #[serde(default)]
+    pub compensated: bool,
 }
 
-impl Default for DcBlockConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            cutoff_hz: default_dc_block_cutoff_hz(),
+fn unity_db(db: &f64) -> bool {
+    *db == 0.0
+}
+
+impl SpeakerConfig {
+    pub fn validate_driver_gains(woofer_db: f64, tweeter_db: f64) -> Result<(), String> {
+        for (driver, db) in [("woofer", woofer_db), ("tweeter", tweeter_db)] {
+            if !(-24.0..=6.0).contains(&db) {
+                return Err(format!(
+                    "Speaker {driver} gain must be between -24 and +6 dB"
+                ));
+            }
         }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.path.trim().is_empty() || self.path.contains('\0') {
+            return Err("Select a Speaker Lab coefficient file".into());
+        }
+        if !(-36.0..=0.0).contains(&self.drive_db) {
+            return Err("Speaker drive must be between -36 and 0 dB".into());
+        }
+        if !(-60.0..=0.0).contains(&self.trim_db) {
+            return Err("Speaker trim must be between -60 and 0 dB".into());
+        }
+        Self::validate_driver_gains(self.woofer_db, self.tweeter_db)
     }
 }
-
-impl DcBlockConfig {
-    pub fn is_active(&self) -> bool {
-        self.enabled
-    }
-}
-
-fn default_dc_block_cutoff_hz() -> f64 {
-    5.0
-}
-
-// ---------------------------------------------------------------- Chain
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct ChainConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dc_block: Option<DcBlockConfig>,
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub codec: Option<CodecConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crossfeed: Option<CrossfeedConfig>,
     #[serde(default)]
@@ -137,6 +149,9 @@ pub struct ChainConfig {
     pub harmonics: Option<HarmonicsConfig>,
     #[serde(default)]
     pub output: OutputConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub speaker: Option<SpeakerConfig>,
 }
 
 /// Deserialize a convolution list from `null`, a single [`ConvolutionConfig`]
@@ -209,12 +224,11 @@ impl ChainConfig {
         }
     }
 
-    /// True when no stage changes the signal (DC block/crossfeed/EQ/
-    /// convolution/pitch/harmonics absent or disabled, no upsampling,
+    /// True when no stage changes the signal (crossfeed/EQ/
+    /// convolution/pitch/codec/speaker/harmonics absent or disabled, no upsampling,
     /// explicit fixed-coefficient dither). The engine then
     /// uses the bit-exact path.
     pub fn is_passthrough(&self) -> bool {
-        let dc_block_active = self.dc_block.as_ref().is_some_and(DcBlockConfig::is_active);
         let crossfeed_active = self
             .crossfeed
             .as_ref()
@@ -225,14 +239,119 @@ impl ChainConfig {
             .harmonics
             .as_ref()
             .is_some_and(HarmonicsConfig::is_active);
-        !dc_block_active
+        !self.codec.is_some_and(|c| c.enabled)
             && !crossfeed_active
             && !eq_active
             && !conv_active
             && !self.pitch.is_active()
+            && !self.speaker.as_ref().is_some_and(|s| s.enabled)
             && !harmonics_active
             && self.limiter.mode == LimiterMode::Off
             && matches!(self.upsampler.target, RateTarget::Off)
             && !self.output.dither.enables_processing()
+    }
+}
+
+#[cfg(test)]
+mod speaker_tests {
+    use super::*;
+    use crate::ipc::Call;
+    use serde_json::json;
+
+    #[test]
+    fn speaker_driver_gains_are_optional_compact_and_bounded() {
+        let legacy = json!({"enabled":true,"path":"fit.json","drive_db":0.0,"trim_db":0.0,"compensated":false});
+        let mut model: SpeakerConfig = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!((model.woofer_db, model.tweeter_db), (0., 0.));
+        assert_eq!(serde_json::to_value(&model).unwrap(), legacy);
+        model.woofer_db = -24.;
+        model.tweeter_db = 6.;
+        model.validate().unwrap();
+        let wire = serde_json::to_value(&model).unwrap();
+        assert_eq!(
+            serde_json::from_value::<SpeakerConfig>(wire).unwrap(),
+            model
+        );
+        for bad in [-24.01, 6.01, f64::NAN, f64::INFINITY] {
+            assert!(SpeakerConfig::validate_driver_gains(bad, 0.).is_err());
+            assert!(SpeakerConfig::validate_driver_gains(0., bad).is_err());
+        }
+    }
+
+    #[test]
+    fn local_speaker_is_opt_in_and_clearable() {
+        let mut chain = ChainConfig::neutral();
+        assert!(chain.is_passthrough());
+        assert!(
+            serde_json::to_value(&chain)
+                .unwrap()
+                .get("speaker")
+                .is_none()
+        );
+        let path = "monitor.json";
+        let params = json!({"enabled":true,"path":path,"drive_db":-6.0,"trim_db":-24.0});
+        let call: Call =
+            serde_json::from_value(json!({"method":"set_speaker","params":params})).unwrap();
+        let Call::SetSpeaker(Some(mut model)) = call else {
+            panic!()
+        };
+        assert!(!model.compensated);
+        assert!(model.validate().is_ok());
+        chain.speaker = Some(model.clone());
+        assert!(!chain.is_passthrough());
+        chain.speaker.as_mut().unwrap().enabled = false;
+        assert!(chain.is_passthrough());
+        model.trim_db = f64::NAN;
+        assert!(model.validate().is_err());
+        model.trim_db = 0.;
+        model.drive_db = 0.5;
+        assert!(model.validate().is_err());
+        assert_eq!(
+            serde_json::from_value::<Call>(json!({"method":"set_speaker","params":null})).unwrap(),
+            Call::SetSpeaker(None)
+        );
+    }
+}
+
+#[cfg(test)]
+mod codec_tests {
+    use super::*;
+    use crate::ipc::{Call, Preset, PresetPart};
+    use serde_json::json;
+
+    #[test]
+    fn codec_wire_bounds_passthrough_and_output_preset() {
+        let default = ChainConfig::neutral();
+        let legacy = serde_json::to_value(&default).unwrap();
+        assert!(legacy.get("codec").is_none());
+        let mut chain: ChainConfig = serde_json::from_value(legacy).unwrap();
+        assert!(chain.is_passthrough());
+        let mut codec = CodecConfig {
+            kind: LiveCodec::Opus,
+            enabled: true,
+            kbps: 128,
+        };
+        for kbps in [31, 32, 256, 257] {
+            codec.kbps = kbps;
+            assert_eq!(codec.validate().is_ok(), matches!(kbps, 32 | 256));
+        }
+        codec.kbps = 128;
+        let wire = json!({"method":"set_codec","params":{"enabled":true,"kbps":128}});
+        assert_eq!(
+            serde_json::from_value::<Call>(wire).unwrap(),
+            Call::SetCodec(Some(codec))
+        );
+        let clear = json!({"method":"set_codec","params":null});
+        assert_eq!(
+            serde_json::from_value::<Call>(clear).unwrap(),
+            Call::SetCodec(None)
+        );
+        chain.codec = Some(codec);
+        assert!(!chain.is_passthrough());
+        let preset = Preset::for_part("Opus", PresetPart::Output, chain.clone());
+        assert!(!preset.matches(&default));
+        assert_eq!(preset.apply_to(&default), chain);
+        chain.codec.as_mut().unwrap().enabled = false;
+        assert!(chain.is_passthrough());
     }
 }

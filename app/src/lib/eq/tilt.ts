@@ -77,7 +77,7 @@ function pivotOffset(pivot: TiltPivot, slope: number, start: number, end: number
  * for a disabled tilt, and for one the engine would refuse (it would not
  * run either).
  */
-export function tiltDb(t: TiltConfig | null | undefined, fs: number, freqs: readonly number[]): number[] {
+function tiltDb(t: TiltConfig | null | undefined, fs: number, freqs: readonly number[]): number[] {
   if (!t || !t.enabled || tiltProblem(t, fs) !== null) return freqs.map(() => 0);
   const slope = tiltSlope(t) as number;
   const start = t.start_hz;

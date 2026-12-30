@@ -1,5 +1,6 @@
 /** The approximation's curve: the harmonic levels and signs, polarity, drive and amount. */
 
+import { Hint } from "../../components/Hint";
 import type { ChebyshevLayer, HarmonicSign, HarmonicsLayer } from "../../api/types";
 import { Seg } from "../../components/Seg";
 import { ValueSlider } from "../../components/ValueSlider";
@@ -54,9 +55,9 @@ export function CurveEditor({ index, layer, disabled, edit, end }: { index: numb
         return (
           <div className="row harm-order" key={k}>
             <div className="k harm-k">
-              <label htmlFor={id} title={`${ORDER_TITLE[k]} Level relative to the fundamental for a full-scale sine at drive 0 dB, −120 to −20 dB.`}>
+              <Hint as="label" htmlFor={id} text={`${ORDER_TITLE[k]} Level relative to the fundamental for a full-scale sine at drive 0 dB, −120 to −20 dB.`} name={`About H${k + 2}`}>
                 H{k + 2} <span className="hint">{ORDINAL[k]}</span>
-              </label>
+              </Hint>
               <label className="check" title={present ? `Turn H${k + 2} off` : `Turn H${k + 2} on`}>
                 <input type="checkbox" checked={present} disabled={disabled} onChange={(e) => toggleOrder(k, e.target.checked)} />
                 <span className="sr-only">H{k + 2} on</span>
@@ -107,7 +108,7 @@ export function CurveEditor({ index, layer, disabled, edit, end }: { index: numb
         <ValueSlider id={`harm-${index}-drive`} label="Drive" value={layer.drive_db} min={HARMONIC_DRIVE.min} max={HARMONIC_DRIVE.max} step={0.5} disabled={disabled} format={(x) => `${fmtDb(x, 1)} dB`} onChange={(x, mode) => set({ drive_db: x }, mode)} onEnd={end} />
       </div>
       <div className="row">
-        <label className="k" htmlFor={`harm-${index}-amount`} title="Scales the approximation’s distortion terms: 100 % is the levels as set, 0 % none.">
+        <label className="k" htmlFor={`harm-${index}-amount`} title="Scales the model’s distortion terms: 100 % is the levels as set, 0 % none.">
           Amount
         </label>
         <ValueSlider id={`harm-${index}-amount`} label="Amount" value={Math.round(layer.amount * 100)} min={0} max={100} step={1} disabled={disabled}

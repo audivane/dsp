@@ -167,8 +167,6 @@ fn is_pci_address(s: &str) -> bool {
             .all(|(i, c)| matches!(i, 4 | 7 | 10) || c.is_ascii_hexdigit())
 }
 
-// ---------------------------------------------------------------- pins
-
 /// Card token ([`card_token`]) → its pin.
 static PINS: Mutex<Option<HashMap<String, Pin>>> = Mutex::new(None);
 
@@ -202,79 +200,5 @@ pub(crate) fn pinned_card_allowed(roots: &Roots, device: &str, card_dir: &Path) 
     match index.and_then(|i| card_facts(roots, i)) {
         Some(card) => pin.allows(&card),
         None => false,
-    }
-}
-
-/// A fake `/proc/asound` + `/sys` tree for tests (here and in the daemon).
-#[doc(hidden)]
-pub mod testing {
-    use super::*;
-
-    /// A fake `/proc/asound` + `/sys` tree under the temp dir.
-    pub struct FakeTree {
-        pub roots: Roots,
-        base: PathBuf,
-    }
-
-    impl FakeTree {
-        pub fn new(tag: &str) -> Self {
-            let base =
-                std::env::temp_dir().join(format!("avdsp-identity-{tag}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&base);
-            let roots = Roots {
-                asound: base.join("proc/asound"),
-                sys: base.join("sys"),
-            };
-            std::fs::create_dir_all(&roots.asound).unwrap();
-            std::fs::create_dir_all(roots.sys.join("class/sound")).unwrap();
-            Self { roots, base }
-        }
-
-        /// A USB card `index` named `id` on `chain` (`1.4.3`) of bus 5.
-        pub fn usb(&self, index: u32, id: &str, usb_id: &str, chain: &str, serial: Option<&str>) {
-            let card = self.roots.asound.join(format!("card{index}"));
-            std::fs::create_dir_all(card.join("pcm0p")).unwrap();
-            std::fs::write(card.join("id"), format!("{id}\n")).unwrap();
-            std::fs::write(card.join("usbid"), format!("{usb_id}\n")).unwrap();
-            std::fs::write(card.join("usbbus"), "005/007\n").unwrap();
-            let mut dev = self.roots.sys.join("devices/pci0000:00/0000:00:14.0/usb5");
-            let mut acc = String::new();
-            for part in chain.split('.') {
-                if !acc.is_empty() {
-                    acc.push('.');
-                }
-                acc.push_str(part);
-                dev.push(format!("5-{acc}"));
-            }
-            std::fs::create_dir_all(&dev).unwrap();
-            std::fs::write(dev.join("serial"), serial.unwrap_or("")).unwrap();
-            let iface = dev.join(format!("5-{chain}:1.0"));
-            std::fs::create_dir_all(&iface).unwrap();
-            let class = self.roots.sys.join(format!("class/sound/card{index}"));
-            std::fs::create_dir_all(&class).unwrap();
-            let link = class.join("device");
-            let _ = std::fs::remove_file(&link);
-            std::os::unix::fs::symlink(&iface, &link).unwrap();
-        }
-
-        /// A card that is not USB (an onboard codec, the loopback).
-        pub fn plain(&self, index: u32, id: &str) {
-            let card = self.roots.asound.join(format!("card{index}"));
-            std::fs::create_dir_all(card.join("pcm0p")).unwrap();
-            std::fs::write(card.join("id"), format!("{id}\n")).unwrap();
-        }
-
-        /// Unplug every card (the tree is rebuilt for the next "boot").
-        pub fn clear(&self) {
-            let _ = std::fs::remove_dir_all(&self.base);
-            std::fs::create_dir_all(&self.roots.asound).unwrap();
-            std::fs::create_dir_all(self.roots.sys.join("class/sound")).unwrap();
-        }
-    }
-
-    impl Drop for FakeTree {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.base);
-        }
     }
 }

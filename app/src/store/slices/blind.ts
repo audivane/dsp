@@ -1,5 +1,6 @@
 // Blind tests (ABX and blind A/B): the run, its trials, scoring, the mask and the export.
 
+import { trialIssue } from "../../lib/ab/liveStages";
 import type { AppStore } from "../store";
 import type { Status } from "../../api/types";
 import { type BlindButton, type BlindChoice, type BlindExport, type BlindPlan, clampTrials, EXPORT_FORMAT, MODE_TEXT, scoreRun, scoreTrial, sideFor, type TrialRecord } from "../../lib/ab/abBlind";
@@ -24,6 +25,11 @@ export const blindMethods = {
     const cfg = this.state.config;
     if (!cfg?.ab || this.state.conn !== "up") return "Turn A/B on first.";
     if (this.state.blindRun?.phase === "running") return null;
+    const issue = trialIssue(cfg, this.state.status);
+    if (issue) return issue;
+    // Your music: only on a finished, level-matched pair.
+    const musicBlocked = this.musicBlindBlocker();
+    if (musicBlocked) return musicBlocked;
     plan = { ...plan, trials: clampTrials(plan.trials) };
     const secret = createSecret();
     const [commitment, truths] = await Promise.all([commitSecret(secret), xSequence(secret, plan.trials)]);
@@ -56,6 +62,7 @@ export const blindMethods = {
         reason: null,
         fingerprint: blindFingerprint(now),
         maskSeen: false,
+        origin: this.state.music ? (this.musicEngine?.origin(now.ab ?? null) ?? null) : null,
       },
     });
     await this.queue.run(() => this.refreshStatusNow());
@@ -123,6 +130,8 @@ export const blindMethods = {
     const run = this.state.blindRun;
     const blind = !!status.ab?.blind;
     if (run?.phase === "running") {
+      const issue = this.state.config && trialIssue(this.state.config, status);
+      if (issue) return this.blindAbandon(issue);
       if (blind) {
         if (!run.maskSeen) this.setBlind({ maskSeen: true });
       } else if (run.maskSeen) {
@@ -156,6 +165,7 @@ export const blindMethods = {
       secret: run.secretHex,
       trials: run.records,
       result: run.phase === "done" ? scoreRun(run.plan.mode, run.records) : null,
+      ...(run.origin ? { origin: run.origin } : {}),
     };
   },
 

@@ -3,8 +3,6 @@
 use super::*;
 
 impl Service {
-    // ------------------------------------------------------------ sink volume
-
     /// Turning `sink_volume: follow` on hands the sink volume to the engine,
     /// and PipeWire stops attenuating: the engine takes the quieter of its
     /// own level and what the sinks were set to, so the switch never gets

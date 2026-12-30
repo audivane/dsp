@@ -209,6 +209,19 @@ pub(super) struct SplitTail {
 }
 
 impl SplitTail {
+    /// During a timeout the callback still owns the pre-dispatch input
+    /// high-passes. Refuse even those if another job came back poisoned.
+    pub(super) fn can_use_input_hp_snapshot(&self) -> bool {
+        self.stalled
+            && !self.all_idle()
+            && !self.lanes.iter().any(|l| l.is_idle() && l.is_poisoned())
+            && !self
+                .overlap
+                .iter()
+                .flat_map(|o| o.jobs.iter().flatten())
+                .any(|l| l.is_idle() && l.is_poisoned())
+    }
+
     /// No lane holds an EQ or a room convolver (they stay whole in the
     /// pipeline, as with a filter matrix or a bare split): the filters
     /// before the lanes hand over as from an unsplit pipeline.

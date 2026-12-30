@@ -11,12 +11,10 @@ import type { FollowerConfirm } from "../types";
 import { spectrumStore } from "../spectrum";
 
 export const followersMethods = {
-  /** The engine has multi-device output (its config carries `outputs`). */
   followersKnown(): boolean {
     return this.state.config?.outputs !== undefined;
   },
 
-  /** The configured followers, as the daemon holds them (no drafts). */
   followers(): FollowerConfig[] {
     return this.state.config?.outputs?.followers ?? [];
   },
@@ -96,7 +94,6 @@ export const followersMethods = {
     this.sendFollower(device);
   },
 
-  /** Remove the follower on `device` (`id`: the ID its card shows). */
   removeFollower(device: string, id?: string) {
     if (!this.state.config) return;
     this.followerThrottles.get(device)?.cancel();
@@ -108,7 +105,6 @@ export const followersMethods = {
     this.sendFollower(device);
   },
 
-  /** Whether `device` is a follower this window added that has not been turned on yet. */
   followerIsFresh(device: string): boolean {
     return Object.keys(this.state.followerFresh).some((d) => sameDeviceId(d, device));
   },
@@ -251,9 +247,10 @@ export const followersMethods = {
     if (this.state.volumeDraft || !this.controlsQueue.idle || this.volumeThrottlePending()) return null;
     try {
       const epoch = this.state.connEpoch;
+      const statusOrder = this.beginStatusRead();
       const status = await this.call<Status>("status");
       if (epoch !== this.state.connEpoch) return null;
-      this.applyStatus(status, epoch);
+      this.applyStatus(status, epoch, statusOrder);
       if (this.state.volumeDraft || !this.controlsQueue.idle) return null;
       const v = status.volume;
       return v ? { volume_db: v.volume_db, muted: v.muted } : null;
@@ -294,7 +291,6 @@ export const followersMethods = {
     if (mode === "commit") t.flush();
   },
 
-  /** End a follower slider drag or wheel burst (see `endVarispeedDrag`). */
   endFollowerDrag(device: string) {
     if (!this.followerDragging.delete(device)) return;
     const t = this.followerThrottles.get(device);

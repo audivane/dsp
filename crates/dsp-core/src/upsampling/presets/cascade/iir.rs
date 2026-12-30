@@ -27,10 +27,11 @@
 //! sections.
 
 use super::stage_factors;
-use crate::upsampling::presets::{FilterPreset, UpsamplerRuntime};
+use crate::upsampling::presets::{FilterPreset, UpsamplerRuntime, fma_available};
 use audivane_protocol::RateRatio;
 
 /// Coefficients of one stage filter, `b[0..=n]` and `a[0..=n]` (`a[0]` = 1).
+#[derive(Clone, Copy)]
 pub(super) struct Table {
     pub b: &'static [f64],
     pub a: &'static [f64],
@@ -275,7 +276,7 @@ pub(super) fn table(p: FilterPreset, f: usize) -> &'static Table {
 /// it a decaying tail would run into subnormal numbers, which are very
 /// slow on x86. The effect on the output is far below the last bit of
 /// any 32-bit sample.
-const FLUSH_BELOW: f64 = 7.888_609_052_210_118e-31; // 2^-100
+pub(super) const FLUSH_BELOW: f64 = crate::FLUSH_BELOW_2_POW_MINUS_100;
 
 /// Response level, relative to the peak, below which the impulse response
 /// counts as over ([`UpsamplerRuntime::impulse_span_out_frames`]).
@@ -283,9 +284,26 @@ const SPAN_LEVEL: f64 = 8.673_617_379_884_035e-19; // 2^-60
 
 /// One stage of one channel: the stage's zero-stuffed input and its
 /// output, each with `order` history samples in front.
-struct StageState {
-    x: Vec<f64>,
-    y: Vec<f64>,
+pub(super) struct StageState {
+    pub x: Vec<f64>,
+    pub y: Vec<f64>,
+}
+
+impl StageState {
+    /// After a run over `len` samples, keep the last `n` (the order) as
+    /// history; zero them when they are all tiny.
+    pub(super) fn keep_history(&mut self, n: usize, len: usize) {
+        self.x.copy_within(len..len + n, 0);
+        self.y.copy_within(len..len + n, 0);
+        let tiny = self.x[..n]
+            .iter()
+            .chain(&self.y[..n])
+            .all(|v| v.abs() < FLUSH_BELOW);
+        if tiny {
+            self.x[..n].fill(0.0);
+            self.y[..n].fill(0.0);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -407,9 +425,11 @@ impl IirCascade {
         (peak_at, last_loud + 1)
     }
 
-    /// Run one stage of one or two channels over `len` new output samples.
-    fn run(
-        table: &'static Table,
+    /// Run one stage of one or two channels over `len` new output samples
+    /// (the zero-stuffed input at `x[order..order + len]`, the output to
+    /// `y[order..order + len]`; the order must be one of the tables').
+    pub(super) fn run(
+        table: &Table,
         use_fma: bool,
         bsum: &mut [Vec<f64>; 2],
         a: &mut StageState,
@@ -439,21 +459,10 @@ impl IirCascade {
     }
 }
 
-fn fma_available() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::arch::is_x86_feature_detected!("fma")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
-}
-
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "fma")]
 fn run_fma<const N: usize, const F: usize>(
-    t: &'static Table,
+    t: &Table,
     bsum: &mut [Vec<f64>; 2],
     a: &mut StageState,
     b: Option<&mut StageState>,
@@ -470,7 +479,7 @@ fn run_fma<const N: usize, const F: usize>(
 /// zero-stuffed by it).
 #[inline(always)]
 fn run_generic<const N: usize, const F: usize>(
-    t: &'static Table,
+    t: &Table,
     bsum: &mut [Vec<f64>; 2],
     a: &mut StageState,
     b: Option<&mut StageState>,
@@ -689,18 +698,7 @@ impl UpsamplerRuntime for IirCascade {
         // Keep the last `order` samples as history; flush tiny states.
         for ch in &mut state {
             for (st, stage) in ch.iter_mut().zip(&self.stages) {
-                let n = stage.table.order();
-                let len = n_in * stage.in_mult * stage.f;
-                st.x.copy_within(len..len + n, 0);
-                st.y.copy_within(len..len + n, 0);
-                let tiny = st.x[..n]
-                    .iter()
-                    .chain(&st.y[..n])
-                    .all(|v| v.abs() < FLUSH_BELOW);
-                if tiny {
-                    st.x[..n].fill(0.0);
-                    st.y[..n].fill(0.0);
-                }
+                st.keep_history(stage.table.order(), n_in * stage.in_mult * stage.f);
             }
         }
         self.state = state;

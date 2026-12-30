@@ -22,8 +22,8 @@ pub use admission::{
 };
 pub(super) use admission::{run_parallel, validate_automatic};
 pub use stages::{
-    GUARD_RISE_MAX_DB_PER_S, validate_crossfeed, validate_dc_block, validate_harmonics,
-    validate_pitch, validate_varispeed,
+    GUARD_RISE_MAX_DB_PER_S, validate_crossfeed, validate_harmonics, validate_live_harmonics,
+    validate_pitch, validate_stems, validate_varispeed,
 };
 use stages::{validate_eq_channel, validate_eq_tilt, validate_volume_extras};
 
@@ -37,6 +37,9 @@ pub fn validate(cfg: &EngineConfig) -> Result<(), String> {
 /// Validate everything before follower admission. The config loader can
 /// then recover individual slots without repeating the main chain checks.
 pub(super) fn validate_base(cfg: &EngineConfig) -> Result<(), String> {
+    super::expert::validate(cfg)?;
+    crate::engine::codec::validate_route(cfg)?;
+    crate::engine::speaker::validate_route(cfg)?;
     // Without an output driver on this OS nothing opens the device, so any
     // name (or none) is kept as it is. On Windows the device is an endpoint
     // id or name, and an empty one waits for an endpoint to appear.
@@ -61,6 +64,12 @@ pub(super) fn validate_base(cfg: &EngineConfig) -> Result<(), String> {
         return Err(format!(
             "quantum must be a power of two between {MIN_QUANTUM} and {MAX_QUANTUM} (got {})",
             cfg.quantum
+        ));
+    }
+    if !matches!(cfg.alsa_periods, 2 | 3) {
+        return Err(format!(
+            "alsa_periods must be 2 or 3 (got {})",
+            cfg.alsa_periods
         ));
     }
     let overlap = cfg.stage_overlap_frames;
@@ -102,6 +111,7 @@ pub(super) fn validate_base(cfg: &EngineConfig) -> Result<(), String> {
     validate_levels(&cfg.volume)?;
     validate_volume_extras(&cfg.volume)?;
     validate_varispeed(&cfg.varispeed)?;
+    validate_stems(&cfg.stems)?;
     validate_varispeed_budget(cfg)
 }
 
@@ -208,14 +218,22 @@ pub(super) fn validate_chain_with(
     pipelines: usize,
     chain_a: Option<&EngineConfig>,
 ) -> Result<(), String> {
-    if let Some(dc) = &chain.dc_block {
-        validate_dc_block(&format!("{field}.dc_block"), dc)?;
+    if let Some(codec) = chain.codec {
+        codec
+            .validate()
+            .map_err(|e| format!("{field}.codec: {e}"))?;
     }
+    crate::engine::speaker::validate_chain(chain).map_err(|e| format!("{field}.speaker: {e}"))?;
     if let Some(cf) = &chain.crossfeed {
         validate_crossfeed(&format!("{field}.crossfeed"), cf)?;
     }
     if let Some(harm) = &chain.harmonics {
-        validate_harmonics(&format!("{field}.harmonics"), harm)?;
+        // A live chain (chain A, a follower's) plays it; a preset stores it.
+        if chain_a.is_some() {
+            validate_live_harmonics(&format!("{field}.harmonics"), harm)?;
+        } else {
+            validate_harmonics(&format!("{field}.harmonics"), harm)?;
+        }
     }
     chain
         .limiter
@@ -299,12 +317,16 @@ pub(super) fn validate_ab(ab: &AbConfig, a: &ChainConfig, rate: &RatePolicy) -> 
             ab.chain_b.output.bits
         ));
     }
+    let b = crate::control::ab_side::design_view(&ab.chain_b, a);
     validate_chain_at(
         "ab.chain_b",
-        &crate::control::ab_side::design_view(&ab.chain_b, a),
+        &b,
         &rate.allowed_rates,
         rational_pipelines(true),
     )?;
+    if let Some(harmonics) = &b.harmonics {
+        validate_live_harmonics("ab.chain_b.harmonics", harmonics)?;
+    }
     if a.limiter != ab.chain_b.limiter {
         return Err("ab.chain_b.limiter must match chain A".into());
     }

@@ -213,13 +213,13 @@ impl Harmonics {
     }
 
     /// Prepare optional parallel solves for each split stereo chassis, and
-    /// for independent line stages in a graph with a feedback chassis.
+    /// for independent line stages in graphs with a shared circuit supply.
     pub(crate) fn attach_feedback_workers(
         &mut self,
         pool: &std::sync::Arc<crate::chain::workers::LanePool>,
         frames: usize,
     ) {
-        let line = self.has_feedback_chassis();
+        let line = self.has_shared_circuit();
         self.attach_circuit_workers(pool, frames, line);
     }
 
@@ -231,10 +231,22 @@ impl Harmonics {
             || self.series.iter().any(Self::has_split_chassis)
     }
 
-    fn has_feedback_chassis(&self) -> bool {
+    /// A joint graph may use worker 0 even when the shared supply
+    /// requires both lanes to solve together on every sample.
+    pub(crate) fn has_circuit_worker(&self) -> bool {
+        self.has_split_chassis()
+            || (self.channels == 2 && self.has_independent_line() && self.has_shared_circuit())
+    }
+
+    fn has_independent_line(&self) -> bool {
+        self.circuit().is_some_and(|c| c.policy().line_worker)
+            || self.series.iter().any(Self::has_independent_line)
+    }
+
+    fn has_shared_circuit(&self) -> bool {
         self.circuit()
-            .is_some_and(CircuitStage::is_feedback_chassis)
-            || self.series.iter().any(Self::has_feedback_chassis)
+            .is_some_and(CircuitStage::shares_channel_state)
+            || self.series.iter().any(Self::has_shared_circuit)
     }
 
     fn attach_circuit_workers(
@@ -259,9 +271,13 @@ impl Harmonics {
             .circuit
             .as_mut()
             .map_or(FeedbackWork::Normal, |stage| stage.take_feedback_work());
+        let work = self
+            .fitted_supply
+            .as_mut()
+            .map_or(circuit, |supply| circuit.max(supply.take_work()));
         self.series
             .iter_mut()
-            .fold(circuit, |work, stage| work.max(stage.take_feedback_work()))
+            .fold(work, |work, stage| work.max(stage.take_feedback_work()))
     }
 
     /// The output stage's realised filter (`None` without one).

@@ -2,7 +2,9 @@
 
 use super::helpers::{invalid_params, to_value};
 use super::*;
-use audivane_dsp_core::harmonics::fit::{check_fit_playback, circuit_fit_hash, fit_circuit_until};
+use audivane_dsp_core::harmonics::fit::{
+    check_fit_playback, circuit_fit_hash, fit_circuit_cancellable,
+};
 use audivane_protocol::ipc::{HarmonicsFitPhase, HarmonicsFitStatus};
 use audivane_protocol::{HarmonicsAmplifier, HarmonicsApproximation, HarmonicsDeviceKind};
 use std::collections::{BTreeMap, VecDeque};
@@ -102,11 +104,11 @@ impl Service {
                     }
                 };
                 let fit = std::panic::catch_unwind(|| {
-                    fit_circuit_until(
+                    fit_circuit_cancellable(
                         &wiring,
                         &worker_device,
                         |phase| publish(HarmonicsFitStatus::Running { phase }),
-                        cancelled,
+                        &worker_cancelled,
                     )
                 });
                 publish(match fit {
@@ -149,21 +151,6 @@ impl Service {
             .find(|job| job.id == id)
             .cloned()
             .ok_or_else(|| invalid_params("Unknown Harmonics fit job."))
-    }
-
-    #[cfg(test)]
-    pub(super) fn complete_harmonics_fit_for_test(
-        &self,
-        id: &str,
-        approximation: HarmonicsApproximation,
-    ) {
-        let job = self.find_harmonics_fit(id).unwrap();
-        let mut status = job.status.lock().unwrap_or_else(|err| err.into_inner());
-        job.cancelled.store(true, Ordering::Relaxed);
-        *status = HarmonicsFitStatus::Complete {
-            approximation: Box::new(approximation),
-            residuals: Default::default(),
-        };
     }
 
     pub(super) fn poll_harmonics_fit(&self, id: &str) -> Result<Value, RpcError> {

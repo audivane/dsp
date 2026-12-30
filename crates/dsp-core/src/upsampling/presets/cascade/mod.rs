@@ -25,12 +25,18 @@
 //! The FIR-type stages run as small polyphase FFT block convolutions
 //! (`stage`), which give the stage-by-stage direct convolution to far
 //! below one 32-bit LSB (see the tests). The recursive cascades run sample by sample.
+//!
+//! A tunable cascade mixing x2 rows ([`TunableRuntime`]) runs the same
+//! stage code per row, plus second-order sections for its elliptic and
+//! inverse Chebyshev rows.
 
 mod design;
 mod iir;
 mod stage;
+mod tunable;
 
 pub use iir::IirCascade;
+pub use tunable::TunableRuntime;
 
 use super::{FilterPreset, PresetError, PresetKernel, UpsamplerRuntime};
 use audivane_protocol::RateRatio;
@@ -46,6 +52,16 @@ pub fn stage_factors(ratio: usize) -> Vec<usize> {
         r /= f;
     }
     out
+}
+
+/// The coefficients `(b, a)` (`a[0]` = 1) of the recursive `p`'s x`f`
+/// stage filter at the stage output rate, unit DC gain (the stage gain f is
+/// not included); `None` for a FIR-type cascade or another factor.
+pub fn recursive_table(p: FilterPreset, f: usize) -> Option<(&'static [f64], &'static [f64])> {
+    (is_recursive(p) && (f == 2 || f == 3)).then(|| {
+        let t = iir::table(p, f);
+        (t.b, t.a)
+    })
 }
 
 fn is_recursive(p: FilterPreset) -> bool {

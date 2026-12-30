@@ -28,6 +28,15 @@
 //! gain 1 in the bass, `k` above the corner. Crossfeed and width are both a
 //! filter on the mid and one on the side, so they commute.
 //!
+//! **Mono bass (`mono_bass`, corner `mono_bass_hz`):** the side after the
+//! width also runs through a second-order Butterworth high-pass `HP₂`
+//! (prewarped bilinear, 12 dB/oct): with `s = d + 2·g·H(d)` the side the
+//! width leaves (`H` = 1 or `HP₁`), `u = (HP₂(s) − d)/2`, still
+//! `L′ = L + u`, `R′ = R − u`. The side below the corner goes, the mid is
+//! untouched and mono still passes bit-exact. It composes with every width,
+//! shape and crossfeed mode (binaural included) and, like the width, is not
+//! loudness-compensated. Off, the width step is the one above, bit for bit.
+//!
 //! **Level:** one constant `s` scales the output, keeping the direct/cross
 //! ratio in place of the bs2b library's own normalisation: `s` makes the
 //! A-weighted loudness of the crossfeed part equal to the input's for a
@@ -35,7 +44,8 @@
 //! [`MATCHED_CORRELATION`] (the weighting and match of
 //! [`crate::level::loudness::analytic_offset_db`]; `s = 1` without crossfeed). The
 //! EQ preamp is not adjusted for crossfeed, so nothing compensates twice;
-//! the width is never loudness-compensated (wider is also louder).
+//! the width and mono bass are never loudness-compensated (wider is also
+//! louder).
 //!
 //! No cut for safety: worst-case signals can exceed the input's peak by +1.4
 //! to +5.6 dB from the crossfeed, more with widening
@@ -54,9 +64,9 @@ use crate::{
 };
 use audivane_protocol::{
     BINAURAL_TRIM_MAX_DB, BINAURAL_TRIM_MIN_DB, CROSSFEED_CUTOFF_MAX_HZ, CROSSFEED_CUTOFF_MIN_HZ,
-    CROSSFEED_FEED_MAX_DB, CROSSFEED_FEED_MIN_DB, CrossfeedConfig, CrossfeedMode,
-    STEREO_WIDTH_CORNER_MAX_HZ, STEREO_WIDTH_CORNER_MIN_HZ, STEREO_WIDTH_MAX, STEREO_WIDTH_MIN,
-    StereoWidthShape,
+    CROSSFEED_FEED_MAX_DB, CROSSFEED_FEED_MIN_DB, CrossfeedConfig, CrossfeedMode, MONO_BASS_MAX_HZ,
+    MONO_BASS_MIN_HZ, STEREO_WIDTH_CORNER_MAX_HZ, STEREO_WIDTH_CORNER_MIN_HZ, STEREO_WIDTH_MAX,
+    STEREO_WIDTH_MIN, StereoWidthShape,
 };
 use std::f64::consts::PI;
 use std::fmt;
@@ -98,9 +108,8 @@ impl fmt::Display for CrossfeedError {
 
 impl std::error::Error for CrossfeedError {}
 
-/// Denormal flush threshold for the filter states (`2^-100` ≈ −602 dBFS, as
-/// in `dc_block`).
-const FLUSH_BELOW: f64 = 7.888_609_052_210_118e-31;
+/// Denormal flush threshold for the filter states (`2^-100` ≈ −602 dBFS).
+const FLUSH_BELOW: f64 = crate::FLUSH_BELOW_2_POW_MINUS_100;
 
 /// Single-pole TDF-II filter state (`b2 == 0, a2 == 0`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -114,7 +123,7 @@ impl OnePoleState {
         let y = c.b0 * x + self.z1;
         self.z1 = c.b1 * x - c.a1 * y;
         // A decaying tail would otherwise settle in IEEE 754 subnormals
-        // (slow on x86) and stay there; same threshold as the DC block.
+        // (slow on x86) and stay there.
         if self.z1.abs() < FLUSH_BELOW {
             self.z1 = 0.0;
         }
@@ -194,31 +203,223 @@ fn high_pass(fc_hz: f64, fs: f64) -> Coeffs {
     first_order(inv, -inv, (k - 1.0) * inv)
 }
 
+/// Second-order Butterworth high-pass at `fc_hz` (prewarped bilinear), the
+/// mono bass filter on the side.
+pub(crate) fn butterworth_high_pass(fc_hz: f64, fs: f64) -> Coeffs {
+    let k = (PI * fc_hz.min(0.49 * fs) / fs).tan();
+    let k2 = k * k;
+    let q = std::f64::consts::SQRT_2;
+    let norm = 1.0 / (1.0 + q * k + k2);
+    Coeffs {
+        b0: norm,
+        b1: -2.0 * norm,
+        b2: norm,
+        a1: 2.0 * (k2 - 1.0) * norm,
+        a2: (1.0 - q * k + k2) * norm,
+    }
+}
+
+/// Two-word TDF-II biquad state with the same denormal flush as
+/// [`OnePoleState`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct TwoPoleState {
+    z1: f64,
+    z2: f64,
+}
+
+impl TwoPoleState {
+    #[inline]
+    fn step(&mut self, c: &Coeffs, x: f64) -> f64 {
+        let y = c.b0 * x + self.z1;
+        self.z1 = c.b1 * x - c.a1 * y + self.z2;
+        self.z2 = c.b2 * x - c.a2 * y;
+        if self.z1.abs() < FLUSH_BELOW && self.z2.abs() < FLUSH_BELOW {
+            self.z1 = 0.0;
+            self.z2 = 0.0;
+        }
+        y
+    }
+}
+
+/// The step on the side `d = L − R` after the crossfeed sums: the width
+/// (`g = (k − 1)/2`, optionally on `HP₁(d)`) and mono bass (`HP₂` on the
+/// side the width leaves). Shared by the filter models and the measured
+/// responses ([`crate::stereo::binaural`]). `Copy` and allocation-free.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SideStep {
+    /// `(k − 1)/2`; 0 leaves the width alone.
+    width_g: f64,
+    /// `Some(HP₁)` for the `above_bass` shape.
+    side_hp: Option<Coeffs>,
+    /// `Some(HP₂)` with mono bass.
+    mono_bass: Option<Coeffs>,
+    side: OnePoleState,
+    bass: TwoPoleState,
+    /// `‖h_G‖₁`, computed once at build: with mono bass it sums the impulse
+    /// response, too slow for the real-time stage swaps that read it.
+    l1: f64,
+}
+
+impl SideStep {
+    pub(crate) fn new(width: f64, side_hp: Option<Coeffs>, mono_bass: Option<Coeffs>) -> Self {
+        let mut step = Self {
+            width_g: (width - 1.0) / 2.0,
+            side_hp,
+            mono_bass,
+            side: OnePoleState::default(),
+            bass: TwoPoleState::default(),
+            l1: 0.0,
+        };
+        step.l1 = step.impulse_l1();
+        step
+    }
+
+    /// The side passes unchanged (no width, no mono bass).
+    #[inline]
+    pub(crate) fn is_identity(&self) -> bool {
+        self.width_g == 0.0 && self.mono_bass.is_none()
+    }
+
+    #[inline]
+    pub(crate) fn apply(&mut self, yl: f64, yr: f64) -> (f64, f64) {
+        // Exactly 0 for mono (yl == yr), so mono is unchanged.
+        let d = yl - yr;
+        let u = match &self.mono_bass {
+            None => {
+                if self.width_g == 0.0 {
+                    return (yl, yr);
+                }
+                let d = match &self.side_hp {
+                    Some(hp) => self.side.step(hp, d),
+                    None => d,
+                };
+                self.width_g * d
+            }
+            Some(bass) => {
+                let s = if self.width_g == 0.0 {
+                    d
+                } else {
+                    let h = match &self.side_hp {
+                        Some(hp) => self.side.step(hp, d),
+                        None => d,
+                    };
+                    d + 2.0 * self.width_g * h
+                };
+                0.5 * (self.bass.step(bass, s) - d)
+            }
+        };
+        (yl + u, yr - u)
+    }
+
+    /// `G(f)` with `u = G·d` at `f_hz`: `g·H` alone, or `(HP₂·(1 + 2g·H) − 1)/2`
+    /// with mono bass.
+    pub(crate) fn gain(&self, f_hz: f64, fs: f64) -> Complex64 {
+        let h = self
+            .side_hp
+            .map_or(Complex64::new(1.0, 0.0), |hp| hp.response(f_hz, fs));
+        let w = h * self.width_g;
+        match &self.mono_bass {
+            None => w,
+            Some(bass) => (bass.response(f_hz, fs) * (1.0 + 2.0 * w) - 1.0) * 0.5,
+        }
+    }
+
+    /// Exact `‖h_G‖₁`: the peak of `u` per unit peak of `d`. Cached at build,
+    /// so real-time safe.
+    #[inline]
+    pub(crate) fn l1(&self) -> f64 {
+        self.l1
+    }
+
+    /// Off the real-time thread only: up to `settle_frames` filter steps.
+    fn impulse_l1(&self) -> f64 {
+        if self.mono_bass.is_none() {
+            if self.width_g == 0.0 {
+                return 0.0;
+            }
+            return self.width_g.abs() * self.side_hp.as_ref().map_or(1.0, l1_norm);
+        }
+        let mut k = *self;
+        k.reset();
+        let n = k.settle_frames();
+        let mut sum = 0.0;
+        for i in 0..=n {
+            let (l, _) = k.apply(if i == 0 { 1.0 } else { 0.0 }, 0.0);
+            sum += (l - if i == 0 { 1.0 } else { 0.0 }).abs();
+        }
+        sum * (1.0 + 1e-9)
+    }
+
+    /// Slowest pole radius of the side filters in use (0 without any).
+    pub(crate) fn pole_radius(&self) -> f64 {
+        let mut p: f64 = 0.0;
+        if let Some(hp) = &self.side_hp
+            && self.width_g != 0.0
+        {
+            p = p.max(hp.a1.abs());
+        }
+        if let Some(b) = &self.mono_bass {
+            // Complex or real pole pair of a stable biquad.
+            let disc = b.a1 * b.a1 - 4.0 * b.a2;
+            let r = if disc < 0.0 {
+                b.a2.abs().sqrt()
+            } else {
+                (b.a1.abs() + disc.sqrt()) / 2.0
+            };
+            p = p.max(r);
+        }
+        p
+    }
+
+    /// Frames for the slowest side pole to decay below 1e-20.
+    fn settle_frames(&self) -> usize {
+        let p = self.pole_radius();
+        if p > 0.0 {
+            ((1e-20f64).ln() / p.ln()).ceil().clamp(1.0, 1e7) as usize
+        } else {
+            1
+        }
+    }
+
+    /// Same coefficients and steps (the state aside).
+    pub(crate) fn same_design(&self, s: &SideStep) -> bool {
+        self.width_g == s.width_g && self.side_hp == s.side_hp && self.mono_bass == s.mono_bass
+    }
+
+    pub(crate) fn take_state(&mut self, from: &SideStep) {
+        self.side = from.side;
+        self.bass = from.bass;
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.side = OnePoleState::default();
+        self.bass = TwoPoleState::default();
+    }
+}
+
 /// The stage's arithmetic: crossfeed paths, the width step after them, and
-/// their filter states.
-#[derive(Clone, Debug)]
-struct Kernel {
+/// their filter states. `Copy` and allocation-free, so the stem mixer runs
+/// the same kernel per stem ([`crate::stems`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Kernel {
     /// Scaled by `scale` (applied to both paths); used only with crossfeed.
     direct: Coeffs,
     cross: Coeffs,
     /// False for `none`: the output is the input times `scale`.
     crossfeed: bool,
     scale: f64,
-    /// `(k − 1)/2`; 0 leaves the side alone (no width step at all).
-    width_g: f64,
-    /// `Some(HP₁)` for the `above_bass` shape.
-    side_hp: Option<Coeffs>,
+    /// Width and mono bass on the side.
+    side: SideStep,
     direct_l: OnePoleState,
     direct_r: OnePoleState,
     cross_l: OnePoleState,
     cross_r: OnePoleState,
-    side: OnePoleState,
 }
 
 impl Kernel {
     #[inline]
-    fn frame(&mut self, xl: f64, xr: f64) -> (f64, f64) {
-        let (mut yl, mut yr) = if self.crossfeed {
+    pub(crate) fn frame(&mut self, xl: f64, xr: f64) -> (f64, f64) {
+        let (yl, yr) = if self.crossfeed {
             let dl = self.direct_l.step(&self.direct, xl);
             let cl = self.cross_l.step(&self.cross, xr);
             let dr = self.direct_r.step(&self.direct, xr);
@@ -227,31 +428,43 @@ impl Kernel {
         } else {
             (xl * self.scale, xr * self.scale)
         };
-        if self.width_g != 0.0 {
-            // Exactly 0 for mono (yl == yr), so mono is unchanged.
-            let d = yl - yr;
-            let d = match &self.side_hp {
-                Some(hp) => self.side.step(hp, d),
-                None => d,
-            };
-            let u = self.width_g * d;
-            yl += u;
-            yr -= u;
-        }
-        (yl, yr)
+        self.side.apply(yl, yr)
     }
 
-    fn reset(&mut self) {
+    /// Same coefficients and steps, bit for bit (the state aside).
+    pub(crate) fn same_design(&self, s: &Kernel) -> bool {
+        self.direct == s.direct
+            && self.cross == s.cross
+            && self.crossfeed == s.crossfeed
+            && self.scale == s.scale
+            && self.side.same_design(&s.side)
+    }
+
+    /// Take `from`'s filter state.
+    pub(crate) fn take_state(&mut self, from: &Kernel) {
+        self.direct_l = from.direct_l;
+        self.direct_r = from.direct_r;
+        self.cross_l = from.cross_l;
+        self.cross_r = from.cross_r;
+        self.side.take_state(&from.side);
+    }
+
+    /// Passes the input unchanged: no crossfeed, scale 1, no side step.
+    pub(crate) fn is_identity(&self) -> bool {
+        !self.crossfeed && self.scale == 1.0 && self.side.is_identity()
+    }
+
+    pub(crate) fn reset(&mut self) {
         self.direct_l = OnePoleState::default();
         self.direct_r = OnePoleState::default();
         self.cross_l = OnePoleState::default();
         self.cross_r = OnePoleState::default();
-        self.side = OnePoleState::default();
+        self.side.reset();
     }
 
     /// Direct and cross responses of the whole stage at `f_hz`: with the
-    /// crossfeed's `d`, `c` and the width's `w = g·H(f)·(d − c)` (`H` = 1 or
-    /// the high-pass), `D′ = d + w` and `C′ = c − w`.
+    /// crossfeed's `d`, `c` and the side step's `w = G(f)·(d − c)`
+    /// ([`SideStep::gain`]), `D′ = d + w` and `C′ = c − w`.
     fn paths(&self, f_hz: f64, fs: f64) -> (Complex64, Complex64) {
         let (d, c) = if self.crossfeed {
             (
@@ -261,13 +474,10 @@ impl Kernel {
         } else {
             (Complex64::new(self.scale, 0.0), Complex64::new(0.0, 0.0))
         };
-        if self.width_g == 0.0 {
+        if self.side.is_identity() {
             return (d, c);
         }
-        let h = self
-            .side_hp
-            .map_or(Complex64::new(1.0, 0.0), |hp| hp.response(f_hz, fs));
-        let w = h * (d - c) * self.width_g;
+        let w = self.side.gain(f_hz, fs) * (d - c);
         (d + w, c - w)
     }
 
@@ -275,17 +485,13 @@ impl Kernel {
     /// summed from the impulse response of this very arithmetic until the
     /// slowest pole has decayed below 1e-20.
     fn l1_bound(&self) -> f64 {
-        let mut k = self.clone();
+        let mut k = *self;
         k.reset();
         let mut p: f64 = 0.0;
         if k.crossfeed {
             p = p.max(k.direct.a1.abs()).max(k.cross.a1.abs());
         }
-        if let Some(hp) = &k.side_hp
-            && k.width_g != 0.0
-        {
-            p = p.max(hp.a1.abs());
-        }
+        p = p.max(k.side.pole_radius());
         let n = if p > 0.0 {
             ((1e-20f64).ln() / p.ln()).ceil().clamp(1.0, 1e7) as usize
         } else {
@@ -388,19 +594,9 @@ impl Crossfeed {
         if self.binaural.is_some() || from.binaural.is_some() {
             return false;
         }
-        let (d, s) = (&mut self.kernel, &from.kernel);
-        let same = d.direct == s.direct
-            && d.cross == s.cross
-            && d.crossfeed == s.crossfeed
-            && d.scale == s.scale
-            && d.width_g == s.width_g
-            && d.side_hp == s.side_hp;
+        let same = self.kernel.same_design(&from.kernel);
         if same {
-            d.direct_l = s.direct_l;
-            d.direct_r = s.direct_r;
-            d.cross_l = s.cross_l;
-            d.cross_r = s.cross_r;
-            d.side = s.side;
+            self.kernel.take_state(&from.kernel);
         }
         same
     }
@@ -464,6 +660,15 @@ impl Crossfeed {
             )));
         }
 
+        let mono_bass_hz = config.mono_bass_hz;
+        if !mono_bass_hz.is_finite()
+            || !(MONO_BASS_MIN_HZ..=MONO_BASS_MAX_HZ).contains(&mono_bass_hz)
+        {
+            return Err(CrossfeedError::InvalidParams(format!(
+                "mono_bass_hz must be between {MONO_BASS_MIN_HZ} and {MONO_BASS_MAX_HZ} Hz (got {mono_bass_hz})"
+            )));
+        }
+
         for (name, db) in config.binaural_trim_fields() {
             if !(BINAURAL_TRIM_MIN_DB..=BINAURAL_TRIM_MAX_DB).contains(&db) {
                 return Err(CrossfeedError::InvalidParams(format!(
@@ -472,11 +677,14 @@ impl Crossfeed {
             }
         }
 
-        let width_g = (width - 1.0) / 2.0;
         let side_hp = match config.width_shape {
             StereoWidthShape::Flat => None,
             StereoWidthShape::AboveBass => Some(high_pass(corner, sample_rate)),
         };
+        let mono_bass = config
+            .mono_bass
+            .then(|| butterworth_high_pass(mono_bass_hz, sample_rate));
+        let side = SideStep::new(width, side_hp, mono_bass);
 
         if config.mode == CrossfeedMode::Binaural {
             let Some(set) = binaural else {
@@ -486,7 +694,7 @@ impl Crossfeed {
             };
             let bin = Binaural::try_new(set, sample_rate, max_block)
                 .map_err(CrossfeedError::Binaural)?
-                .with_width(width, side_hp)
+                .with_side(side)
                 .with_ear_gain([
                     db_to_lin(config.binaural_left_trim_db),
                     db_to_lin(config.binaural_right_trim_db),
@@ -498,13 +706,11 @@ impl Crossfeed {
                 cross: first_order(0.0, 0.0, 0.0),
                 crossfeed: false,
                 scale: 1.0,
-                width_g: 0.0,
-                side_hp: None,
+                side: SideStep::new(1.0, None, None),
                 direct_l: OnePoleState::default(),
                 direct_r: OnePoleState::default(),
                 cross_l: OnePoleState::default(),
                 cross_r: OnePoleState::default(),
-                side: OnePoleState::default(),
             };
             return Ok(Self {
                 active: config.is_active(),
@@ -532,13 +738,11 @@ impl Crossfeed {
             cross,
             crossfeed,
             scale: 1.0,
-            width_g,
-            side_hp,
+            side,
             direct_l: OnePoleState::default(),
             direct_r: OnePoleState::default(),
             cross_l: OnePoleState::default(),
             cross_r: OnePoleState::default(),
-            side: OnePoleState::default(),
         };
         // The crossfeed part only: the width is never compensated.
         let scale = if crossfeed {
@@ -552,7 +756,7 @@ impl Crossfeed {
             scale,
             ..unscaled
         };
-        let peak_bound = if width_g == 0.0 {
+        let peak_bound = if side.is_identity() {
             l1_norm(&kernel.direct) + l1_norm(&kernel.cross)
         } else {
             kernel.l1_bound()
@@ -571,6 +775,17 @@ impl Crossfeed {
             kernel,
             binaural: None,
         })
+    }
+
+    /// The filter model's kernel with fresh state (`None` for measured
+    /// responses).
+    pub(crate) fn kernel(&self) -> Option<Kernel> {
+        if self.binaural.is_some() {
+            return None;
+        }
+        let mut k = self.kernel;
+        k.reset();
+        Some(k)
     }
 
     /// Crossfeed direct-path coefficients (level scale included; without
@@ -755,383 +970,4 @@ impl Stage for Crossfeed {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const RATES: [f64; 4] = [44_100.0, 48_000.0, 96_000.0, 192_000.0];
-
-    /// A custom config (the tests below check its exact peak bound).
-    fn cfg(mode: CrossfeedMode) -> CrossfeedConfig {
-        CrossfeedConfig {
-            enabled: true,
-            mode,
-            cutoff_hz: 1200.0,
-            feed_db: 7.5,
-            ..CrossfeedConfig::default()
-        }
-    }
-
-    fn log_freqs(n: usize) -> Vec<f64> {
-        (0..n)
-            .map(|i| 20.0 * 1000f64.powf(i as f64 / (n - 1) as f64))
-            .collect()
-    }
-
-    /// Reference bs2b responses written straight from the published
-    /// equations (independent of `bs2b_design`).
-    fn bs2b_reference(fc: f64, level: f64, fs: f64, f: f64) -> (Complex64, Complex64) {
-        let gb_lo = level * -5.0 / 6.0 - 3.0;
-        let gb_hi = level / 6.0 - 3.0;
-        let g_lo = 10f64.powf(gb_lo / 20.0);
-        let g_hi = 1.0 - 10f64.powf(gb_hi / 20.0);
-        let gd_hi = 20.0 * g_hi.log10();
-        let fc_hi = fc * 2f64.powf((gb_lo - gd_hi) / 12.0);
-        let x = (-1.0 / (fs / (2.0 * PI * fc))).exp();
-        let xh = (-1.0 / (fs / (2.0 * PI * fc_hi))).exp();
-        let zi = Complex64::from_polar(1.0, -2.0 * PI * f / fs);
-        let one = Complex64::new(1.0, 0.0);
-        let lo = (g_lo * (1.0 - x)) / (one - zi * x);
-        let hi = ((1.0 - g_hi * (1.0 - xh)) - zi * xh) / (one - zi * xh);
-        (hi, lo)
-    }
-
-    /// Measure direct and cross responses by pushing an impulse through
-    /// the stage (in odd-sized blocks) and taking the DFT.
-    fn measured(cf: &mut Crossfeed, freqs: &[f64], fs: f64) -> Vec<(Complex64, Complex64)> {
-        let n = 1 << 15;
-        let mut l = vec![0.0; n];
-        let mut r = vec![0.0; n];
-        l[0] = 1.0;
-        let mut i = 0;
-        let mut b = 1;
-        while i < n {
-            let e = (i + b).min(n);
-            cf.process(&mut [&mut l[i..e], &mut r[i..e]]);
-            i = e;
-            b = b % 97 + 13;
-        }
-        freqs
-            .iter()
-            .map(|&f| {
-                let mut d = Complex64::new(0.0, 0.0);
-                let mut c = Complex64::new(0.0, 0.0);
-                for k in 0..n {
-                    let w = Complex64::from_polar(1.0, -2.0 * PI * f * k as f64 / fs);
-                    d += w * l[k];
-                    c += w * r[k];
-                }
-                (d, c)
-            })
-            .collect()
-    }
-
-    /// Group delay (s) of `h(f)` by central difference of its phase.
-    fn group_delay(h: impl Fn(f64) -> Complex64, f: f64) -> f64 {
-        let df = f * 1e-4;
-        let p1 = h(f - df).arg();
-        let p2 = h(f + df).arg();
-        -(p2 - p1) / (2.0 * PI * 2.0 * df)
-    }
-
-    #[test]
-    fn bs2b_matches_published_equations_magnitude_and_phase() {
-        let presets = [
-            (CrossfeedMode::Bs2bDefault, 700.0, 4.5),
-            (CrossfeedMode::Bs2bChuMoy, 700.0, 6.0),
-            (CrossfeedMode::Bs2bJanMeier, 650.0, 9.5),
-            (CrossfeedMode::Bs2bCustom, 1200.0, 7.5),
-        ];
-        let freqs = [20.0, 100.0, 700.0, 995.0, 3000.0, 10_000.0, 20_000.0];
-        for fs in RATES {
-            for (mode, fc, level) in presets {
-                let mut cf = Crossfeed::try_new(&cfg(mode), fs, 2).unwrap();
-                // The reference responses' L1 norms in closed form (direct
-                // 1 - G_hi + 2 G_hi x_h, cross G_lo), times the level, are the
-                // stage's peak bound.
-                let gb_hi = level / 6.0 - 3.0;
-                let g_hi = 1.0 - 10f64.powf(gb_hi / 20.0);
-                let g_lo = 10f64.powf((level * -5.0 / 6.0 - 3.0) / 20.0);
-                let (_, _, fc_hi) = bs2b_design(fc, level, fs);
-                let xh = (-2.0 * PI * fc_hi / fs).exp();
-                let s = db_to_lin(cf.level_db());
-                let l1 = 1.0 - g_hi + 2.0 * g_hi * xh + g_lo;
-                assert!((cf.peak_gain_bound() / (s * l1) - 1.0).abs() < 1e-9);
-
-                let meas = measured(&mut cf, &freqs, fs);
-                for (&f, (d, c)) in freqs.iter().zip(meas) {
-                    let (hi, lo) = bs2b_reference(fc, level, fs, f);
-                    assert!((d - hi * s).norm() < 1e-9, "{mode:?} {fs} {f}: direct");
-                    assert!((c - lo * s).norm() < 1e-9, "{mode:?} {fs} {f}: cross");
-                    // Relative phase cross vs direct.
-                    let dphi = (c / d).arg() - (lo / hi).arg();
-                    assert!(dphi.abs() < 1e-7, "{mode:?} {fs} {f}: phase {dphi}");
-                }
-                // DC ratio is the feed level.
-                let ratio =
-                    lin_to_db(cf.direct_response(0.0).norm() / cf.cross_response(0.0).norm());
-                assert!((ratio - level).abs() < 1e-9, "{mode:?}: ratio {ratio}");
-                // Relative LF delay matches the reference equations.
-                let tau = group_delay(|f| cf.cross_response(f) / cf.direct_response(f), 100.0);
-                let tau_ref = group_delay(
-                    |f| {
-                        let (hi, lo) = bs2b_reference(fc, level, fs, f);
-                        lo / hi
-                    },
-                    100.0,
-                );
-                assert!(
-                    (tau - tau_ref).abs() < 1e-9,
-                    "{mode:?} {fs}: {tau} vs {tau_ref}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn linkwitz_is_mono_flat_with_0_3_ms_interaural_delay() {
-        for fs in RATES {
-            let cf = Crossfeed::try_new(&cfg(CrossfeedMode::Linkwitz), fs, 2).unwrap();
-            let s = 10f64.powf(cf.level_db() / 20.0);
-            for f in log_freqs(200) {
-                let dev = lin_to_db(cf.mono_response(f).norm() / s);
-                assert!(dev.abs() < 1e-9, "mono deviation {dev} dB at {f} Hz, {fs}");
-            }
-            let tau = group_delay(|f| cf.cross_response(f) / cf.direct_response(f), 20.0);
-            assert!(
-                (tau - LINKWITZ_DELAY_S).abs() < 0.003 * LINKWITZ_DELAY_S,
-                "{fs}: relative delay {} ms",
-                tau * 1e3
-            );
-            let ratio = lin_to_db(cf.direct_response(0.0).norm() / cf.cross_response(0.0).norm());
-            assert!((ratio - 6.0).abs() < 1e-9);
-        }
-    }
-
-    #[test]
-    fn output_stays_within_the_peak_bound_for_worst_case_signals() {
-        for fs in RATES {
-            for mode in [
-                CrossfeedMode::Bs2bDefault,
-                CrossfeedMode::Bs2bChuMoy,
-                CrossfeedMode::Bs2bJanMeier,
-                CrossfeedMode::Linkwitz,
-            ] {
-                let mut cf = Crossfeed::try_new(&cfg(mode), fs, 2).unwrap();
-                let bound = cf.peak_gain_bound();
-                // No cut for safety: the matched level goes over.
-                assert!(bound > 1.0, "{mode:?} {fs}: bound {bound}");
-                // A hard case: L=-1, R=+1 for 256 samples, then flipped.
-                let mut l: Vec<f64> = (0..1024)
-                    .map(|i| if i < 256 { -1.0 } else { 1.0 })
-                    .collect();
-                let mut r: Vec<f64> = l.iter().map(|x| -x).collect();
-                cf.process(&mut [&mut l, &mut r]);
-                let peak = l.iter().chain(&r).fold(0.0_f64, |m, x| m.max(x.abs()));
-                assert!(peak <= bound * (1.0 + 1e-12), "{mode:?} {fs}: peak {peak}");
-
-                // The input that attains the L1 bound for the left output at
-                // sample N: L = sign(h_d[N-n]), R = sign(h_c[N-n]).
-                cf.reset();
-                let n = 4096;
-                let mut l: Vec<f64> = vec![-1.0; n];
-                let mut r: Vec<f64> = vec![1.0; n];
-                l[n - 1] = 1.0;
-                cf.process(&mut [&mut l, &mut r]);
-                assert!(
-                    l[n - 1] <= bound * (1.0 + 1e-12) && l[n - 1] > 0.99 * bound,
-                    "{mode:?}: {} of {bound}",
-                    l[n - 1]
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn non_finite_input_does_not_poison_state() {
-        let mut cf = Crossfeed::try_new(&cfg(CrossfeedMode::Bs2bDefault), 48_000.0, 2).unwrap();
-        let mut fresh = Crossfeed::try_new(&cfg(CrossfeedMode::Bs2bDefault), 48_000.0, 2).unwrap();
-        let sig = |i: usize| (i as f64 * 0.01).sin() * 0.5;
-        let mut l: Vec<f64> = (0..512).map(sig).collect();
-        let mut r: Vec<f64> = (0..512).map(|i| sig(i + 7)).collect();
-        let (mut l0, mut r0) = (l.clone(), r.clone());
-        l[10] = f64::NAN;
-        r[20] = f64::INFINITY;
-        l0[10] = 0.0;
-        r0[20] = 0.0;
-        cf.process(&mut [&mut l, &mut r]);
-        fresh.process(&mut [&mut l0, &mut r0]);
-        assert!(l.iter().chain(&r).all(|x| x.is_finite()));
-        assert_eq!(l, l0);
-        assert_eq!(r, r0);
-    }
-
-    /// Deterministic uniform noise in (0, 1] (xorshift64*).
-    struct Noise(u64);
-
-    impl Noise {
-        fn next(&mut self) -> f64 {
-            self.0 ^= self.0 >> 12;
-            self.0 ^= self.0 << 25;
-            self.0 ^= self.0 >> 27;
-            let r = self.0.wrapping_mul(0x2545_f491_4f6c_dd1d);
-            ((r >> 11) as f64 + 1.0) / (1u64 << 53) as f64
-        }
-    }
-
-    fn width_cfg(
-        mode: CrossfeedMode,
-        width: f64,
-        width_shape: StereoWidthShape,
-    ) -> CrossfeedConfig {
-        CrossfeedConfig {
-            mode,
-            width,
-            width_shape,
-            ..CrossfeedConfig::default()
-        }
-    }
-
-    const WIDTHS: [f64; 8] = [0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
-    const SHAPES: [StereoWidthShape; 2] = [StereoWidthShape::Flat, StereoWidthShape::AboveBass];
-    const WIDTH_MODES: [CrossfeedMode; 4] = [
-        CrossfeedMode::None,
-        CrossfeedMode::Linkwitz,
-        CrossfeedMode::Bs2bDefault,
-        CrossfeedMode::Bs2bJanMeier,
-    ];
-
-    /// Run `l`, `r` through `cf` in odd-sized blocks.
-    fn run(cf: &mut Crossfeed, l: &mut [f64], r: &mut [f64]) {
-        let mut i = 0;
-        let mut b = 1;
-        while i < l.len() {
-            let e = (i + b).min(l.len());
-            cf.process(&mut [&mut l[i..e], &mut r[i..e]]);
-            i = e;
-            b = b % 97 + 13;
-        }
-    }
-
-    #[test]
-    fn mono_is_bit_exact_at_every_width_and_shape() {
-        let sig: Vec<f64> = (0..4096)
-            .map(|i| 0.9 * (i as f64 * 0.013).sin() + 0.05 * (i as f64 * 1.7).cos())
-            .collect();
-        for fs in [44_100.0, 192_000.0] {
-            for mode in WIDTH_MODES {
-                for shape in SHAPES {
-                    let reference = {
-                        let c = width_cfg(mode, 1.0, shape);
-                        let mut cf = Crossfeed::try_new(&c, fs, 2).unwrap();
-                        let (mut l, mut r) = (sig.clone(), sig.clone());
-                        run(&mut cf, &mut l, &mut r);
-                        l
-                    };
-                    for k in WIDTHS {
-                        let c = width_cfg(mode, k, shape);
-                        let mut cf = Crossfeed::try_new(&c, fs, 2).unwrap();
-                        let (mut l, mut r) = (sig.clone(), sig.clone());
-                        run(&mut cf, &mut l, &mut r);
-                        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-                        assert_eq!(bits(&l), bits(&r), "{mode:?} {shape:?} k {k}");
-                        if mode == CrossfeedMode::None {
-                            // No stage at k = 1: the input itself.
-                            assert_eq!(bits(&l), bits(&sig), "{shape:?} k {k}");
-                        } else {
-                            assert_eq!(bits(&l), bits(&reference), "{mode:?} {shape:?} k {k}");
-                        }
-                        // The model agrees: mono response is the crossfeed's.
-                        let fresh =
-                            Crossfeed::try_new(&width_cfg(mode, 1.0, shape), fs, 2).unwrap();
-                        for f in [20.0, 700.0, 10_000.0] {
-                            let dev = (cf.mono_response(f) - fresh.mono_response(f)).norm();
-                            assert!(dev < 1e-12, "{mode:?} {shape:?} k {k} {f} Hz");
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Impulse responses of the stage's direct and cross paths.
-    fn paths_ir(cfg: &CrossfeedConfig, fs: f64, n: usize) -> (Vec<f64>, Vec<f64>) {
-        let mut cf = Crossfeed::try_new(cfg, fs, 2).unwrap();
-        cf.reset();
-        let mut l = vec![0.0; n];
-        let mut r = vec![0.0; n];
-        l[0] = 1.0;
-        run(&mut cf, &mut l, &mut r);
-        (l, r)
-    }
-
-    #[test]
-    fn width_filter_state_flushes_instead_of_going_subnormal() {
-        // An impulse then silence left the above-bass high-pass state
-        // stuck in subnormals (slow on x86).
-        let c = width_cfg(CrossfeedMode::None, 2.0, StereoWidthShape::AboveBass);
-        let mut cf = Crossfeed::try_new(&c, 768_000.0, 2).unwrap();
-        let n = 768_000 / 2;
-        let mut l = vec![0.0; n];
-        let mut r = vec![0.0; n];
-        l[0] = 1.0;
-        run(&mut cf, &mut l, &mut r);
-        for x in l.iter().chain(&r) {
-            assert!(*x == 0.0 || x.is_normal(), "{x:e}");
-        }
-        assert_eq!((l[n - 1], r[n - 1]), (0.0, 0.0));
-    }
-
-    #[test]
-    fn width_peak_bound_is_reached_and_not_exceeded() {
-        let n = 8192;
-        for fs in [44_100.0, 96_000.0] {
-            for mode in WIDTH_MODES {
-                for shape in SHAPES {
-                    for k in WIDTHS {
-                        let c = width_cfg(mode, k, shape);
-                        if !c.is_active() {
-                            continue;
-                        }
-                        let tag = format!("{mode:?} {shape:?} k {k} @{fs}");
-                        let cf = Crossfeed::try_new(&c, fs, 2).unwrap();
-                        let bound = cf.peak_gain_bound();
-                        let (hd, hc) = paths_ir(&c, fs, n);
-                        let l1: f64 = hd.iter().chain(&hc).map(|x| x.abs()).sum();
-                        assert!((l1 - bound).abs() < 2e-9 * bound, "{tag}: {l1} vs {bound}");
-                        // The input that reaches the bound at the last
-                        // sample: L = sign(h_D′[N−1−n]), R = sign(h_C′[N−1−n]).
-                        let sign = |x: f64| if x < 0.0 { -1.0 } else { 1.0 };
-                        let mut l: Vec<f64> = (0..n).map(|i| sign(hd[n - 1 - i])).collect();
-                        let mut r: Vec<f64> = (0..n).map(|i| sign(hc[n - 1 - i])).collect();
-                        let mut run_cf = Crossfeed::try_new(&c, fs, 2).unwrap();
-                        run(&mut run_cf, &mut l, &mut r);
-                        let peak = l.iter().chain(&r).fold(0.0_f64, |m, x| m.max(x.abs()));
-                        assert!(peak <= bound + 1e-12, "{tag}: {peak} > {bound}");
-                        assert!(
-                            l[n - 1] > bound * (1.0 - 2e-9),
-                            "{tag}: {} < {bound}",
-                            l[n - 1]
-                        );
-                        // Random full-scale ±1 never goes over it.
-                        let mut noise = Noise(3);
-                        let mut l: Vec<f64> = (0..n).map(|_| sign(noise.next() - 0.5)).collect();
-                        let mut r: Vec<f64> = (0..n).map(|_| sign(noise.next() - 0.5)).collect();
-                        let mut run_cf = Crossfeed::try_new(&c, fs, 2).unwrap();
-                        run(&mut run_cf, &mut l, &mut r);
-                        let peak = l.iter().chain(&r).fold(0.0_f64, |m, x| m.max(x.abs()));
-                        assert!(peak <= bound + 1e-12, "{tag}: noise {peak} > {bound}");
-                    }
-                }
-            }
-        }
-        // Width alone, flat: max(1, k).
-        for k in WIDTHS {
-            let c = width_cfg(CrossfeedMode::None, k, SHAPES[0]);
-            let cf = Crossfeed::try_new(&c, 48_000.0, 2).unwrap();
-            assert!(
-                (cf.peak_gain_bound() - k.max(1.0)).abs() < 2e-9 * k.max(1.0),
-                "k {k}"
-            );
-        }
-    }
-}
+mod tests;

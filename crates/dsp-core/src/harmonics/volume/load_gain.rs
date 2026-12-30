@@ -33,11 +33,17 @@ pub struct LoadCalibration {
     pub system: u64,
     pub load: u64,
     pub required_db: Option<f64>,
+    /// An imported path starts attenuated until a finite result lands.
+    pub reserve_unmeasured: bool,
 }
 
 impl LoadCalibration {
     pub fn target_db(self) -> f64 {
-        load_gain_db(self.required_db.unwrap_or(0.0))
+        load_gain_db(self.required_db.unwrap_or(if self.reserve_unmeasured {
+            -LOAD_GAIN_MAX_DB
+        } else {
+            0.0
+        }))
     }
 
     /// Land a result only on the chain built for it.
@@ -60,6 +66,10 @@ impl LoadCalibration {
     /// This model describes the measured reference. It cannot bound the
     /// sample peaks of different material. The output limiter remains last.
     pub fn entry_db(self, old: Self, outgoing_db: f64, incoming_trim_db: f64) -> f64 {
+        if self.reserve_unmeasured && self.required_db.is_none() {
+            return (-LOAD_GAIN_MAX_DB - incoming_trim_db.max(0.0))
+                .min(outgoing_db - incoming_trim_db);
+        }
         if self.key == old.key {
             return outgoing_db - incoming_trim_db;
         }

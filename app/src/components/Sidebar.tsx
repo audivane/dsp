@@ -1,64 +1,40 @@
-import { useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 import { convList, irKey, irName, irPaths } from "../lib/chain";
 import { abStoppedByOverload, describeB } from "../lib/ab/abCompare";
 import { fmtTaps } from "../lib/format";
 import { convSummary, irTaps, outputSummary, upsamplingSummary } from "../lib/summary";
-import { crossfeedSummary, dcBlockSummary, harmonicsSummary, limiterSummary, pitchPageOn, pitchPageSummary, stagesOn } from "../lib/effects";
+import { stemsSummary } from "../lib/stems";
+import { crossfeedSummary, harmonicsSummary, limiterSummary, pitchPageOn, pitchPageSummary, stagesOn } from "../lib/effects";
 import { tiltStageSummary } from "../lib/eq/tilt";
-import { STAGE_NAME, store, useApp, type StageId, type ViewId } from "../store/store";
-import { Chevron, Power } from "./Icons";
+import { desktopFiles } from "../store/mainView";
+import { STAGE_NAME } from "../store/shared";
+import type { StageId, ViewId } from "../store/types";
+import { store, useApp } from "../store/store";
+import { Chevron, Close, Power } from "./Icons";
+import { AbSwitch, DevicePicker } from "./TopBar";
 import { liveFollowers } from "../lib/device/followers";
 import { deviceName } from "../lib/device/devices";
 import { windowsDriverMissing } from "../lib/device/windowsDriver";
-import { BLIND_ENTRY_TITLE, canEnterPath, enterPath } from "../lib/signalPath/navigation";
-import { SIDE_STAGES, sideReading } from "../lib/signalPath/route";
-import type { EngineConfig } from "../api/types";
+import { engineSupports, isEngineUi } from "../lib/engineUi";
+import { codecConflicts, codecSummary } from "../lib/liveCodec";
+import { useBrowserStems } from "../views/player/BrowserStems";
+import { useBrowserSpeaker } from "../views/player/BrowserSpeaker";
+import { canEditSpeaker, doubleCorrection, speakerConflicts, speakerSummary } from "../lib/speaker";
+import { STEMS_ENABLED } from "../lib/features";
 
-/**
- * The read-only Main signal path. It cannot be opened during a blind test:
- * leaving A/B compare would end the run.
- */
-function PathItem() {
-  const view = useApp((s) => s.view);
-  const blocked = useApp((s) => !canEnterPath(s));
-  const sub = useApp((s) => pathSub(s));
-  const active = view === "chain";
-  return (
-    <div className={"nav-item" + (active ? " active" : "")}>
-      <span className="pwr-gap" />
-      <button
-        className="nav-main"
-        aria-current={active ? "page" : undefined}
-        aria-disabled={blocked || undefined}
-        title={blocked ? BLIND_ENTRY_TITLE : "Every stage in order, A and B, and what plays now"}
-        onClick={() => {
-          if (!blocked) enterPath(store());
-        }}
-      >
-        <span className="nav-name">Signal path</span>
-        <span className="nav-sub">{sub}</span>
-      </button>
-    </div>
-  );
+/** In the drawer: picking a page closes the drawer and shows that page. */
+interface DrawerNav {
+  onNavigate: () => void;
 }
-
-/** The Signal path item's line, from the settings alone (no live claim). */
-function pathSub(s: { config: EngineConfig | null }): string {
-  const cfg = s.config;
-  if (!cfg) return "";
-  if (!cfg.dsp_enabled) return "Bypass is on";
-  if (cfg.ab) return `Main · A/B, B: ${describeB(cfg.ab).title}`;
-  const n = [...SIDE_STAGES].filter((id) => sideReading(id, cfg.chain, {}).on).length;
-  return `Main · ${n} of ${SIDE_STAGES.size} stages on`;
-}
+const NavContext = createContext<DrawerNav | null>(null);
 
 /** One of the effect stages: its power button turns it on/off and keeps its settings. */
-function StageItem({ id, sub, on }: { id: StageId; sub: string; on: boolean }) {
+function StageItem({ id, sub, on, blocked }: { id: StageId; sub: string; on: boolean; blocked?: boolean }) {
   const st = store();
   const missing = useApp((s) => s.stageCaps[id] === false);
   const name = STAGE_NAME[id];
   if (missing) return <Item id={id} stage name={name} sub="Needs an engine update" power={false} />;
-  return <Item id={id} stage name={name} sub={sub} power={on} onPower={() => st.setStageEnabled(id, !on)} />;
+  return <Item id={id} stage name={name} sub={sub} power={on} powerDisabled={blocked && !on} onPower={() => st.setStageEnabled(id, !on)} />;
 }
 
 function Item({
@@ -71,11 +47,12 @@ function Item({
   stage,
   powerTitle,
   powerLabel,
+  powerDisabled,
   tag,
 }: {
   id: ViewId;
   name: string;
-  sub: string;
+  sub?: string;
   power?: boolean;
   onPower?: () => void;
   extra?: React.ReactNode;
@@ -83,21 +60,30 @@ function Item({
   powerTitle?: string;
   /** The power button's accessible name (default: "<name> on"). */
   powerLabel?: string;
+  powerDisabled?: boolean;
   /** A short visible scope beside the name, e.g. whose stage the power button switches. */
   tag?: string;
 }) {
-  const view = useApp((s) => s.view);
+  const nav = useContext(NavContext);
+  const current = useApp((s) => s.view === id || (id === "ab" && s.view === "codec"));
   const st = store();
   return (
-    <div className={"nav-item" + (stage ? " stage" : "") + (view === id ? " active" : "") + (power === false ? " off" : "")}>
+    <div className={"nav-item" + (stage ? " stage" : "") + (current ? " active" : "") + (power === false ? " off" : "")}>
       {onPower ? (
-        <button className="pwr" aria-pressed={!!power} aria-label={powerLabel ?? `${name} on`} title={powerTitle ?? (power ? `Turn ${name} off` : `Turn ${name} on`)} onClick={onPower}>
+        <button className="pwr" disabled={powerDisabled} aria-pressed={!!power} aria-label={powerLabel ?? `${name} on`} title={powerTitle ?? (power ? `Turn ${name} off` : `Turn ${name} on`)} onClick={onPower}>
           <Power />
         </button>
       ) : (
         <span className="pwr-gap" />
       )}
-      <button className="nav-main" aria-current={view === id ? "page" : undefined} onClick={() => st.setView(id)}>
+      <button
+        className="nav-main"
+        aria-current={current ? "page" : undefined}
+        onClick={() => {
+          st.setView(id);
+          nav?.onNavigate();
+        }}
+      >
         <span className="nav-name">
           {name}
           {tag && (
@@ -106,16 +92,101 @@ function Item({
             </span>
           )}
         </span>
-        <span className="nav-sub" title={sub}>
-          {sub}
-        </span>
+        {sub && sub !== "Off" && sub !== "No model loaded" && (
+          <span className="nav-sub" title={sub}>{sub}</span>
+        )}
       </button>
       {extra}
     </div>
   );
 }
 
-export function Sidebar() {
+/** The sidebar as a drawer, below 901 px (the compact and medium layouts). */
+export interface SidebarDrawer {
+  open: boolean;
+  /** Which narrow layout: its head carries what that top bar leaves out. */
+  layout: "compact" | "medium";
+  /** Escape, the backdrop or the close button. */
+  onClose: () => void;
+  /** A page was picked: the drawer closes and the page shows. */
+  onNavigate: () => void;
+}
+
+/** DSP on (the chain runs) or Bypass (straight to the DAC). */
+function ProcessingSeg() {
+  const st = store();
+  const bypass = useApp((s) => (s.config ? !s.config.dsp_enabled : false));
+  return (
+    <div className="seg" role="group" aria-label="Processing">
+      <button aria-pressed={!bypass} onClick={() => bypass && st.setBypass(false)} title="Run the signal path">
+        DSP
+      </button>
+      <button aria-pressed={bypass} onClick={() => !bypass && st.setBypass(true)} title="Send audio straight to the DAC, untouched">
+        Bypass
+      </button>
+    </div>
+  );
+}
+
+function DrawerHead({ drawer }: { drawer: SidebarDrawer }) {
+  const remote = useApp((s) => s.view === "remote");
+  return (
+    <>
+      <div className="drawer-head">
+        <span className="drawer-title">Audivane DSP</span>
+        <button className="icon-btn" aria-label="Close menu" onClick={drawer.onClose}>
+          <Close />
+        </button>
+      </div>
+      {drawer.layout === "medium" && (
+        <div className="drawer-quick quick-device">
+          <DevicePicker id="drawer-device" />
+        </div>
+      )}
+      <div className="drawer-quick quick-switch">
+        <AbSwitch />
+        <ProcessingSeg />
+      </div>
+      <div className={"nav-item" + (remote ? " active" : "")}>
+        <span className="pwr-gap" />
+        <button
+          className="nav-main"
+          aria-current={remote ? "page" : undefined}
+          onClick={() => {
+            store().setView("remote");
+            drawer.onNavigate();
+          }}
+          data-drawer-first
+        >
+          <span className="nav-name">Remote</span>
+        </button>
+      </div>
+    </>
+  );
+}
+
+/** Escape closes the open drawer; opening it puts the focus inside. */
+function useDrawerFocus(drawer: SidebarDrawer | undefined, nav: React.RefObject<HTMLElement | null>) {
+  const open = !!drawer?.open;
+  const close = useRef(drawer?.onClose);
+  close.current = drawer?.onClose;
+  useEffect(() => {
+    if (!open) return;
+    nav.current?.querySelector<HTMLElement>("[data-drawer-first]")?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      e.preventDefault();
+      close.current?.();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [open, nav]);
+}
+
+/** The left rail on wide screens; the drawer when `drawer` is given. */
+export function Sidebar({ drawer }: { drawer?: SidebarDrawer } = {}) {
+  const navRef = useRef<HTMLElement>(null);
+  useDrawerFocus(drawer, navRef);
   const st = store();
   const cfg = useApp((s) => s.config);
   const status = useApp((s) => s.status);
@@ -127,12 +198,33 @@ export function Sidebar() {
   const [convOpen, setConvOpen] = useState(true);
   const harmonicsPresets = useApp((s) => s.harmonicsPresets);
   const harmonicsCircuitPresets = useApp((s) => s.harmonicsCircuitPresets);
+  const music = useApp((s) => s.music);
+  const transport = useApp((s) => s.transport);
+  const engineUi = isEngineUi(transport);
+  const offline = useBrowserSpeaker();
+  const stems = useBrowserStems();
   // Layer names for the harmonics summary.
   const harmonicsOn = !!cfg?.chain.harmonics?.enabled;
   useEffect(() => {
     if (harmonicsOn) void st.loadHarmonicsPresets().catch(() => undefined);
   }, [harmonicsOn, st]);
-  if (!cfg) return <nav className="side" aria-label="Signal path" />;
+  const navProps = {
+    ref: navRef,
+    "aria-label": "Signal path",
+    ...(drawer ? { id: "side", inert: !drawer.open } : {}),
+  };
+  const drawerClass = drawer ? " drawer" + (drawer.open ? " open" : "") : "";
+  /** In the drawer: the backdrop, and the drawer's navigation for its items. */
+  const wrap = (nav: React.ReactElement) =>
+    drawer ? (
+      <NavContext.Provider value={{ onNavigate: drawer.onNavigate }}>
+        {drawer.open && <div className="drawer-backdrop" aria-hidden="true" onClick={drawer.onClose} />}
+        {nav}
+      </NavContext.Provider>
+    ) : (
+      nav
+    );
+  if (!cfg) return wrap(<nav className={"side" + drawerClass} {...navProps}>{drawer && <DrawerHead drawer={drawer} />}</nav>);
   const bypass = !cfg.dsp_enabled;
   const eq = cfg.chain.eq;
   const irs = convList(cfg.chain);
@@ -168,33 +260,97 @@ export function Sidebar() {
     if (!eq) return "Off";
     if (!eq.left && !eq.right) {
       if (!eq.linked_enabled) return "L+R off";
-      return `${eq.bands.length} ${eq.bands.length === 1 ? "band" : "bands"} · L+R`;
+      return `${eq.bands.length} ${eq.bands.length === 1 ? "band" : "bands"} / L+R`;
     }
     const parts = [eq.linked_enabled ? `L+R ${eq.bands.length}` : "L+R off"];
     if (eq.left) parts.push(eq.left.enabled ? `L ${eq.left.bands.length}` : "L off");
     if (eq.right) parts.push(eq.right.enabled ? `R ${eq.right.bands.length}` : "R off");
-    return parts.join(" · ");
+    return parts.join(" / ");
   })();
   const tilt = tiltStageSummary(eq);
-  const eqSubFull = eq && tilt ? `${eqSub} · ${tilt}` : eqSub;
+  const eqSubFull = eq && tilt ? `${eqSub} / ${tilt}` : eqSub;
+  const codecFault = status?.codec_fault;
   const on = stagesOn(cfg.chain);
+  const speaker = cfg.chain.speaker;
+  const speakerPower = speaker && (speaker.enabled || (!Object.values(speakerConflicts(cfg)).some(Boolean) && !doubleCorrection(cfg)));
+  const stemsCfg = cfg.stems;
+  const stemsStatus = status?.stems;
   const ab = cfg.ab;
   const abSub = !ab
     ? "Off"
     : abStoppedByOverload(ab, status?.overload)
-      ? `B: ${describeB(ab).title} · stopped (overload)`
-      : `B: ${describeB(ab).title} · ${ab.level.mode === "manual" ? "manual level" : ab.level.mode === "measured" ? "measured match" : ab.level.mode === "off" ? "no level match" : "analytic match"}`;
-  const followers = liveFollowers(cfg.outputs).length;
+      ? `B: ${describeB(ab).title} / stopped (overload)`
+      : `B: ${describeB(ab).title} / ${ab.level.mode === "manual" ? "manual level" : ab.level.mode === "measured" ? "measured match" : ab.level.mode === "off" ? "no level match" : "analytic match"}`;
+  const followers = engineUi ? 0 : liveFollowers(cfg.outputs).length;
   // Once other devices exist, the EQ power button says it is the main output's.
-  const eqScoped = (cfg.outputs?.followers.length ?? 0) > 0 || eqTarget !== null;
-  const devSub = `${dev ? deviceName(dev) : cfg.device}${status?.format ? " · " + status.format.toUpperCase().replace("_3", " 3-byte") : ""}${followers ? ` · +${followers} ${followers === 1 ? "device" : "devices"}` : ""}`;
+  const eqScoped = !engineUi && ((cfg.outputs?.followers.length ?? 0) > 0 || eqTarget !== null);
+  const devSub = `${dev ? deviceName(dev) : cfg.device}${status?.format ? " / " + status.format.toUpperCase().replace("_3", " 3-byte") : ""}${followers ? ` / +${followers} ${followers === 1 ? "device" : "devices"}` : ""}`;
 
-  return (
-    <nav className={"side" + (bypass ? " bypassed" : "")} aria-label="Signal path">
-      <PathItem />
+  if (music) {
+    // Your music: its own page and A/B compare; every other page is hidden.
+    const snap = music.snap;
+    const musicSub = music.refused
+      ? "Not available on this device"
+      : !snap?.file
+        ? "Choose a file"
+        : snap.render
+          ? "Rendering side B"
+          : snap.pair
+            ? "Side B ready"
+            : snap.passage
+              ? "Side B not ready"
+              : "Choose a passage";
+    return wrap(
+      <nav className={"side" + drawerClass} {...navProps}>
+        {drawer && <DrawerHead drawer={drawer} />}
+        <Item id="music" name="Your music" sub={musicSub} />
+        {!music.refused && <Item id="ab" name="A/B compare" sub={abSub} />}
+      </nav>,
+    );
+  }
+
+  return wrap(
+    <nav className={"side" + (bypass ? " bypassed" : "") + drawerClass} {...navProps}>
+      {drawer && <DrawerHead drawer={drawer} />}
+      {engineUi && <Item id="player" name="Player" />}
+      {desktopFiles(transport) && (
+        <Item id="files" name="Files" />
+      )}
       <div className="side-label">Stages</div>
-      <StageItem id="dc_block" sub={dcBlockSummary(cfg.chain.dc_block)} on={on.dc_block} />
+      {stems ? (
+        <Item id="stems" stage name="Stems" sub={stems.summary}
+          power={stems.enabled} onPower={stems.toggle} powerLabel="Toggle Stems" />
+      ) : STEMS_ENABLED && (
+        <Item
+          id="stems"
+          stage
+          name="Stems"
+          sub={stemsSummary(stemsCfg, stemsStatus)}
+          power={!!stemsCfg?.enabled}
+          onPower={stemsCfg?.model ? () => st.editStems({ enabled: !stemsCfg?.enabled }) : undefined}
+          powerTitle={stemsCfg?.enabled ? "Turn stems off: the source plays undelayed" : "Turn stems on"}
+        />
+      )}
+      <StageItem id="opus" sub={codecFault ? "Muted · check input" : codecSummary(cfg.chain.codec)}
+        on={!!cfg.chain.codec?.enabled} blocked={Object.values(codecConflicts(cfg, engineUi)).some(Boolean)} />
       <StageItem id="pitch" sub={pitchPageSummary(cfg.chain.pitch, cfg.varispeed)} on={pitchPageOn(cfg.chain.pitch, cfg.varispeed)} />
+      {offline && (
+        <Item id="speaker" stage name="Virtual speaker" tag="Export"
+          sub={offline.settings.model?.name ?? "No model loaded"}
+          power={offline.settings.enabled}
+          powerTitle={offline.settings.model ? undefined : "Choose a speaker model"}
+          onPower={offline.settings.model ? () => offline.change({ enabled: !offline.settings.enabled }) : () => st.setView("speaker")}
+        />
+      )}
+      {canEditSpeaker(transport) && (
+        <Item id="speaker" stage name="Virtual speaker"
+          sub={status?.speaker_fault ? "Muted · check model" : speakerSummary(speaker)}
+          power={!!speaker?.enabled}
+          powerDisabled={!!speaker && !speakerPower}
+          powerTitle={!speaker ? "Choose a speaker model" : !speakerPower ? "Open Virtual speaker to check playback settings" : undefined}
+          onPower={speaker ? () => void st.editSpeaker(speaker.path, { enabled: !speaker.enabled }) : () => st.setView("speaker")}
+        />
+      )}
       <StageItem id="crossfeed" sub={crossfeedSummary(cfg.chain.crossfeed)} on={on.crossfeed} />
       <Item
         id="eq"
@@ -252,13 +408,13 @@ export function Sidebar() {
       )}
       <Item id="ups" stage name="Upsampling" sub={upsamplingSummary(ups, upsLive)} power={ups.target !== "off"} onPower={() => st.setUpsamplingEnabled(ups.target === "off")} />
       <StageItem id="harmonics" sub={harmonicsSummary(cfg.chain.harmonics, harmonicsPresets ?? undefined, harmonicsCircuitPresets ?? undefined)} on={on.harmonics} />
-      {/* The output limiter always runs: no power button. */}
-      <Item id="limiter" stage name={STAGE_NAME.limiter} sub={clipNoLimiter ? "Off · the output clipped" : limiterSummary(cfg.chain.limiter)} power />
+      <StageItem id="limiter" on={on.limiter} sub={clipNoLimiter ? "Output clipped" : limiterSummary(cfg.chain.limiter)} />
       <Item id="out" name="Output" sub={outputSummary(cfg, status?.format)} />
+      <Item id="visualizer" name="Visualizer" />
       {bypass && <p className="bypass-note">Bypass is on: all stages are skipped.</p>}
       <div className="side-label">Setup</div>
       {/* Without the Windows driver there are no Audivane outputs to route to. */}
-      {!windowsDriverMissing(status) && <Item id="routing" name="Routing" sub={cfg.routing.mode === "system" ? "System-wide" : `Selected apps · ${cfg.routing.rules.length} ${cfg.routing.rules.length === 1 ? "rule" : "rules"}`} />}
+      {engineSupports(transport, "route") && !windowsDriverMissing(status) && <Item id="routing" name="Routing" sub={cfg.routing.mode === "system" ? "System-wide" : `Selected apps / ${cfg.routing.rules.length} ${cfg.routing.rules.length === 1 ? "rule" : "rules"}`} />}
       <Item id="ab" name="A/B compare" sub={presetsCap === false && !ab ? "Off" : abSub} />
       <Item id="device" name="Device" sub={devSub} />
     </nav>

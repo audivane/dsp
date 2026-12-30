@@ -2,8 +2,7 @@
 // option the daemon would reject (INVALID_PARAMS) instead of failing on
 // click. Keep in sync with `crates/dsp-core/src/upsampling/resample.rs`
 // (`nyquist_stop_*`), `crates/dsp-core/src/upsampling/minphase.rs`
-// (`MIN/MAX_MINIMUM_PHASE_BETA`) and `validate_upsampler` in the daemon; the
-// shared `NYQUIST_STOP_MIN_TAPS_CASES` below are asserted on both sides.
+// (`MIN/MAX_MINIMUM_PHASE_BETA`) and `validate_upsampler` in the daemon.
 
 import type { BandSpec } from "../../api/generated/BandSpec";
 import type { CutoffMode } from "../../api/generated/CutoffMode";
@@ -24,15 +23,6 @@ export const NYQUIST_STOP_BETA = [5, 24] as const;
 /** Smallest "Stop at Nyquist" cutoff (fraction of the source Nyquist). */
 export const NYQUIST_STOP_MIN_CUTOFF = 0.5;
 const SHORT_GAIN = 0.7;
-
-/** (ratio, beta, fewest feasible taps): also asserted in the Rust tests. */
-export const NYQUIST_STOP_MIN_TAPS_CASES: [number, number, number][] = [
-  [2, 8, 32],
-  [16, 14, 433],
-  [32, 20, 1254],
-  [32, 24, 1653],
-  [16, 5, 157],
-];
 
 export function kaiserAttenuationDb(beta: number): number {
   return beta / 0.1102 + 8.7;
@@ -68,7 +58,7 @@ export function worstCaseRatio(target: RateTarget): number {
 const inRange = (beta: number, [lo, hi]: readonly [number, number]) => beta >= lo && beta <= hi;
 
 /** Fewest taps for which "Stop at Nyquist" is feasible, or null (beta out of range). */
-export function nyquistStopMinTaps(ratio: number, beta: number): number | null {
+function nyquistStopMinTaps(ratio: number, beta: number): number | null {
   if (!inRange(beta, NYQUIST_STOP_BETA)) return null;
   if (ratio <= 1) return 1;
   let taps = 2;
@@ -93,8 +83,6 @@ export function nyquistStopCutoff(taps: number, ratio: number, beta: number): nu
   const b = Math.min(NYQUIST_STOP_BETA[1], Math.max(NYQUIST_STOP_BETA[0], beta));
   return Math.min(1, Math.max(NYQUIST_STOP_MIN_CUTOFF, rawCutoff(taps, ratio, b)));
 }
-
-// ------------------------------------------------------------ Stop at Nyquist per window
 
 /** Complementary error function (dsp-core `window::erfc`). */
 export function erfc(x: number): number {
@@ -268,10 +256,11 @@ export function upsamplerFeatures(u: object): UpsamplerFeatures {
 /** Tooltip for a control the connected engine does not have yet. */
 export const ENGINE_UPDATE_TIP = "The connected engine does not have this yet: update the engine to use it.";
 
-// ------------------------------------------------------------ manual designs at a rational ratio
-
-export const RATIONAL_MAX_GRID = 1_048_576;
-export const RATIONAL_MAX_MACS_PER_S = 800e6;
+export const RATIONAL_MAX_GRID_TAPS = 1_048_576;
+export const RATIONAL_MAX_MACS = 800e6;
+/** Aliases under the names this module has always used. */
+export const RATIONAL_MAX_GRID = RATIONAL_MAX_GRID_TAPS;
+export const RATIONAL_MAX_MACS_PER_S = RATIONAL_MAX_MACS;
 
 /**
  * Daemon `max_rational_taps_per_input`: the most taps per input sample that

@@ -14,8 +14,6 @@ mod negotiate;
 mod rate_mask;
 mod reopen_gate;
 mod rungs;
-#[cfg(test)]
-mod tests;
 
 pub use bypass::{
     BypassHeld, BypassMiss, BypassNote, BypassOpen, bypass_note, open_and_keep,

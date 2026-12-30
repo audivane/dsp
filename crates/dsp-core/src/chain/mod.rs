@@ -15,7 +15,7 @@
 //!
 //! [`Chain::attach_workers`] (and [`AbChain::attach_workers`]) runs the
 //! per-channel stages on other threads ([`crate::chain::workers`]). The split
-//! point is crossfeed: DC block, pitch (phase-coherent across channels) and
+//! point is crossfeed: pitch, the stereo speaker stage and
 //! crossfeed stay whole on the audio thread; EQ → convolution → upsampler →
 //! harmonics run as one single-channel part per channel,
 //! lane 0 on the audio thread and lane `k` on worker `k - 1`. With a filter
@@ -42,10 +42,8 @@
 //! `process` (its entry points), `tail` (the worker lanes), `tap` (the
 //! harmonics live tap) and `upstream` (state handover and fades).
 
-/// The chain keeps its planar scratch in fixed-size stack arrays of channel
-/// references, so the channel count has to be bounded to stay allocation-free.
-/// 128 is far above any consumer audio interface.
-pub const MAX_CHANNELS: usize = 128;
+mod channels;
+pub use channels::MAX_CHANNELS;
 
 /// Cumulative stage wall time for a chain built with adaptive Circuit timing.
 /// Each block contributes the longest lane time per stage, including the
@@ -92,10 +90,27 @@ pub use swap_load::{HarmonicsPrice, SwapLoad};
 
 mod ab;
 mod block;
+mod codec;
+pub use codec::codec_workers_available;
 mod dac;
 mod overlap;
 mod pipeline;
 mod process;
+#[cfg(all(
+    feature = "coupled-fit",
+    any(not(target_family = "wasm"), target_os = "wasi")
+))]
+mod speaker;
+#[cfg(all(
+    feature = "coupled-fit",
+    any(not(target_family = "wasm"), target_os = "wasi")
+))]
+use speaker::Speaker;
+#[cfg(not(all(
+    feature = "coupled-fit",
+    any(not(target_family = "wasm"), target_os = "wasi")
+)))]
+use std::convert::Infallible as Speaker;
 mod tail;
 mod tap;
 mod upstream;
@@ -111,7 +126,6 @@ use self::pipeline::Pipeline;
 use self::workers::LanePool;
 use crate::Stage;
 use crate::convolution::matrix::ConvIrs;
-use crate::eq::dc_block::{DcBlock, DcBlockError};
 use crate::harmonics::HarmonicsError;
 use crate::output::dither::Quantizer;
 use crate::output::limiter::Limiter;
@@ -152,8 +166,10 @@ pub enum ChainError {
     Upsampler(String),
     /// Pitch shifter configuration or initialization failed.
     Pitch(String),
-    /// DC block configuration error.
-    DcBlock(DcBlockError),
+    /// Unsupported rate, layout or encoder parameters.
+    Codec(String),
+    /// Unsupported speaker path, missing export or incompatible calibration.
+    Speaker(String),
     /// Crossfeed configuration error (e.g. non-stereo channel count).
     Crossfeed(CrossfeedError),
     /// Harmonics configuration error.
@@ -197,7 +213,8 @@ impl fmt::Display for ChainError {
             Self::Matrix(e) => write!(f, "convolution: {e}"),
             Self::Upsampler(e) => write!(f, "upsampler: {e}"),
             Self::Pitch(e) => write!(f, "pitch: {e}"),
-            Self::DcBlock(e) => write!(f, "{e}"),
+            Self::Codec(e) => write!(f, "codec: {e}"),
+            Self::Speaker(e) => write!(f, "speaker: {e}"),
             Self::Crossfeed(e) => write!(f, "{e}"),
             Self::Harmonics(e) => write!(f, "{e}"),
             Self::Limiter(e) => write!(f, "limiter: {e}"),
@@ -265,6 +282,8 @@ pub struct Chain {
     fall: crate::output::dac_headroom::SwitchFall,
     harmonics_uses_solver: bool,
     serial_harmonics_handover: bool,
+    require_custom_worker: bool,
+    custom_worker_misses: u8,
     /// With the volume in the Harmonics stage: the end gain, the caller's
     /// gain without the knob (balance, mute and any digital trim), and
     /// whether it has been set yet (its first value snaps).
@@ -437,7 +456,9 @@ impl Chain {
             spec,
             DEFAULT_SEED,
             None,
+            None,
             crate::upsampling::design::budget::RATIONAL_SWAP_PIPELINES,
+            None,
         )
     }
 
@@ -452,20 +473,24 @@ impl Chain {
             spec,
             DEFAULT_SEED,
             binaural.as_ref(),
+            None,
             crate::upsampling::design::budget::RATIONAL_SWAP_PIPELINES,
+            None,
         )
     }
 
     /// A resample-only playback chain uses the direct fractional path.
     pub fn try_new_resample_only(spec: ChainSpec) -> Result<Self, ChainError> {
-        Self::try_new_with_seed(spec, DEFAULT_SEED, None, 0)
+        Self::try_new_with_seed(spec, DEFAULT_SEED, None, None, 0, None)
     }
 
     fn try_new_with_seed(
         spec: ChainSpec,
         seed: u64,
         binaural: Option<&BinauralSet>,
+        speaker: Option<Speaker>,
         upsampler_pipelines: usize,
+        codec_period: Option<usize>,
     ) -> Result<Self, ChainError> {
         Self::validate(&spec)?;
         let ratio = if spec.config.is_passthrough() {
@@ -480,6 +505,7 @@ impl Chain {
             )));
         }
         let passthrough = spec.config.is_passthrough();
+        let codec = codec::PreparedCodec::new(&spec, codec_period)?;
         let pipeline = Pipeline::new(
             &spec.config,
             spec.sample_rate,
@@ -488,7 +514,9 @@ impl Chain {
             spec.irs,
             ratio,
             binaural,
+            speaker,
             upsampler_pipelines,
+            codec,
         )?;
         // Cache this before worker attachment moves the stages into channel lanes.
         // Stored circuit models on fitted devices do not run a solver.
@@ -528,6 +556,8 @@ impl Chain {
             quantizer,
             harmonics_uses_solver,
             serial_harmonics_handover,
+            require_custom_worker: false,
+            custom_worker_misses: 0,
             load_cal: Default::default(),
             load_gain: Default::default(),
             load_held: false,
@@ -616,6 +646,31 @@ impl Chain {
         self.pipeline.stage_timing
     }
 
+    /// Identifies the sole active custom stage until reset or live replacement.
+    /// Zero means pressure cannot be attributed. Real-time safe.
+    pub fn custom_hold_token(&self) -> u64 {
+        self.pipeline
+            .circuit_counts
+            .as_ref()
+            .map_or(0, |c| c.custom_hold_token())
+    }
+
+    /// The custom stage is held for local callback pressure. Real-time safe.
+    pub fn custom_overload_held(&self) -> bool {
+        self.pipeline
+            .circuit_counts
+            .as_ref()
+            .is_some_and(|c| c.custom_overload_held())
+    }
+
+    /// Fade the identified stage to silence if still eligible. Real-time safe.
+    pub fn hold_custom_overload(&self, token: u64) -> bool {
+        self.pipeline
+            .circuit_counts
+            .as_ref()
+            .is_some_and(|c| c.hold_custom_overload(token))
+    }
+
     /// The circuits' clip and fallback totals since the build (`None`: no
     /// circuit). Real-time safe.
     pub fn circuit_totals(&self) -> Option<crate::harmonics::circuit::channel::CircuitTotals> {
@@ -623,6 +678,14 @@ impl Chain {
             .circuit_counts
             .as_ref()
             .map(|counts| counts.totals())
+    }
+
+    /// Whether this chain is heard (default): a chain rendered only to be
+    /// measured is not, and its custom circuits stay out of status.
+    pub fn set_heard(&self, heard: bool) {
+        if let Some(counts) = &self.pipeline.circuit_counts {
+            counts.set_heard(heard);
+        }
     }
 
     pub fn output_rate(&self) -> u32 {
@@ -653,14 +716,6 @@ impl Chain {
     /// The input (graph) rate the chain was built for.
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
-    }
-
-    pub fn dc_block(&self) -> Option<&DcBlock> {
-        self.pipeline.dc_block.as_ref()
-    }
-
-    pub fn dc_block_mut(&mut self) -> Option<&mut DcBlock> {
-        self.pipeline.dc_block.as_mut()
     }
 
     /// Output rate / input rate (1 on the bypass path).
@@ -727,6 +782,18 @@ impl Chain {
         }
     }
 
+    /// Output frames to allow for previous playback before a capped
+    /// measurement. Includes EQ settling and the upsampler
+    /// impulse beyond its delay, even after a filter state handover.
+    pub fn pre_mute_out_frames(&self) -> usize {
+        if self.passthrough {
+            0
+        } else {
+            self.tail_out_frames()
+                .saturating_add(self.pipeline.pre_mute_extra)
+        }
+    }
+
     /// Bytes of convolution state [`Self::inherit_filter_state`] would copy.
     pub fn conv_state_bytes(&self) -> usize {
         self.pipeline.conv_bytes
@@ -745,11 +812,12 @@ impl Chain {
     /// allocates), before the chain's first block. Returns whether the
     /// chain now uses workers: not with one channel, on the passthrough
     /// path, without a worker, without per-channel work (unless a joint
-    /// Harmonics stage has a split stereo chassis, whose worker it then
-    /// attaches), or with an upsampler that cannot split; it then runs
-    /// exactly as before.
+    /// Harmonics stage has a split stereo chassis, or a fitted chassis
+    /// with callbacks long enough to hand its right channel over, whose
+    /// worker it then attaches), or with an upsampler that cannot split;
+    /// it then runs exactly as before.
     pub fn attach_workers(&mut self, pool: &Arc<LanePool>) -> bool {
-        !self.passthrough && self.pipeline.split(pool, true)
+        !self.passthrough && self.pipeline.split(pool, true, true)
     }
 
     /// Attach a follower's own stereo pool, keeping shared-state
@@ -759,7 +827,7 @@ impl Chain {
         pool: &Arc<LanePool>,
         assigned: &Arc<std::sync::atomic::AtomicBool>,
     ) -> bool {
-        if self.passthrough || self.channels() != 2 || !self.pipeline.split(pool, false) {
+        if self.passthrough || self.channels() != 2 || !self.pipeline.split(pool, false, false) {
             return false;
         }
         if let Some(split) = &mut self.pipeline.split {
@@ -836,6 +904,33 @@ impl Chain {
             .map_or(0, overlap::StageOverlap::delay)
     }
 
+    /// Main stereo playback only. A split for EQ or convolution alone is
+    /// insufficient when the Harmonics graph still runs jointly. A joint
+    /// line worker can decline a block and fall back to inline processing.
+    pub fn custom_worker_attached(&self) -> bool {
+        self.channels == 2
+            && self.has_harmonics()
+            && self.pipeline.harmonics.is_none()
+            && self.pipeline.split.as_ref().is_some_and(|split| {
+                !split.bare
+                    && split.overlap.is_none()
+                    && split.follower.is_none()
+                    && split.lanes.len() == 2
+                    && split.pool.is_started()
+                    && !split.poisoned()
+            })
+    }
+
+    /// Require an independent worker for the right channel during every
+    /// render, including warm-up. Offline analyses need no such reservation.
+    /// Never depend on an audible hold token to enforce this requirement.
+    pub fn require_custom_worker(&mut self) {
+        self.require_custom_worker = true;
+        if !self.custom_worker_attached() {
+            self.hold_custom_overload(self.custom_hold_token());
+        }
+    }
+
     /// The chain runs its per-channel stages on workers.
     pub fn uses_workers(&self) -> bool {
         self.pipeline.split.is_some()
@@ -860,6 +955,11 @@ impl Chain {
     /// written to a container with at least that many bits.
     pub fn is_bit_transparent(&self) -> bool {
         self.passthrough
+    }
+
+    /// The codec failed to produce a valid packet. Muted until a stream reset.
+    pub fn codec_fault(&self) -> bool {
+        self.pipeline.codec_fault
     }
 
     /// A new stream: [`Self::reset_to`] at 0, and the virtual DAC headroom
@@ -894,7 +994,9 @@ impl Chain {
             spec,
             seed,
             None,
+            None,
             crate::upsampling::design::budget::RATIONAL_SWAP_PIPELINES,
+            None,
         )
         .unwrap_or_else(|e| panic!("chain: {e}"))
     }

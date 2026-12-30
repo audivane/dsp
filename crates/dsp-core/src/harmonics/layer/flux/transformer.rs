@@ -190,7 +190,7 @@ const LIMIT_UP_TO: f64 = 1_000.0;
 /// Longest a readout tone is simulated, seconds.
 const SIM_MAX_SECONDS: f64 = 6.0;
 /// States below this are flushed (2^-100, as elsewhere).
-const FLUSH_BELOW: f64 = 7.888_609_052_210_118e-31;
+const FLUSH_BELOW: f64 = crate::FLUSH_BELOW_2_POW_MINUS_100;
 
 /// A material's curve and hysteresis (module docs, "Curve").
 #[derive(Clone, Copy, Debug, PartialEq)]

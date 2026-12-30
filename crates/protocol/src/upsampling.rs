@@ -2,8 +2,6 @@
 
 use super::*;
 
-// ---------------------------------------------------------------- Upsampling
-
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "snake_case")]

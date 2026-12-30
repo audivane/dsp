@@ -1,0 +1,26 @@
+[package]
+name = "audivane-web-decode"
+description = "Browser player decoder: format probing, metadata, bit-exact lossless and gapless decoding to native-rate f32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+symphonia = { version = "=0.6.1", default-features = false, features = [
+    "aac",
+    "aiff",
+    "alac",
+    "flac",
+    "id3v1",
+    "id3v2",
+    "isomp4",
+    "mkv",
+    "mp3",
+    "ogg",
+    "pcm",
+    "vorbis",
+    "wav",
+] }
+symphonia-opus = "0.1.3"

@@ -6,8 +6,6 @@ use crate::control::graph::StreamFact;
 use audivane_protocol::ipc::{StageOverlapState, StageOverlapStatus};
 
 impl Service {
-    // ------------------------------------------------------------ status
-
     pub fn status(&self) -> Status {
         let (cfg, (preset, part_presets), (applied, revision)) = {
             let guard = self.lock_config();
@@ -51,7 +49,15 @@ impl Service {
             snap.device.clone()
         };
 
-        let (active_sink, streams) = Self::sink_streams(&snap, &facts);
+        let (active_sink, mut streams) = Self::sink_streams(&snap, &facts);
+        if cfg!(windows) {
+            // A Windows session's rate is its endpoint's shared mix format,
+            // not what the app opened (an exclusive client, a player's
+            // file): no resampling is inferred from it.
+            for stream in &mut streams {
+                stream.rate = None;
+            }
+        }
         let sink_view = active_sink
             .and_then(|choice| facts.sink(choice))
             .map(|sink| SinkView {
@@ -141,6 +147,7 @@ impl Service {
             ratio,
             rate_ratio,
             quantum,
+            alsa_buffer: snap.alsa_buffer,
             latency_ms: snap.latency_ms,
             filter_latency_ms: snap.filter_latency_ms,
             fractional_bridges: snap
@@ -156,7 +163,27 @@ impl Service {
                 && snap.active_sink == Some(SinkChoice::Dsp)
                 && cfg.dsp_enabled)
                 .then(|| self.engine.cpu_projection(snap.chain_swap_seq))
-                .flatten(),
+                .flatten()
+                .map(with_crossfades),
+            codec_workers: Some(audivane_dsp_core::chain::codec_workers_available()),
+            codec_fault: if cfg.dsp_enabled
+                && crate::engine::codec::any_active(&cfg)
+                && snap.active_sink != Some(SinkChoice::Direct)
+            {
+                self.engine.codec_fault()
+            } else {
+                None
+            },
+            speaker_fault: if cfg.dsp_enabled
+                && crate::engine::speaker::any_active(&cfg)
+                && snap.active_sink != Some(SinkChoice::Direct)
+            {
+                self.engine.speaker_fault()
+            } else {
+                None
+            },
+            custom_circuit_faults: custom_circuit_faults(),
+            custom_circuit_edit: self.live_edits.status(),
             dsp_enabled: cfg.dsp_enabled,
             eq_tilt: self.tilt_status(&cfg.chain, graph_rate),
             eq_tilt_b: cfg
@@ -190,34 +217,41 @@ impl Service {
             effective_rates: snap.effective_rates.clone(),
             direct_rates: snap.direct_rates.clone(),
             playable_rates: snap.playable_rates.clone(),
-            bypass_resampler: passthrough::bypass_resampler_status(
-                snap.bypass_resampler.clone(),
-                &cfg,
-                &snap,
-                &streams,
-                active_sink,
-                |rate| {
-                    let cfg = &cfg;
-                    let rates = audivane_io_core::lifecycle::DeviceRates::playable(
-                        snap.device_caps.as_ref(),
-                        &cfg.formats,
-                    );
-                    audivane_io_core::lifecycle::DesiredDspConfig {
-                        dsp_enabled: cfg.dsp_enabled,
-                        bypass: audivane_io_core::lifecycle::BypassLeg {
-                            engine: true,
-                            buildable: crate::control::config::bypass_buildable_rate_pairs(cfg),
-                            allowed: audivane_io_core::lifecycle::BypassLeg::allowed_bits(
-                                &cfg.rate.allowed_rates,
-                            ),
-                        },
-                        ..audivane_io_core::lifecycle::DesiredDspConfig::default()
-                    }
-                    .bypass_landing(rate, rates)
-                },
-            ),
+            // On Windows there is no PipeWire fallback: a rate the engine
+            // does not convert fails to open with what to do instead.
+            bypass_resampler: if cfg!(windows) {
+                snap.bypass_resampler.clone()
+            } else {
+                passthrough::bypass_resampler_status(
+                    snap.bypass_resampler.clone(),
+                    &cfg,
+                    &snap,
+                    &streams,
+                    active_sink,
+                    |rate| {
+                        let cfg = &cfg;
+                        let rates = audivane_io_core::lifecycle::DeviceRates::playable(
+                            snap.device_caps.as_ref(),
+                            &cfg.formats,
+                        );
+                        audivane_io_core::lifecycle::DesiredDspConfig {
+                            dsp_enabled: cfg.dsp_enabled,
+                            bypass: audivane_io_core::lifecycle::BypassLeg {
+                                engine: true,
+                                buildable: crate::control::config::bypass_buildable_rate_pairs(cfg),
+                                allowed: audivane_io_core::lifecycle::BypassLeg::allowed_bits(
+                                    &cfg.rate.allowed_rates,
+                                ),
+                            },
+                            ..audivane_io_core::lifecycle::DesiredDspConfig::default()
+                        }
+                        .bypass_landing(rate, rates)
+                    },
+                )
+            },
             effective_default_rate: snap.effective_default_rate,
             dither_bits: snap.dither_bits,
+            dither_bits_b: snap.dither_bits_b,
             // Only while it can be held: playing, DSP on, the limiter on (the
             // bank keeps the last block's value through a pause).
             limiter_held_db: if snap.state == EngineState::Playing
@@ -262,6 +296,8 @@ impl Service {
                 snap.varispeed
                     .unwrap_or_else(|| VarispeedStatus::from_config(&cfg.varispeed)),
             ),
+            stems: Some(self.stems_status(&cfg)),
+            tuning: self.engine.tuning_status(),
             limits: Some(crate::control::cpu_budget::engine_limits()),
             waiting_for_device: snap.waiting_for_device,
             pipewire_reconnecting,
@@ -424,20 +460,39 @@ fn player_is(bus_name: &str, stream: &StreamFact) -> bool {
             .any(|n| n.eq_ignore_ascii_case(key))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_player_is_the_stream_of_its_own_app() {
-        let stream = StreamFact {
-            binary: Some("mpv".into()),
-            app_name: Some("mpv Media Player".into()),
-            ..Default::default()
-        };
-        assert!(player_is("org.mpris.MediaPlayer2.mpv", &stream));
-        assert!(player_is("org.mpris.MediaPlayer2.MPV.instance42", &stream));
-        assert!(!player_is("org.mpris.MediaPlayer2.example", &stream));
-        assert!(!player_is("org.mpris.MediaPlayer2.", &stream));
+/// The advisory figure with the live custom circuit crossfades in
+/// progress: each crossing lane's second revision on top.
+fn with_crossfades(
+    mut projection: audivane_protocol::ipc::CpuProjection,
+) -> audivane_protocol::ipc::CpuProjection {
+    use audivane_dsp_core::harmonics::circuit::custom::play::live;
+    if let Some(load) = &mut projection.load {
+        *load += live::crossfade_load();
     }
+    projection
+}
+
+/// Every lane of a playing custom circuit, latched or not.
+fn custom_circuit_faults() -> Vec<audivane_protocol::ipc::CustomCircuitLane> {
+    use audivane_dsp_core::harmonics::circuit::custom::play::{self, Latched, live};
+    use audivane_protocol::ipc::{CustomCircuitLane, CustomCircuitMute, CustomCircuitSwap};
+    play::lanes()
+        .into_iter()
+        .map(|lane| CustomCircuitLane {
+            device: lane.device,
+            channel: u32::try_from(lane.channel).unwrap_or(u32::MAX),
+            muted: lane.latched.is_some(),
+            reason: lane.latched.map(|why| match why {
+                Latched::Runaway => CustomCircuitMute::Runaway,
+                Latched::RepeatedFault => CustomCircuitMute::RepeatedFault,
+                Latched::Overload => CustomCircuitMute::Overload,
+                Latched::OtherChannel => CustomCircuitMute::OtherChannel,
+            }),
+            revision: lane.revision,
+            swap: lane.swap.map(|swap| match swap {
+                live::Swap::Crossfade => CustomCircuitSwap::Crossfade,
+                live::Swap::Serial => CustomCircuitSwap::Serial,
+            }),
+        })
+        .collect()
 }

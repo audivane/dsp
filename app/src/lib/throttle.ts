@@ -12,7 +12,7 @@ export interface Throttle<T> {
   readonly pending: boolean;
 }
 
-export interface Clock {
+interface Clock {
   now(): number;
   setTimeout(fn: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;

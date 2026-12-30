@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { DeviceInfo, FollowerConfig, FollowerStatus } from "../../api/types";
-import { addBlockedReason, followerAmpNote, followerCandidates, followerChip, followerDetail, followerHarmonicsOn, followerRows, freshFollowerNote, mergeFollowerJobs, parseFollowerLimit } from "./followers";
+import { addBlockedReason, followerAmpNote, followerCandidates, followerChip, followerDetail, followerHarmonicsOn, followerOn, followerRows, freshFollowerNote, mergeFollowerJobs, parseFollowerLimit } from "./followers";
 
 describe("a follower without Harmonics", () => {
   const f = { device: "hw:CARD=USB,DEV=0", enabled: true, trim_ms: 0, volume_db: -3, follow_volume: true } as FollowerConfig;
@@ -62,5 +62,42 @@ describe("extra output limit", () => {
     expect(row).toMatchObject({ parked: true, config: { enabled: false }, level: -12, status: null });
     expect(followerChip(row.status, row.parked).text).toBe("Parked");
     expect(followerDetail({ ...status, state: "parked" })).toBeNull();
+  });
+});
+
+describe("Windows extra outputs", () => {
+  const SPK_A = "{0.0.0.00000000}.{1a2b3c4d-0000-4000-8000-00000a3f9a2c}";
+  const SPK_B = "{0.0.0.00000000}.{5e6f7a8b-0000-4000-8000-000000b17e04}";
+  const DAC = "{0.0.0.00000000}.{9c0d1e2f-0000-4000-8000-0000c0ffee01}";
+  const HP = "{0.0.0.00000000}.{0f1e2d3c-0000-4000-8000-00000000a0b1}";
+  const win = (id: string, name: string) => ({ id, card: "", name, hdmi: false, loopback: false, active: false, channels: [] }) as DeviceInfo;
+  const devices = [win(SPK_A, "Speakers"), win(SPK_B, "Speakers"), win(DAC, "USB DAC"), win(HP, "Headphones")];
+  const saved = (device: string) => ({ device, enabled: false, volume_db: -12 }) as FollowerConfig;
+
+  it("never offers the main output or a saved one, whether saved by ID in another case or by unique name", () => {
+    expect(followerCandidates(devices, DAC.toUpperCase(), [saved("Headphones")])).toEqual(devices.slice(0, 2));
+    expect(followerCandidates(devices, "USB DAC", [saved(HP.toUpperCase())])).toEqual(devices.slice(0, 2));
+    expect(followerCandidates(devices, DAC, [saved(SPK_A)])).toEqual([devices[1], devices[3]]);
+  });
+
+  it("keeps both same-named outputs on offer, since a shared name binds neither", () => {
+    expect(followerCandidates(devices, DAC, [saved("Speakers")])).toEqual([devices[0], devices[1], devices[3]]);
+  });
+
+  it("finds the follower a main move would collide with only through the list for a name", () => {
+    const list = [saved("USB DAC"), saved(SPK_A.toUpperCase())];
+    expect(followerOn(DAC, list)).toBeNull();
+    expect(followerOn(DAC, list, devices)).toBe(list[0]);
+    expect(followerOn(SPK_A, list)).toBe(list[1]);
+    expect(followerOn(SPK_B, list, devices)).toBeNull();
+    expect(followerOn(HP, list, devices)).toBeNull();
+  });
+
+  it("matches live status to a follower whose ID differs only in case", () => {
+    const f = { ...saved(DAC.toUpperCase()), enabled: true, follow_volume: false };
+    const status = { device: DAC, state: "locked", enabled: true } as FollowerStatus;
+    const other = { device: SPK_A, state: "lost", enabled: true } as FollowerStatus;
+    expect(followerRows([f], [other, status])[0].status).toBe(status);
+    expect(followerRows([f], [other])[0].status).toBeNull();
   });
 });

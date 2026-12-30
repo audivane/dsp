@@ -18,11 +18,8 @@ pub(in crate::engine) struct BuilderProcHarness {
     pub(in crate::engine) ab_atomic: Arc<AtomicU8>,
     pub(in crate::engine) proc: DaemonProcessor,
     pub(in crate::engine) recycle_rx: rtrb::Consumer<ActiveChain>,
-    #[allow(dead_code)] // held so the other end stays connected
+    #[allow(dead_code, reason = "held so the other end stays connected")]
     pub(in crate::engine) gen_handle: Arc<AtomicU64>,
-    pub(in crate::engine) varispeed_applied: Arc<varispeed::VarispeedApplied>,
-    pub(in crate::engine) vs_recycle_rx:
-        Option<rtrb::Consumer<Box<audivane_dsp_core::time::varispeed::Varispeed>>>,
 }
 
 impl BuilderProcHarness {
@@ -89,12 +86,12 @@ impl BuilderProcHarness {
             recycle_tx,
         )
         .with_requested_swap_seq(Arc::clone(&mirror.requested_swap_seq))
-        .with_initial_volume(initial_volume_target(&init_cfg));
+        .with_initial_volume(volume::target(&init_cfg.volume));
         let shared_volume = proc.volume_handle();
         let gen_handle = proc.active_generation_handle();
         let swap_state = proc.swap_state_handle();
         let varispeed_applied = proc.varispeed_applied();
-        let initial_software_db = initial_volume_target(&init_cfg).volume_db;
+        let initial_software_db = volume::target_db(&init_cfg.volume);
         let rate_plan = Arc::new(Mutex::new(crate::api::RatePlan::default()));
         let state = BuilderState {
             cfg: init_cfg,
@@ -116,7 +113,7 @@ impl BuilderProcHarness {
             ),
             varispeed_applied: Arc::clone(&varispeed_applied),
             shared_volume,
-            hardware_switch: Arc::new(|_: &str| None),
+            hardware_switch: |_| None,
             hardware_muted: false,
             amp_clip: amp_clip::AmpClipProber::new(Arc::clone(&mirror.amp_clips)),
             // No measurements.
@@ -140,6 +137,7 @@ impl BuilderProcHarness {
             varispeed_requests: 0,
             varispeed_hold: Default::default(),
             varispeed_hold_seq: 0,
+            stems: crate::engine::stems::StemsHost::pair(Default::default(), 48_000).0,
             tee: tee::TeeHost::detached(),
             followers: follower_host(Arc::clone(&rate_plan)),
             align: follower::AlignControl::default(),
@@ -147,6 +145,8 @@ impl BuilderProcHarness {
             align_t0: Instant::now(),
             rate_plan,
             built_substitute: None,
+            master_worker_panics_seen: workers::master_worker_panics(),
+            master_panic_retry: workers::PanicRetry::default(),
         };
         Self {
             state,
@@ -155,25 +155,7 @@ impl BuilderProcHarness {
             proc,
             recycle_rx,
             gen_handle,
-            varispeed_applied,
-            vs_recycle_rx: None,
         }
-    }
-
-    /// Harness with a real `VarispeedHost` / `VarispeedRt` pair connected
-    /// through a command ring of `queue_cap` slots.
-    pub(in crate::engine) fn with_varispeed(init_cfg: EngineConfig, queue_cap: usize) -> Self {
-        let mut h = Self::new(init_cfg);
-        let (vs_tx, vs_rx) = rtrb::RingBuffer::new(queue_cap);
-        let (vs_recycle_tx, vs_recycle_rx) = rtrb::RingBuffer::new(16);
-        h.proc = h
-            .proc
-            .with_varispeed(vs_rx, vs_recycle_tx, DEFAULT_CHANNELS);
-        h.varispeed_applied = h.proc.varispeed_applied();
-        h.state.varispeed_applied = Arc::clone(&h.varispeed_applied);
-        h.state.varispeed = varispeed::VarispeedHost::new(vs_tx, DEFAULT_CHANNELS);
-        h.vs_recycle_rx = Some(vs_recycle_rx);
-        h
     }
 
     pub(in crate::engine) fn measure_1khz_peak_db(&mut self, ratio: u32) -> f64 {
@@ -234,46 +216,6 @@ pub(super) fn eq_profile(preamp_db: f64, gain_db: f64) -> EqProfile {
         }],
         ..Default::default()
     }
-}
-
-/// Run a quiet 1 kHz tone through the published chain and return the output.
-pub(super) fn render_quiet_tone(h: &mut BuilderProcHarness) -> Vec<i32> {
-    let block_in = 1024usize;
-    let amp = 10.0_f64.powf(-70.0 / 20.0);
-    let step = 2.0 * std::f64::consts::PI * 1000.0 / 48_000.0;
-    let mut phase = 0.0_f64;
-    let mut all = Vec::new();
-    let mut out = vec![0_i32; block_in * 2];
-    for _ in 0..8 {
-        let mut inp = Vec::with_capacity(block_in * 2);
-        for _ in 0..block_in {
-            let s = (phase.sin() * amp) as f32;
-            inp.push(s);
-            inp.push(s);
-            phase += step;
-        }
-        audivane_io_core::driver::EngineAudioProcessor::poll_updates(
-            &mut h.proc,
-            SinkChoice::Dsp,
-            48_000,
-            RateRatio::integer(1),
-            true,
-        );
-        audivane_io_core::driver::EngineAudioProcessor::process_block(
-            &mut h.proc,
-            SinkChoice::Dsp,
-            &inp,
-            &inp,
-            &mut out,
-            2,
-            RateRatio::integer(1),
-            48_000,
-            0,
-        );
-        all.extend_from_slice(&out);
-    }
-    while h.recycle_rx.pop().is_ok() {}
-    all
 }
 
 /// What a -6 dBFS 1 kHz tone at 44.1 kHz played to `sink` at `ratio`
@@ -367,6 +309,7 @@ pub(super) fn tone_at(
 pub(super) fn probed(caps: &audivane_protocol::ipc::DeviceCapabilities) -> NegotiatedKey {
     NegotiatedKey {
         period_out: None,
+        buffer_out: None,
         graph_rate: 0,
         rates: audivane_io_core::lifecycle::DeviceRates::playable(Some(caps), &[]),
         refused: Rungs::EMPTY,

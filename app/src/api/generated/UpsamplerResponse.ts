@@ -127,6 +127,12 @@ design?: FilterDesign,
  */
 plan?: DesignPlan, 
 /**
+ * The tunable cascade stage measured alone (`stage` of the call):
+ * [`Self::source_rate`] and [`Self::output_rate`] are then that
+ * stage's input and output rates, and [`Self::design`] the whole list.
+ */
+stage?: number, 
+/**
  * Where the engine plays each `rate.allowed_rates` source rate (and
  * [`Self::source_rate`]) with this design's target on the open device,
  * as a fresh open decides it. The response is measured at the entry

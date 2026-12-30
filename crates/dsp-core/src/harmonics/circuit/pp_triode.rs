@@ -1,16 +1,16 @@
 //! Class-A push-pull triode amp with the reference circuit's fixed bias,
-//! rectified CLC supply, resistor-tail splitter and RC-coupled power grids.
-//! All five tubes and the ungapped transformer core share one DK solve.
+//! rectified CLC supply, selectable phase splitter and RC-coupled power grids.
+//! All tubes and the ungapped transformer core share one DK solve.
 
 use super::devices::{Flux, HIGH_MU, Koren, LOW_MU_POWER, MAXOFF, MEDIUM_MU, Nonlinear};
 use super::load::{LoadFit, LoadState};
 use super::pp_pentode::supply::Supply;
 use super::se_triode::{MAX_LAG, MIN_SUB_ITER, Stats};
-use super::solver::dk::{Dk, DkState, Integrator, MAXK, Netlist, StepCtx, solve_k};
+use super::solver::dk::{Dk, DkState, Integrator, MAXK, Netlist, StepCtx, dense_step, solve_k};
 use super::solver::newton;
 use crate::harmonics::output_stage::Load;
 use audivane_protocol::PpTriodeCircuit;
-use audivane_protocol::circuit::PP_TRIODE_REFERENCE;
+use audivane_protocol::circuit::{PP_TRIODE_REFERENCE, PpPhaseSplitter};
 use std::f64::consts::TAU;
 
 /// Newton iterations per attempt, with the total limit supplied by the channel.
@@ -21,13 +21,19 @@ const AIR_SLOPE: f64 = 1000.0;
 const INPUT_IDLE_CURRENT: f64 = 1e-3;
 const SPLITTER_OHM: [f64; 2] = [22e3, 24e3];
 
+const INPUT_PLATE_OHM: f64 = 150e3;
+const CATHODYNE_OHM: f64 = 22e3;
+const CATHODYNE_FRONT: usize = 6;
+const CATHODYNE_COUNT: usize = CATHODYNE_FRONT + 3;
+const CATHODYNE_PORTS: [(usize, usize); 4] = [(1, 0), (3, 2), (6, 4), (7, 5)];
+
 const INPUT: usize = 0;
 const DRIVER_RAIL: usize = 2;
 const CENTRE_TAP: usize = 4;
 const DOUBLE_CENTRE_TAP: usize = 5;
 const O_GRID: usize = 0;
 const O_SPLITTER_LEFT: usize = 1;
-const O_SPLITTER_RIGHT: usize = 2;
+const O_SECOND_FEED: usize = 2;
 const O_TAP: usize = 3;
 const O_WINDING_LEFT: usize = 4;
 const O_WINDING_RIGHT: usize = 5;
@@ -60,7 +66,8 @@ fn core_atanh(u: f64) -> f64 {
 
 #[derive(Clone, Copy, Debug)]
 struct Devices {
-    tubes: [Koren; 5],
+    splitter: PpPhaseSplitter,
+    right: Koren,
     flux: Flux,
     /// Flux at which the anhysteretic curve reaches the air-core slope.
     core_edge: f64,
@@ -71,7 +78,10 @@ struct Devices {
 
 impl Nonlinear for Devices {
     fn offdiag(&self) -> &[(usize, usize)] {
-        &PLATE_TO_GRID
+        match self.splitter {
+            PpPhaseSplitter::LongTail => &PLATE_TO_GRID,
+            PpPhaseSplitter::Cathodyne => &CATHODYNE_PORTS,
+        }
     }
 
     #[inline]
@@ -84,28 +94,54 @@ impl Nonlinear for Devices {
         jo: &mut [f64; MAXOFF],
     ) {
         let jd = &mut jd[..v.len()];
-        for (j, (&(p, g), tube)) in PLATE_TO_GRID.iter().zip(&self.tubes).enumerate() {
+        let input = Koren {
+            gg: MEDIUM_MU.gg,
+            ..HIGH_MU
+        };
+        let mut tube = |j: usize, (p, g): (usize, usize), tube: Koren| {
             (i[g], jd[g]) = tube.ig(v[g]);
             (i[p], jo[j], jd[p]) = tube.ip(v[g], v[p]);
-        }
-        let (lam, dlam) = self.flux.at(ctx, v[CORE]);
+        };
+        let core = match self.splitter {
+            PpPhaseSplitter::LongTail => {
+                for (j, (ports, t)) in PLATE_TO_GRID
+                    .into_iter()
+                    .zip([input, MEDIUM_MU, MEDIUM_MU, LOW_MU_POWER, self.right])
+                    .enumerate()
+                {
+                    tube(j, ports, t);
+                }
+                CORE
+            }
+            PpPhaseSplitter::Cathodyne => {
+                for (j, (ports, t)) in CATHODYNE_PORTS
+                    .into_iter()
+                    .zip([input, MEDIUM_MU, LOW_MU_POWER, self.right])
+                    .enumerate()
+                {
+                    tube(j, ports, t);
+                }
+                CATHODYNE_COUNT - 1
+            }
+        };
+        let (lam, dlam) = self.flux.at(ctx, v[core]);
         let u = lam / self.core_half_sat;
         // I = (lambda_sat / L) atanh(lambda / lambda_sat), continued at
         // the air-core slope so the curve stays passive past saturation.
         if u.abs() <= self.core_edge {
-            i[CORE] = self.core_half_sat / self.core_half_h * core_atanh(u);
-            jd[CORE] = dlam / (self.core_half_h * (1.0 - u * u));
+            i[core] = self.core_half_sat / self.core_half_h * core_atanh(u);
+            jd[core] = dlam / (self.core_half_h * (1.0 - u * u));
         } else {
-            i[CORE] = self.core_edge_current.copysign(u)
+            i[core] = self.core_edge_current.copysign(u)
                 + (lam - (self.core_half_sat * self.core_edge).copysign(u)) * AIR_SLOPE
                     / self.core_half_h;
-            jd[CORE] = dlam * AIR_SLOPE / self.core_half_h;
+            jd[core] = dlam * AIR_SLOPE / self.core_half_h;
         }
     }
 
     #[inline]
     fn commit(&mut self, ctx: StepCtx, v: &[f64], _: &[f64]) {
-        self.flux.commit(ctx, v[CORE]);
+        self.flux.commit(ctx, v[v.len() - 1]);
     }
 }
 
@@ -134,28 +170,47 @@ fn netlist(c: &PpTriodeCircuit, bplus: f64, load_g0: f64) -> (Netlist, Vec<f64>)
     n.c(source, input, 1e-6);
     n.r(input, 0, 470e3);
     n.r(input, g, 1e3);
-    n.r(input_rail, p, 150e3);
+    n.r(input_rail, p, INPUT_PLATE_OHM);
     n.r(k, 0, 1.2e3);
     n.c(p, 0, 30e-12);
     n.port(g, k);
     n.port(p, k);
 
-    // Input plate sets both grid DC levels. The right grid is AC grounded.
-    let tail = n.node();
-    n.r(tail, 0, 10e3);
-    let driver_plates = [false, true].map(|right| {
-        let grid = n.node();
-        let plate = n.node();
-        n.r(p, grid, if right { 1e6 } else { 1e3 });
-        if right {
-            n.c(grid, 0, 4.7e-6);
+    let driver_outputs = match c.phase_splitter {
+        PpPhaseSplitter::LongTail => {
+            // Input plate sets both grid DC levels. The right grid is AC grounded.
+            let tail = n.node();
+            n.r(tail, 0, 10e3);
+            [false, true].map(|right| {
+                let grid = n.node();
+                let plate = n.node();
+                n.r(p, grid, if right { 1e6 } else { 1e3 });
+                if right {
+                    n.c(grid, 0, 4.7e-6);
+                }
+                n.r(driver_rail, plate, SPLITTER_OHM[usize::from(right)]);
+                n.c(plate, 0, 10e-12);
+                n.port(grid, tail);
+                n.port(plate, tail);
+                plate
+            })
         }
-        n.r(driver_rail, plate, SPLITTER_OHM[usize::from(right)]);
-        n.c(plate, 0, 10e-12);
-        n.port(grid, tail);
-        n.port(plate, tail);
-        plate
-    });
+        PpPhaseSplitter::Cathodyne => {
+            // The grid follows the input plate at DC. Matched loads take
+            // opposite swings from the same tube, including grid loading.
+            let grid = n.node();
+            let plate = n.node();
+            let cathode = n.node();
+            n.r(p, grid, 1e3);
+            n.r(driver_rail, plate, CATHODYNE_OHM);
+            n.r(cathode, 0, CATHODYNE_OHM);
+            n.c(plate, 0, 10e-12);
+            n.c(cathode, 0, 10e-12);
+            n.port(grid, cathode);
+            n.port(plate, cathode);
+            [plate, cathode]
+        }
+    };
 
     // Refer the secondary to half the primary. The ideal windings are
     // V_left = V_ct - V_core and V_right = V_ct + V_core before copper.
@@ -166,7 +221,7 @@ fn netlist(c: &PpTriodeCircuit, bplus: f64, load_g0: f64) -> (Netlist, Vec<f64>)
     let m = n.node();
     let winding_dcr = [t.left_winding_ohm, t.right_winding_ohm];
     let mut plates = [0; 2];
-    for (side, driver) in driver_plates.into_iter().enumerate() {
+    for (side, driver) in driver_outputs.into_iter().enumerate() {
         let coupled = n.node();
         let grid = n.node();
         let plate = n.node();
@@ -181,8 +236,11 @@ fn netlist(c: &PpTriodeCircuit, bplus: f64, load_g0: f64) -> (Netlist, Vec<f64>)
         }
         plates[side] = plate;
     }
-    n.output(driver_rail, driver_plates[0]);
-    n.output(driver_rail, driver_plates[1]);
+    n.output(driver_rail, driver_outputs[0]);
+    match c.phase_splitter {
+        PpPhaseSplitter::LongTail => n.output(driver_rail, driver_outputs[1]),
+        PpPhaseSplitter::Cathodyne => n.output(input_rail, p),
+    };
     n.port(twice_ct, plates[0]);
     n.port(plates[1], 0);
     n.port(m, ct);
@@ -202,11 +260,15 @@ fn netlist(c: &PpTriodeCircuit, bplus: f64, load_g0: f64) -> (Netlist, Vec<f64>)
 }
 
 // The fixed rails isolate the power plates and core from the other ports
-// in K. Each power grid couples back to its own driver plate through the
-// grid current. Its row also sees that plate's current derivative with
-// respect to the driver grid.
+// in K. Both topologies can solve that three-port block last.
+fn isolated_power(km: &[[f64; MAXK]; MAXK], front: usize) -> bool {
+    (0..front).all(|q| (front..front + 3).all(|p| km[q][p] == 0.0 && km[p][q] == 0.0))
+}
+
+// Only the long-tail pair has each power grid coupled to a separate
+// driver plate. Check that structure before eliminating those grids.
 fn has_triangular_jacobian(km: &[[f64; MAXK]; MAXK]) -> bool {
-    let split = (0..FRONT).all(|q| (FRONT..PORT_COUNT).all(|p| km[q][p] == 0.0 && km[p][q] == 0.0));
+    let split = isolated_power(km, FRONT);
     let input = km[0][0] <= 0.0
         && km[0][1] <= 0.0
         && km[0][2..FRONT].iter().all(|&x| x == 0.0)
@@ -344,6 +406,35 @@ fn newton_step(
         *grid_rhs -= g_to_gp * driver[gp] + g_to_p * driver[p];
     }
 
+    power_step::<FRONT>(km, jd, [jo[3], jo[4]], grids, power)
+}
+
+// The cathode drives the second grid, so its current also changes both
+// splitter port voltages. Keep the whole six-port front block pivoted.
+fn cathodyne_step(
+    km: &[[f64; MAXK]; MAXK],
+    jd: &[f64; MAXK],
+    jo: &[f64; MAXOFF],
+    rhs: &mut [f64; CATHODYNE_COUNT],
+) -> bool {
+    let (front, power) = rhs.split_first_chunk_mut::<CATHODYNE_FRONT>().unwrap();
+    dense_step(km, jd, jo, front, &CATHODYNE_PORTS[..2])
+        && power_step::<CATHODYNE_FRONT>(
+            km,
+            jd,
+            [jo[2], jo[3]],
+            &front[4..],
+            power.first_chunk_mut().unwrap(),
+        )
+}
+
+fn power_step<const FRONT: usize>(
+    km: &[[f64; MAXK]; MAXK],
+    jd: &[f64; MAXK],
+    gm: [f64; 2],
+    grids: &[f64],
+    power: &mut [f64; 3],
+) -> bool {
     let mut b = [[0.0; 3]; 3];
     for (q, (row, power_rhs)) in b.iter_mut().zip(power.iter_mut()).enumerate() {
         let k = &km[FRONT + q];
@@ -352,7 +443,7 @@ fn newton_step(
         }
         row[q] -= 1.0;
         // The only lower-left coefficients, K[:, plate] * dIp/dVg.
-        *power_rhs -= k[8] * jo[3] * grids[0] + k[9] * jo[4] * grids[1];
+        *power_rhs -= k[FRONT] * gm[0] * grids[0] + k[FRONT + 1] * gm[1] * grids[1];
     }
     solve_power(&mut b, power)
 }
@@ -368,7 +459,10 @@ impl Solver {
     fn new(c: &PpTriodeCircuit, load: LoadFit, h: f64) -> Result<Self, String> {
         let (net, _) = netlist(c, 0.0, load.g0);
         let dk = Dk::new(&net, h, Integrator::Trapezoidal)?;
-        let triangular = has_triangular_jacobian(dk.port_map());
+        let triangular = match c.phase_splitter {
+            PpPhaseSplitter::LongTail => has_triangular_jacobian(dk.port_map()),
+            PpPhaseSplitter::Cathodyne => isolated_power(dk.port_map(), CATHODYNE_FRONT),
+        };
         Ok(Self {
             dk,
             load,
@@ -387,11 +481,20 @@ impl Solver {
     ) -> (usize, bool) {
         // The load history is the sole current source, after the voltage rails.
         *u.last_mut().expect("load source") = self.load.history(load);
-        let (used, ok) = if self.triangular {
+        let (used, ok) = if !self.triangular {
+            self.dk.solve(u, dev, out, cap)
+        } else if dev.splitter == PpPhaseSplitter::Cathodyne {
+            self.dk
+                .solve_with_linear_step::<_, CATHODYNE_COUNT, CATHODYNE_FRONT>(
+                    u,
+                    dev,
+                    out,
+                    cap,
+                    cathodyne_step,
+                )
+        } else {
             self.dk
                 .solve_with_linear_step::<_, PORT_COUNT, FRONT>(u, dev, out, cap, newton_step)
-        } else {
-            self.dk.solve(u, dev, out, cap)
         };
         if ok {
             self.load.commit(load, out[O_TAP]);
@@ -402,6 +505,7 @@ impl Solver {
 
 #[derive(Clone, Debug)]
 pub struct Snapshot {
+    splitter: PpPhaseSplitter,
     dk: DkState,
     supply: Supply,
     last_supply_draw: f64,
@@ -489,10 +593,12 @@ impl Amp {
                     i
                 })
                 .sum::<f64>();
-            // Each half of the splitter sits between its tail and B+.
-            // The full circuit's settled plate resistors refine this draw
-            // when the amp starts ticking.
-            let updated = power_draw + 0.012 + INPUT_IDLE_CURRENT;
+            // Seed the supply with nominal idle loads. The cathodyne's
+            // 200 V input feed draws about 0.59 mA and its plate 5.24 mA.
+            let updated = match c.phase_splitter {
+                PpPhaseSplitter::LongTail => power_draw + 0.012 + INPUT_IDLE_CURRENT,
+                PpPhaseSplitter::Cathodyne => power_draw + 0.00583,
+            };
             let error = (updated - draw).abs();
             draw = 0.5 * (draw + updated);
             physical = Supply::new(c.supply, channels * draw);
@@ -506,23 +612,15 @@ impl Amp {
         let core_half_h = 0.25 * t.primary_h;
         let core_half_sat = 0.5 * t.saturation_vs;
         let mut dev = Devices {
-            tubes: [
-                Koren {
-                    gg: MEDIUM_MU.gg,
-                    ..HIGH_MU
-                },
-                MEDIUM_MU,
-                MEDIUM_MU,
-                LOW_MU_POWER,
-                right,
-            ],
+            splitter: c.phase_splitter,
+            right,
             flux: Flux::default(),
             core_edge,
             core_half_h,
             core_half_sat,
             core_edge_current: core_half_sat / core_half_h * core_edge.atanh(),
         };
-        // The splitter's second grid has a 4.7 s RC. Use a coarse backward
+        // The long-tail pair's second grid has a 4.7 s RC. Use a coarse backward
         // Euler step to let it settle fully. At DC the tap voltage is zero.
         let mut dc = Dk::new(&net, 0.1, Integrator::BackwardEuler)?;
         dc.predict = false;
@@ -573,6 +671,12 @@ impl Amp {
             {
                 return Err("PP triode failed to settle at the circuit rate".into());
             }
+        }
+        if c.phase_splitter == PpPhaseSplitter::Cathodyne {
+            let idle = amp.supply_draw(&out);
+            amp.idle_supply_draw = idle;
+            amp.last_supply_draw = idle;
+            amp.silent_supply_draw = idle * (channels - 1.0);
         }
         amp.idle_tap = out[O_TAP];
         let rest = amp.snapshot();
@@ -637,6 +741,7 @@ impl Amp {
 
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
+            splitter: self.dev.splitter,
             dk: self.full.dk.state(),
             supply: self.supply,
             last_supply_draw: self.last_supply_draw,
@@ -647,7 +752,8 @@ impl Amp {
         }
     }
 
-    /// Restore in place. The snapshot and amp share the same load section count.
+    /// Restore only snapshots from the same build (netlist, load, and rate).
+    /// Ignore a different splitter before touching any signal or supply state.
     pub fn restore(&mut self, s: &Snapshot) {
         self.restore_state(s, false);
     }
@@ -657,6 +763,9 @@ impl Amp {
     }
 
     fn restore_state(&mut self, s: &Snapshot, keep_supply: bool) {
+        if self.dev.splitter != s.splitter {
+            return;
+        }
         self.full.dk.set_state(&s.dk);
         if !keep_supply {
             self.supply = s.supply;
@@ -755,6 +864,24 @@ impl Amp {
         (&self.load, self.supply.history_bits())
     }
 
+    #[inline]
+    fn supply_draw(&self, out: &[f64; O_COUNT]) -> f64 {
+        // Only the plate resistor of the split-load stage draws B+.
+        let driver_draw = match self.dev.splitter {
+            PpPhaseSplitter::LongTail => {
+                INPUT_IDLE_CURRENT
+                    + out[O_SPLITTER_LEFT] / SPLITTER_OHM[0]
+                    + out[O_SECOND_FEED] / SPLITTER_OHM[1]
+            }
+            PpPhaseSplitter::Cathodyne => {
+                out[O_SECOND_FEED] / INPUT_PLATE_OHM + out[O_SPLITTER_LEFT] / CATHODYNE_OHM
+            }
+        };
+        driver_draw
+            + out[O_WINDING_LEFT] / self.winding_dcr[0]
+            + out[O_WINDING_RIGHT] / self.winding_dcr[1]
+    }
+
     pub(crate) fn supply_voltage(&self) -> f64 {
         self.supply.rail()
     }
@@ -779,6 +906,9 @@ impl Amp {
     /// Take the signal state of `other`, an amp of the same build, in the
     /// existing buffers: a stereo chassis lane handed between threads.
     pub(super) fn copy_signal_state(&mut self, other: &Self) {
+        if self.dev.splitter != other.dev.splitter {
+            return;
+        }
         self.full.dk.inherit_lane(&other.full.dk);
         self.dev = other.dev;
         self.supply = other.supply;
@@ -827,11 +957,7 @@ impl Amp {
         self.stats.max_iter = self.stats.max_iter.max(used);
         if ok {
             self.v_prev = v;
-            self.last_supply_draw = INPUT_IDLE_CURRENT
-                + out[O_SPLITTER_LEFT] / SPLITTER_OHM[0]
-                + out[O_SPLITTER_RIGHT] / SPLITTER_OHM[1]
-                + out[O_WINDING_LEFT] / self.winding_dcr[0]
-                + out[O_WINDING_RIGHT] / self.winding_dcr[1];
+            self.last_supply_draw = self.supply_draw(&out);
         }
         if external_rail.is_none() {
             let h = self.full.dk.ctx.h;
@@ -916,3 +1042,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod cathodyne_tests;

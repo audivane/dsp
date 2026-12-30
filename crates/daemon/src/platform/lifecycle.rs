@@ -16,6 +16,9 @@ use std::sync::Arc;
 #[cfg(unix)]
 #[path = "lifecycle/unix.rs"]
 mod imp;
+#[cfg(target_os = "wasi")]
+#[path = "lifecycle/wasi.rs"]
+mod imp;
 #[cfg(windows)]
 #[path = "lifecycle/windows.rs"]
 mod imp;

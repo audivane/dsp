@@ -1,0 +1,95 @@
+.cc-schematic {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+  color: var(--fg);
+}
+.cc-zoom {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.cc-zoom button {
+  color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; cursor: pointer;
+  min-width: 28px;
+  min-height: 26px;
+}
+.cc-schematic svg {
+  width: 100%;
+  flex: 1;
+  height: 100%;
+  user-select: none;
+}
+.cc-schematic path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.cc-schematic text {
+  fill: currentColor;
+  font: 600 13px var(--font);
+}
+.cc-schematic .cc-symbol-value,
+.cc-schematic [data-net] text {
+  font: 12px var(--mono);
+}
+.cc-schematic [data-net],
+.cc-schematic .cc-symbol-value {
+  color: var(--muted);
+}
+.cc-schematic [data-net] path {
+  stroke-width: 1.5;
+}
+.cc-schematic circle {
+  fill: currentColor;
+}
+.cc-schematic [data-part] {
+  cursor: pointer;
+  outline: none;
+}
+.cc-schematic rect {
+  fill: transparent;
+}
+.cc-schematic [data-part]:is(:hover, :focus-visible, [aria-pressed="true"]) rect {
+  fill: var(--accent-soft);
+  stroke: var(--accent);
+}
+.cc-schematic [data-part]:focus-visible rect {
+  stroke-width: 3;
+}
+.cc-schematic [data-lit="true"],
+.cc-schematic [aria-pressed="true"],
+.cc-schematic [data-edited="true"] > text {
+  color: var(--accent);
+}
+.cc-schematic [data-lit="true"] path {
+  stroke-width: 2.5;
+}
+.cc-drawing {
+  overflow: auto;
+  resize: vertical;
+  min-height: 270px;
+  height: clamp(300px, min(56dvh, 52cqw), 760px);
+}
+.cc-drawing svg { display: block; }
+@container (max-width: 740px) {
+  .cc-zoom button { min-width: 40px; min-height: 40px; }
+}
+.cc-zoom { flex-wrap: wrap; align-items: center; margin-bottom: 6px; }
+.cc-zoom select { margin-right: auto; max-width: 100%; }
+.cc-schematic .cc-stage rect { fill: var(--panel-2); stroke: var(--line); }
+.cc-schematic .cc-stage text { font-size: 15px; fill: var(--fg); }
+.cc-schematic [data-kind="supply"], .cc-schematic [data-kind="rail"] { color: var(--warn); }
+.cc-schematic [data-kind="feedback"] { color: var(--ch-r); stroke-dasharray: 7 4; }
+.cc-schematic [data-kind="signal"] { color: var(--fg); }
+.cc-schematic [data-net][data-lit="true"] { color: var(--accent); }
+.cc-schematic [data-net][data-lit="true"] text { font-weight: 700; }
+
+.cc-source-preview { container-type: inline-size; }
+.cc-source-preview .cc-drawing { height: clamp(360px, 66cqw, 780px); }
+.cc-schematic [data-kind="port"] text { font-weight: 700; fill: var(--fg); }
+.cc-schematic [data-net] path { vector-effect: non-scaling-stroke; stroke-linecap: butt; }
+.cc-schematic [data-net][data-lit="true"] path { stroke-width: 2.25; }

@@ -1,0 +1,246 @@
+#!/usr/bin/env node
+// Build reproducible, publishable browser engine artifacts for crates/engine-web.
+//
+//   tools/build-engine-wasm [--allow-dirty] [--target-dir PATH]
+//
+// Builds the wasm32-wasip1-threads release on pinned nightly-2026-11-22
+// through scratchpad/tools/rigpace when it is present: the core module with the player
+// tensor mixer and the full module with optional daemon ONNX import
+// (`--features stems`). Every toolchain, cargo and checkout path is remapped
+// out, all custom sections (including the name section) are stripped, both
+// artifacts and the manifest are scanned for private paths, and the result is
+// written to dist/wasm/engine-web-core.wasm, dist/wasm/engine-web-full.wasm and
+// dist/wasm/engine-web-manifest.json. No npm dependencies.
+
+import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import path from "node:path";
+import {
+  buildRustflags,
+  brotliSize,
+  createWasmBuild,
+  makeNeedles,
+  repoRoot,
+  sha256Hex,
+  stripCustomSections,
+  toPublicRustflags,
+  writeArtifact,
+} from "./wasmBuild.mjs";
+
+const repo = repoRoot(import.meta.url);
+const target = "wasm32-wasip1-threads";
+const toolchain = "nightly-2026-11-22";
+const artifactNames = {
+  core: "engine-web-core.wasm",
+  full: "engine-web-full.wasm",
+};
+const moduleFeatures = {
+  core: [],
+  full: ["stems"],
+};
+
+const wasm = createWasmBuild({ tool: "build-engine-wasm", repo });
+const { fail, runChecked } = wasm;
+const strip = (bytes) => stripCustomSections(fail, bytes, { requireSections: true });
+
+function usage() {
+  console.log(
+    "usage: tools/build-engine-wasm [--allow-dirty] [--core-only] [--target-dir PATH]",
+  );
+}
+
+let allowDirty = false;
+let coreOnly = false;
+let targetDir = path.join(repo, "target", "engine-web-build");
+const args = process.argv.slice(2);
+for (let i = 0; i < args.length; i++) {
+  const arg = args[i];
+  if (arg === "--allow-dirty") {
+    allowDirty = true;
+  } else if (arg === "--core-only") {
+    coreOnly = true;
+  } else if (arg === "--target-dir") {
+    if (i + 1 >= args.length) fail("--target-dir needs a path");
+    targetDir = path.resolve(args[++i]);
+  } else if (arg.startsWith("--target-dir=")) {
+    targetDir = path.resolve(arg.slice("--target-dir=".length));
+  } else if (arg === "--help" || arg === "-h") {
+    usage();
+    process.exit(0);
+  } else {
+    usage();
+    fail(`unknown argument: ${arg}`);
+  }
+}
+
+const dirty = wasm.checkDirtyTree(allowDirty);
+const commit = wasm.gitCommit();
+const { rustcVv, sysroot } = wasm.rustcInfo(toolchain);
+const { home, envHome, cargoHome } = wasm.homePaths();
+if (existsSync(targetDir)) targetDir = realpathSync(targetDir);
+
+// Neutral prefixes for every build-machine path rustc could record. Less
+// specific prefixes come first: rustc applies the last matching remap.
+const remaps = [];
+if (home) remaps.push([home, "/build"]);
+if (envHome && envHome !== home) remaps.push([envHome, "/build-home"]);
+if (cargoHome) remaps.push([cargoHome, "/cargo"]);
+remaps.push(
+  [path.join(cargoHome, "registry"), "/cargo/registry"],
+  [path.join(cargoHome, "git"), "/cargo/git"],
+  [sysroot, "/toolchain"],
+  [repo, "/src/audivane-dsp"],
+  [targetDir, "/target"],
+);
+const { rustflags, rustflagsText } = buildRustflags(fail, remaps, [
+  "-C",
+  "target-feature=+simd128",
+  "-C",
+  "link-arg=--max-memory=4294967296",
+]);
+// The manifest is published with the artifacts: record the flags with the
+// build-machine paths replaced by placeholders.
+const placeholders = [
+  [repo, "<checkout>"],
+  [targetDir, "<target>"],
+  [cargoHome, "<cargo-home>"],
+  [sysroot, "<sysroot>"],
+  [home, "<home>"],
+];
+if (envHome && envHome !== home) placeholders.push([envHome, "<home>"]);
+const publicRustflags = toPublicRustflags(rustflags, placeholders);
+
+mkdirSync(targetDir, { recursive: true });
+
+function buildVariant(name) {
+  const featureArgs = ["--no-default-features"];
+  if (moduleFeatures[name].length > 0) {
+    featureArgs.push("--features", moduleFeatures[name].join(","));
+  }
+  runChecked(
+    `cargo build wasm ${name} release`,
+    "cargo",
+    [
+      `+${toolchain}`,
+      "build",
+      "--release",
+      "--locked",
+      "--target",
+      target,
+      "--package",
+      "audivane-engine-web",
+      ...featureArgs,
+    ],
+    {
+      CARGO_TARGET_DIR: targetDir,
+      CARGO_INCREMENTAL: "0",
+      CARGO_TERM_COLOR: "never",
+      RUSTFLAGS: rustflagsText,
+    },
+  );
+
+  const builtPath = path.join(targetDir, target, "release", "engine-web.wasm");
+  if (!existsSync(builtPath)) fail(`build did not produce ${builtPath}`);
+  const rawBuilt = readFileSync(builtPath);
+  const stripped = strip(rawBuilt);
+  // Confirm the stripper left no custom sections behind.
+  if (strip(stripped.bytes).custom !== 0) {
+    fail("custom sections remain after stripping");
+  }
+  const artifactBytes = stripped.bytes;
+  const sha256 = sha256Hex(artifactBytes);
+  const brotliBytes = brotliSize(artifactBytes);
+  console.log(
+    `${name}: stripped ${stripped.custom} custom section(s), ${artifactBytes.length} bytes raw, ${brotliBytes} bytes brotli (q11), sha256 ${sha256}`,
+  );
+  return { stripped, artifactBytes, sha256, brotliBytes };
+}
+
+const selectedVariants = coreOnly ? ["core"] : Object.keys(artifactNames);
+const selectedFeatures = Object.fromEntries(
+  selectedVariants.map((name) => [name, moduleFeatures[name]]),
+);
+const built = {};
+for (const name of selectedVariants) {
+  built[name] = buildVariant(name);
+}
+
+// Path scan over both final artifacts.
+const { needles, addNeedle, scan: scanNeedles } = makeNeedles();
+addNeedle("user home directory", home);
+if (envHome !== home) addNeedle("HOME", envHome);
+addNeedle("/home/", "/home/");
+addNeedle("/root/", "/root/");
+addNeedle(".cargo/registry", ".cargo/registry");
+addNeedle("checkout path", repo);
+addNeedle("target dir", targetDir);
+addNeedle("sysroot", sysroot);
+
+for (const [name, artifact] of Object.entries(built)) {
+  const matches = scanNeedles(artifact.artifactBytes);
+  if (matches.length > 0) {
+    for (const m of matches) {
+      console.error(
+        `path scan (${name}): found ${m.label} (${m.count} match(es), first at byte ${m.first})`,
+      );
+    }
+    fail("final wasm contains private paths");
+  }
+}
+
+const outDir = path.join(repo, "dist", "wasm");
+mkdirSync(outDir, { recursive: true });
+const moduleEntries = [];
+for (const name of selectedVariants) {
+  const artifact = built[name];
+  const artifactName = artifactNames[name];
+  const artifactPath = path.join(outDir, artifactName);
+  writeArtifact(artifactPath, artifact.artifactBytes, { chmod: true });
+  console.log(`artifact dist/wasm/${artifactName}`);
+  moduleEntries.push({
+    name,
+    artifact: artifactName,
+    features: moduleFeatures[name],
+    sha256: artifact.sha256,
+    size: artifact.artifactBytes.length,
+    brotli_size: artifact.brotliBytes,
+  });
+}
+
+const manifest = {
+  schema: "engine-web-wasm-v1",
+  toolchain,
+  rustc: rustcVv,
+  target,
+  commit,
+  dirty,
+  features: selectedFeatures,
+  rustflags: publicRustflags,
+  modules: Object.fromEntries(
+    moduleEntries.map((entry) => [
+      entry.name,
+      {
+        name: entry.name,
+        artifact: entry.artifact,
+        features: entry.features,
+        sha256: entry.sha256,
+        size: entry.size,
+        brotli_size: entry.brotli_size,
+      },
+    ]),
+  ),
+};
+const manifestText = `${JSON.stringify(manifest, null, 2)}\n`;
+const manifestBytes = Buffer.from(manifestText);
+for (const needle of needles) {
+  if (manifestBytes.includes(needle.bytes)) {
+    fail(`manifest contains a private path (${needle.label})`);
+  }
+}
+const manifestPath = path.join(outDir, "engine-web-manifest.json");
+writeArtifact(manifestPath, manifestText);
+
+console.log(
+  `path scan clean (${needles.length} patterns: ${needles.map((n) => n.label).join(", ")})`,
+);
+console.log(`manifest dist/wasm/engine-web-manifest.json (dirty ${dirty})`);
+console.log("build-engine-wasm: ok");

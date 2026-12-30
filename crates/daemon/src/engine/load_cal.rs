@@ -21,7 +21,7 @@
 //! remembered per system, load and rate, at most [`KEEP`] (the oldest
 //! goes). Each value carries the key of what it was measured for (system,
 //! load, rate): a chain takes only a value for the key it was built with,
-//! and starts at its own known value, or at 0 dB while it is pending. The
+//! and starts at its own known value. Imported paths reserve headroom while pending. The
 //! builder can keep the previous path audible while the replacement waits.
 //! The thread is cancelled and joined at shutdown ([`LoadCalibrator::stop`])
 //! or when the calibrator goes.
@@ -39,7 +39,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 pub(crate) type Measure =
     Arc<dyn Fn(&HarmonicsConfig, f64, &dyn Fn() -> bool) -> Option<f64> + Send + Sync>;
 
-/// Each side's calibration gain (dB, minus the level measured, 0 while
+/// Each side's calibration gain (dB, minus the level measured, a reserve on imported paths while
 /// pending) and whether its measurement for the load in use is pending (A,
 /// B; `None`: no Harmonics side there), as status reports it.
 pub(crate) type LoadStatus = Arc<Mutex<[Option<(f64, bool)>; 2]>>;
@@ -60,7 +60,7 @@ struct Side {
     /// What is measured: the base with the load in use (its result's key
     /// adds the rate).
     measured: String,
-    /// The gain it plays, dB: minus the level measured, 0 while pending or
+    /// The gain it plays, dB: minus the level measured, a reserve on imported paths while pending or
     /// when it could not be measured.
     gain_db: f64,
     /// Its measurement for the load in use has not landed yet.
@@ -190,7 +190,7 @@ impl LoadCalibrator {
 
     /// Each side's calibration for `cfg` with the stage at `rate` (Hz):
     /// its key, its gain (minus the level measured, dB, within
-    /// [`audivane_dsp_core::harmonics::volume::load_gain::LOAD_GAIN_MAX_DB`]; 0 while
+    /// [`audivane_dsp_core::harmonics::volume::load_gain::LOAD_GAIN_MAX_DB`]; imported paths reserve headroom while
     /// pending) and whether it is pending (`None`: no Harmonics side there).
     /// Asks for what is not measured yet (replacing what the side asked
     /// before); never blocks on a measurement.
@@ -282,7 +282,7 @@ impl Drop for LoadCalibrator {
 
 /// Side `slot` playing `h` at `rate`: its calibration now and the
 /// measurement it wants (`None`: known). A path whose result is pending
-/// has 0 dB correction.
+/// uses a conservative starting gain for imported circuits.
 fn side(
     slot: &mut Option<Side>,
     work: &Work,
@@ -303,6 +303,9 @@ fn side(
         key: key_of(&job_key),
         system: key_of(&system),
         load: load_key(&measured),
+        // A cold start or a timed-out swap must not play an imported
+        // high-gain chain at unity before the worker can correct it.
+        reserve_unmeasured: imported(h),
         required_db: known
             .flatten()
             .map(|level| -level)
@@ -327,9 +330,73 @@ fn side(
     (cal, job)
 }
 
+fn imported(h: &HarmonicsConfig) -> bool {
+    h.devices.iter().any(|d| {
+        let HarmonicsDeviceKind::Amplifier(a) = &d.kind else {
+            return false;
+        };
+        a.import_revision.is_some()
+            || a.circuit
+                .as_ref()
+                .is_some_and(|c| matches!(c.model, audivane_protocol::CircuitModel::Custom(_)))
+            || a.approximation
+                .as_ref()
+                .and_then(|f| f.circuit_fit.as_ref())
+                .is_some_and(|fit| fit.source_hash.starts_with("quick-v1-"))
+    })
+}
+
 /// What names a side's system: its preset id, else its wiring (device ids
 /// and kinds, and the connections).
 fn system_of(h: &HarmonicsConfig) -> String {
+    // Keep the stock ID for Reset, but measure the actual imported path.
+    // A replacement is a new reference even with the same slot and pins.
+    // Component edits and the listener's terminal load keep that reference.
+    if imported(h) {
+        let devices: Vec<_> = h
+            .devices
+            .iter()
+            .map(|d| {
+                let mut revision = None;
+                let mut wiring = None;
+                let mut fit = None;
+                if let HarmonicsDeviceKind::Amplifier(a) = &d.kind {
+                    revision = a.import_revision.as_deref();
+                    if let Some(c) = &a.circuit
+                        && let audivane_protocol::CircuitModel::Custom(deck) = &c.model
+                    {
+                        wiring = Some((
+                            &deck.nodes,
+                            &deck.ports,
+                            deck.parts
+                                .iter()
+                                .map(|p| {
+                                    let pins = serde_json::to_value(p).ok().and_then(|mut part| {
+                                        part.get_mut("pins").map(serde_json::Value::take)
+                                    });
+                                    (p.id(), std::mem::discriminant(p), pins)
+                                })
+                                .collect::<Vec<_>>(),
+                        ));
+                    }
+                    fit = a
+                        .approximation
+                        .as_ref()
+                        .and_then(|f| f.circuit_fit.as_ref())
+                        .map(|f| &f.source_hash)
+                        .filter(|s| s.starts_with("quick-v1-"));
+                }
+                (
+                    &d.id,
+                    std::mem::discriminant(&d.kind),
+                    revision,
+                    wiring,
+                    fit,
+                )
+            })
+            .collect();
+        return format!("import:{:?}:{devices:?}:{:?}", h.system, h.edges);
+    }
     match &h.system {
         Some(id) => format!("id:{id}"),
         None => {
@@ -353,12 +420,16 @@ fn base_of(h: &HarmonicsConfig) -> HarmonicsConfig {
     let mut base = h
         .system
         .as_deref()
+        .filter(|_| !imported(h))
         .and_then(audivane_protocol::harmonics_system)
         .map(|s| s.to_config())
         .unwrap_or_else(|| h.clone());
     base.enabled = true;
     base.volume_db = None;
     base.amp_gain = AmpGain::Unity;
+    // A first play with compensation must not bake its inverse into
+    // the automatic correction (in particular for an imported system).
+    base.post_gain_db = 0.0;
     base.amp_protection = AmpProtection::Off;
     base.system = h.system.clone();
     base
@@ -394,7 +465,18 @@ fn run(shared: &Shared, landed: &OnceLock<Landed>, measure: &Measure) {
             cancelled.set(cancelled.get() || stop);
             stop
         };
-        let level = measure(&job.config, f64::from(job.rate), &cancel);
+        let level = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            measure(&job.config, f64::from(job.rate), &cancel)
+        })) {
+            Ok(level) => level,
+            Err(_) => {
+                log::error!(
+                    "load calibration: measurement at {} Hz panicked; using no correction",
+                    job.rate
+                );
+                None
+            }
+        };
         let landed_now = {
             let mut work = shared.lock();
             if work.stop {
@@ -419,235 +501,4 @@ fn run(shared: &Shared, landed: &OnceLock<Landed>, measure: &Measure) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use audivane_protocol::{LoadRef, harmonics_system};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
-
-    /// A calibrator whose "measurement" reads the load's resistance and the
-    /// power amp's input gain, counting the measurements.
-    fn calibrator() -> (LoadCalibrator, Arc<AtomicUsize>) {
-        let count = Arc::new(AtomicUsize::new(0));
-        let c = Arc::clone(&count);
-        let cal = LoadCalibrator::new(Arc::new(
-            move |h: &HarmonicsConfig, rate: f64, _: &dyn Fn() -> bool| {
-                c.fetch_add(1, Ordering::SeqCst);
-                let load = calibration::path_order(h).last().copied()?;
-                let ohm = match &h.devices[load].inputs[0].impedance {
-                    LoadRef::Resistor { ohm } => *ohm,
-                    _ => 8.0,
-                };
-                let gain: f64 = h
-                    .devices
-                    .iter()
-                    .filter_map(|d| match &d.kind {
-                        audivane_protocol::HarmonicsDeviceKind::Amplifier(a) => {
-                            Some(a.input_gain_db)
-                        }
-                        _ => None,
-                    })
-                    .sum();
-                // Scaled into the gains' range.
-                Some((ohm / 8.0 + gain + rate / 1e6) / 100.0)
-            },
-        ));
-        (cal, count)
-    }
-
-    fn engine(h: HarmonicsConfig) -> EngineConfig {
-        let mut cfg = EngineConfig {
-            dsp_enabled: true,
-            ..Default::default()
-        };
-        cfg.chain.harmonics = Some(HarmonicsConfig { enabled: true, ..h });
-        cfg
-    }
-
-    fn stock(id: &str) -> HarmonicsConfig {
-        HarmonicsConfig {
-            system: Some(id.into()),
-            ..harmonics_system(id).unwrap().to_config()
-        }
-    }
-
-    fn with_load(mut h: HarmonicsConfig, ohm: f64) -> HarmonicsConfig {
-        let load = *calibration::path_order(&h).last().unwrap();
-        h.devices[load].inputs[0].impedance = LoadRef::Resistor { ohm };
-        h
-    }
-
-    impl LoadCalibrator {
-        /// Each side's level as its gain plays it (minus the gain).
-        fn levels(&mut self, cfg: &EngineConfig, rate: u32) -> [f64; 2] {
-            self.calibrations(cfg, rate)
-                .map(|c| c.map_or(0.0, |c| -c.info.target_db()))
-        }
-    }
-
-    fn power_gain(mut h: HarmonicsConfig, db: f64) -> HarmonicsConfig {
-        let power = calibration::power_amp(&h).unwrap();
-        if let audivane_protocol::HarmonicsDeviceKind::Amplifier(a) = &mut h.devices[power].kind {
-            a.input_gain_db += db;
-        }
-        h
-    }
-
-    /// `cal`'s side A level once its measurements land.
-    fn settled(cal: &mut LoadCalibrator, cfg: &EngineConfig, rate: u32) -> f64 {
-        let start = Instant::now();
-        loop {
-            let side = cal.calibrations(cfg, rate)[0].unwrap();
-            if !side.pending {
-                return -side.info.target_db();
-            }
-            assert!(start.elapsed() < Duration::from_secs(5), "never landed");
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    /// A new load is measured (the side plays its previous level until it
-    /// lands); a part edit keeps the level (it changes the level as on a
-    /// real amp); a new system or rate is measured; a system and load seen
-    /// before take their result at once.
-    #[test]
-    fn the_calibration_follows_the_system_load_and_rate_not_part_edits() {
-        let (mut cal, count) = calibrator();
-        let set = with_load(stock("set_amp"), 16.0);
-        let gain0 = power_gain(stock("set_amp"), 0.0);
-        let stock_gain = match &gain0.devices[calibration::power_amp(&gain0).unwrap()].kind {
-            audivane_protocol::HarmonicsDeviceKind::Amplifier(a) => a.input_gain_db,
-            _ => unreachable!(),
-        };
-        let expect = |ohm: f64, rate: f64| (ohm / 8.0 + stock_gain + rate / 1e6) / 100.0;
-        let level = settled(&mut cal, &engine(set.clone()), 48_000);
-        assert!((level - expect(16.0, 48e3)).abs() < 1e-9, "{level}");
-        // A part edit: no measurement, the same level.
-        let edited = power_gain(set.clone(), 3.0);
-        let n = count.load(Ordering::SeqCst);
-        assert_eq!(cal.levels(&engine(edited.clone()), 48_000)[0], level);
-        std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(count.load(Ordering::SeqCst), n, "a part edit measured");
-        // A new load on the edited system: no correction (never the
-        // previous load's) until the stock system (not the edit) is
-        // measured with the new load.
-        let loaded = with_load(edited.clone(), 4.0);
-        assert_eq!(cal.levels(&engine(loaded.clone()), 48_000)[0], 0.0);
-        let level4 = settled(&mut cal, &engine(loaded.clone()), 48_000);
-        assert!((level4 - expect(4.0, 48e3)).abs() < 1e-9, "{level4}");
-        // A new rate is measured.
-        let at96 = settled(&mut cal, &engine(loaded.clone()), 96_000);
-        assert!((at96 - expect(4.0, 96e3)).abs() < 1e-9, "{at96}");
-        // Another system, then back: the first is remembered.
-        let other = with_load(stock("class_ab_ss_amp"), 16.0);
-        settled(&mut cal, &engine(other), 48_000);
-        let n = count.load(Ordering::SeqCst);
-        let back = cal.levels(&engine(set), 48_000)[0];
-        assert!((back - expect(16.0, 48e3)).abs() < 1e-9, "{back}");
-        assert_eq!(count.load(Ordering::SeqCst), n, "remeasured a known system");
-        // A config without a preset id is its own system as first played.
-        let custom = HarmonicsConfig {
-            system: None,
-            ..power_gain(with_load(stock("set_amp"), 16.0), 2.0)
-        };
-        let custom_level = settled(&mut cal, &engine(custom.clone()), 48_000);
-        assert!((custom_level - (expect(16.0, 48e3) + 0.02)).abs() < 1e-9);
-        let n = count.load(Ordering::SeqCst);
-        assert_eq!(
-            cal.levels(&engine(power_gain(custom, 1.0)), 48_000)[0],
-            custom_level
-        );
-        std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(count.load(Ordering::SeqCst), n, "a part edit measured");
-    }
-
-    /// Latest only: a side that moves on before its measurement lands
-    /// cancels it (the running render stops), and a result nobody wants is
-    /// dropped, so the load in use is measured next, not after stale jobs.
-    /// Dropping the calibrator cancels and joins the thread.
-    #[test]
-    fn a_stale_request_is_cancelled_and_dropped() {
-        use std::sync::atomic::AtomicBool;
-        let started = Arc::new(AtomicUsize::new(0));
-        let cancelled = Arc::new(AtomicUsize::new(0));
-        let release = Arc::new(AtomicBool::new(false));
-        let (s, c, r) = (
-            Arc::clone(&started),
-            Arc::clone(&cancelled),
-            Arc::clone(&release),
-        );
-        let mut cal = LoadCalibrator::new(Arc::new(
-            move |h: &HarmonicsConfig, _, cancel: &dyn Fn() -> bool| {
-                s.fetch_add(1, Ordering::SeqCst);
-                let load = calibration::path_order(h).last().copied()?;
-                let ohm = match &h.devices[load].inputs[0].impedance {
-                    LoadRef::Resistor { ohm } => *ohm,
-                    _ => 8.0,
-                };
-                // A slow render: until released, or cancelled.
-                while !r.load(Ordering::SeqCst) {
-                    if cancel() {
-                        c.fetch_add(1, Ordering::SeqCst);
-                        return None;
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Some(ohm)
-            },
-        ));
-        let wait = |what: &str, f: &dyn Fn() -> bool| {
-            let start = Instant::now();
-            while !f() {
-                assert!(start.elapsed() < Duration::from_secs(5), "{what}");
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        };
-        let first = engine(with_load(stock("set_amp"), 4.0));
-        cal.levels(&first, 48_000);
-        wait("first started", &|| started.load(Ordering::SeqCst) == 1);
-        // The load moves on: the running measurement is cancelled.
-        let second = engine(with_load(stock("set_amp"), 16.0));
-        assert_eq!(cal.levels(&second, 48_000)[0], 0.0);
-        assert_eq!(cal.status(&second)[0], Some((0.0, true)));
-        wait("first cancelled", &|| cancelled.load(Ordering::SeqCst) == 1);
-        wait("second started", &|| started.load(Ordering::SeqCst) == 2);
-        release.store(true, Ordering::SeqCst);
-        let level = settled(&mut cal, &second, 48_000);
-        assert_eq!(level, 16.0);
-        assert_eq!(cal.status(&second)[0], Some((-16.0, false)));
-        // The first load was never stored: asked again, it is measured.
-        let n = started.load(Ordering::SeqCst);
-        assert_eq!(settled(&mut cal, &first, 48_000), 4.0);
-        assert_eq!(started.load(Ordering::SeqCst), n + 1);
-        // A measurement running at shutdown is cancelled and the thread
-        // joined ([`LoadCalibrator::stop`]); nothing runs after it.
-        release.store(false, Ordering::SeqCst);
-        cal.levels(&engine(with_load(stock("set_amp"), 2.0)), 48_000);
-        wait("third started", &|| started.load(Ordering::SeqCst) == n + 2);
-        cal.stop().expect("the thread").join().unwrap();
-        assert_eq!(cancelled.load(Ordering::SeqCst), 2);
-        assert!(cal.stop().is_none(), "stopped twice");
-        cal.levels(&engine(with_load(stock("set_amp"), 3.0)), 48_000);
-        std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(
-            started.load(Ordering::SeqCst),
-            n + 2,
-            "measured after shutdown"
-        );
-        drop(cal);
-    }
-
-    /// The results kept are bounded: the oldest goes first.
-    #[test]
-    fn the_results_kept_are_bounded() {
-        let (mut cal, _) = calibrator();
-        for k in 0..KEEP + 8 {
-            settled(
-                &mut cal,
-                &engine(with_load(stock("set_amp"), 1.0 + k as f64)),
-                48_000,
-            );
-        }
-        assert_eq!(cal.shared.lock().known.len(), KEEP);
-    }
-}
+mod tests;

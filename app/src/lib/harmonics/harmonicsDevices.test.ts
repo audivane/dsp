@@ -14,8 +14,8 @@ const pairedPath = () => {
   const system = MOCK_HARMONICS_SYSTEMS.find(({ id }) => id === "tube_preamps_class_a")!;
   const path = pathFromConfig(system.config)!;
   const [first, second, power] = path.devices as Amplifier[];
-  // The stock system has a series resistor before the power amp. Removing it couples the last two circuits.
-  return { ...path, devices: [first, second, { ...power, incomingOhm: undefined }] };
+  // The stock resistor and receiver sensitivity each separate the last pair.
+  return { ...path, devices: [first, second, { ...power, incomingOhm: undefined, input_gain_db: 0, trim_db: 0 }] };
 };
 
 describe("Harmonics graph editor", () => {
@@ -34,6 +34,22 @@ describe("Harmonics graph editor", () => {
     expect(wiringProblem([line(), newLoadBox()])).toMatch(/speaker or headphone output/);
     expect(wiringProblem([power(), newLoadBox(), line()])).toBeUndefined();
     expect(terminalLoad([power()], blankPath(true).termination).kind).toBe("speaker");
+  });
+
+  it("takes a custom circuit's level from its output jack", () => {
+    const custom: Amplifier = {
+      ...newAmplifier("line"),
+      active_model: "circuit",
+      circuit: {
+        model: {
+          kind: "custom", version: 1, nodes: ["in", "out"],
+          ports: { input: { node: "in" }, output: { node: "out" } },
+          parts: [{ kind: "resistor", id: "r1", pins: { a: "in", b: "out" }, ohm: 1000 }],
+        },
+      },
+    };
+    expect(custom.output.level).toBe("line");
+    expect(wiringProblem([custom, power()])).toBeUndefined();
   });
 
   it("keeps the volume position, protection and gain across a device edit", () => {
@@ -131,6 +147,14 @@ describe("Harmonics graph editor", () => {
     expect(path).toBeDefined();
     expect(wiringProblem(path!.devices, knobIndex(path!.devices, config.volume_position))).toBeUndefined();
     expect(configFromPath(path!, config)).toEqual(config);
+  });
+
+  it.each([[3, 0], [0, -3], [3, -3], [13.41, 0]])("splits mixed-rate pairs at %s dB drive and %s dB trim", (input_gain_db, trim_db) => {
+    const [first, line, power] = pairedPath().devices;
+    const receiver = { ...power, input_gain_db, trim_db, circuit: { ...power.circuit!, solver_rate: "high" as const } };
+    expect(coupledIndex([first, line, receiver], 2, undefined)).toBe(-1);
+    expect(wiringProblem([first, line, receiver])).toBeUndefined();
+    expect(wiringProblem([first, line, { ...receiver, input_gain_db: 0, trim_db: 0 }])).toMatch(/same solver rate/);
   });
 
   it("checks the new circuit pair when a preamp moves", () => {

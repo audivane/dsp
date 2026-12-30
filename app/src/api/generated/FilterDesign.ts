@@ -10,6 +10,7 @@ import type { OptimalMethod } from "./OptimalMethod";
 import type { Overlap } from "./Overlap";
 import type { Phase } from "./Phase";
 import type { Rates } from "./Rates";
+import type { TunableCascade } from "./TunableCascade";
 import type { Window } from "./Window";
 
 /**
@@ -21,4 +22,4 @@ export type FilterDesign = { based_on?: string, } & ({ "kind": "windowed_sinc", 
  * Always false (an optimal low-pass is not a Nyquist filter); on
  * the wire so the design kinds share their fields.
  */
-preserve_samples: boolean, rates: Rates | null, numerics: Numerics, } | { "kind": "cascade", stage: CascadeStage, } | { "kind": "interpolator", method: InterpMethod, } | { "kind": "block_fft", block: BlockSize, overlap: Overlap, });
+preserve_samples: boolean, rates: Rates | null, numerics: Numerics, } | { "kind": "cascade", stage: CascadeStage, } | { "kind": "interpolator", method: InterpMethod, } | { "kind": "block_fft", block: BlockSize, overlap: Overlap, } | { "kind": "tunable_cascade" } & TunableCascade);

@@ -2,7 +2,6 @@
 //! and the status.
 
 use super::super::controls::{rate_family, seed_loop};
-use super::super::num::bits;
 use super::super::pad::{PAD_SETTLE_S, PadPlan, pad_plan};
 use super::{FollowerRt, Swap, period_seconds};
 use crate::engine::tee::{MAX_COMP_MS, decode_pos, max_comp_frames, step_frames};
@@ -12,6 +11,20 @@ use std::sync::atomic::Ordering;
 /// The standard deviations of the devices' short-window reading bias a
 /// placement allows for, where it is not taken out of the readings.
 const BIAS_SIGMAS: f64 = 2.0;
+
+/// What the readings' bias may be beyond what the bias trackers see
+/// (seconds, an RMS; `windows`: on Windows devices). WASAPI readings wander
+/// slower than the trackers' window: against their long-run line, the mean
+/// of a placement's readings (0.13 to 0.7 s of them) was off by 15 to 46 µs
+/// RMS on hardware at 256 and 512-frame periods. Counted into the bias bound
+/// ([`BIAS_SIGMAS`] of it), so a placed follower is not muted on that
+/// wander, nor a short window's slope taken for drift. Three times the bound
+/// (what the gate and the skip thresholds allow for) stays within the
+/// acquisition's skip threshold, and the bound within the Windows placement
+/// floor (the lock waits for it there).
+fn reading_wander_s(windows: bool) -> f64 {
+    if windows { 50e-6 } else { 0.0 }
+}
 
 /// How far a point of the master's off its line is held back for a period
 /// (seconds): past a coarse 1 ms grid's step and its async packets. A late
@@ -50,12 +63,14 @@ impl FollowerRt {
     fn update_pad(&mut self) {
         let Some(plan) = self.pad_target() else {
             self.pad.set(0, false);
-            self.status.comp_late_ms.store(bits(0.0), Ordering::Relaxed);
+            self.status
+                .comp_late_ms
+                .store(f64::to_bits(0.0), Ordering::Relaxed);
             return;
         };
         let (want, short) = (plan.target, plan.short);
         self.status.comp_late_ms.store(
-            bits(plan.late_frames / f64::from(self.p.device_rate) * 1e3),
+            f64::to_bits(plan.late_frames / f64::from(self.p.device_rate) * 1e3),
             Ordering::Relaxed,
         );
         if want != self.pad_want {
@@ -89,7 +104,17 @@ impl FollowerRt {
     /// written so far): the master's published position, the detector, the
     /// loop, ε for the coming period, skips and the status.
     pub fn on_reading(&mut self, reading: Reading) {
+        self.on_reading_synced(reading, Some(reading.time_ns));
+    }
+
+    /// [`Self::on_reading`] where the loop takes the reading at `sync_ns`
+    /// (the device's coherent clock fit,
+    /// [`super::super::device::FollowerPcm::sync_time_ns`]); measurements
+    /// keep its own time. `None`: the reading does not steer the loop (as an
+    /// outlier), the period goes on without it.
+    pub fn on_reading_synced(&mut self, reading: Reading, sync_ns: Option<i64>) {
         self.note_measure_time(&reading);
+        let synced = sync_ns.map(|time_ns| Reading { time_ns, ..reading });
         self.update_pad();
         let g = f64::from(self.p.graph_rate);
         let period_s = period_seconds(&self.p);
@@ -236,22 +261,20 @@ impl FollowerRt {
             && self.pending_skip == 0
             && !self.deferred
             && reading.played().is_some_and(|f| f >= self.hold_until);
-        let e = if usable {
-            self.det.follower(reading, &self.map)
-        } else {
-            None
+        let e = match synced {
+            Some(r) if usable => self.det.follower(r, &self.map),
+            _ => None,
         };
         let e = e.unwrap_or(f64::NAN);
         // Each device's reading bias against its long-run mean, taken out
         // where its fit has run (both devices' reading noise goes with it);
         // where it has not, what a short window's bias may be bounds the
         // placement and the lock.
-        let dev_f = reading
-            .played()
-            .and_then(|f| {
+        let dev_f = synced
+            .and_then(|r| {
                 self.bias_f.push(
-                    f as f64,
-                    reading.time_ns as f64 * 1e-9,
+                    r.played()? as f64,
+                    r.time_ns as f64 * 1e-9,
                     f64::from(self.p.device_rate),
                 )
             })
@@ -286,7 +309,7 @@ impl FollowerRt {
         // has been seen: at a wrap the readings jump a whole packet from a
         // follower that went along with them); its short-window RMS where that was
         // measured (now or on an earlier run); unknown before its grid is
-        // told.
+        // told. On Windows the readings' slow wander adds to the bound.
         let left = |t: &BiasTracker| -> (f64, f64) {
             if t.established() {
                 (BIAS_SIGMAS * t.left_s(), 0.0)
@@ -304,7 +327,11 @@ impl FollowerRt {
         };
         let (bm, sm) = left(&self.bias_m);
         let (bf, sf) = left(&self.bias_f);
-        let bound = bm.hypot(bf) * self.loop_rate;
+        let mut bound_s = bm.hypot(bf);
+        if cfg!(windows) {
+            bound_s = bound_s.hypot(BIAS_SIGMAS * reading_wander_s(true));
+        }
+        let bound = bound_s * self.loop_rate;
         self.lp.set_spread(sm.hypot(sf) * self.loop_rate);
         self.lp.set_bias_bound(bound);
         let c = self.lp.update(e, period_s);
@@ -400,3 +427,41 @@ impl FollowerRt {
 /// a second: a follower is heard from the first second).
 const SLACK_WINDOW_S: f64 = 1.0;
 const FIRST_SLACK_WINDOW_S: f64 = 0.25;
+
+#[cfg(test)]
+mod tests {
+    use super::super::{WINDOWS_PLACE_ERROR_S, loop_config};
+    use super::{BIAS_SIGMAS, reading_wander_s};
+    use audivane_dsp_core::time::drift::{DriftLoop, LoopConfig};
+
+    #[test]
+    fn other_platforms_keep_the_default_placement() {
+        assert_eq!(loop_config(false), LoopConfig::default());
+        assert_eq!(reading_wander_s(false), 0.0);
+    }
+
+    #[test]
+    fn windows_wander_bound_fits_the_floor_and_the_skips() {
+        let cfg = loop_config(true);
+        let default = LoopConfig::default();
+        assert_eq!(cfg.place_error_s, WINDOWS_PLACE_ERROR_S);
+        // Only the floor moves: the skip, gate and lock thresholds stay.
+        assert_eq!(
+            LoopConfig {
+                place_error_s: default.place_error_s,
+                ..cfg
+            },
+            default
+        );
+        let bound = BIAS_SIGMAS * reading_wander_s(true);
+        assert!(bound > 0.0);
+        // The gate and the skips allow for three times the bound: not
+        // wider than their own thresholds.
+        assert!(3.0 * bound < cfg.acquire_skip_s);
+        assert!(3.0 * bound < cfg.gate_s);
+        // The lock waits for the bound within the floor, and a placement
+        // needs room beside it for the readings' noise.
+        assert!(bound <= 0.5 * cfg.place_error_s);
+        assert!(DriftLoop::new(cfg, 48_000.0, 768.0 / 48_000.0).is_ok());
+    }
+}

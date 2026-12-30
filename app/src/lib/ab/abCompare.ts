@@ -14,16 +14,15 @@ import { toneOn } from "../eq/tone";
 import { FLAT_PATCH } from "./abPatch";
 
 /** The stages a header Compare button can take out of (or put into) side B. */
-export type CompareStage = "crossfeed" | "eq" | "tilt" | "conv" | "dc" | "pitch" | "harmonics";
+export type CompareStage = "crossfeed" | "eq" | "tilt" | "conv" | "pitch" | "harmonics";
 
 export const COMPARE_STAGE_NAME: Record<CompareStage, string> = {
   crossfeed: "Stereo image",
   eq: "EQ",
   tilt: "Tilt",
   conv: "Convolution",
-  dc: "DC block",
   pitch: "Pitch",
-  harmonics: "Harmonics",
+  harmonics: "Circuit Lab",
 };
 
 /** A side B ready to send: the merge patch and its label. */
@@ -64,15 +63,14 @@ export function stagePatch(a: ChainConfig, stage: CompareStage, memory: CompareM
     case "crossfeed":
     {
       // A missing crossfeed turns on with the engine's defaults. None with
-      // width 0 (k = 1) does nothing either way, so there is nothing to compare.
+      // width k = 1 and no mono bass does nothing either way, so there is
+      // nothing to compare.
       const cf = a.crossfeed;
-      const shaping = !cf || cf.mode !== "none" || (cf.width ?? 1) !== 1;
+      const shaping = !cf || cf.mode !== "none" || (cf.width ?? 1) !== 1 || !!cf.mono_bass;
       return toggle("crossfeed", "Stereo image", !!cf?.enabled && shaping, shaping);
     }
-    case "dc":
-      return toggle("dc_block", "DC block", !!a.dc_block?.enabled, true);
     case "harmonics":
-      return toggle("harmonics", "Harmonics", !!a.harmonics?.enabled, true);
+      return toggle("harmonics", "Circuit Lab", !!a.harmonics?.enabled, true);
     case "pitch":
       return toggle("pitch", "Pitch", pitchActive(a.pitch), pitchCents(a.pitch) !== 0);
     case "tilt": {
@@ -194,7 +192,7 @@ export function levelText(ab: AbStatus): string {
       : o < 0
         ? `B is ${fmtDb(-o, 2, false)} dB louder, so B is cut ${fmtDb(-o, 2, false)} dB`
         : `B is ${fmtDb(o, 2, false)} dB quieter, so A is cut ${fmtDb(o, 2, false)} dB`;
-  return `${main} · headroom ${fmtDb(-ab.headroom_db, 2)} dB`;
+  return `${main} / headroom ${fmtDb(-ab.headroom_db, 2)} dB`;
 }
 
 /** "B was limited 3×", from the attributed overs, or null when there were none. */

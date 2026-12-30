@@ -21,14 +21,14 @@ function presetSub(p: PresetInfo, part?: PresetPart): string {
   if (part) return "";
   const parts = presetCovers(p);
   if (parts.length < PRESET_PARTS.length) return scopeText(parts);
-  return bandsText(p.bands) + (p.convolution > 0 ? ` · ${p.convolution} IR` : "");
+  return bandsText(p.bands) + (p.convolution > 0 ? ` / ${p.convolution} IR` : "");
 }
 
 /**
  * A preset picker. Without `part`: the global presets in the top bar, which
  * can hold any set of parts (ticked when saving). With `part`: the page's
  * own saved settings, in its header; loading one changes that part only.
- * The output part spans four pages (DC block, pitch, limiter, output): the
+ * The output part spans four pages (Codec, pitch, limiter, output): the
  * same picker shows on each, labelled "Output saved". A global preset picked
  * in the list first shows what it replaces and clears; it loads on Apply.
  */
@@ -130,7 +130,7 @@ export function PresetControl({ part }: { part?: PresetPart }) {
               ) : (
                 <>
                   <div className="label">{what}</div>
-                  {shared && <p className="note">DC block, pitch, limiter and output, saved together.</p>}
+                  {shared && <p className="note">Codec, pitch, limiter and output, saved together.</p>}
                   {presets.length === 0 && <p className="note">{part ? "Nothing saved for this page yet." : "No presets yet."}</p>}
                   {presets.map((p) => (
                     <button

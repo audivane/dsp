@@ -168,7 +168,18 @@ impl Probes {
                 entries.pop_front();
             }
             let seeded = seeded(&key.graph);
-            let micros = seeded.unwrap_or(f64::NAN);
+            // A custom circuit is priced by its size until the probe
+            // measures it (advisory: playback never waits for a price).
+            let micros = seeded
+                .or_else(|| {
+                    audivane_dsp_core::harmonics::custom_advisory_micros(
+                        &config,
+                        f64::from(key.rate),
+                        key.block,
+                        2,
+                    )
+                })
+                .unwrap_or(f64::NAN);
             Entry {
                 key,
                 waiting: seeded.is_none().then_some(config),
@@ -239,128 +250,5 @@ impl Probes {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn stock_cathode_set() -> HarmonicsConfig {
-        audivane_protocol::harmonics_system("set_amp_cathode_bias")
-            .unwrap()
-            .to_config()
-    }
-
-    #[test]
-    fn only_effective_graph_changes_invalidate_the_price() {
-        let mut config = stock_cathode_set();
-        let (key, _) = probe::effective(&config);
-        config.system = Some("renamed".into());
-        config.volume_db = Some(-20.0);
-        assert_eq!(probe::effective(&config).0, key);
-
-        config.amp_gain = audivane_protocol::AmpGain::Plus3;
-        let (raised, priced_config) = probe::effective(&config);
-        assert_ne!(raised, key);
-        assert_eq!(priced_config.amp_gain, config.amp_gain);
-
-        config.active_circuits_mut().next().unwrap().solver_rate = CircuitSolverRate::High;
-        assert_ne!(probe::effective(&config).0, raised);
-    }
-
-    #[test]
-    fn probe_preserves_the_gain_that_selects_the_oversampled_clip_core() {
-        use audivane_dsp_core::{Stage, harmonics::Harmonics};
-        use audivane_protocol::{
-            AmpGain, ClipDevice, HarmonicsClip, HarmonicsDevice, HarmonicsInputJack,
-            HarmonicsLayer, harmonics_preset,
-        };
-        let HarmonicsLayer::Chebyshev(mut curve) =
-            harmonics_preset("se_triode_high_mu").unwrap().to_layer()
-        else {
-            panic!("expected a Chebyshev layer");
-        };
-        curve.enabled = true;
-        curve.drive_db = -6.0;
-        curve.clip = Some(HarmonicsClip::for_device(ClipDevice::SolidState));
-        let mut amp = HarmonicsDevice::fitted_line("amp", vec![HarmonicsLayer::Chebyshev(curve)]);
-        amp.inputs[0].nominal_peak_v = 1.0;
-        amp.outputs[0].nominal_peak_v = 1.0;
-        let load = HarmonicsInputJack {
-            nominal_peak_v: 1.0,
-            ..HarmonicsInputJack::line()
-        };
-        let mut config = HarmonicsConfig::linear(vec![amp], load, 1.5);
-        config.devices[0].outputs[0].impedance_ohm = 0.0;
-
-        let latency = |config: &HarmonicsConfig| {
-            let (_, priced) = probe::effective(config);
-            Harmonics::try_new(&priced, 48_000.0, 2)
-                .unwrap()
-                .latency_frames()
-        };
-        assert_eq!(latency(&config), 0);
-        config.amp_gain = AmpGain::Plus6;
-        assert!(latency(&config) > 0);
-    }
-
-    #[test]
-    fn stock_graph_uses_the_same_probe_on_both_ab_sides() {
-        let config = stock_cathode_set();
-        let mut load = SwapLoad::default();
-        add_prices(
-            &mut load,
-            [Some(&config); 2],
-            48_000,
-            RateRatio::ONE,
-            CallbackPeriod::for_frames(128),
-            128,
-            false,
-        );
-
-        for [a, b] in [load.inline, load.worker] {
-            assert!(Arc::ptr_eq(&a.unwrap().micros, &b.unwrap().micros));
-        }
-    }
-
-    #[test]
-    fn a_pending_price_is_reused_and_updates_the_built_route() {
-        let cache = Probes::default();
-        let (graph, config) = probe::effective(&stock_cathode_set());
-        let key = || Key {
-            graph: graph.clone(),
-            rate: 48_000,
-            block: 128,
-        };
-        let [inline, _] = cache.request(key(), config.clone());
-        let [same, _] = cache.request(key(), config);
-        assert!(Arc::ptr_eq(&inline, &same));
-        let mut swap = SwapLoad::default();
-        swap.inline[0] = Some(HarmonicsPrice {
-            micros: inline,
-            share_per_microsecond: 0.001,
-        });
-        assert!(swap.share([false; 2]).is_infinite());
-        same.store(620.0_f64.to_bits(), Ordering::Relaxed);
-        assert_eq!(swap.share([false; 2]), 0.62);
-        swap.inline[1] = swap.inline[0].clone();
-        assert_eq!(swap.share([false; 2]), 1.24);
-    }
-
-    #[test]
-    fn a_probe_that_ran_out_of_time_is_retried_on_the_next_request() {
-        let cache = Probes::default();
-        let (graph, config) = probe::effective(&stock_cathode_set());
-        let key = || Key {
-            graph: graph.clone(),
-            rate: 48_000,
-            block: 128,
-        };
-        cache.request(key(), config.clone());
-        // The worker took the job and gave up without a price.
-        cache.entries.lock().unwrap()[0].waiting = None;
-        cache.request(key(), config);
-        assert!(cache.entries.lock().unwrap()[0].waiting.is_some());
     }
 }

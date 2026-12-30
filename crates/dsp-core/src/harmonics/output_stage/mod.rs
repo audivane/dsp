@@ -128,7 +128,7 @@ pub const MAX_POLES: usize = 24;
 const TAPS: usize = 5;
 /// States below this are flushed to 0 at the end of a block (2^-100), so a
 /// tail decaying after silence never enters subnormals.
-const FLUSH_BELOW: f64 = 7.888_609_052_210_118e-31;
+const FLUSH_BELOW: f64 = crate::FLUSH_BELOW_2_POW_MINUS_100;
 /// The band the normalisation averages over, Hz.
 const NORM_LO_HZ: f64 = 200.0;
 const NORM_HI_HZ: f64 = 5_000.0;
@@ -136,8 +136,6 @@ const NORM_HI_HZ: f64 = 5_000.0;
 pub const READOUT_POINTS: usize = 200;
 const READOUT_LO_HZ: f64 = 10.0;
 const READOUT_HI_HZ: f64 = 40_000.0;
-
-// ------------------------------------------------------------------ load
 
 /// A load's impedance on log frequency (module docs, "Load").
 #[derive(Clone, Debug)]
@@ -349,8 +347,6 @@ fn interval(x: &[f64], t: f64) -> usize {
     }
 }
 
-// --------------------------------------------------------------- network
-
 /// The output network into its load, normalised (module docs, "Network").
 #[derive(Clone, Debug)]
 pub struct Response {
@@ -485,8 +481,6 @@ impl Response {
         (z > 1e-12 * self.nominal_ohm).then(|| self.nominal_ohm / z)
     }
 }
-
-// ------------------------------------------------------------ the filter
 
 /// One biquad of a pole pair: `(b0 + b1 z⁻¹) / (1 + a1 z⁻¹ + a2 z⁻²)`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -691,8 +685,6 @@ impl OutputFilter {
     }
 }
 
-// ---------------------------------------------------------------- caches
-
 /// Analog models by stage (the response does not depend on the rate).
 static MODELS: Mutex<Lru<String, Arc<Analog>>> = Mutex::new(Lru::new(16));
 /// Realised filters by stage and rate.
@@ -763,8 +755,6 @@ pub(crate) fn clear_cache() {
     lock(&MODELS).clear();
     lock(&FILTERS).clear();
 }
-
-// ------------------------------------------------------------ the runtime
 
 /// The output filter with per-channel state, as the harmonics stage runs
 /// it.

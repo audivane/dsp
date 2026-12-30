@@ -17,10 +17,12 @@ default-members = [
     "crates/io-win",
     "crates/platform",
     "crates/protocol",
+    "crates/stems",
+    "crates/web-firewall",
 ]
 
 [workspace.package]
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 authors = ["Triet"]
@@ -35,7 +37,10 @@ audivane-io-alsa = { path = "crates/io-alsa" }
 audivane-io-core = { path = "crates/io-core" }
 audivane-io-wasapi = { path = "crates/io-wasapi" }
 audivane-io-win = { path = "crates/io-win" }
+audivane-io-web = { path = "crates/io-web" }
 audivane-platform = { path = "crates/platform" }
+audivane-stems = { path = "crates/stems" }
+audivane-web-firewall = { path = "crates/web-firewall" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 rustfft = "6"

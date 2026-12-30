@@ -1,8 +1,7 @@
 //! The master's commands and known steps: the log replay, restarts and the
 //! skips that move the read point.
 
-use super::super::num::fixed;
-use super::{FollowerRt, STAGE_FRAMES, STARVED_S};
+use super::{FollowerRt, STAGE_FRAMES, STARVED_S, fixed};
 use crate::engine::tee::{LOG_LEN, LogRead, LoggedCommand, VsCommand};
 use audivane_dsp_core::time::drift::{EPS_MAX, FRAME};
 use audivane_dsp_core::time::varispeed::MAX_SPEED;

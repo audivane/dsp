@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Check the full DSP core for the browser target: build and Clippy for
+# wasm32-wasip1-threads on pinned nightly.
+#
+#   tools/check-wasi-core
+#
+# The target spec already enables +atomics, +bulk-memory and +mutable-globals
+# and rust-lld links shared memory (--shared-memory), so no extra RUSTFLAGS
+# are needed. Pitch and tempo use the Rust Signalsmith port (time/stretch) on
+# every target, so no C++ toolchain is involved.
+set -euo pipefail
+
+cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+
+toolchain=${WASI_CORE_TOOLCHAIN:-nightly-2026-11-22}
+target=wasm32-wasip1-threads
+package=audivane-dsp-core
+
+echo "check-wasi-core: build ($toolchain, $target)"
+cargo "+$toolchain" build -p "$package" --target "$target"
+
+echo "check-wasi-core: clippy ($toolchain, $target)"
+# Nightly 1.102's Clippy flags seven pre-existing `bool::then(|| ..)` sites in
+# untouched code (`clippy::unnecessary_lazy_evaluations`); stable's Clippy
+# does not. Allow that one lint so the rest of the crate is checked.
+cargo "+$toolchain" clippy -p "$package" --target "$target" -- \
+    -D warnings -A clippy::unnecessary_lazy_evaluations
+
+echo "check-wasi-core: ok"

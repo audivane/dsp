@@ -2,7 +2,7 @@
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Audivane DSP",
   "mainBinaryName": "audivane-dsp-ui",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "identifier": "com.audivane.dsp",
   "build": {
     "frontendDist": "../dist",
@@ -19,7 +19,7 @@
         "title": "Audivane DSP",
         "width": 1440,
         "height": 900,
-        "minWidth": 900,
+        "minWidth": 480,
         "minHeight": 600,
         "resizable": true,
         "center": true

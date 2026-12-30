@@ -83,6 +83,38 @@ fn filter_only(old: &EngineConfig, next: &EngineConfig) -> bool {
 }
 
 impl Service {
+    pub(super) fn set_speaker(
+        &self,
+        mut speaker: Option<audivane_protocol::SpeakerConfig>,
+    ) -> Result<(), RpcError> {
+        let _slot = self.chain_edit.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = &mut speaker {
+            // Keep the trusted provenance for gains and bypass. The builder
+            // checks the actual file against it before playback. Reselecting
+            // or enabling a profile resolves the destination afresh.
+            if let Some(old) = self.config().chain.speaker
+                && ((!s.enabled && old.path == s.path)
+                    || crate::engine::speaker::gain_edit(&old, s))
+            {
+                s.compensated = old.compensated;
+            } else {
+                crate::engine::speaker::resolve(s).map_err(invalid_params)?;
+            }
+        }
+        let mutation = self.lock_mutation();
+        if speaker.as_ref().is_some_and(|s| s.enabled) && self.config().chain.speaker == speaker {
+            // An identical edit normally takes the levels-only shortcut.
+            // Reselecting a file explicitly requests fresh coefficients and state.
+            self.edit_locked_kind(|_| {}, None, ApplyKind::SpeakerReload, |_| {})?;
+        } else {
+            self.edit_chain_held(mutation, |cfg| {
+                cfg.chain.speaker = speaker;
+                Ok(None)
+            })?;
+        }
+        Ok(())
+    }
+
     /// A targeted filter edit can build off the service and builder locks.
     /// Take the build slot before reading the config so a waiting edit starts
     /// from the preceding edit's result.
@@ -104,6 +136,16 @@ impl Service {
     ) -> Result<Vec<ConvWarning>, RpcError> {
         let _build_slot = self.chain_edit.lock().unwrap_or_else(|e| e.into_inner());
         let mutation = self.lock_mutation();
+        self.edit_chain_held(mutation, edit)
+    }
+
+    /// [`Self::edit_chain_with_presets`] for a caller that holds the build
+    /// slot and passes its mutation guard.
+    pub(super) fn edit_chain_held(
+        &self,
+        mutation: Mutation<'_>,
+        edit: impl FnOnce(&mut EngineConfig) -> Result<Option<PresetChange>, RpcError>,
+    ) -> Result<Vec<ConvWarning>, RpcError> {
         let old = self.config();
         let mut raw = old.clone();
         let preset = edit(&mut raw)?;
@@ -168,6 +210,24 @@ impl Service {
         loop {
             let mutation = self.lock_mutation();
             let (old, next, context) = prepare()?;
+            // A full config or explicit B patch can resend the profile path
+            // with a gain edit. Only a reselection may change its destination.
+            for (before, after) in std::iter::once((&old.chain, &next.chain)).chain(
+                old.ab
+                    .as_ref()
+                    .zip(next.ab.as_ref())
+                    .map(|(a, b)| (&a.chain_b, &b.chain_b)),
+            ) {
+                if let (Some(prev), Some(s)) = (&before.speaker, &after.speaker)
+                    && s.enabled
+                    && crate::engine::speaker::gain_edit(prev, s)
+                    && prev.compensated != s.compensated
+                {
+                    return Err(invalid_params(
+                        "Speaker Lab destination changed. Select the profile again.",
+                    ));
+                }
+            }
             if !filter_only(&old, &next) || self.can_ramp_ab_offset(&old, &next) {
                 return finish(&old, next, context, Landing::Full);
             }

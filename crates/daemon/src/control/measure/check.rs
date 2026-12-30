@@ -1,6 +1,7 @@
 //! The request checked against the config and the file: what plays where.
 
 use super::registry::RunFailure;
+use crate::control::device_identity::{endpoints::is_endpoint_id, same_output};
 use crate::engine::measure::OutputPairGuard;
 use audivane_protocol::ipc::{
     EngineConfig, MeasureChain, MeasureErrorCode, MeasureErrorReason, MeasurePlayRequest,
@@ -45,7 +46,8 @@ pub(super) fn output_pair_guard(
     let mut followers = BTreeMap::new();
     for (follower, _) in routes {
         let device = follower.as_deref().unwrap_or(master);
-        let pair = pairs.remove(device).ok_or_else(|| {
+        let key = pairs.keys().find(|k| same_output(k, device)).cloned();
+        let pair = key.and_then(|k| pairs.remove(&k)).ok_or_else(|| {
             RunFailure::precondition(
                 MeasureErrorReason::OutputPair,
                 format!("no confirmed physical output pair for routed device {device}"),
@@ -72,6 +74,7 @@ pub(super) fn check_request(
     cfg: &EngineConfig,
     endpoint_id: Option<&str>,
     channels: usize,
+    guarded: bool,
     wav: &Wav,
 ) -> Result<DeviceRoutes, RunFailure> {
     let invalid = |msg: String| RunFailure::invalid(MeasureErrorCode::InvalidParams, msg);
@@ -96,7 +99,9 @@ pub(super) fn check_request(
     let mut routes: Vec<Route> = Vec::new();
     for (i, r) in req.routes.iter().enumerate() {
         let device = r.device.trim();
-        let follower = if device == "master" || device == cfg.device || endpoint_id == Some(device)
+        let follower = if device == "master"
+            || same_output(device, &cfg.device)
+            || endpoint_id.is_some_and(|id| same_output(id, device))
         {
             None
         } else if let Some((slot, f)) = cfg
@@ -104,7 +109,7 @@ pub(super) fn check_request(
             .followers
             .iter()
             .enumerate()
-            .find(|(_, f)| f.device == device)
+            .find(|(_, f)| same_output(&f.device, device))
         {
             if slot >= cfg.outputs.playing().len() {
                 return Err(route(format!(
@@ -117,6 +122,14 @@ pub(super) fn check_request(
                 )));
             }
             Some(f.device.clone())
+        } else if guarded && is_endpoint_id(device) {
+            let open = endpoint_id.unwrap_or(&cfg.device);
+            return Err(RunFailure::precondition(
+                MeasureErrorReason::OutputPair,
+                format!(
+                    "measure_play: routes[{i}]: output endpoint {device} does not match the open output ({open})"
+                ),
+            ));
         } else {
             return Err(route(format!(
                 "measure_play: routes[{i}]: {device} is neither the main device ({}) nor a follower",

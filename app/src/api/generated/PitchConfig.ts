@@ -28,4 +28,10 @@ target_hz?: number | null,
 /**
  * Quality preset.
  */
-quality: PitchQuality, };
+quality: PitchQuality, 
+/**
+ * Keep the spectral envelope (formants, a voice's character) where it
+ * was while the pitch moves. Costs some CPU (about a sixth more on
+ * average; the worst callback is unchanged).
+ */
+preserve_formants: boolean, };

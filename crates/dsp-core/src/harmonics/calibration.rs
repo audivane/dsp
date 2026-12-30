@@ -93,12 +93,13 @@ pub fn power_amp(config: &HarmonicsConfig) -> Option<usize> {
 }
 
 /// The system as the rules measure it: on, the knob fully up, Gain 0 and
-/// no amp protection.
+/// no amp protection or independent output compensation.
 fn as_measured(config: &HarmonicsConfig) -> HarmonicsConfig {
     let mut c = config.clone();
     c.enabled = true;
     c.volume_db = Some(0.0);
     c.amp_gain = AmpGain::Unity;
+    c.post_gain_db = 0.0;
     c.amp_protection = AmpProtection::Off;
     c
 }
@@ -140,6 +141,7 @@ pub fn load_level_with_gain_db(
     gain_db: f64,
 ) -> Result<f64, HarmonicsError> {
     let mut stage = Harmonics::try_new(&as_measured(config), rate, 1)?;
+    stage.detach_measurement();
     stage.set_load_calibration_db(gain_db, rate);
     let quiet = db_to_lin(crate::harmonics::SMALL_SIGNAL_KNOB_DB);
     let input: Vec<f64> = crate::level::loudness::stage_loudness_reference_at(rate)
@@ -150,9 +152,11 @@ pub fn load_level_with_gain_db(
     for chunk in output.chunks_mut(4_096) {
         stage.process(&mut [chunk]);
     }
-    Ok(crate::level::loudness::stage_level_change_at(
-        &input, &output, rate,
-    ))
+    if let Some(reason) = stage.measurement_failure(&output) {
+        return Err(HarmonicsError::Circuit(reason));
+    }
+    crate::level::loudness::stage_level_change_at(&input, &output, rate)
+        .ok_or_else(|| HarmonicsError::Circuit("No measurable output level".into()))
 }
 
 /// A steady `freq_hz` tone's RMS level through the path against its input,
@@ -167,6 +171,7 @@ pub fn tone_level_db(
     freq_hz: f64,
 ) -> Result<f64, HarmonicsError> {
     let mut stage = Harmonics::try_new(&as_measured(config), rate, 1)?;
+    stage.detach_measurement();
     stage.set_load_calibration_db(gain_db, rate);
     let amp = db_to_lin(crate::harmonics::SMALL_SIGNAL_KNOB_DB);
     let n = rate as usize;

@@ -2,8 +2,6 @@
 
 use super::*;
 
-// ---------------------------------------------------------------- config
-
 /// Everything the daemon persists (`$XDG_CONFIG_HOME/audivane-dsp/config.json`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
@@ -29,6 +27,10 @@ pub struct EngineConfig {
     pub formats: Vec<SampleFormat>,
     #[serde(default = "yes")]
     pub dsp_enabled: bool,
+    /// Machine-local opt-in, independent of any preset's Expert request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub custom_circuit_expert: bool,
     /// Chain A (the normal chain).
     #[serde(default)]
     pub chain: ChainConfig,
@@ -52,8 +54,13 @@ pub struct EngineConfig {
     /// Target buffer duration in 48 kHz frames. At the graph rate the
     /// engine requests the nearest power of two in frames. Larger = more
     /// efficient long filters, more latency.
-    #[serde(default = "default_quantum")]
+    #[serde(default = "legacy_quantum")]
     pub quantum: u32,
+    /// Main ALSA output queue depth. Two periods prioritize latency, three
+    /// allow more scheduling margin. Independent of extra output buffers.
+    #[serde(default = "default_alsa_periods")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<u32>", optional))]
+    pub alsa_periods: u32,
     #[serde(default)]
     pub routing: RoutingMode,
     #[serde(default)]
@@ -62,6 +69,10 @@ pub struct EngineConfig {
     /// both A/B sides).
     #[serde(default)]
     pub varispeed: VarispeedConfig,
+    /// Stem playback: one shared separation and remix before the chains
+    /// (off by default; not part of presets).
+    #[serde(default, skip_serializing_if = "is_default_stems")]
+    pub stems: StemsConfig,
     /// What the music does while the output device is gone (unplugged).
     #[serde(default)]
     pub device_lost: DeviceLostAction,
@@ -400,15 +411,18 @@ impl Default for EngineConfig {
             output_channels: None,
             formats: default_formats(),
             dsp_enabled: true,
+            custom_circuit_expert: false,
             chain: ChainConfig::default(),
             active_preset: None,
             active_part_presets: Default::default(),
             ab: None,
             rate: RatePolicy::default(),
-            quantum: default_quantum(),
+            quantum: DEFAULT_QUANTUM,
+            alsa_periods: DEFAULT_ALSA_PERIODS,
             routing: RoutingMode::default(),
             volume: VolumeConfig::default(),
             varispeed: VarispeedConfig::default(),
+            stems: StemsConfig::default(),
             device_lost: DeviceLostAction::default(),
             outputs: OutputsConfig::default(),
             follower_upsampler: None,
@@ -441,7 +455,19 @@ pub const MIN_QUANTUM: u32 = 32;
 /// Maximum PipeWire graph quantum accepted by control validation and the engine.
 pub const MAX_QUANTUM: u32 = 8192;
 
-fn default_quantum() -> u32 {
+fn is_default_stems(s: &StemsConfig) -> bool {
+    *s == StemsConfig::default()
+}
+
+/// Fresh engine defaults. Preserve the old duration for saved partial configs.
+pub const DEFAULT_QUANTUM: u32 = 256;
+pub const DEFAULT_ALSA_PERIODS: u32 = 3;
+
+fn default_alsa_periods() -> u32 {
+    DEFAULT_ALSA_PERIODS
+}
+
+fn legacy_quantum() -> u32 {
     1024
 }
 /// `skip_serializing_if`: a flag that is on at its default (`true`) stays
@@ -504,7 +530,6 @@ pub enum BypassResampler {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct BypassResamplerStatus {
-    /// The configured mode.
     pub mode: BypassResampler,
     /// The engine converts the rate right now (Direct or DSP off, at a
     /// ratio other than x1).

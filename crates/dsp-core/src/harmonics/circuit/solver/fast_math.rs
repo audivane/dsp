@@ -4,6 +4,8 @@
 use crate::math::simd::Simd4;
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 
+pub(in crate::harmonics::circuit) const JUNCTION_CUTOFF: f64 = -36.0;
+
 pub(in crate::harmonics::circuit) trait Number:
     Copy
     + Add<Output = Self>
@@ -311,7 +313,7 @@ impl Number for f64 {
     #[inline]
     fn junction(is: f64, nvt: f64, v: Self) -> (Self, Self) {
         let x = v / nvt;
-        if x < -36.0 {
+        if x < JUNCTION_CUTOFF {
             (-is, 0.0)
         } else if x < 40.0 {
             let e = is * exp(x);
@@ -467,7 +469,7 @@ impl Number for Simd4 {
     #[inline(always)]
     fn junction(is: Self, nvt: Self, v: Self) -> (Self, Self) {
         let x = v / nvt;
-        let cutoff = x.lt(Simd4::splat(-36.0));
+        let cutoff = x.lt(Simd4::splat(JUNCTION_CUTOFF));
         if cutoff.all() {
             return (-is, Simd4::ZERO);
         }

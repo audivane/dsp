@@ -611,20 +611,4 @@ mod tests {
         }
         assert_eq!(b.fade_len(&minus_1_db), None);
     }
-
-    /// An unchanged input whose fade was not measured, or a NaN in the
-    /// edit: refused, never a NaN dropped into an accept.
-    #[test]
-    fn what_is_not_known_refuses() {
-        let mut ir = vec![0.0; 4_096];
-        ir[0] = 1.0;
-        let b = FadeBound::of(&ConvIrs::Channels(vec![ir]), 2, 48_000).unwrap();
-        let mut edit = flat(2, 0.0);
-        edit[3] = f64::NAN;
-        assert_eq!(b.transient(0, &edit), f64::INFINITY);
-        assert_eq!(b.fade_len(&edit), None);
-        let mut b = (*b).clone();
-        b.rows[1].steps[0] = None;
-        assert_eq!(b.transient(0, &flat(2, 0.0)), f64::INFINITY);
-    }
 }

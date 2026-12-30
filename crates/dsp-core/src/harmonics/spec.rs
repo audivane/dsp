@@ -11,9 +11,8 @@ use std::fmt;
 
 pub(crate) const DC_BLOCK_HZ: f64 = 5.0;
 /// The DC blocker's state is flushed to zero below this (2^-100, about
-/// -602 dB, as `crate::eq::dc_block` and `crate::harmonics::layer::flux`), so a decaying tail
-/// never enters subnormals.
-pub(super) const DC_FLUSH_BELOW: f64 = 7.888_609_052_210_118e-31;
+/// -602 dB), so a decaying tail never enters subnormals.
+pub(super) const DC_FLUSH_BELOW: f64 = crate::FLUSH_BELOW_2_POW_MINUS_100;
 /// Grid cells for the certified extremum search.
 pub(super) const GRID: usize = 4096;
 /// Samples per block when per-layer kinds run: the bank's output and the

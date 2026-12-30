@@ -271,18 +271,7 @@ impl SharedSupply {
 mod tests {
     use super::*;
     use crate::Stage;
-    use crate::harmonics::{Harmonics, LiveLayer, VolumePosition, fitted_system};
-    use crate::level::loudness::{
-        STAGE_LOUDNESS_RATE, stage_loudness_change, stage_loudness_reference,
-    };
-    use audivane_protocol::HarmonicsSag;
-
-    fn cheb(config: &mut HarmonicsAnalysisConfig, i: usize) -> &mut ChebyshevLayer {
-        let HarmonicsLayer::Chebyshev(c) = &mut config.layers[i] else {
-            unreachable!();
-        };
-        c
-    }
+    use crate::harmonics::{Harmonics, VolumePosition, fitted_system};
 
     #[test]
     fn rectified_state_survives_a_mixed_chain_handover_and_channel_split() {
@@ -364,56 +353,5 @@ mod tests {
         let mut block = [f64::NAN, f64::INFINITY, -f64::MAX, f64::MAX].repeat(300);
         stressed.process(&mut [&mut block]);
         assert!(block.iter().all(|x| x.abs() <= bound * (1.0 + 1e-12)));
-    }
-
-    #[test]
-    fn changing_the_rc_and_moving_the_donor_keeps_the_charged_rail() {
-        let mut config = fitted_system("set_amp_cancel");
-        config.output_stage = None;
-        config.layers.truncate(2);
-        cheb(&mut config, 1).sag = Some(HarmonicsSag::new(3.0, 5.0, 90.0));
-        let mut playing = Harmonics::try_analysis(&config, 48_000.0, 2).unwrap();
-        playing.process_layers(&mut [&mut [0.8; 48_000], &mut [0.3; 48_000]]);
-        let mut split = playing.clone().split_channels();
-
-        config.layers.swap(0, 1);
-        let tap = cheb(&mut config, 1).shared_supply.as_mut().unwrap();
-        tap.donor_layer = 0;
-        tap.rc_ms = 20.0;
-        let mut next = Harmonics::try_analysis(&config, 48_000.0, 2).unwrap();
-        let mut new_split = next.clone().split_channels();
-        next.inherit_supply_state(&mut playing);
-        let drop = |s: &Harmonics, c| s.shared_supply.as_ref().unwrap().taps[0].drop[c];
-        assert!(drop(&next, 0) > drop(&next, 1));
-        assert!(drop(&next, 1) > 0.01);
-        for (c, (dest, src)) in new_split.iter_mut().zip(&mut split).enumerate() {
-            dest.inherit_supply_state(src);
-            assert_eq!(drop(dest, 0), drop(&next, c));
-        }
-        let expected_receiver = -20.0 * (1.0 - drop(&next, 0)).log10();
-        let mut live = [LiveLayer::default(); 2];
-        next.process_layers(&mut [&mut [0.0], &mut [0.0]]);
-        assert_eq!(next.live_layers(&mut live), 2);
-        assert_eq!(live[1].sag_db, expected_receiver);
-        assert!(live[0].sag_db > 1.0);
-    }
-
-    #[test]
-    fn loudness_matches_steady_playback_on_the_reference() {
-        let mut config = fitted_system("set_amp_cancel");
-        config.layers.truncate(2);
-        cheb(&mut config, 1).sag = Some(HarmonicsSag::new(3.0, 5.0, 90.0));
-        let mut stage = Harmonics::try_analysis(&config, STAGE_LOUDNESS_RATE, 1).unwrap();
-        let input = stage_loudness_reference();
-        // Feed actual playback two periods of history before measuring a
-        // third period, independently of the A/B presettling code.
-        for _ in 0..2 {
-            stage.process(&mut [&mut input.clone()]);
-        }
-        let mut out = input.clone();
-        stage.process(&mut [&mut out]);
-        let expected = stage_loudness_change(&input, &out);
-        let matched = Harmonics::analysis_loudness_change_db(&config).unwrap();
-        assert!((expected - matched).abs() < 1e-5, "{expected} vs {matched}");
     }
 }

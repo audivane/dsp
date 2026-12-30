@@ -27,19 +27,32 @@
 //! Production uses the kernel driver on Windows.
 
 pub mod endpoint;
+#[cfg(not(target_family = "wasm"))]
 pub mod feed;
 pub mod hold;
 pub mod soft;
 pub mod system;
 pub mod tap;
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "Windows endpoint multiplexer; compiled on all targets for the shared Driver and tests"
+    )
+)]
 mod composite;
 mod control;
 mod driver;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 mod driver_state;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "Windows player output endpoints; the mapping core is unit-tested on Linux"
+    )
+)]
 mod player_out;
 mod rt;
 mod shared;

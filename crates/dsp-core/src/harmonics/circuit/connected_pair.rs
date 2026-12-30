@@ -306,6 +306,9 @@ pub(crate) struct Amp {
     turns_ratio: f64,
     servo_tau: Option<f64>,
     v_prev: f64,
+    /// Output the jack between the stages instead of the amp's terminal
+    /// (a trace that ends at the line stage, [`Self::tap_jack`]).
+    jack_tap: bool,
     pub source_scale: f64,
     pub y: f64,
     pub stats: Stats,
@@ -447,6 +450,7 @@ impl Amp {
             out_scale,
             turns_ratio: n2.sqrt(),
             servo_tau: circuit.servo_tau,
+            jack_tap: false,
             source_scale: line.source_scale,
             v_prev: 0.0,
             stats: Stats::default(),
@@ -555,7 +559,7 @@ impl Amp {
         if ok {
             self.state.advance_servo(h * lag as f64, self.servo_tau);
             self.v_prev = volts;
-            let y = self.state.out[OUT] * self.out_scale;
+            let y = self.output();
             if y.is_finite() {
                 self.y = y;
                 return (Some(y), used);
@@ -592,6 +596,26 @@ impl Amp {
             self.stats.record_substeps(m);
         }
         (used, divisions.is_some())
+    }
+
+    /// The calibrated output: the amp's terminal, or the jack's volts
+    /// over the terminal reference ([`Self::jack_calibration`]) when tapped.
+    #[inline]
+    fn output(&self) -> f64 {
+        if self.jack_tap {
+            self.state.out[JACK] * self.out_scale * self.turns_ratio
+        } else {
+            self.state.out[OUT] * self.out_scale
+        }
+    }
+
+    /// Output the line stage's jack, loaded by the amp's input as it
+    /// plays, in place of the amp's terminal. The solve is unchanged; with
+    /// the output calibrated at [`Self::jack_calibration`] the stage reads
+    /// the jack's volts.
+    pub(super) fn tap_jack(&mut self) {
+        self.jack_tap = true;
+        self.y = self.output();
     }
 
     #[cfg(test)]

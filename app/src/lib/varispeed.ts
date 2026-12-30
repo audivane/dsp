@@ -63,7 +63,7 @@ export function fmtSemitones(speed: number): string {
 
 /** The readout: "+2.0 % · +0.34 st", or with Keep pitch "+2.0 % · pitch held". */
 export function speedReadout(speed: number, keepPitch: boolean): string {
-  return `${fmtSpeedPercent(speed)} · ${keepPitch ? "pitch held" : fmtSemitones(speed)}`;
+  return `${fmtSpeedPercent(speed)} / ${keepPitch ? "pitch held" : fmtSemitones(speed)}`;
 }
 
 /** Why the speed is capped or held, in plain words, or null when it is not. */
@@ -82,7 +82,7 @@ export function varispeedNote(s: VarispeedStatus | null | undefined): string | n
   switch (s.cap_reason) {
     case "period_quantum":
     case "quantum_too_small":
-      return `The buffer size (quantum) is too small for this speed: capped at ${limit}. A larger quantum allows more.`;
+      return `Speed is capped at ${limit}. Choose a larger processing block to go faster.`;
     case "ring_size":
       return `The engine's buffer is too small for this speed: capped at ${limit}.`;
     default:

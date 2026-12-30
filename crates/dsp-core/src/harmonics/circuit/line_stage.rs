@@ -25,8 +25,8 @@
 //!
 //! The defaults ([`audivane_protocol::circuit::LINE_STAGE_REFERENCE`],
 //! [`audivane_protocol::circuit::OTL_REFERENCE`]) are the reference
-//! circuits of `examples/harm_circuit_pp_triode_otl/line.rs`: the
-//! medium-mu line stage (250 V, 22 k plate, 1.47 k cathode, 2.2 uF into
+//! circuits: the medium-mu line stage (250 V, 22 k plate, 1.47 k cathode,
+//! 2.2 uF into
 //! 100 k) and the OTL (100 k plate, bypassed 1.59 k cathode, mu-2 follower
 //! at 135 V and -45 V, 1000 uF into the headphones).
 
@@ -51,8 +51,6 @@ const P_FP: usize = 3;
 /// Output rows.
 const O_TAP: usize = 0;
 const O_GRID: usize = 1;
-#[cfg_attr(not(test), allow(dead_code, reason = "a diagnostic readout row"))]
-const O_CATHODE: usize = 2;
 const O_BPLUS: usize = 3;
 const O_DRAW: usize = 4;
 const O_COUNT: usize = 5;
@@ -83,7 +81,7 @@ const BLEEDER: f64 = 220e3;
 /// The follower's tube: a low-mu (about 2) regulator triode, the reference
 /// OTL's, its current law the archetypes' (Koren, grid current as
 /// [`crate::harmonics::circuit::devices`]).
-const FOLLOWER: Koren = Koren {
+pub(in crate::harmonics::circuit) const FOLLOWER: Koren = Koren {
     mu: 2.0,
     ex: 1.4,
     kg1: 1400.0,
@@ -174,7 +172,6 @@ impl Nonlinear for Devices {
 
 /// The operating point and derived element values.
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code, reason = "readouts and tests: the settled operating point")]
 pub struct Values {
     /// The voltage stage's plate current, A.
     pub iq_stage: f64,
@@ -185,7 +182,8 @@ pub struct Values {
     /// The follower's plate current, A (0: no follower).
     pub iq_follower: f64,
     /// Its cathode's voltage above ground, V (0: no follower).
-    pub vk_follower: f64,
+    #[cfg(test)]
+    vk_follower: f64,
     /// Its cathode resistor, ohm (0: no follower).
     pub rk_follower: f64,
     /// The main B+ (the follower's plate, else the voltage stage's rail),
@@ -311,7 +309,7 @@ impl Values {
                 vp_stage
             ));
         }
-        let (iq_follower, vk_follower, rk_follower, bplus) = match c.follower {
+        let (iq_follower, _vk_follower, rk_follower, bplus) = match c.follower {
             Some(f) => {
                 let (iq, vk) = if let Some(ohm) = f.cathode_ohm {
                     let (mut low, mut high) = (0.0, 1.0);
@@ -372,7 +370,8 @@ impl Values {
             vk_stage,
             vp_stage,
             iq_follower,
-            vk_follower,
+            #[cfg(test)]
+            vk_follower: _vk_follower,
             rk_follower,
             bplus,
             e_src,
@@ -1132,27 +1131,10 @@ mod tests {
     use audivane_protocol::LoadRef;
     use audivane_protocol::circuit::{LINE_STAGE_REFERENCE, OTL_REFERENCE};
 
+    const O_CATHODE: usize = 2;
+
     fn load(id: &str) -> Load {
         Load::from_ref(&LoadRef::Archetype { id: id.into() }).unwrap()
-    }
-
-    /// A gain tube swap brings the tube's plate and cathode resistors: an
-    /// operating point for every tube, with and without the follower.
-    #[test]
-    fn a_tube_swap_holds_an_operating_point() {
-        use audivane_protocol::circuit::TriodeType;
-        for c in [LINE_STAGE_REFERENCE, OTL_REFERENCE] {
-            for tube in [
-                TriodeType::HighMu,
-                TriodeType::MediumMu,
-                TriodeType::LowMuPower,
-            ] {
-                let swapped = c.with_tube(tube);
-                assert!(swapped.validate().is_ok(), "{tube:?}");
-                let point = Values::new(&swapped);
-                assert!(point.is_ok(), "{tube:?}: {:?}", point.err());
-            }
-        }
     }
 
     /// The operating points settle where the values say.
@@ -1163,16 +1145,6 @@ mod tests {
             (OTL_REFERENCE, "headphone_dynamic_300"),
         ] {
             let a = Amp::new(&c, &load(l), 192_000.0).unwrap();
-            println!(
-                "iq {:.3} mA, Vk {:.2} V, Vp {:.1} V, follower {:.1} mA at {:.1} V, B+ {:.1} V",
-                a.vals.iq_stage * 1e3,
-                a.vals.vk_stage,
-                a.vals.vp_stage,
-                a.vals.iq_follower * 1e3,
-                a.vals.vk_follower,
-                a.vals.bplus
-            );
-            // The DC operating point from the netlist at rest matches.
             assert!((a.out[O_CATHODE] - a.vals.vk_follower.max(a.vals.vk_stage)).abs() < 1.0);
             assert!((a.out[O_BPLUS] - a.vals.bplus).abs() < 1.0);
         }

@@ -39,3 +39,25 @@
 .followers-scope.muted { color: var(--fg); }
 .follower-state { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; min-width: 0; flex-wrap: wrap; }
 .follower-pending { font-size: 11.5px; color: var(--faint); white-space: nowrap; }
+
+/* "Also play on" in the compact layout: no indents, so delay and volume get
+   the full width; each label sits over its slider. The name row (state
+   chip, delete) stays as it is. */
+.app.compact :is(.follower-ctl, .follower-eq, .follower-fresh) { padding-left: 0; }
+.app.compact .follower-ctl { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.app.compact .follower-ctl > .k { justify-self: start; }
+.app.compact .follower-ctl > .vslider { display: flex; width: 100%; }
+.app.compact .follower-ctl .vslider-track { flex: 1; min-width: 0; }
+.app.compact .follower-ctl .vslider input[type="range"] { width: 100%; }
+.app.compact .follower-ctl > .check { margin-top: 4px; }
+.app.compact .follower-head { gap: 8px; }
+.app.compact .follower-fresh .btn { white-space: normal; text-align: left; }
+@media (pointer: coarse) {
+  .app:is(.compact, .medium) .follower-head { grid-template-columns: 40px minmax(0, 1fr) auto auto; }
+  .app:is(.compact, .medium) .follower-head :is(.pwr, .icon-btn) { width: 40px; height: 40px; }
+  .app:is(.compact, .medium) .follower-ctl .check input { width: 22px; height: 22px; }
+  .app:is(.compact, .medium) .default-rate select { min-height: 40px; }
+  .app:is(.compact, .medium) .rate-chip { height: 40px; padding: 0 12px; }
+}
+/* The default rate select under the chips (compact and medium). */
+.default-rate { flex-basis: 100%; max-width: max-content; }

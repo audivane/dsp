@@ -7,6 +7,7 @@ import { store } from "../../store/store";
 
 type Feedback = {
   device: string;
+  review?: { apply: () => void; seconds: number; config: HarmonicsConfig };
   phase?: HarmonicsFitPhase | "applying";
   result?: Extract<HarmonicsFitStatus, { state: "complete" }>;
   error?: string;
@@ -16,14 +17,17 @@ const progressLabel: Record<NonNullable<Feedback["phase"]>, string> = {
   reference: "Measuring the circuit",
   loading: "Fitting the loaded response",
   parameters: "Fitting the distortion and dynamics",
-  residuals: "Checking the approximation",
-  applying: "Saving the approximation",
+  residuals: "Checking the parametric model",
+  applying: "Saving the parametric model",
 };
 
 export function useCircuitFit(config: HarmonicsConfig) {
   const st = store();
   const hasFits = config.devices.some((device) => device.kind === "amplifier" && !!device.approximation?.circuit_fit);
-  const [sources, setSources] = useState<{ config: HarmonicsConfig; hashes: Record<string, string> }>();
+  // A master-volume write can return a fresh object for identical wiring.
+  // Keep the fit verdict and the pending request across those refreshes.
+  const sourceKey = hasFits ? JSON.stringify(config) : "";
+  const [sources, setSources] = useState<{ sourceKey: string; hashes: Record<string, string> }>();
   const [feedback, setFeedback] = useState<Feedback>();
   const task = useRef<AbortController | null>(null);
   useEffect(() => () => { task.current?.abort(); }, []);
@@ -32,14 +36,24 @@ export function useCircuitFit(config: HarmonicsConfig) {
     let current = true;
     const timer = window.setTimeout(() => {
       void st.harmonicsFitSources(config).then((hashes) => {
-        if (current) setSources({ config, hashes });
+        if (current) setSources({ sourceKey, hashes });
       }).catch(() => undefined);
     }, 100);
     return () => { current = false; window.clearTimeout(timer); };
-  }, [st, config, hasFits]);
+  }, [st, sourceKey, hasFits]);
+
+  useEffect(() => {
+    if (!task.current || !feedback || feedback.phase === "applying") return;
+    const source = config.devices.find((device) => device.id === feedback.device);
+    if (source?.kind === "amplifier" && source.circuit) return;
+    task.current.abort();
+    task.current = null;
+    setFeedback(undefined);
+  }, [config, feedback]);
 
   const fit = async (device: string) => {
     if (task.current) return;
+    const started = performance.now();
     const run = new AbortController();
     task.current = run;
     const done = () => run.signal.aborted;
@@ -61,6 +75,14 @@ export function useCircuitFit(config: HarmonicsConfig) {
         if (done()) return;
         if (status.state === "failed") throw new Error(status.message);
         if (status.state === "complete") {
+          const source = config.devices.find((d) => d.id === device);
+          if (source?.kind === "amplifier" && source.circuit?.model.kind === "custom") {
+            await new Promise<void>((resolve) => {
+              run.signal.addEventListener("abort", () => resolve(), { once: true });
+              result({ result: status, review: { apply: resolve, seconds: (performance.now() - started) / 1000, config } });
+            });
+            if (done()) return;
+          }
           result({ phase: "applying" });
           await st.harmonicsFitApply(job, () => !done());
           result({ result: status });
@@ -80,8 +102,15 @@ export function useCircuitFit(config: HarmonicsConfig) {
   return {
     fit,
     feedback,
-    busy: !!feedback?.phase,
-    sources: sources?.config === config ? sources.hashes : undefined,
+    busy: !!feedback?.phase || !!feedback?.review,
+    pendingDevice: feedback?.phase || feedback?.review ? feedback.device : undefined,
+    cancel: () => {
+      task.current?.abort();
+      task.current = null;
+      setFeedback(undefined);
+    },
+    changed: !!feedback?.review && !deepEqual(feedback.review.config, config),
+    sources: sources?.sourceKey === sourceKey ? sources.hashes : undefined,
   };
 }
 
@@ -125,7 +154,7 @@ export function CircuitFitAccuracy({ fit, source }: {
   const summary = magnitude_db !== undefined && phase_deg !== undefined
     ? `Within ${magnitude_db.toFixed(2)} dB, ${phase_deg.toFixed(1)}°`
     : settled ? "Below −60 dBc" : "Not measured";
-  return <span className="hint" role="status" aria-label="Approximation accuracy" aria-description={tooltip}
+  return <span className="hint" role="status" aria-label="Parametric model accuracy" aria-description={tooltip}
     title={tooltip} tabIndex={0}>{summary}</span>;
 }
 
@@ -138,32 +167,41 @@ export function CircuitFitControls({ device, approximation, controller, disabled
   label?: string;
 }) {
   const { feedback, busy, fit } = controller;
-  const calibration = approximation?.circuit_fit;
-  const stale = fitStale(controller, device, approximation);
-  const notes = calibration?.limitations.filter((note) => !isRangeNote(note)) ?? [];
   const local = feedback?.device === device ? feedback : undefined;
-  const residuals = !stale && local?.result && deepEqual(local.result.approximation, approximation)
-    ? local.result.residuals : undefined;
+  const pending = controller.pendingDevice === device;
+  const candidate = local?.review ? local.result : undefined;
+  const installed = !pending && !fitStale(controller, device, approximation) &&
+    local?.result && deepEqual(local.result.approximation, approximation) ? local.result : undefined;
+  const residuals = (candidate ?? installed)?.residuals;
+  const notes = candidate?.approximation.circuit_fit?.limitations ??
+    (pending ? [] : approximation?.circuit_fit?.limitations.filter(note => !isRangeNote(note)) ?? []);
   return <div className="harm-device-details">
     <div className="row harm-circuit-toolbar">
-      <button type="button" className="btn small" disabled={disabled || busy} onClick={() => void fit(device)}>
-        {label}
-      </button>
+      {local?.review ? (
+        <div role="group" aria-label="Review fit" className="row">
+          <button type="button" className="btn small primary" disabled={disabled || controller.changed} onClick={local.review.apply}>Apply fit</button>
+          <button type="button" className="btn small" onClick={controller.cancel}>Discard</button>
+        </div>
+      ) : local?.phase ? (
+        local.phase !== "applying" && <button type="button" className="btn small" onClick={controller.cancel}>Cancel</button>
+      ) : (
+        <button type="button" className="btn small" disabled={disabled || busy} onClick={() => void fit(device)}
+          title={isolated ? "Measured in isolation into the connected jack impedance" : undefined}>{label}</button>
+      )}
       <span className="stage-note" role="status" aria-label="Circuit fit status">
-        {local?.phase === "reference" && isolated ? "Measuring the isolated circuit"
-          : local?.phase ? progressLabel[local.phase] : residuals ? "Approximation updated" : ""}
+        {local?.review ? controller.changed ? "Settings changed. Discard and refit." : `${local.review.seconds.toFixed(1)} s`
+          : local?.phase === "reference" && isolated ? "Measuring the isolated circuit"
+          : local?.phase ? progressLabel[local.phase] : installed ? "Parametric model updated" : ""}
       </span>
     </div>
-    {isolated && <p className="stage-note">The fit measures this device in isolation into its connected jack impedance.</p>}
     {local?.error && <p className="inline-err" role="alert">{local.error}</p>}
-    {residuals && <p className="stage-note">
-      Largest errors · Loaded gain {residuals.response_db.toFixed(2)} dB · H2–H5 {residuals.h2_h5_db.toFixed(1)} dB / {residuals.h2_h5_deg.toFixed(0)}° · THD {residuals.thd_db.toFixed(1)} dB
-    </p>}
-    {!!notes.length && <details className="harm-advanced harm-fit-notes">
-      <summary title={stale ? "These describe the circuit and load as they were at the last fit. Refit to measure the current ones." : undefined}>
-        {stale ? "Limitations of the last fit" : "Fit limitations"}
-      </summary>
-      <ul className="stage-note">{notes.map((reason) => <li key={reason}>{reason}</li>)}</ul>
+    {residuals && <div className="stage-note">
+      Max error: gain {residuals.response_db.toFixed(2)} dB, THD {residuals.thd_db.toFixed(1)} dB
+      {residuals.harmonics_compared > 0 && <>, H2–H5 {residuals.h2_h5_db.toFixed(1)} dB / {residuals.h2_h5_deg.toFixed(0)}°</>}
+    </div>}
+    {!!notes.length && <details key={candidate ? "candidate" : "installed"} className="harm-advanced harm-fit-notes">
+      <summary>Fit limitations ({notes.length})</summary>
+      <ul className="stage-note">{notes.map((reason, i) => <li key={i}>{reason}</li>)}</ul>
     </details>}
   </div>;
 }

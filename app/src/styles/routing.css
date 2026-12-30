@@ -5,3 +5,39 @@
 .stream-vol .icon-btn { width: 28px; height: 28px; }
 .stream-vol-cell .inline-err, .stream-vol-note { max-width: 260px; }
 .stream-vol-note { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.35; }
+
+/* Windows per-app routing: when a saved route moved live and when the app
+   still has to switch its output or restart. */
+.routing-live-note { margin: 0; max-width: 95ch; color: var(--muted); font-size: 12px; line-height: 1.4; }
+.route-state { margin: 4px 0 0; max-width: 280px; color: var(--muted); font-size: 11.5px; line-height: 1.35; }
+.stream-card .route-state { margin: 0; max-width: none; }
+.route-state.live { color: var(--ok); }
+.route-state.pending, .route-state.waiting { color: var(--warn); }
+.rule-state { display: inline-flex; align-items: center; padding: 1px 5px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); color: var(--muted); font-size: 10px; line-height: 1.35; letter-spacing: .06em; text-transform: uppercase; white-space: nowrap; }
+.rule-state.live { border-color: var(--ok); color: var(--ok); background: var(--ok-soft); }
+.rule-state.pending, .rule-state.waiting { border-color: var(--warn); color: var(--warn); background: var(--warn-soft); }
+
+/* Routing in the compact and medium layouts: one card per stream where the
+   table would scroll sideways (views/device/routingLayout.ts). */
+.stream-cards { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.stream-card { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-2); }
+.stream-card-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; white-space: nowrap; }
+.stream-card-title .n { flex: none; max-width: 70%; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+.stream-card-title .muted { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+.stream-card-fmt { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.stream-card-fmt .muted { font-family: var(--font); }
+.stream-card .stream-vol .fine { flex: 1; min-width: 0; display: flex; }
+.stream-card .stream-vol .fine-slider { flex: 1; width: auto; min-width: 0; }
+.stream-card .stream-vol .icon-btn { width: 40px; height: 40px; flex: none; }
+.stream-card .stream-vol-cell .inline-err, .stream-card .stream-vol-note { max-width: none; }
+.stream-card-out { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.stream-card-out .k { flex: none; color: var(--muted); font-size: 12px; }
+.stream-card-out select { flex: 1; min-width: 0; height: 36px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--fg); padding: 0 8px; }
+@media (pointer: coarse) {
+  .stream-card-out select { height: 44px; }
+  .stream-card .stream-vol .icon-btn { width: 44px; height: 44px; }
+}
+.app:is(.compact, .medium) .rule { min-height: 32px; }
+@media (pointer: coarse) {
+  .app:is(.compact, .medium) .rule .icon-btn { width: 40px; height: 40px; }
+}

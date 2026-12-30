@@ -2,8 +2,6 @@
 
 use super::*;
 
-// ---------------------------------------------------------------- A/B
-
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "snake_case")]
@@ -72,7 +70,7 @@ pub enum AbB {
     /// A JSON merge patch (RFC 7386) on chain A: B follows every later edit
     /// to A outside the patched fields. `upsampler.target`, `limiter` and
     /// `output` may not be patched; arrays are replaced whole.
-    Patch(serde_json::Value),
+    Patch(#[serde(deserialize_with = "deserialize_chain_patch")] serde_json::Value),
     /// A full chain (a stored preset). Its own filter design is kept; the
     /// upsampler target, limiter and output follow chain A.
     Chain(Box<ChainConfig>),

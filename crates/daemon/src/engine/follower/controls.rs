@@ -1,7 +1,6 @@
 //! The control side's handles on a running follower: its trim, lateness,
 //! level, period, and what its loop learnt about the pair.
 
-use super::num::{bits, unbits};
 use super::status::LevelWord;
 use crate::engine::measure::MeasureSlot;
 use audivane_dsp_core::time::drift::{BiasTracker, DriftLoop};
@@ -91,8 +90,8 @@ pub(super) fn rate_family(rate: u32) -> usize {
 impl FollowerControls {
     pub fn new(trim_ms: f64, volume_db: f64) -> Self {
         Self {
-            trim_ms: AtomicU64::new(bits(trim_ms)),
-            lag_ms: AtomicU64::new(bits(0.0)),
+            trim_ms: AtomicU64::new(f64::to_bits(trim_ms)),
+            lag_ms: AtomicU64::new(f64::to_bits(0.0)),
             level: AtomicU64::new(LevelWord::new(volume_db, None).0),
             enabled: AtomicBool::new(true),
             stop: AtomicBool::new(false),
@@ -100,13 +99,13 @@ impl FollowerControls {
             yielded: Arc::new(AtomicBool::new(false)),
             compensate: AtomicBool::new(false),
             reopen: AtomicBool::new(false),
-            period_ms: AtomicU64::new(bits(f64::NAN)),
+            period_ms: AtomicU64::new(f64::to_bits(f64::NAN)),
             measure: Arc::new(MeasureSlot::default()),
             memory: std::array::from_fn(|_| {
                 [
-                    AtomicU64::new(bits(f64::NAN)),
-                    AtomicU64::new(bits(0.0)),
-                    AtomicU64::new(bits(0.0)),
+                    AtomicU64::new(f64::to_bits(f64::NAN)),
+                    AtomicU64::new(f64::to_bits(0.0)),
+                    AtomicU64::new(f64::to_bits(0.0)),
                 ]
             }),
             pair_gen: AtomicU64::new(0),
@@ -114,19 +113,19 @@ impl FollowerControls {
     }
 
     pub(super) fn remember_rate(&self, device_rate: u32, eps: f64) {
-        self.memory[rate_family(device_rate)][0].store(bits(eps), Ordering::Relaxed);
+        self.memory[rate_family(device_rate)][0].store(f64::to_bits(eps), Ordering::Relaxed);
     }
 
     pub(super) fn remember_bias(&self, device_rate: u32, master_s: f64, follower_s: f64) {
         let m = &self.memory[rate_family(device_rate)];
-        m[1].store(bits(master_s), Ordering::Relaxed);
-        m[2].store(bits(follower_s), Ordering::Relaxed);
+        m[1].store(f64::to_bits(master_s), Ordering::Relaxed);
+        m[2].store(f64::to_bits(follower_s), Ordering::Relaxed);
     }
 
     /// What is remembered at family `family` (0: 48 kHz, 1: 44.1 kHz).
     pub fn memory_at(&self, family: usize) -> ClockMemory {
         let m = &self.memory[family.min(1)];
-        let r = |i: usize| unbits(m[i].load(Ordering::Relaxed));
+        let r = |i: usize| f64::from_bits(m[i].load(Ordering::Relaxed));
         let finite = |x: f64| if x.is_finite() && x >= 0.0 { x } else { 0.0 };
         ClockMemory {
             eps: Some(r(0)).filter(|e| e.is_finite()),
@@ -139,9 +138,9 @@ impl FollowerControls {
     /// what the disk had. The running loop starts again from it.
     pub fn install_memory(&self, mem: [ClockMemory; 2]) {
         for (m, x) in self.memory.iter().zip(mem) {
-            m[0].store(bits(x.eps.unwrap_or(f64::NAN)), Ordering::Relaxed);
-            m[1].store(bits(x.master_bias_s), Ordering::Relaxed);
-            m[2].store(bits(x.follower_bias_s), Ordering::Relaxed);
+            m[0].store(f64::to_bits(x.eps.unwrap_or(f64::NAN)), Ordering::Relaxed);
+            m[1].store(f64::to_bits(x.master_bias_s), Ordering::Relaxed);
+            m[2].store(f64::to_bits(x.follower_bias_s), Ordering::Relaxed);
         }
         self.pair_gen.fetch_add(1, Ordering::Release);
     }
@@ -149,13 +148,13 @@ impl FollowerControls {
     /// Its device period from the next open on, ms (`None`: the default,
     /// [`ipc::FOLLOWER_DEFAULT_PERIOD_MS`]). Returns whether it changed.
     pub fn set_period_ms(&self, ms: Option<f64>) -> bool {
-        let new = bits(ms.filter(|m| m.is_finite() && *m > 0.0).unwrap_or(f64::NAN));
+        let new = f64::to_bits(ms.filter(|m| m.is_finite() && *m > 0.0).unwrap_or(f64::NAN));
         self.period_ms.swap(new, Ordering::Relaxed) != new
     }
 
     /// Its device period, ms (the default when none is set).
     pub fn period_ms(&self) -> f64 {
-        let ms = unbits(self.period_ms.load(Ordering::Relaxed));
+        let ms = f64::from_bits(self.period_ms.load(Ordering::Relaxed));
         if ms.is_finite() {
             ms
         } else {
@@ -193,11 +192,11 @@ impl FollowerControls {
         } else {
             0.0
         };
-        self.trim_ms.store(bits(ms), Ordering::Relaxed);
+        self.trim_ms.store(f64::to_bits(ms), Ordering::Relaxed);
     }
 
     pub fn trim_ms(&self) -> f64 {
-        unbits(self.trim_ms.load(Ordering::Relaxed))
+        f64::from_bits(self.trim_ms.load(Ordering::Relaxed))
     }
 
     /// A new trim on a running follower. While it plays late (its
@@ -225,11 +224,11 @@ impl FollowerControls {
         } else {
             0.0
         };
-        self.lag_ms.store(bits(ms), Ordering::Relaxed);
+        self.lag_ms.store(f64::to_bits(ms), Ordering::Relaxed);
     }
 
     pub fn lag_ms(&self) -> f64 {
-        unbits(self.lag_ms.load(Ordering::Relaxed))
+        f64::from_bits(self.lag_ms.load(Ordering::Relaxed))
     }
 
     /// Its level, in one store: its own digital volume `volume_db` (dB, at

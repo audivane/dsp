@@ -107,6 +107,60 @@
  {
   "circuit": {
    "model": {
+    "bias": "fixed",
+    "drive_v": 39,
+    "driver": {
+     "bias_v": -6,
+     "plate_v": 200,
+     "tube": "medium_mu"
+    },
+    "driver_load": {
+     "kind": "current_source"
+    },
+    "dual_mono": true,
+    "grid": {
+     "cap_uf": 0.47,
+     "coupling": "capacitor",
+     "grid_current": true,
+     "leak_kohm": 100,
+     "stopper_ohm": 1000
+    },
+    "kind": "se_triode",
+    "power": {
+     "bias_v": -72,
+     "plate_v": 340,
+     "tube": "low_mu_power"
+    },
+    "supply": {
+     "choke_h": 10,
+     "choke_ohm": 82,
+     "filter": "capacitor_input",
+     "filter_uf": 100,
+     "kind": "tube_rectifier",
+     "mains_hz": 60,
+     "reservoir_uf": 33,
+     "winding_ohm": 50
+    },
+    "transformer": {
+     "dc_flux": 0.45,
+     "gap_share": 0.8,
+     "leakage_mh": 4.6,
+     "nominal_ohm": 8,
+     "plate_load_ohm": 3000,
+     "primary_h": 46,
+     "primary_ohm": 164,
+     "secondary_ohm": 0.5,
+     "winding_nf": 0.47
+    }
+   }
+  },
+  "description": "Each fixed-bias triode channel has its own tube rectifier, reservoir capacitor, filter choke and second capacitor.",
+  "id": "se_triode_tube_clc_dual_mono",
+  "name": "Single-ended triode amp, dual mono"
+ },
+ {
+  "circuit": {
+   "model": {
     "bias": "cathode",
     "cathode": {
      "driver_bypass_uf": 100.0,
@@ -368,6 +422,41 @@
  {
   "circuit": {
    "model": {
+    "bias_v": -73,
+    "drive_v": 45,
+    "kind": "pp_triode",
+    "mismatch_db": 0,
+    "phase_splitter": "cathodyne",
+    "supply": {
+     "choke_h": 5,
+     "choke_ohm": 57,
+     "filter_uf": 100,
+     "mains_hz": 60,
+     "rectifier": "silicon",
+     "reservoir_uf": 100,
+     "secondary_v_rms": 275,
+     "winding_ohm": 50
+    },
+    "transformer": {
+     "leakage_mh": 7.2,
+     "left_winding_ohm": 37.19,
+     "nominal_ohm": 8,
+     "primary_h": 85.5,
+     "primary_ohm": 4300,
+     "right_winding_ohm": 42.17,
+     "saturation_vs": 6,
+     "secondary_ohm": 0.377,
+     "winding_nf": 0.47
+    }
+   }
+  },
+  "description": "A split-load phase inverter drives a matched pair of fixed-bias power triodes into a centre-tapped transformer.",
+  "id": "pp_triode_cathodyne",
+  "name": "Push-pull triode amp, cathodyne"
+ },
+ {
+  "circuit": {
+   "model": {
     "bias_v": -73.0,
     "drive_v": 45.0,
     "kind": "pp_triode",
@@ -430,6 +519,39 @@
   "description": "A class-AB pentode pair uses global feedback and a silicon-rectified supply with a reservoir, choke and filter capacitor.",
   "id": "pp_pentode_silicon",
   "name": "Push-pull tube power amp"
+ },
+ {
+  "circuit": {
+   "model": {
+    "dual_mono": true,
+    "kind": "pp_pentode",
+    "screen_feed_ohm": 2200,
+    "supply": {
+     "choke_h": 5,
+     "choke_ohm": 57,
+     "filter_uf": 100,
+     "mains_hz": 60,
+     "rectifier": "silicon",
+     "reservoir_uf": 100,
+     "secondary_v_rms": 300,
+     "winding_ohm": 50
+    },
+    "transformer": {
+     "leakage_mh": 7.2,
+     "left_winding_ohm": 37.19,
+     "nominal_ohm": 8,
+     "primary_h": 85.5,
+     "primary_ohm": 4300,
+     "right_winding_ohm": 42.17,
+     "saturation_vs": 6,
+     "secondary_ohm": 0.377,
+     "winding_nf": 0.47
+    }
+   }
+  },
+  "description": "Each channel has a class AB pentode pair with global feedback and its own silicon rectifier, reservoir, choke and filter capacitor.",
+  "id": "pp_pentode_silicon_dual_mono",
+  "name": "Push-pull tube power amp, dual mono"
  },
  {
   "circuit": {
@@ -752,12 +874,55 @@
  },
   {
     "id": "ss_feedback_reference",
-    "name": "Class AB solid-state power amp",
+    "name": "Reference Class AB power amp",
     "description": "A differential input, Miller-compensated voltage amplifier and complementary emitter followers on a split transformer supply.",
     "circuit": {
-      "solver_rate": "low",
+      "solver_rate": "auto",
       "model": {
         "kind": "ss_feedback",
+        "front_end": "reference",
+        "input_cap_uf": 10,
+        "input_bias_ohm": 10000,
+        "input_emitter_ohm": 100,
+        "tail_ma": 4,
+        "vas_ma": 6,
+        "miller_pf": 100,
+        "bias_trim_ohm": 121,
+        "emitter_ohm": 0.22,
+        "driver_base_ohm": 100,
+        "driver_bridge_ohm": 220,
+        "driver_speedup_uf": 1,
+        "bias_top_ohm": 1000,
+        "bias_bottom_ohm": 220,
+        "bias_compensation_ohm": 16,
+        "bias_bypass_uf": 47,
+        "feedback_ohm": 10000,
+        "feedback_ground_ohm": 560,
+        "feedback_cap_uf": 220,
+        "zobel_ohm": 10,
+        "zobel_nf": 100,
+        "output_coil_uh": 0.7,
+        "coil_damping_ohm": 10,
+        "supply": {
+          "secondary_rms_v": 27,
+          "mains_hz": 50,
+          "winding_ohm": 0.12,
+          "reservoir_mf": 15,
+          "diode_v": 0.8,
+          "diode_ohm": 0.03
+        }
+      }
+    }
+  },
+  {
+    "id": "ss_feedback_vintage",
+    "name": "Vintage Class AB power amp",
+    "description": "Classic Lin differential input with a 310 Ω collector load driving the voltage amplifier directly, followed by complementary emitter followers.",
+    "circuit": {
+      "solver_rate": "auto",
+      "model": {
+        "kind": "ss_feedback",
+        "front_end": "vintage",
         "input_cap_uf": 10,
         "input_bias_ohm": 10000,
         "input_emitter_ohm": 100,

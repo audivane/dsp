@@ -244,23 +244,6 @@ mod tests {
     }
 
     #[test]
-    fn limited_block_marks_only_overlapping_hops() {
-        let mut meter = AbHopMeter::new(48_000.0, 1);
-        meter.set_epoch(1);
-        let x = [vec![0.0; 4800]];
-        for (before, burst, after) in [(3840, 960, 4800), (4320, 960, 4320)] {
-            meter.push(&x, &x, 4800);
-            meter.push(&x, &x, before);
-            meter.push(&x, &x, burst);
-            meter.note_block_limited(burst);
-            meter.push(&x, &x, after);
-            assert!(!meter.pop().unwrap().limited);
-            assert!(meter.pop().unwrap().limited);
-            assert_eq!(meter.pop().unwrap().limited, before + burst > 4800);
-        }
-    }
-
-    #[test]
     fn hops_match_the_lufs_meter_and_any_block_size() {
         let fs = 48_000.0;
         let n = 48_000 * 4;

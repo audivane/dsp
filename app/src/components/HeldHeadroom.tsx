@@ -9,7 +9,7 @@ export function HeldHeadroomTag() {
   const held = useApp((s) => Math.round((s.status?.limiter_held_db ?? 0) * 10) / 10);
   if (!(held > 0)) return null;
   return (
-    <span className="held mono" title="Virtual DAC headroom: the level plays this much lower because the music's peaks (after EQ and room correction) need it, learned by the output. Turning the volume down gives it back unless the Harmonics volume sits at a pot or after the path.">
+    <span className="held mono" title="Virtual DAC headroom: the level plays this much lower because the music's peaks (after EQ and room correction) need it, learned by the output. Turning the volume down gives it back unless the Circuit Lab volume sits at a pot or after the path.">
       {fmtDb(-held, 1)} dB held
     </span>
   );

@@ -49,7 +49,7 @@ watermark.
 
 ## 2. Optional: System-wide mode (test driver)
 
-Only on a test machine where the owner accepts Windows Test Mode. Follow the
+Only on a test machine configured with Windows Test Mode. Follow the
 steps in the installation details, restart, then:
 
 - [ ] Run the same setup again. One administrator prompt appears; accept a
@@ -63,6 +63,26 @@ steps in the installation details, restart, then:
   if asked), Windows outputs return to their previous defaults, and Player
   mode works as in step 1. Run setup again without the flag: the earlier
   Audivane routes come back.
+
+## 2b. Web gateway
+
+Needs a phone or another computer on the same network, which Windows treats
+as Private.
+
+- [ ] Before setup, Task Scheduler lists no `Audivane DSP web gateway
+  (<user>)` and nothing listens on port 7380.
+- [ ] In a normal (not administrator) terminal run `avdsp web setup`. One
+  administrator prompt (Windows PowerShell) appears for the firewall rule;
+  accept it. Every step reports `ok` and the pairing output prints.
+- [ ] Windows Defender Firewall lists the inbound rule `Audivane DSP web
+  gateway (<user>)`: Private, TCP 7380, local subnet, the installed
+  `audivane-web.exe`. No "allow access" prompt appeared.
+- [ ] Scan the QR code or open the link on the phone: it pairs and shows the
+  engine. Volume and mute work from the phone.
+- [ ] Run `avdsp web setup` again: no administrator prompt.
+- [ ] Sign out and back in: the gateway runs again and the phone reconnects.
+- [ ] `avdsp web off`: one administrator prompt; the task and the rule are
+  gone. Decline the prompt once on a second try to see the printed command.
 
 ## 3. Upgrade
 
@@ -78,6 +98,8 @@ choose the DAC, change one EQ band and save a preset.
   nothing changes.
 - [ ] With the player playing to Audivane DSP during setup: setup completes,
   or the player output is replaced after the next restart.
+- [ ] With the web gateway on (step 2b) during setup: it runs again after
+  the update and the phone reconnects. With it off: it stays off.
 
 ## 4. Uninstall
 
@@ -87,6 +109,8 @@ choose the DAC, change one EQ band and save a preset.
   the Run value and `%ProgramFiles%\Audivane\player-out` are gone, and the
   player no longer lists the Audivane outputs. After System-wide mode, the
   Windows outputs and the driver are gone too (after a restart if asked).
+- [ ] With the web gateway on before the uninstall: a second administrator
+  prompt removes its firewall rule, and its task is gone.
 - [ ] Settings and presets remain under `%APPDATA%\Audivane\DSP`.
 - [ ] Reinstall, then uninstall with **Delete the application data**
   checked: `%APPDATA%\Audivane\DSP` and `%LOCALAPPDATA%\Audivane\DSP` are

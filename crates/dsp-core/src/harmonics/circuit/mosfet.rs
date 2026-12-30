@@ -58,7 +58,7 @@
 //! as the hardware's does.
 
 use super::mosfet_supply::{BLEEDER, R_AVG, Rail};
-use super::solver::fast_math::softplus_slope;
+use super::solver::fast_math::{Number, PowerTable, softplus_slope};
 use crate::harmonics::circuit::devices::{MAXOFF, Nonlinear};
 use crate::harmonics::circuit::load::{LoadFit, LoadState};
 use crate::harmonics::circuit::solver::dk::{
@@ -125,9 +125,9 @@ const JFET_R_BD: f64 = 200.0;
 /// Output gate stopper, ohm.
 const R_STOP: f64 = 220.0;
 /// Output gate-source capacitance, F.
-const CGS: f64 = 1.6e-9;
+pub(super) const CGS: f64 = 1.6e-9;
 /// Gate-drain depletion capacitance: C0 (F), V0 (V) and the exponent.
-const CGD: DepletionCap = DepletionCap {
+pub(super) const CGD: DepletionCap = DepletionCap {
     c0: 1.5e-9,
     v0: 1.0,
     m: 0.7,
@@ -150,7 +150,7 @@ pub(super) fn diode(v: f64, v0: f64, r: f64) -> (f64, f64) {
 /// A JFET gate junction at `v` (anode gate): forward from 0.55 V, reverse
 /// breakdown at `bv`. Current into the gate.
 #[inline]
-fn junction(v: f64, bv: f64) -> (f64, f64) {
+pub(super) fn junction(v: f64, bv: f64) -> (f64, f64) {
     let (a, da) = diode(v, 0.55, 100.0);
     let (b, db) = diode(-v, bv, JFET_R_BD);
     (a - b, da + db)
@@ -158,7 +158,7 @@ fn junction(v: f64, bv: f64) -> (f64, f64) {
 
 /// Bidirectional gate zener at `v_gs`, into 5 ohm. Current gate to source.
 #[inline]
-fn zener(v: f64, vz: f64) -> (f64, f64) {
+pub(super) fn zener(v: f64, vz: f64) -> (f64, f64) {
     const R: f64 = 5.0;
     let (a, da) = diode(v, vz, R);
     let (b, db) = diode(-v, vz, R);
@@ -230,6 +230,8 @@ pub struct DepletionCap {
     pub m: f64,
 }
 
+static CGD_POWER: PowerTable = PowerTable::new(-CGD.m);
+
 impl DepletionCap {
     #[inline]
     pub fn q(&self, w: f64) -> (f64, f64) {
@@ -237,13 +239,32 @@ impl DepletionCap {
             (self.c0 * w, self.c0)
         } else {
             let b = 1.0 + w / self.v0;
-            let p = b.powf(-self.m);
+            let use_table = self.m == CGD.m && (1.0..4096.0).contains(&b);
+            #[cfg(test)]
+            let use_table = use_table && !tests::POWF_REFERENCE.get();
+            let p = if use_table {
+                b.depletion_power(&CGD_POWER)
+            } else {
+                b.powf(-self.m)
+            };
             (
                 self.c0 * self.v0 / (1.0 - self.m) * (b * p - 1.0),
                 self.c0 * p,
             )
         }
     }
+}
+
+/// At 20 V the distance from unity is below 2 exp(-40), less than
+/// half a binary64 spacing. The body diode also lies below its cutoff.
+#[inline]
+fn current_sink(v: f64, iq: f64) -> (f64, f64) {
+    if v >= 20.0 {
+        return (iq, 0.0);
+    }
+    let t = v.tanh();
+    let (b, db) = diode(-v, 0.6, 0.02);
+    (iq * t - b, iq * (1.0 - t * t) + db)
 }
 
 /// The nonlinear ports by name (assigned in the netlist's fixed order).
@@ -387,10 +408,7 @@ impl Nonlinear for Devices {
         }
         if let Some(c) = pm.ccs {
             // `I tanh(v / 1 V)` with its body diode.
-            let t = v[c].tanh();
-            let (b, db) = diode(-v[c], 0.6, 0.02);
-            i[c] = self.ccs_i * t - b;
-            jd[c] = self.ccs_i * (1.0 - t * t) + db;
+            (i[c], jd[c]) = current_sink(v[c], self.ccs_i);
         }
         let (ds, gs) = (pm.j_ds, pm.j_gs);
         let (a, dg, dd) = self.jfet.id(v[gs], v[ds]);
@@ -443,6 +461,14 @@ struct Values {
     ccs_i: f64,
     /// The supply's source (peak or DC), V, before trimming.
     e_src: f64,
+}
+
+/// The output devices `c` derives (N, and P in mirrored coordinates):
+/// the custom circuit's `class_a_n` and `class_a_p` take them from the
+/// push-pull reference once.
+pub(super) fn output_pair(c: &MosfetFollowerCircuit) -> Result<(Fet, Fet), String> {
+    let v = Values::new(c)?;
+    Ok((v.n, v.p))
 }
 
 /// `K` so that `g_m` at `i`, `vds` is `gm`.
@@ -803,6 +829,8 @@ fn small_signal_gain_8_ohm(c: &MosfetFollowerCircuit, rate: f64) -> Result<f64, 
         C.get_or_init(|| Mutex::new(HashMap::new()))
     }
     let key = format!("{c:?}|{rate}");
+    #[cfg(test)]
+    let key = format!("{key}|powf={}", tests::POWF_REFERENCE.get());
     if let Some(g) = cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Ok(*g);
     }

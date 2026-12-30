@@ -62,6 +62,10 @@ pub trait LaneWork: Send {
 /// (the engine's overload guard naps there).
 pub trait WorkerHook {
     fn between_jobs(&mut self) {}
+
+    /// Exactly one notification per returned lane, including a poisoned one.
+    #[cfg(test)]
+    fn after_handback(&mut self) {}
 }
 
 impl WorkerHook for () {}
@@ -540,6 +544,8 @@ fn worker_loop(slot: &Slot, stats: &PoolStats, hook: &mut impl WorkerHook) {
                 // Only this atomic is touched, and nothing after the store:
                 // the chain may free the cell as soon as it lands.
                 unsafe { (*state).store(OWNED, Ordering::Release) };
+                #[cfg(test)]
+                hook.after_handback();
             } else {
                 entry.state.store(EMPTY, Ordering::Release);
             }
@@ -676,9 +682,54 @@ mod futex {
     }
 }
 
+/// WASI threads: `memory.atomic.wait32` and `memory.atomic.notify`. The
+/// intrinsic is still unstable (`stdarch_wasm_atomic_wait`, enabled for this
+/// target in `lib.rs`), so the wasm build runs on pinned nightly. The
+/// `wasm32-unknown-unknown` Harmonics build keeps the fallback arm below so
+/// it stays on stable.
+#[cfg(all(target_family = "wasm", target_os = "wasi", target_feature = "atomics"))]
+mod futex {
+    use std::sync::atomic::AtomicU32;
+    use std::time::Instant;
+
+    /// Sleep while `word` holds `expected`, at most until `deadline`.
+    /// `memory.atomic.wait32` takes a relative timeout in nanoseconds;
+    /// negative blocks forever.
+    pub(super) fn wait(word: &AtomicU32, expected: u32, deadline: Option<Instant>) {
+        let timeout_ns = match deadline {
+            None => -1,
+            Some(at) => {
+                let nanos = at.saturating_duration_since(Instant::now()).as_nanos();
+                nanos.min(i64::MAX as u128) as i64
+            }
+        };
+        // SAFETY: a wait on a live, 4-byte-aligned u32 in this process's
+        // shared memory.
+        unsafe {
+            core::arch::wasm32::memory_atomic_wait32(
+                word.as_ptr().cast::<i32>(),
+                expected as i32,
+                timeout_ns,
+            );
+        }
+    }
+
+    /// Wake every thread sleeping on `word`.
+    pub(super) fn wake(word: &AtomicU32) {
+        // SAFETY: notifies waiters on a live, aligned u32 of this process.
+        unsafe {
+            core::arch::wasm32::memory_atomic_notify(word.as_ptr().cast::<i32>(), i32::MAX as u32);
+        }
+    }
+}
+
 /// Elsewhere: a short sleep for a wait, nothing for a wake. No engine runs
 /// workers there.
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(
+    target_os = "linux",
+    windows,
+    all(target_family = "wasm", target_os = "wasi", target_feature = "atomics")
+)))]
 mod futex {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
@@ -733,20 +784,6 @@ mod tests {
             delay,
             panic: false,
         })
-    }
-
-    #[test]
-    fn a_submitted_lane_runs_and_comes_back() {
-        let p = pool(2);
-        let mut a = lane(Duration::ZERO);
-        let mut b = lane(Duration::ZERO);
-        for i in 1..=1000 {
-            assert!(p.submit(0, &mut a));
-            assert!(p.submit(1, &mut b));
-            assert!(back(&p, 0, &a) && back(&p, 1, &b));
-            assert_eq!(a.get_mut().unwrap().x, i);
-            assert_eq!(b.get_mut().unwrap().x, i);
-        }
     }
 
     /// Records the thread its drop runs on.

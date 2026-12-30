@@ -259,7 +259,7 @@ export function OverlayMenu() {
               <p>
                 No preference bounds are built in: no published bounds come with a licence that allows shipping them. Import your own.
               </p>
-              <p className="mono">app/src/assets/targets/SOURCES.md · app/src/assets/research-targets/SOURCES.md</p>
+              <p className="mono">app/src/assets/targets/SOURCES.md / app/src/assets/research-targets/SOURCES.md</p>
             </div>
           )}
         </div>

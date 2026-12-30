@@ -1,13 +1,18 @@
 /** The harmonics page: assembles the circuit, layers, analysis and graphs. */
 
+import { ReportEditor, type EditorState } from "./EditorPending";
+import { editorComparisonKey } from "./editorComparison";
+import { CustomDemand } from "./custom/CustomDemand";
+import { Hint } from "../../components/Hint";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { HarmonicsConfig, HarmonicsSystem } from "../../api/types";
 import { CompareButton, InlineError, MissingNotice, useStageMissing } from "../../components/StageParts";
 import { ChevronDown, Power } from "../../components/Icons";
 import { PresetControl } from "../../components/PresetMenu";
-import { fmtDb } from "../../lib/format";
+import { fmtDb, fmtRate } from "../../lib/format";
 import { cpuProjectionWarning } from "../../lib/cpuProjection";
-import { clipPointText, loadCalibrationText, volumePosition } from "../../lib/harmonics/signalPath";
+import { deepEqual } from "../../lib/chain";
+import { clipPointText, loadCalibrationText, upstreamLimited, volumePosition } from "../../lib/harmonics/signalPath";
 import { configFromSystem, defaultHarmonics, harmonicsDeviceName, harmonicsOn, loadsOf, rememberedLoads, rememberLoads, stageModified, stageSystem } from "../../lib/effects";
 import { blankHarmonics, pathFromConfig, type HarmonicsPath } from "../../lib/harmonics/harmonicsDevices";
 import { coverageWith } from "../../lib/harmonics/listen";
@@ -16,28 +21,38 @@ import { liveHistory } from "../../lib/harmonics/harmonicsLive";
 import { usePersistentHeight, type PersistentHeightState } from "../../lib/plot/plotHeight";
 import { store, useApp } from "../../store/store";
 import { SignalPath, type Sel } from "./HarmonicsSignalPath";
-import { Seg } from "../../components/Seg";
 import { useDacHeadroom } from "../../components/useLimiterMeter";
-import { HarmonicsListen } from "./HarmonicsListen";
 import { usePlacement } from "./HarmonicsPlacement";
 import type { Edit } from "./HarmonicsEdit";
 import { AnalysisPanel } from "./HarmonicsAnalysis";
 import { SystemPicker } from "./HarmonicsPickers";
-import { LiveHistoryChart, LiveSpectrum, shownFrame, useHarmonicsLive, useLiveGraphs } from "./HarmonicsLivePanel";
-import { HISTORY_DEFAULT_HEIGHT, HISTORY_HEIGHT_KEY, HISTORY_MIN_HEIGHT, LIVE_DEFAULT_HEIGHT, LIVE_HEIGHT_KEY, MovedNote, OnTopButton, PrimarySlot, SPECTRUM_DEFAULT_HEIGHT, SPECTRUM_HEIGHT_KEY, UnitSeg, loadPrimary, savePrimary, type GraphId } from "./HarmonicsPageLayout";
+import { shownFrame, useHarmonicsLive } from "../../lib/harmonics/useHarmonicsLive";
+import { useLiveGraphs } from "./HarmonicsLiveGraphs";
+import { LiveHistoryChart } from "./HarmonicsLiveHistory";
+import { LiveSpectrum } from "./HarmonicsLiveSpectrum";
+import { HISTORY_DEFAULT_HEIGHT, HISTORY_HEIGHT_KEY, HISTORY_MIN_HEIGHT, LIVE_DEFAULT_HEIGHT, LIVE_HEIGHT_KEY, MovedNote, NarrowGraph, OnTopButton, PrimarySlot, SPECTRUM_DEFAULT_HEIGHT, SPECTRUM_HEIGHT_KEY, UnitSeg, loadNarrowGraph, loadPrimary, narrowGraphHeight, savePrimary, saveNarrowGraph, type GraphId } from "./HarmonicsPageLayout";
+import { useLayoutClass } from "../../lib/layoutClass";
 import { PlotResize } from "./HarmonicsPlots";
 import { useMusicFollow, useReadout } from "./HarmonicsReadout";
 import { SpectrumSection, useSpectrumState } from "./HarmonicsSpectrumPlot";
 import { FreqSection, LevelSection } from "./HarmonicsSweepSections";
-export { pointsSummary } from "./HarmonicsFormat";
-export { levelHome } from "./HarmonicsPlots";
 
 export function HarmonicsView() {
   const st = store();
-  useApp((s) => s.config?.chain.harmonics);
+  const layout = useLayoutClass();
+  const narrow = layout !== "wide";
+  const installed = useApp((s) => s.config?.chain.harmonics);
+  const systems = useApp((s) => s.harmonicsSystems);
+  // Save committed listener loads only. A rejected import or a system's own
+  // carried load (e.g. a headphone amp's built-in load) must not replace one.
+  useEffect(() => {
+    if (!installed) return;
+    const carried = installed.system ? systems?.find((s) => s.id === installed.system && s.carries_load) : undefined;
+    if (carried && deepEqual(loadsOf(installed), loadsOf(carried.config))) return;
+    rememberLoads(loadsOf(installed, rememberedLoads()));
+  }, [installed, systems]);
   const draft = useApp((s) => s.stageDrafts.harmonics);
   const presets = useApp((s) => s.harmonicsPresets);
-  const systems = useApp((s) => s.harmonicsSystems);
   const circuitPresets = useApp((s) => s.harmonicsCircuitPresets) ?? [];
   const missing = useStageMissing("harmonics");
   const cfg = st.stage("harmonics");
@@ -57,7 +72,7 @@ export function HarmonicsView() {
   const sweepLevel = useApp((a) => a.harmGraph.sweepLevel);
   const setSweepFreq = (f: number) => st.setHarmGraph({ sweepFreq: f });
   const setSweepLevel = (l: number) => st.setHarmGraph({ sweepLevel: l });
-  const { readout, error, updating } = useReadout(shown, missing, sweepFreq, sweepLevel);
+  const { readout, error, updating, conditions, sameProbe } = useReadout(shown, missing, sweepFreq, sweepLevel);
   const [unit, setUnitState] = useState<HarmUnit>(loadHarmUnit);
   const setUnit = (u: HarmUnit) => {
     setUnitState(u);
@@ -92,12 +107,18 @@ export function HarmonicsView() {
     savePrimary(id);
   };
   const unitSeg = <UnitSeg unit={unit} setUnit={setUnit} />;
+  // Compact and medium: one graph at a time, at a fixed height, picked on its own (the desktop's slot and heights stay as they are).
+  const [narrowGraph, setNarrowGraphState] = useState<GraphId>(loadNarrowGraph);
+  const setNarrowGraph = (id: GraphId) => {
+    setNarrowGraphState(id);
+    saveNarrowGraph(id);
+  };
   /**
    * One graph, in the column (`slot` undefined: its own height and resize,
    * a button to put it on top) or in the slot on top (the slot's height and
    * resize handle). Its state lives here or in the store, so it carries over.
    */
-  const graph = (id: GraphId, slot?: { height: number; resize: ReactNode }): ReactNode => {
+  const graph = (id: GraphId, slot?: { height: number; resize: ReactNode; narrow?: boolean }): ReactNode => {
     const head = slot ? undefined : <OnTopButton id={id} onClick={() => setPrimary(id)} />;
     const sweeps = () => slot ?? inCol(plotH, HARM_PLOT_DEFAULT_HEIGHT, "Resize the harmonics sweeps' height");
     switch (id) {
@@ -107,7 +128,7 @@ export function HarmonicsView() {
       }
       case "history": {
         const { height, resize } = slot ?? inCol(historyH, HISTORY_DEFAULT_HEIGHT, "Resize the history's height");
-        return <LiveHistoryChart frame={liveFrame} version={live.version} g={liveG} height={height} resize={resize} head={head} onTop={!!slot} />;
+        return <LiveHistoryChart frame={liveFrame} version={live.version} g={liveG} height={height} resize={resize} head={head} onTop={!!slot} narrow={!!slot?.narrow} />;
       }
       case "spectrum": {
         const { height, resize } = slot ?? inCol(specH, SPECTRUM_DEFAULT_HEIGHT, "Resize the distortion spectrum's height");
@@ -175,11 +196,6 @@ export function HarmonicsView() {
   const deviceCount = path?.devices.length ?? 0;
   const hasSettings = stageModified(shown, { id: "", name: "", gear: "", sound: "", config: blankHarmonics(shown.enabled) });
   const sel = useSelection(path);
-  const [mode, setModeState] = useState<HarmMode>(loadHarmMode);
-  const setMode = (m: HarmMode) => {
-    setModeState(m);
-    saveHarmMode(m);
-  };
   const { learned } = useDacHeadroom();
   // Main as shown (a draft while a write is on its way); a refused write falls back to the engine's level.
   useApp((s) => s.volumeDraft);
@@ -202,20 +218,32 @@ export function HarmonicsView() {
     nameOf: (device) => harmonicsDeviceName(device, list, circuitPresets),
   });
   const position = volumePosition(shown);
-  const measured = !!readout;
-  const clip = clipPointText(readout?.amp_clip_db, position, measured);
+  const custom = path?.devices.some((d) => d.kind === "amplifier" && d.active_model === "circuit" && d.circuit?.model.kind === "custom");
+  const [editor, setEditor] = useState<EditorState | null>(null);
+  const fresh = !updating && !error && !readout?.stale && !loadHeld && draft === undefined;
+  const probeReady = sameProbe && !error && !readout?.stale && !loadHeld && draft === undefined;
+  const clipDb = probeReady ? readout?.amp_clip_db : undefined;
+  const probe = probeReady && !blind ? readout?.clip_probe : undefined;
+  const measured = probe ? probe.status === "crossing" || probe.status === "no_crossing" : clipDb != null;
+  const clip = clipPointText(clipDb, position, probe);
+  const probeInfo = probe ? `${probe.channels === 2 ? "Stereo" : probe.channels + " ch"} at ${fmtRate(probe.rate_hz)}` : "";
+  const clipHint = `The knob position where a full-scale test tone reaches 0.5 dB of compression, including the gain switch. ${probeInfo}`;
+  const deviceLabel = (id: string) => {
+    const device = path?.devices.find(d => d.id === id);
+    return device ? harmonicsDeviceName(device, list, circuitPresets) : id;
+  };
   // Side A's output calibration for the load in use (the page edits chain A).
   const loadCal = useApp((s) => loadCalibrationText(s.status?.load_calibration?.[0]));
-  const level = measured && readout ? `${fmtDb(readout.level_vs_off_db, 1)} dB` : "-";
+  const level = readout?.level_failure ? "Unavailable" : readout ? `${fmtDb(readout.level_vs_off_db, 1)} dB` : "-";
   return (
     <section className="view harm-view" aria-labelledby="harm-title">
       <div className="view-head harm-head">
         {!missing && (
-          <button className="pwr stage-pwr" aria-pressed={on} aria-label="Harmonics on" title={on ? "Turn Harmonics off" : "Turn Harmonics on"} onClick={() => st.setStageEnabled("harmonics", !on)}>
+          <button className="pwr stage-pwr" aria-pressed={on} aria-label="Circuit Lab on" title={on ? "Turn Circuit Lab off" : "Turn Circuit Lab on"} onClick={() => st.setStageEnabled("harmonics", !on)}>
             <Power />
           </button>
         )}
-        <h1 id="harm-title">Harmonics</h1>
+        <h1 id="harm-title">Circuit Lab</h1>
         <span className={"tag" + (on ? " on" : "")}>{on ? "On" : "Off"}</span>
         <button type="button" className="btn sys-btn" disabled={missing} aria-expanded={!!pickingSystem} title={system ? `${system.gear}\n${system.sound}` : "Load a system preset: it fills Recording to the power amp, your load stays."}
           onClick={() => setPickingSystem(pickingSystem ? null : true)}>
@@ -224,10 +252,6 @@ export function HarmonicsView() {
           {systemChanged && <span className="edited">edited</span>}
           <ChevronDown />
         </button>
-        {path && <Seg<HarmMode> label="Harmonics view" className="harm-mode" value={mode} disabled={missing} onChange={setMode} options={[
-          ["listen", "Listen", "Main volume, volume position, gain and each device's control offset"],
-          ["edit", "Edit", "Parts, wiring and the full signal path"],
-        ]} />}
         {systemChanged && system && (
           <button type="button" className="btn small" disabled={missing} title={`Restore the ${system.name} devices and settings (your load stays)`} onClick={() => setPickingSystem(system)}>
             Reset to system
@@ -235,45 +259,52 @@ export function HarmonicsView() {
         )}
         {!missing && <CompareButton stage="harmonics" />}
         <div className="readouts">
-          <div className="ro" title={"Small-signal level of this path against Harmonics off, with the volume taken out: what A/B level matching counts." +
+          <div className="ro" title={"Small-signal level of this path against Circuit Lab off, with the volume taken out: what A/B level matching counts." +
             (loadCal ? " The load calibration is the gain at the path's end that keeps the system at unity on your load, measured in the background when the system, the load or the rate changes." : "")}>
-            <span className="k">Level vs Harmonics off</span><span className="v">{level}</span><span className="s">{loadCal ?? "volume taken out"}</span>
+            <Hint className="k" name="About Level vs Circuit Lab off" text={"Small-signal level of this path against Circuit Lab off, with the volume taken out: what A/B level matching counts." +
+              (loadCal ? " The load calibration is the gain at the path's end that keeps the system at unity on your load, measured in the background when the system, the load or the rate changes." : "")}>Level vs bypass</Hint><span className="v">{level}</span>{loadCal && <span className="s">{loadCal}</span>}
           </div>
-          <div className="ro ro-clip" title="Where a full-scale recording starts to clip the amp, on the volume (its Gain counted).">
-            <span className="k">Clip point</span><span className={"v" + (/\d/.test(clip.value) ? "" : " txt")}>{clip.value}</span><span className="s">{clip.sub}</span>
+          <div className="ro ro-clip" title={clipHint}>
+            <Hint className="k" name="About Clip point" text={clipHint}>Clip point</Hint><span className={"v" + (/\d/.test(clip.value) ? "" : " txt")}>{clip.value}</span><span className="s">{clip.sub}</span>
           </div>
         </div>
         <PresetControl part="harmonics" />
       </div>
       {missing && <MissingNotice id="harmonics" />}
-      {!blind && cpuWarning && <div className="notice warn" role="status">{cpuWarning}</div>}
+      {!blind && cpuWarning && !custom && <div className="stage-note" role="status">{cpuWarning}</div>}
+      {upstreamLimited(probe) && <div className="stage-note" role="status">
+        {probe?.upstream_device ? deviceLabel(probe.upstream_device) : "The signal"} compresses before the volume control.
+        {probe?.upstream_compression_db != null && ` The path loses up to ${fmtDb(probe.upstream_compression_db, 2, false)} dB at full input.`}
+        {" "}Reduce drive before that point or move the volume earlier.
+      </div>}
+      {on && path && !missing && !blind && (
+        <CustomDemand path={path} stage={shown} pending={draft !== undefined || main.pending}
+          />
+      )}
       {pickingSystem && <SystemPicker systems={systems ?? []} presets={list} loading={systems === null} deviceCount={deviceCount} hasSettings={hasSettings} initialSystem={pickingSystem === true ? null : pickingSystem} onPick={loadSystem} onCancel={() => setPickingSystem(null)} />}
-      {path && mode === "listen" ? (
-        <HarmonicsListen stage={shown} path={path} presets={list} circuitPresets={circuitPresets} disabled={missing}
-          pending={draft !== undefined} blind={blind} edit={edit} end={end} sel={sel.value} setSel={sel.set} placement={placement}
-          generation={generation} latest={() => st.stage("harmonics") ?? { ...defaultHarmonics(), enabled: false }}
-          editParts={(next) => {
-            sel.set(next);
-            setMode("edit");
-          }} />
-      ) : path ? (
-        <SignalPath key={editorVersion} placement={placement} stage={shown} path={path} origin={origin}
-          reidentify={(original, id) => {
-            const latest = st.getState().harmonicsEditorOrigin;
-            if (latest) st.set({ harmonicsEditorOrigin: { ...latest, deviceIds: { ...latest.deviceIds, [original]: id } } });
-          }}
-          presets={presets} circuitPresets={circuitPresets}
-          solverRateHz={on && draft === undefined ? readout?.solver_rate_hz : undefined}
-          disabled={missing} edit={edit} end={end} sel={sel.value} setSel={sel.set}
-          systemName={system ? system.name : "Custom"} edited={systemChanged}
-          clipDb={readout?.amp_clip_db} fromDb={readout?.amp_protection_db} measured={measured} />
+      {path ? (
+        <ReportEditor.Provider value={setEditor}>
+          <SignalPath key={editorVersion} placement={placement} stage={shown} path={path} origin={origin}
+            reidentify={(original, id) => {
+              const latest = st.getState().harmonicsEditorOrigin;
+              if (latest) st.set({ harmonicsEditorOrigin: { ...latest, deviceIds: { ...latest.deviceIds, [original]: id } } });
+            }}
+            presets={presets} circuitPresets={circuitPresets}
+            solverRateHz={on && probeReady ? readout?.solver_rate_hz : undefined}
+            disabled={missing} edit={edit} end={end} sel={sel.value} setSel={sel.set}
+            systemName={system ? system.name : "Custom"} edited={systemChanged}
+            clip={clip} probeInfo={probeInfo} measurements={probe?.devices}
+            firstCompression={probe?.first_compression_device && deviceLabel(probe.first_compression_device)}
+            fromDb={probeReady ? readout?.amp_protection_db : undefined} measured={measured} generation={generation}
+            layout={layout} />
+        </ReportEditor.Provider>
       ) : (
         <div className="panel">
           <p className="stage-note">The editor supports a single chain with one source, one volume and one output load. Crossovers and parallel outputs are unavailable.</p>
           <InlineError slot="harmonics" />
         </div>
       )}
-      {primary && !missing && (
+      {primary && !missing && !narrow && (
         <PrimarySlot id={primary} onPick={setPrimary} unitSeg={primary === "spectrum" || primary === "level" || primary === "freq" ? unitSeg : null}>
           {(height, resize) => {
             const empty = slotEmpty(primary);
@@ -281,11 +312,13 @@ export function HarmonicsView() {
           }}
         </PrimarySlot>
       )}
-      <div role="status">
+      <div role="status" hidden={!loadHeld}>
         {loadHeld && <p className="stage-note">The current path is still playing. The new load fades in once measured.</p>}
       </div>
       <div className="harm-below">
         <AnalysisPanel
+          baselineKey={editor && !blind && !missing ? editorComparisonKey(shown, editor.id, conditions) : undefined}
+          baselineFresh={fresh && !main.pending && !!editor && !editor.pending}
           readout={readout}
           error={error}
           on={on}
@@ -295,35 +328,21 @@ export function HarmonicsView() {
           unitSeg={unitSeg}
           live={missing ? null : live}
           blind={blind}
-          liveSpectrum={missing || blind ? null : inColumn("live")}
-          history={missing || blind ? null : inColumn("history")}
-          spectrum={missing ? null : inColumn("spectrum")}
-          level={missing ? null : inColumn("level")}
-          freq={missing ? null : inColumn("freq")}
+          liveSpectrum={missing || blind || narrow ? null : inColumn("live")}
+          history={missing || blind || narrow ? null : inColumn("history")}
+          spectrum={missing || narrow ? null : inColumn("spectrum")}
+          level={missing || narrow ? null : inColumn("level")}
+          freq={missing || narrow ? null : inColumn("freq")}
+          graph={missing || !narrow ? null : (
+            <NarrowGraph id={narrowGraph} onPick={setNarrowGraph} unitSeg={narrowGraph === "spectrum" || narrowGraph === "level" || narrowGraph === "freq" ? unitSeg : null}>
+              {slotEmpty(narrowGraph) !== null ? <p className="stage-note">{slotEmpty(narrowGraph)}</p>
+                : graph(narrowGraph, { height: narrowGraphHeight(narrowGraph, typeof window === "undefined" ? 800 : window.innerHeight), resize: null, narrow: true })}
+            </NarrowGraph>
+          )}
         />
       </div>
     </section>
   );
-}
-
-type HarmMode = "listen" | "edit";
-const HARM_MODE_KEY = "avdsp-harm-mode";
-
-/** Edit unless Listen was chosen last. */
-function loadHarmMode(): HarmMode {
-  try {
-    return localStorage.getItem(HARM_MODE_KEY) === "listen" ? "listen" : "edit";
-  } catch {
-    return "edit";
-  }
-}
-
-function saveHarmMode(mode: HarmMode): void {
-  try {
-    localStorage.setItem(HARM_MODE_KEY, mode);
-  } catch {
-    /* storage unavailable */
-  }
 }
 
 /** The selected slot: the amp by default, falling back to it when the selected device goes away. */

@@ -1,4 +1,3 @@
-/* ---------- main ---------- */
 .main { grid-area: main; position: relative; overflow: auto; padding: 16px; min-width: 0; }
 .view { display: flex; flex-direction: column; gap: 12px; min-height: 100%; }
 .view-head { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 8px; min-height: 32px; }
@@ -193,3 +192,131 @@
 .row > .k[title] { cursor: help; text-decoration: underline dotted var(--line-strong); text-underline-offset: 3px; }
 .row .hint { color: var(--faint); font-size: 12px; }
 .rate-list { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+
+/* Compact and medium Parametric EQ (`EqView.tsx .eq-narrow`, rendered only below 901 px). */
+.eq-narrow { min-height: 0; }
+.eq-narrow .eq-head { flex-direction: column; align-items: stretch; flex-wrap: nowrap; gap: 8px; }
+.eq-narrow .eq-head-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.eq-narrow .eq-head-row > * { min-width: 0; max-width: 100%; }
+.eq-narrow .eq-head-row .spacer { flex: 1 0 0; min-width: 0; }
+.eq-narrow .eq-undo { display: inline-flex; gap: 2px; flex: none; }
+.eq-narrow .eq-head-pair { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+@media (min-width: 600px) {
+  .eq-narrow .eq-head-pair { flex-direction: row; flex-wrap: wrap; align-items: center; }
+  .eq-narrow .eq-head-pair > .eq-head-row { display: contents; }
+}
+.eq-narrow .sec-tabs { flex-wrap: wrap; }
+.eq-narrow .clip-warn { white-space: normal; height: auto; min-height: 28px; padding-top: 3px; padding-bottom: 3px; }
+.eq-range-select select { height: 30px; max-width: 100%; border-radius: 6px; border: 1px solid var(--line); background: var(--panel-2); color: var(--fg); font-size: 12.5px; padding: 0 6px; }
+/* Over the 360 px minimum statusbar.css gives graphs below 901 px. */
+.eq-view.eq-narrow .graph-wrap { flex: none; min-height: 0; }
+.eq-narrow .graph-stage { flex: none; height: clamp(220px, 45svh, 380px); }
+/* The page scrolls from empty graph; a finger on a handle drags it
+   (EqGraph.tsx stops the scroll for that touch only). */
+.eq-narrow .graph-stage canvas { touch-action: pan-y pinch-zoom; -webkit-touch-callout: none; }
+.eq-narrow .graph-hint .hint-coarse { display: none; }
+@media (pointer: coarse) {
+  .eq-narrow .graph-hint .hint-fine { display: none; }
+  .eq-narrow .graph-hint .hint-coarse { display: inline; }
+}
+/* Frequency and gain while a finger drags a band, placed clear of the finger. */
+.eq-drag-readout {
+  position: absolute; left: 0; top: 0; z-index: 7; pointer-events: none;
+  padding: 4px 8px; border-radius: 6px; background: var(--raised); border: 1px solid var(--line-strong); box-shadow: var(--shadow);
+  font-family: var(--mono); font-size: 13px; color: var(--fg); white-space: nowrap;
+}
+
+/* Disclosures: Graph options, and Tone and Tilt in compact. */
+.eq-disc { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); min-width: 0; }
+.eq-disc > summary {
+  display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 12px; cursor: pointer; list-style: none;
+  border-radius: 10px; user-select: none; -webkit-user-select: none;
+}
+.eq-disc > summary::-webkit-details-marker { display: none; }
+.eq-disc > summary::before {
+  content: ""; flex: none; width: 6px; height: 6px; margin: 0 2px 0 1px;
+  border-right: 1.5px solid var(--muted); border-bottom: 1.5px solid var(--muted); transform: rotate(-45deg); transition: transform .15s;
+}
+.eq-disc[open] > summary::before { transform: rotate(45deg); }
+.eq-disc > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.eq-disc-title { font-weight: 600; flex: none; }
+.eq-disc-sum { min-width: 0; color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.eq-disc-title + .eq-disc-sum { font-size: 12px; }
+.eq-disc-body { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 2px 12px 12px; min-width: 0; }
+.eq-tone-disc .eq-disc-body, .eq-tilt-disc .eq-disc-body { display: block; padding: 0 0 2px; }
+.eq-tone-disc .panel, .eq-tilt-disc .panel { border: 0; background: none; }
+.eq-tone-disc .panel { padding-top: 2px; }
+
+/* The docked band editor (DockedBandEditor.tsx). */
+.dock-editor {
+  display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 10px 12px;
+  background: var(--raised); border: 1px solid var(--line-strong); border-radius: 10px;
+  user-select: none; -webkit-user-select: none;
+}
+.dock-editor input { user-select: text; -webkit-user-select: text; }
+.dock-top { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; min-width: 0; }
+.dock-type { min-width: 0; }
+.dock-type select { height: 32px; width: 100%; max-width: 180px; text-overflow: ellipsis; border-radius: 6px; border: 1px solid var(--line); background: var(--panel-2); color: var(--fg); font-size: 13px; padding: 0 6px; }
+.dock-tools { margin-left: auto; display: flex; gap: 2px; flex: none; }
+.dock-tools .icon-btn, .dock-tools .pwr { width: 32px; height: 32px; }
+.dock-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; }
+.dock-field { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.dock-field .lbl { flex: none; width: 40px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.dock-field .dock-step { flex: 1; min-width: 0; }
+.dock-step { display: flex; align-items: stretch; height: 36px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); overflow: hidden; }
+.dock-step:focus-within { border-color: var(--accent); }
+.dock-btn { flex: none; width: 36px; border: 0; border-radius: 0; background: none; color: var(--fg); font-size: 17px; line-height: 1; padding: 0; cursor: pointer; }
+.dock-btn:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent); }
+.dock-btn:disabled { color: var(--faint); cursor: default; }
+.dock-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.dock-input { flex: 1; display: flex; align-items: center; gap: 4px; min-width: 0; padding: 0 4px; border-left: 1px solid var(--line); border-right: 1px solid var(--line); }
+/* 16 px: iOS zooms the page into any smaller focused field. */
+.dock-input input { flex: 1; width: 100%; min-width: 0; border: 0; background: transparent; font-family: var(--mono); font-size: 16px; text-align: right; outline: none; color: var(--fg); }
+.dock-input .unit { flex: none; color: var(--faint); font-size: 12px; }
+
+/* Bands: one per row in compact; rows of columns in medium. */
+.app.compact .eq-narrow .bchip { flex: 1 1 100%; min-width: 0; max-width: none; }
+.app.compact .eq-narrow .bchip.add { flex: 1 1 100%; }
+.app.medium .eq-narrow .bandstrip { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
+.app.medium .eq-narrow .bchip { min-width: 0; max-width: none; }
+
+/* Touch targets, for a touch screen only. */
+@media (pointer: coarse) {
+  .eq-narrow .bchip { height: 48px; }
+  .eq-narrow .bchip .pwr { width: 40px; height: 40px; }
+  .eq-disc > summary { min-height: 44px; }
+  .eq-range-select select, .dock-type select { height: 44px; }
+  .dock-tools .icon-btn, .dock-tools .pwr { width: 44px; height: 44px; }
+  .dock-step { height: 44px; }
+  .dock-btn { width: 44px; }
+  .eq-narrow .eq-undo .icon-btn { width: 40px; height: 40px; }
+}
+/* A landscape phone (compact by height, at least 600 px wide): the header's
+   rows flow as one, wrapping to two lines, and the graph takes about the
+   height left under the top bar and status row, so most of it shows on the
+   first screen. */
+@media (max-height: 479.98px) and (min-width: 600px) {
+  .app.compact .eq-narrow .eq-head { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+  .app.compact .eq-narrow .eq-head :is(.eq-head-row, .eq-head-pair, .eq-head-pair > .eq-head-row) { display: contents; }
+  .app.compact .eq-narrow .eq-head > :not(.eq-head-row, .eq-head-pair) { min-width: 0; max-width: 100%; }
+  .app.compact .eq-narrow .eq-head .spacer { display: none; }
+  .app.compact .eq-narrow .eq-undo { margin-left: auto; }
+  .app.compact .eq-narrow .graph-stage { height: clamp(180px, calc(100dvh - 150px), 380px); }
+}
+/* The docked editor's slot: no box of its own, so the page's gap applies once. */
+.eq-dock { display: contents; }
+
+.eq-shaping { display: flex; gap: 8px; flex-wrap: wrap; }
+.eq-shaping .eq-disc { flex: 1 1 220px; }
+.eq-shaping .eq-disc[open] { flex-basis: 100%; }
+
+.graph-menu-panel {
+  position: fixed; inset: auto; margin: 0; padding: 12px;
+  width: min(490px, calc(100vw - 16px)); max-height: 55vh;
+  border-radius: 10px; border: 1px solid var(--line-strong);
+  color: var(--fg); background: var(--raised); box-shadow: 0 8px 32px #0004;
+}
+.graph-menu-panel:popover-open { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.graph-menu-panel .row { flex-wrap: wrap; }
+.graph-menu-panel .overlay-menu:has(.menu) { flex-basis: 100%; min-width: 0; }
+.graph-menu-panel .menu.overlays { position: static; margin-top: 8px; width: 100%; box-shadow: none; }

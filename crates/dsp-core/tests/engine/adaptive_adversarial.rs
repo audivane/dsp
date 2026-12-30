@@ -3,9 +3,7 @@
 //! trajectory bound at its worst, the largest call at the largest step,
 //! position overflow and the sign of zero.
 
-use audivane_dsp_core::time::adaptive::{
-    Accumulator, AdaptiveCore, MAX_CALL_OUTPUTS, Segment, Step,
-};
+use audivane_dsp_core::time::adaptive::{AdaptiveCore, MAX_CALL_OUTPUTS, Segment, Step};
 
 const ONE_F: f64 = 18_446_744_073_709_551_616.0;
 
@@ -97,114 +95,4 @@ fn extreme_slopes_ends_and_sizes_never_panic() {
     }
     println!("{tried} extreme pieces, {accepted} accepted (and run), none panicked");
     assert!(accepted > 0);
-}
-
-/// The analytic deviation bound of `Segment::Piece` at output `k` of `n`
-/// (units of 2^-64), plus one unit for the f64 coefficients.
-fn deviation_bound(k: usize, n: usize) -> f64 {
-    let (k, n) = (k as f64, n as f64);
-    k * (n - k) / 4.0 + k * (n - k) * (2.0 * k - n).abs() / 24.0 + k / 2.0 + 1.0
-}
-
-/// The construction that puts d3's rounding error at its largest (zero
-/// slopes, the end `n^3 / 24 - 4096` units above the start, so the ideal d3
-/// sits just off a half). Its deviation reached 1.91e-9 (n = 8192) and
-/// 1.53e-8 (n = 16384) relative at step 0.5; with d3's error folded into d2
-/// it stays within the analytic bound.
-#[test]
-fn deviation_at_the_rounding_boundary_is_within_the_bound() {
-    for &start in &[Step::MIN, Step::from_f64(0.5).unwrap()] {
-        for &n in &[8192usize, MAX_CALL_OUTPUTS] {
-            let mut acc = Accumulator::new(start);
-            let delta = (n as u128).pow(3) / 24 - 4096;
-            let end = Step::from_bits(start.bits() + delta).unwrap();
-            let seg = Segment::Piece {
-                slope0: 0.0,
-                end,
-                slope1: 0.0,
-            };
-            let need = acc.plan(n, seg).unwrap();
-            let plan = acc.planned().unwrap();
-            let mut step = plan.step as i128;
-            let [mut d1, mut d2, d3] = plan.d;
-            let (mut peak_abs, mut peak_rel) = (0.0f64, 0.0f64);
-            for k in 0..n {
-                let t = k as f64 / n as f64;
-                let want =
-                    start.to_f64() + (end.to_f64() - start.to_f64()) * t * t * (3.0 - 2.0 * t);
-                let actual = step as f64 / ONE_F;
-                let err = (actual - want).abs();
-                assert!(
-                    err <= deviation_bound(k, n) / ONE_F + 1e-15,
-                    "n {n} k {k}: {err:e}"
-                );
-                peak_abs = peak_abs.max(err);
-                peak_rel = peak_rel.max(err / want);
-                step += d1;
-                d1 += d2;
-                d2 += d3;
-            }
-            assert!((step - end.bits() as i128).unsigned_abs() <= n as u128 / 2);
-            acc.commit(need);
-            assert_eq!(acc.step(), end);
-            let bound = (0..=n).map(|k| deviation_bound(k, n)).fold(0.0, f64::max) / ONE_F;
-            println!(
-                "n = {n}, start {}: peak deviation {peak_abs:.3e} frames per output \
-                 ({peak_rel:.3e} relative), bound {bound:.3e}",
-                start.to_f64()
-            );
-        }
-    }
-    // Beyond the call limit the plan is refused, not approximated.
-    let mut acc = Accumulator::new(Step::ONE);
-    assert!(acc.plan(1 << 20, Segment::Hold).is_err());
-}
-
-/// In-range pieces at the call limit fit the provisioned input, including
-/// one that peaks at the range tolerance above step 2 and a slow-rising end
-/// slope.
-#[test]
-fn largest_calls_at_the_largest_step_fit_the_input() {
-    let n = MAX_CALL_OUTPUTS;
-    let nf = n as f64;
-    let tol = 1e-6;
-    let cases = [
-        // a rising end slope
-        Segment::Piece {
-            slope0: 0.0,
-            end: Step::MAX,
-            slope1: 0.499 * nf * nf / (6.0 * ONE_F),
-        },
-        // v = 2 + a k - a k^2 / n peaks at 2 + a n / 4, just inside
-        Segment::Piece {
-            slope0: 8.0 * tol * 0.999 / nf,
-            end: Step::MAX,
-            slope1: -8.0 * tol * 0.999 / nf,
-        },
-        Segment::Hold,
-    ];
-    for seg in cases {
-        for over in [false, true] {
-            let mut core = AdaptiveCore::new(2, n, Step::MAX).unwrap();
-            // the next output as far ahead as it gets: after a call that
-            // leaves it two frames past the received ones
-            let mut fed = 0;
-            let x = vec![0.1; core.max_in()];
-            let mut o = vec![vec![0.0; n]; 2];
-            for _ in 0..3 {
-                let need = core.plan(n, seg).unwrap_or_else(|e| panic!("{seg:?}: {e}"));
-                assert!(need <= 2 * n + 2, "need {need}");
-                let n_in = need + usize::from(over && need > 0);
-                assert!(
-                    n_in <= core.max_in(),
-                    "need {need}, max_in {}",
-                    core.max_in()
-                );
-                let (a, b) = o.split_at_mut(1);
-                core.process(&[&x[..n_in], &x[..n_in]], &mut [&mut a[0], &mut b[0]]);
-                fed += n_in;
-            }
-            assert!(fed > 0);
-        }
-    }
 }

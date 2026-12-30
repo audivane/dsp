@@ -1,20 +1,25 @@
 //! Real-time side: owns the DAC (ALSA hw), the two PipeWire driver sinks
 //! ("Audivane DSP", "Audivane Direct") and the DSP chains.
 //!
-//! Split by concern: `mixer` reads the DAC's playback switch, `builder`
-//! holds the config and builds/publishes chains, `handle` is the
-//! control-plane handle, `shared` the status the driver callbacks read,
-//! `landing` where an open lands, `chain_build` the chains themselves,
-//! `conv_guard` the convolution guards and `validation` the config checks.
+//! `builder` holds the config and publishes chains built by `chain_build`.
+//! `handle` exposes control operations and `shared` holds callback status.
+//! `landing` plans device opens. `conv_guard` and `validation` check configs.
 
 pub mod bypass_design;
 pub mod clocks;
+pub(crate) mod codec;
 pub mod follower;
 pub mod harmonics_live;
 pub mod ir;
 pub mod measure;
 pub mod processor;
+pub(crate) mod speaker;
 pub mod spectrum;
+#[cfg(feature = "stems")]
+pub mod stems;
+#[cfg(not(feature = "stems"))]
+#[path = "stems_off.rs"]
+pub mod stems;
 pub mod tee;
 pub mod varispeed;
 pub mod volume;
@@ -30,7 +35,6 @@ mod floor;
 mod handle;
 mod landing;
 mod load_cal;
-mod mixer;
 mod platform;
 mod shared;
 mod validation;
@@ -69,13 +73,12 @@ use chain_build::{build_fallback_chain, bypass_chain_builder};
 use conv_guard::{binaural_guard, check_chain_conv, load_and_combine_irs};
 use ir::IrCache;
 use landing::{
-    bypass_muted_error, chain_has_effect, desired_ratio_for, diff_requires_reopen, dsp_active,
-    dsp_has_effect, follower_ratio_for, plays_resample_only, sink_view, to_driver_config,
-    warm_dsp_ratio,
+    bypass_muted_error, chain_has_effect, circuit_unstable_error, desired_ratio_for,
+    diff_requires_reopen, dsp_active, dsp_has_effect, follower_ratio_for, plays_resample_only,
+    sink_view, to_driver_config, warm_dsp_ratio,
 };
 // The driver's methods: inherent on Linux's driver, through the traits on
 // the stand-in.
-use mixer::{Clock, HardwareSwitchFn, initial_volume_target, read_alsa_switch};
 pub use platform::HAS_OUTPUT_DRIVER;
 #[cfg_attr(target_os = "linux", allow(unused_imports))]
 use platform::{DriverBypassNotify, DriverHandle, DriverSinkVolume, DriverWake};
@@ -93,7 +96,6 @@ use std::time::{Duration, Instant};
 use validation::{estimate_ab_gains, varispeed_hold_ack, with_actual_ratio};
 
 pub const DEFAULT_CHANNELS: usize = 2;
-const DEFAULT_BUFFER_PERIODS: u32 = 3;
 const DEFAULT_RT_PRIORITY: u32 = 20;
 /// Largest upsampling ratio the engine builds. [`engine_ratio`] is the one
 /// place a target becomes the ratio the engine asks for; config validation

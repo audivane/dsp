@@ -3,8 +3,6 @@ use super::presets::presets;
 use super::projection::{MIN_DB, chebyshev_sum, dct, normalized_orders, signed_db};
 use std::f64::consts::PI;
 
-// ---------------------------------------------------------------------- tests
-
 /// Largest Taylor term used by the independent `tanh` check.
 #[cfg(test)]
 const TANH_SERIES_TERMS: usize = 81;

@@ -264,7 +264,6 @@ fn graph_it_default_sink_snapshot_restore() {
     .expect("start graph watcher");
     let restore_a = dir.join("scenario-a.json");
 
-    // ---- unplugged preference: configured != effective -------------------
     // Make the preferred sink disappear while it is the configured choice:
     // WirePlumber keeps `default.configured.audio.sink` and falls the
     // effective default back to an available device.
@@ -346,7 +345,6 @@ fn graph_it_default_sink_snapshot_restore() {
     guard.restore();
     graph.shutdown();
 
-    // ---- crash safety: kill -9 -------------------------------------------
     let restore_b = dir.join("scenario-b.json");
     let first = GraphWatcher::spawn(GraphOptions {
         dsp_sink_name: a_name.clone(),
@@ -402,7 +400,7 @@ fn graph_it_default_sink_snapshot_restore() {
     assert!(!restore_b.exists(), "the snapshot is consumed");
     second.shutdown();
 
-    // ---- a stale snapshot never clobbers someone else's default ----------
+    // A stale snapshot never clobbers someone else's default.
     let restore_c = dir.join("scenario-c.json");
     std::fs::write(
         &restore_c,

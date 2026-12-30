@@ -55,6 +55,11 @@ pub(super) enum Level {
     UpsamplerOff,
     Bypass,
     LightUpsampler(Box<UpsamplerConfig>),
+    /// Browser output: raise the ring lead before shedding DSP stages.
+    #[cfg(target_os = "wasi")]
+    RaiseLead {
+        to: audivane_protocol::ipc::LeadMode,
+    },
 }
 
 impl Level {
@@ -72,6 +77,8 @@ impl Level {
             Self::UpsamplerOff => OverloadAction::UpsamplerOff,
             Self::Bypass => OverloadAction::Bypass,
             Self::LightUpsampler(_) => OverloadAction::LightUpsampler,
+            #[cfg(target_os = "wasi")]
+            Self::RaiseLead { .. } => OverloadAction::RaiseLead,
         }
     }
 
@@ -91,6 +98,8 @@ impl Level {
             Self::UpsamplerOff => 7,
             Self::Bypass => 8,
             Self::LightUpsampler(_) => 9,
+            #[cfg(target_os = "wasi")]
+            Self::RaiseLead { .. } => 0,
         }
     }
 
@@ -108,8 +117,26 @@ impl Level {
         match self {
             Self::VarispeedBudget => VarispeedHold::Budget,
             Self::VarispeedUnity => VarispeedHold::Unity,
+            #[cfg(target_os = "wasi")]
+            Self::RaiseLead { .. } => VarispeedHold::None,
             _ => VarispeedHold::Off,
         }
+    }
+
+    /// A chain fallback drops B and bypass drops the remaining stages.
+    /// Check the materialized pair even when an edit leaves B's patch intact.
+    pub(super) fn drops_protected_stage(&self, cfg: &EngineConfig) -> bool {
+        use crate::engine::{codec, speaker};
+        if self.is_varispeed() {
+            return false;
+        }
+        #[cfg(target_os = "wasi")]
+        if matches!(self, Self::RaiseLead { .. }) {
+            return false;
+        }
+        // Even when B is dry, dropping the pair removes A's match cut.
+        (cfg.ab.is_some() || matches!(self, Self::Bypass))
+            && (codec::any_active(cfg) || speaker::any_active(cfg))
     }
 
     /// The config the engine runs for `requested` at this step.
@@ -117,6 +144,8 @@ impl Level {
         let mut eff = requested.clone();
         match self {
             Self::VarispeedBudget | Self::VarispeedUnity | Self::VarispeedOff => return eff,
+            #[cfg(target_os = "wasi")]
+            Self::RaiseLead { .. } => return eff,
             Self::AbOff => {}
             Self::SameRate {
                 solver_hz,
@@ -161,6 +190,9 @@ impl Level {
 /// Whether going from the request `from` to `to` ends a fallback at
 /// `level`.
 pub(super) fn ends(level: &Level, from: &EngineConfig, to: &EngineConfig) -> bool {
+    if level.drops_protected_stage(to) {
+        return true;
+    }
     let outputs_changed = from.outputs.keep_dac_awake != to.outputs.keep_dac_awake
         || from.outputs.playing() != to.outputs.playing();
     if matches!(
@@ -180,12 +212,19 @@ pub(super) fn ends(level: &Level, from: &EngineConfig, to: &EngineConfig) -> boo
         Level::Bypass => {
             from.dsp_enabled != to.dsp_enabled || from.chain != to.chain || from.ab != to.ab
         }
+        #[cfg(target_os = "wasi")]
+        Level::RaiseLead { .. } => {
+            reopens(from, to)
+                || HeavyPart::of(from) != HeavyPart::of(to)
+                || from.dsp_enabled != to.dsp_enabled
+        }
         Level::SameRate { .. } => {
             reopens(from, to)
                 || run_key(from) != run_key(to)
                 || outputs_changed
                 || from.output_channels != to.output_channels
                 || from.quantum != to.quantum
+                || from.alsa_periods != to.alsa_periods
                 || from.ab.as_ref().map(|ab| &ab.b) != to.ab.as_ref().map(|ab| &ab.b)
         }
         // A new side B (a lighter filter, say) tries A/B again. Its

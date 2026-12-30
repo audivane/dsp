@@ -221,6 +221,7 @@ fn inverse_mod_pow2(c: usize, n: usize) -> usize {
 /// One line before the output word is applied (cached).
 #[derive(Clone, Debug)]
 struct Raw {
+    failure: Option<String>,
     gain_db: f64,
     /// Harmonics below Nyquist, power relative to the fundamental.
     thd: f64,
@@ -233,6 +234,22 @@ struct Raw {
     windowed: bool,
     peaks: Vec<HarmonicsSpectrumPeak>,
     wave: Vec<f32>,
+}
+
+impl Raw {
+    fn failed(reason: String) -> Self {
+        Self {
+            failure: Some(reason),
+            gain_db: FLOOR_DB,
+            thd: 0.,
+            band: 0.,
+            out_amp: 0.,
+            bins: Vec::new(),
+            windowed: false,
+            peaks: Vec::new(),
+            wave: Vec::new(),
+        }
+    }
 }
 
 /// The config a trace runs, and whether its line goes through the output
@@ -557,6 +574,12 @@ fn analyse(measured: &[f64], rate: f64, plan: Plan, windowed: bool) -> Raw {
     };
     let rect = transform(out.to_vec());
     let h1 = rect[plan.bin].norm_sqr();
+    if !h1.is_finite() || measured.iter().any(|v| !v.is_finite()) {
+        return Raw::failed("Non-finite spectrum".into());
+    }
+    if h1 == 0.0 {
+        return Raw::failed("No measurable fundamental".into());
+    }
     let out_amp = 2.0 * h1.sqrt() / n as f64;
     let gain_db = 20.0 * (out_amp / plan.amp).log10();
     // Every bin is one order (module docs): sum by where it lands.
@@ -612,7 +635,16 @@ fn analyse(measured: &[f64], rate: f64, plan: Plan, windowed: bool) -> Raw {
     let wave = (0..WAVE_POINTS)
         .map(|m| out[(m * (n / WAVE_POINTS)).wrapping_mul(cinv) % n] as f32)
         .collect();
+    if !gain_db.is_finite()
+        || !thd.is_finite()
+        || !band.is_finite()
+        || !reference.is_finite()
+        || reference <= 0.0
+    {
+        return Raw::failed("Non-finite spectrum".into());
+    }
     Raw {
+        failure: None,
         gain_db,
         thd,
         band,
@@ -720,6 +752,21 @@ fn finish(
     plan: Plan,
     word: &HarmonicsSpectrumWord,
 ) -> HarmonicsSpectrumLine {
+    if let Some(reason) = &raw.failure {
+        return HarmonicsSpectrumLine {
+            failure: Some(reason.clone()),
+            trace,
+            gain_db: FLOOR_DB,
+            thd_db: FLOOR_DB,
+            thd_n_db: FLOOR_DB,
+            floor_db: PLOT_FLOOR_DB,
+            windowed: false,
+            levels_db: vec![PLOT_FLOOR_DB as f32; SPECTRUM_POINTS],
+            levels_lo_db: vec![PLOT_FLOOR_DB as f32; SPECTRUM_POINTS],
+            peaks: Vec::new(),
+            wave: vec![0.; WAVE_POINTS],
+        };
+    }
     let nyq = 0.5 * rate;
     let (out_rel, src_rel, src_nyq) = word_rel(raw, rate, plan, word);
     let in_band = |top: f64, width: f64| ((BAND_HZ.1.min(top) - BAND_HZ.0) / width).max(0.0);
@@ -728,6 +775,7 @@ fn finish(
     let (levels_db, levels_lo_db) = plotted(raw, plan, rate, floor);
     let noise_in_band = out_rel * in_band(nyq, nyq) + src_rel * in_band(src_nyq, src_nyq);
     HarmonicsSpectrumLine {
+        failure: None,
         trace,
         gain_db: raw.gain_db,
         thd_db: power_to_db(raw.thd, FLOOR_DB),
@@ -960,16 +1008,21 @@ pub fn wiring_spectrum(
                     ));
                 }
             };
+            stage.detach_measurement();
             let (settle, fade) = preroll(&stage, true, true, output_rate);
             let mut signal = plan.signal(settle);
             fade_in(&mut signal[..fade]);
             stage.process(&mut [&mut signal]);
-            let raw = Arc::new(analyse(
-                &signal[settle..],
-                output_rate,
-                plan,
-                stage.spectrum_needs_window(),
-            ));
+            let raw = Arc::new(if let Some(reason) = stage.measurement_failure(&signal) {
+                Raw::failed(reason)
+            } else {
+                analyse(
+                    &signal[settle..],
+                    output_rate,
+                    plan,
+                    stage.spectrum_needs_window(),
+                )
+            });
             lock(&CACHE).get_or_insert_with(key, || raw.clone());
             raw
         };
@@ -1030,6 +1083,9 @@ pub fn wiring_spectrum_bins(
         .map(|trace| {
             let key = wiring_key(config, trace, output_rate, plan);
             let raw = lock(&CACHE).get_mut(&key).cloned()?;
+            if raw.failure.is_some() {
+                return None;
+            }
             let floor = noise_floor(&raw, output_rate, plan, &word);
             Some(range_db(&raw, first, count, floor))
         })

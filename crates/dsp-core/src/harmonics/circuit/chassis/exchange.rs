@@ -13,7 +13,7 @@
 //! callback waits for it, is the shared admission policy's
 //! ([`super::super::admission`]).
 
-use super::{Chassis, Rails, SUB_BLOCK, Staged, Supply, solve_run};
+use super::{Chassis, Prediction, Rails, SUB_BLOCK, Staged, Supply, solve_run};
 use crate::chain::workers::{Lane, LanePool, LaneWork};
 use crate::harmonics::circuit::admission::{Admission, FeedbackWork};
 use crate::harmonics::circuit::channel::SolverLane;
@@ -29,12 +29,13 @@ const STOP: usize = usize::MAX;
 
 // One request is in flight at a time: the callback posts the next only
 // after reading the reply to the last.
-#[derive(Clone, Copy)]
+// Keep writes to the staged payload off the line the worker polls.
+#[repr(align(64))]
 struct Request {
     len: usize,
     staged: [Staged; SUB_BLOCK],
     supply: Supply,
-    other: Rails,
+    prediction: Prediction,
 }
 
 #[repr(align(64))]
@@ -92,10 +93,12 @@ impl LaneWork for RightLane {
                 continue;
             }
             // SAFETY: see `Exchange`. The request is published and the
-            // pending slot differs from the last published one.
+            // pending slot differs from the last published one. The callback
+            // cannot reuse the payload until we publish the reply, or
+            // after cancellation until it owns the lane again.
             let (request, previous, next) = unsafe {
                 (
-                    *exchange.payload.get(),
+                    &*exchange.payload.get(),
                     &*exchange.slots[last % 2].get(),
                     &mut *exchange.slots[seq % 2].get(),
                 )
@@ -107,7 +110,7 @@ impl LaneWork for RightLane {
                 &mut next.lane,
                 &request.staged[..len],
                 &mut next.supply,
-                request.other,
+                request.prediction,
                 self.chassis,
                 &mut next.output[..len],
                 &mut next.draws[..len],
@@ -181,7 +184,10 @@ impl Worker {
                 len: 0,
                 staged: [Staged::SILENT; SUB_BLOCK],
                 supply,
-                other: [0.0; 2],
+                prediction: Prediction {
+                    other: [0.0; 2],
+                    carry: false,
+                },
             }),
             slots: std::array::from_fn(|_| {
                 UnsafeCell::new(Slot {
@@ -267,14 +273,14 @@ pub(super) struct Block<'a> {
 }
 
 impl Block<'_> {
-    pub(super) fn post(&mut self, staged: &[Staged], supply: Supply, other: Rails) {
+    pub(super) fn post(&mut self, staged: &[Staged], supply: &Supply, prediction: Prediction) {
         let exchange = &self.worker.exchange;
         // SAFETY: no request is outstanding (see `Exchange`).
         let payload = unsafe { &mut *exchange.payload.get() };
         payload.len = staged.len();
         payload.staged[..staged.len()].copy_from_slice(staged);
-        payload.supply = supply;
-        payload.other = other;
+        payload.supply = *supply;
+        payload.prediction = prediction;
         self.seq += 1;
         exchange.request.store(self.seq, Ordering::Release);
     }

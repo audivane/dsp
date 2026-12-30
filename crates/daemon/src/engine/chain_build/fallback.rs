@@ -2,6 +2,83 @@
 
 use super::*;
 
+/// Try the full A/B pair with only side B's upsampler replaced by a lighter
+/// choice at the same target and ratio ([`fallback_upsamplers`]). Chain A,
+/// the pair's level match, headroom and alignment stay as requested.
+fn build_lightened_b_pair(
+    cfg: &EngineConfig,
+    ir_cache: &mut IrCache,
+    graph_rate: u32,
+    actual_ratio: RateRatio,
+    current_ab_side: AbSide,
+    period_out: Option<u32>,
+) -> Option<(ActiveChain, Option<AbGains>, bool, String)> {
+    let ab = cfg.ab.as_ref()?;
+    let current = &ab.chain_b.upsampler;
+    for (action, up) in crate::control::cpu_budget::fallback_upsamplers(current) {
+        if up == *current {
+            continue;
+        }
+        let mut candidate = cfg.clone();
+        let ab = candidate.ab.as_mut()?;
+        ab.chain_b.upsampler = up;
+        if let Ok((chain, gains, effect)) = build_active_chain_for_period(
+            &candidate,
+            ir_cache,
+            graph_rate,
+            actual_ratio,
+            current_ab_side,
+            period_out,
+        ) {
+            let action = match action {
+                audivane_protocol::ipc::OverloadAction::Recommended => "Recommended",
+                _ => "a lighter design",
+            };
+            return Some((
+                chain,
+                gains,
+                effect,
+                format!("side B upsampler replaced by {action}"),
+            ));
+        }
+    }
+    None
+}
+
+/// Whether dropping the A/B pair to chain A alone preserves the pair's
+/// playback level: A's level-match gain is zero and the shared headroom
+/// applies no fixed cut (auto headroom is carried by the output's shared
+/// DAC headroom store).
+fn full_a_has_no_pair_cut(
+    cfg: &EngineConfig,
+    graph_rate: u32,
+    actual_ratio: RateRatio,
+    ir_cache: &mut IrCache,
+) -> bool {
+    let Some(ab) = &cfg.ab else {
+        return false;
+    };
+    let headroom_zero = matches!(
+        ab.headroom,
+        audivane_protocol::ipc::AbHeadroom::Auto
+            | audivane_protocol::ipc::AbHeadroom::Fixed { db: 0.0 }
+    );
+    if !headroom_zero {
+        return false;
+    }
+    match ab.level {
+        audivane_protocol::ipc::LevelMatch::Off => true,
+        audivane_protocol::ipc::LevelMatch::Manual { offset_db }
+        | audivane_protocol::ipc::LevelMatch::Measured { offset_db, .. } => {
+            AbGains::new(offset_db, ab.headroom, None).gain_a_db == 0.0
+        }
+        audivane_protocol::ipc::LevelMatch::Analytic { .. } => {
+            estimate_ab_gains(cfg, graph_rate, Some(actual_ratio), ir_cache)
+                .is_ok_and(|gains| gains.gain_a_db == 0.0)
+        }
+    }
+}
+
 /// Build a reduced chain that is still valid for `actual_ratio` after
 /// [`build_active_chain_for_period`] failed for the freshly negotiated format.
 ///
@@ -14,11 +91,18 @@ use super::*;
 ///    either A/B side ([`rational_upsamplers_fit`]): replace it on both sides by
 ///    a short safe design ([`rational_fallback_upsampler`]) and keep EQ,
 ///    convolution, A/B and the rest.
-/// 2. Disable convolution on both A/B sides and rebuild (with the safe upsampler
-///    when step 1 replaced it). A missing or invalid IR at the new rate is the
-///    common failure (the per-rate cache key changes when the file or its mtime
+/// 2. On an A/B pair, keep the pair and full A: lighten only side B's upsampler
+///    at the same target and ratio ([`fallback_upsamplers`]). Level match,
+///    headroom and alignment stay live.
+/// 3. Disable convolution on both A/B sides and rebuild (with the safe upsampler
+///    when step 1 replaced it), then retry step 2's B lightening without
+///    convolution. A missing or invalid IR at the new rate is the common
+///    failure (the per-rate cache key changes when the file or its mtime
 ///    disappears), and EQ/upsampling stay intact.
-/// 3. If that still fails, build chain A's upsampler (or the safe design) with
+/// 4. If A's pair cut is zero (`gain_a_db == 0`, headroom `auto` or fixed 0),
+///    try full chain A alone with A/B off: dropping the pair then changes no
+///    level or headroom. Otherwise, or if that fails, skip to step 5.
+/// 5. If that still fails, build chain A's upsampler (or the safe design) with
 ///    its limiter, and pitch, crossfeed and harmonics when they build: no EQ, no
 ///    convolution, no A/B, at the same ratio so the resume gate's ratio check
 ///    matches.
@@ -66,6 +150,36 @@ pub(crate) fn build_fallback_chain(
         }
     }
 
+    // Before dropping A's processing, keep the full A/B pair with only side
+    // B's upsampler lightened (same target and ratio): A, level match,
+    // headroom and alignment stay as requested.
+    if let Some(result) = build_lightened_b_pair(
+        &base,
+        ir_cache,
+        graph_rate,
+        actual_ratio,
+        current_ab_side,
+        period_out,
+    ) {
+        return Ok(result);
+    }
+
+    // The profile, its attenuation and any downstream room correction
+    // form a single listening path. Never fall back to a partial or dry one.
+    if speaker::any_active(cfg) {
+        return Err(EngineError::new(
+            RpcError::INVALID_PARAMS,
+            "Cannot preserve the Speaker Lab profile and room correction at this landing",
+        ));
+    }
+
+    if codec::any_active(cfg) {
+        return Err(EngineError::new(
+            RpcError::INVALID_PARAMS,
+            "Cannot run the live codec. Check the 48 kHz input and processing block size.",
+        ));
+    }
+
     let mut stripped = base.clone();
     stripped.chain.convolution.clear();
     if let Some(ab) = &mut stripped.ab {
@@ -90,14 +204,48 @@ pub(crate) fn build_fallback_chain(
         };
         return Ok((chain, offset, effect, msg));
     }
+    if stripped != base
+        && let Some(result) = build_lightened_b_pair(
+            &stripped,
+            ir_cache,
+            graph_rate,
+            actual_ratio,
+            current_ab_side,
+            period_out,
+        )
+    {
+        let (chain, gains, effect, lightened) = result;
+        return Ok((
+            chain,
+            gains,
+            effect,
+            format!("convolution disabled and {lightened}"),
+        ));
+    }
 
-    // Last resort: chain A's upsampler and limiter (a safety stage, never
-    // dropped), with pitch, crossfeed and harmonics when they build, at
-    // exactly the negotiated ratio.
+    // Dropping the pair to full chain A alone is safe only when A carries no
+    // level-match cut and headroom is auto or fixed 0; otherwise the reduced
+    // fallback below keeps the pair's level/headroom invariants intact.
+    if base.ab.is_some() && full_a_has_no_pair_cut(&base, graph_rate, actual_ratio, ir_cache) {
+        let mut single = base.clone();
+        single.ab = None;
+        if let Ok((chain, gains, effect)) = build_active_chain_for_period(
+            &single,
+            ir_cache,
+            graph_rate,
+            actual_ratio,
+            AbSide::A,
+            period_out,
+        ) {
+            return Ok((chain, gains, effect, "A/B off (chain A only)".to_string()));
+        }
+    }
+
+    // Last resort: keep chain A's upsampler and limiter mode at the negotiated ratio.
     let full = with_actual_ratio(
         ChainConfig {
             upsampler: base.chain.upsampler.clone(),
-            limiter: limiting(cfg.chain.clone()).limiter,
+            limiter: cfg.chain.limiter.clone(),
             output: cfg.chain.output,
             pitch: cfg.chain.pitch.clone(),
             crossfeed: cfg.chain.crossfeed.clone(),

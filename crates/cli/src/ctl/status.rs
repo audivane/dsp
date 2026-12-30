@@ -174,8 +174,10 @@ pub(crate) fn print_status(
     if let Some(caps) = &status.device_caps {
         println!("device can: {}", caps.summary());
     }
-    if let Some(bits) = status.dither_bits {
-        println!("dither:     {bits} bits");
+    match (status.dither_bits, status.dither_bits_b) {
+        (Some(a), Some(b)) => println!("dither:     A {a} bits, B {b} bits"),
+        (Some(bits), None) => println!("dither:     {bits} bits"),
+        (None, _) => {}
     }
     let conv = if status.conv_latency_ms > 0.0 {
         format!(" (convolution {:.1} ms)", status.conv_latency_ms)
@@ -279,10 +281,6 @@ pub(crate) fn print_status(
         None => println!("preset:     none"),
     }
     if let Some(cfg) = config {
-        println!(
-            "dc-block:   {}",
-            summarize_dc_block(cfg.chain.dc_block.as_ref())
-        );
         println!(
             "crossfeed:  {}",
             summarize_crossfeed(

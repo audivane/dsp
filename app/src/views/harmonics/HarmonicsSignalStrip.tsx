@@ -13,7 +13,7 @@ import { loadTitle } from "./HarmonicsPathPanelParts";
 export type Sel = "source" | "volume" | "load" | `dev:${string}` | "add:rec" | "add:pre" | "add:power";
 
 
-export function SignalStrip({ path, names, groups, position, ampGain, ampProtection, ampAt, disabled, sel, collapsed, toggle, setPosition, systemName, edited }: {
+export function SignalStrip({ path, names, groups, position, ampGain, ampProtection, ampAt, disabled, sel, collapsed, toggle, setPosition, systemName, edited, onOverflow }: {
   path: HarmonicsPath;
   names: string[];
   groups: ReturnType<typeof stripGroups>;
@@ -28,6 +28,8 @@ export function SignalStrip({ path, names, groups, position, ampGain, ampProtect
   setPosition: (position: HarmonicsVolumePosition) => void;
   systemName: string;
   edited: boolean;
+  /** Called with the strip's full width and the width it has when it does not fit and scrolls sideways (the medium layout then shows the list). */
+  onOverflow?: (width: number, available: number) => void;
 }) {
   const { devices } = path;
   const isOpen = (key: Sel) => key === sel && !collapsed;
@@ -53,26 +55,7 @@ export function SignalStrip({ path, names, groups, position, ampGain, ampProtect
   const socket = (kind: "digital" | "pot" | "after_harmonics", title: string): ReactNode =>
     position.kind === kind ? volumeNode() : spot({ kind }, title);
 
-  const factsOf = (index: number): { text: string; tone?: "vol" | "flag" }[] => {
-    const device = devices[index];
-    if (device.kind === "load_box") return [{ text: `Pad ${fmtDb(-device.pad_db, 0)} dB` }];
-    const role = slotRole(device);
-    const facts: { text: string; tone?: "vol" | "flag" }[] = [{
-      text: device.active_model === "circuit" ? `Circuit, ${({ auto: "Auto", low: "Low", standard: "Standard", high: "High", highest: "Highest", output: "at output rate" } as const)[device.circuit?.solver_rate ?? "standard"]}` : "Approximation",
-    }];
-    if (role === "recording") {
-      facts.push({ text: "Fixed drive" });
-      return facts;
-    }
-    const extra: string[] = [];
-    if (index === ampAt && ampGain && ampGain !== "unity") extra.push(`Gain ${ampGain === "plus3" ? "+3" : "+6"} dB`);
-    if (index === ampAt && ampProtection === "limiter") extra.push("Limiter");
-    const isVolume = position.kind === "device" && position.device === device.id;
-    if (!isVolume && device.trim_db) extra.push(`Trim ${fmtDb(device.trim_db, 1)} dB`);
-    if (extra.length) facts.push({ text: extra.join(", ") });
-    if (isVolume) facts.push({ text: `Volume pot, ${volText} dB`, tone: "vol" });
-    return facts;
-  };
+  const factsOf = (index: number) => slotFacts(path, index, { position, ampGain, ampProtection, ampAt, volText });
   const slot = (index: number) => {
     const device = devices[index];
     const role = slotRole(device);
@@ -113,13 +96,13 @@ export function SignalStrip({ path, names, groups, position, ampGain, ampProtect
   items.push({ kind: "addrec", node: groups.recording.length ? empty("add:rec", "Recording", undefined, "Add another recording device")
     : empty("add:rec", "Recording", "tape, optional", "Add a recording device (tape): part of the record, at a fixed drive"), w: "auto" });
   wire();
-  items.push({ kind: "sock", node: socket("digital", "Digital volume before Harmonics"), w: SOCK_W });
+  items.push({ kind: "sock", node: socket("digital", "Digital volume before Circuit Lab"), w: SOCK_W });
   wire(true);
   items.push({ kind: "source", node: (
     <button type="button" className="sp-slot" aria-pressed={isOpen("source")} onClick={() => toggle("source")} data-slot-role="source">
       <span className="role">Source (DAC)</span>
       <span className="name">Virtual DAC</span>
-      <span className="facts">{path.source.peak_v.toFixed(2)} V peak, {fmtCircuitResistor(path.source.impedance_ohm)}</span>
+      <span className="facts">{sourceFacts(path)}</span>
     </button>
   ), w: SLOT_W });
   wire();
@@ -152,18 +135,23 @@ export function SignalStrip({ path, names, groups, position, ampGain, ampProtect
     </button>
   ), w: "minmax(calc(var(--smin) + 24px), 1.2fr)" });
   items.push({ kind: "wire", node: <div className={"wire digital" + (afterIdle ? " idle" : "")} />, w: "minmax(var(--wmin), 36px)" });
-  items.push({ kind: "sock", node: socket("after_harmonics", "Volume after Harmonics"), w: SOCK_W });
+  items.push({ kind: "sock", node: socket("after_harmonics", "Volume after Circuit Lab"), w: SOCK_W });
   const col = (kind: string) => items.findIndex((x) => x.kind === kind) + 1;
   const loadCol = col("load");
   const sysEnd = loadCol - 1;
 
   // Keep the selected slot in view when the strip scrolls sideways.
   const scroller = useRef<HTMLDivElement>(null);
+  const overflowRef = useRef(onOverflow);
+  overflowRef.current = onOverflow;
   const [fade, setFade] = useState({ l: false, r: false });
   useLayoutEffect(() => {
     const el = scroller.current;
     if (!el) return;
-    const update = () => setFade({ l: el.scrollLeft > 2, r: el.scrollLeft + el.clientWidth < el.scrollWidth - 2 });
+    const update = () => {
+      setFade({ l: el.scrollLeft > 2, r: el.scrollLeft + el.clientWidth < el.scrollWidth - 2 });
+      if (overflowRef.current && el.scrollWidth > el.clientWidth) overflowRef.current(el.scrollWidth, el.clientWidth);
+    };
     update();
     el.addEventListener("scroll", update, { passive: true });
     const ro = new ResizeObserver(update);
@@ -181,16 +169,49 @@ export function SignalStrip({ path, names, groups, position, ampGain, ampProtect
     <div ref={scroller} className={"sp-scroll" + (fade.l ? " more-l" : "") + (fade.r ? " more-r" : "")}>
       <div className="sp-grid" role="group" aria-label="Signal path" style={{ gridTemplateColumns: items.map((x) => x.w).join(" ") }}>
         <div className="sp-bracket" style={{ gridColumn: `1 / ${sysEnd}` }}>
-          <span>From the system <b>{systemName}</b>{edited && <span className="edited">, edited</span>}</span>
+          <span title={systemName}>System{edited && <span className="edited"> · edited</span>}</span>
         </div>
-        <div className="sp-bracket kept" style={{ gridColumn: `${loadCol} / ${loadCol + 1}` }} title="The load is set once and kept when you load another system"><span><span className="sp-long">Kept across systems</span><span className="sp-short">Kept</span></span></div>
+        <div className="sp-bracket kept" style={{ gridColumn: `${loadCol} / ${loadCol + 1}` }} title="The load is set once and kept when you load another system"><span><span className="sp-long">Shared load</span><span className="sp-short">Kept</span></span></div>
         {items.map((x, i) => <div key={i} className={"sp-cell" + (x.kind === "sock" ? " vsock" + (i === items.length - 1 && afterIdle ? " end" : "") : "")} style={{ gridColumn: i + 1 }}>{x.node}</div>)}
       </div>
     </div>
   );
 }
 
-function loadFacts(path: HarmonicsPath): string {
+export type SlotFact = { text: string; tone?: "vol" | "flag" };
+
+/** A device slot's lines under its name: the model, then the amp's switches and trim, or that it holds the volume. */
+export function slotFacts(path: HarmonicsPath, index: number, { position, ampGain, ampProtection, ampAt, volText }: {
+  position: HarmonicsVolumePosition;
+  ampGain?: AmpGain;
+  ampProtection?: AmpProtection;
+  ampAt: number;
+  volText: string;
+}): SlotFact[] {
+  const device = path.devices[index];
+  if (device.kind === "load_box") return [{ text: `Pad ${fmtDb(-device.pad_db, 0)} dB` }];
+  const role = slotRole(device);
+  const facts: SlotFact[] = [{
+    text: device.active_model === "circuit" ? `Physical, ${({ auto: "Auto", low: "Low", standard: "Standard", high: "High", highest: "Highest", output: "at output rate" } as const)[device.circuit?.solver_rate ?? "standard"]}` : "Parametric",
+  }];
+  if (role === "recording") {
+    facts.push({ text: "Fixed drive" });
+    return facts;
+  }
+  const extra: string[] = [];
+  if (index === ampAt && ampGain && ampGain !== "unity") extra.push(`Gain ${ampGain === "plus3" ? "+3" : "+6"} dB`);
+  if (index === ampAt && ampProtection === "limiter") extra.push("Limiter");
+  const isVolume = position.kind === "device" && position.device === device.id;
+  if (!isVolume && device.trim_db) extra.push(`Trim ${fmtDb(device.trim_db, 1)} dB`);
+  if (extra.length) facts.push({ text: extra.join(", ") });
+  if (isVolume) facts.push({ text: `Volume pot, ${volText} dB`, tone: "vol" });
+  return facts;
+}
+
+/** The Source slot's line. */
+export const sourceFacts = (path: HarmonicsPath) => `${path.source.peak_v.toFixed(2)} V peak, ${fmtCircuitResistor(path.source.impedance_ohm)}`;
+
+export function loadFacts(path: HarmonicsPath): string {
   const t = path.termination;
   if (t.kind === "line") return "Line level";
   if (t.load.kind === "resistor") return "Same at every frequency";

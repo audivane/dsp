@@ -31,17 +31,23 @@ pub mod mpris;
 #[cfg(windows)]
 #[path = "mpris/windows.rs"]
 pub mod mpris;
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "wasi")]
+#[path = "mpris/wasi.rs"]
+pub mod mpris;
+#[cfg(not(any(target_os = "linux", windows, target_os = "wasi")))]
 #[path = "mpris/unsupported.rs"]
 pub mod mpris;
 pub mod overload;
 pub mod passthrough;
 pub mod persist;
+pub mod player_source;
+#[cfg_attr(target_os = "wasi", allow(dead_code))]
 pub mod players;
 pub mod presets;
 pub mod service;
 pub mod sessions;
 pub mod stream_level;
+pub mod uploads;
 pub mod volume_guard;
 
 pub use daemon::{Daemon, DaemonOptions};

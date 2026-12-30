@@ -11,7 +11,8 @@
 //! Per wakeup while playing:
 //!
 //! 1. Wait on the device's event and the command event.
-//! 2. Read the DAC (delay, QPC time) and tell the processor.
+//! 2. Read the DAC (delay, QPC time) and tell the processor, with the
+//!    frames it output that wait in `stage` for the next write.
 //! 3. Pick the sink (Direct while its endpoint is active, else DSP) and
 //!    check whether the open still fits ([`decide_rt_reopen`]); if not,
 //!    fade the outgoing stream out (taking only the input the fade
@@ -83,7 +84,9 @@ pub(crate) enum RtCmd {
         reopen: u64,
         req: Box<OpenRequest>,
     },
-    /// Play the opened device as negotiated.
+    /// Play the opened device as negotiated. Replies [`RtEvent::Resumed`]
+    /// with the same `id` once its chain is in, unless the device closes
+    /// first.
     Resume(Resume),
     /// Close the device; `released`: stay without it until a reopen
     /// (`release_device`), else wait for the endpoints as a failed open
@@ -113,6 +116,9 @@ enum RetryOn {
 /// What a negotiated open resumes with.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Resume {
+    /// The control thread's request this resume plays (that of the open
+    /// it follows): [`RtEvent::Resumed`] carries it back.
+    pub id: u64,
     pub graph_rate: u32,
     pub ratio: RateRatio,
     pub sink: SinkChoice,
@@ -150,8 +156,10 @@ pub(crate) enum RtEvent<E> {
     Closed {
         id: u64,
     },
-    /// The chain a resume waited for is in: ready to play.
-    Resumed,
+    /// The chain the resume `id` waited for is in: ready to play.
+    Resumed {
+        id: u64,
+    },
 }
 
 /// A linear gain ramp over the first frames after a resume, bound to the
@@ -291,6 +299,8 @@ pub(crate) struct Rt<S: DacSystem, P: EngineAudioProcessor> {
     key: Option<NegotiatedKey>,
     sessions: PlaybackSessions,
     awaiting_chain: Option<Option<u64>>,
+    /// The id of the last resume ([`RtEvent::Resumed`] answers it).
+    resume_id: u64,
     hold_error: bool,
 
     in_dsp: Vec<f32>,
@@ -349,13 +359,14 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
         desired: DesiredDspConfig,
         graph_rate: u32,
     ) -> Self {
+        let event_drops = Arc::clone(&shared.event_drops);
         Self {
             shared,
             cmd_event,
             cmds,
             events,
             ctrl_event,
-            stash: RtEventStash::default(),
+            stash: RtEventStash::with_counter(event_drops),
             processor,
             eps,
             tap,
@@ -375,6 +386,7 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
             key: None,
             sessions: PlaybackSessions::default(),
             awaiting_chain: None,
+            resume_id: 0,
             hold_error: false,
             in_dsp: Vec::new(),
             in_direct: Vec::new(),
@@ -415,15 +427,11 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
         self.timer = None;
     }
 
-    // ------------------------------------------------------------ events
-
     /// Queue an event for the control thread and wake it. Lock-free: the
     /// ring, else the stash (in order), and an event set.
     fn send(&mut self, ev: RtEvent<S::Error>) {
         self.stash.send(ev, &mut self.events, &*self.ctrl_event);
     }
-
-    // ---------------------------------------------------------- commands
 
     fn drain_cmds(&mut self) {
         while let Ok(cmd) = self.cmds.pop() {
@@ -541,6 +549,9 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
         self.staged = 0;
         self.trailing_silence = 0;
         self.pos = 0;
+        // The device's queue and the staged frames are gone: no follower
+        // follows the old position (a reopen starts a new one).
+        self.processor.output_gap(0);
         // The carry stays: a stream that resumes after a reopen plays it
         // first.
         self.feed.vs.stop();
@@ -548,6 +559,9 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
         self.shared.output_rate.store(0, Ordering::Release);
         self.shared.delay_frames.store(0, Ordering::Relaxed);
         self.shared.active_sink.store(0, Ordering::Release);
+        // A resume waiting for its chain was for this device: it never
+        // answers (a release or a new open supersedes it).
+        self.awaiting_chain = None;
     }
 
     fn resume(&mut self, r: Resume) {
@@ -564,6 +578,7 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
         self.ratio = r.ratio;
         self.sink = r.sink;
         self.key = Some(r.key);
+        self.resume_id = r.id;
         self.suspended = false;
         self.released = false;
         self.aborted = None;
@@ -610,10 +625,8 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
         }
         self.awaiting_chain = None;
         self.shared.set_state(EngineState::Ready);
-        self.send(RtEvent::Resumed);
+        self.send(RtEvent::Resumed { id: self.resume_id });
     }
-
-    // -------------------------------------------------------------- loop
 
     fn turn(&mut self) {
         self.stash.flush(&mut self.events, &*self.ctrl_event);
@@ -971,8 +984,6 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
             .fetch_add(got[EP_DIRECT] as u64, Ordering::Relaxed);
     }
 
-    // ------------------------------------------------------------ stream
-
     fn start_stream(&mut self, sink: SinkChoice, st: &[EpState; 2]) {
         // The carry plays first only for the DSP stream it came from (one
         // a reopen cut).
@@ -1094,8 +1105,17 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
             }
             None => return,
         };
-        self.processor
-            .dac_read(reading.delay_frames, reading.qpc_ns);
+        if reading.clock_gap {
+            self.processor.output_gap(0);
+        }
+        // The processor counts rendered frames, including those still in
+        // `stage`. Keep the raw delay for transport, which adds them itself.
+        // Followers sync to the fitted time; measurements keep the raw one.
+        self.processor.dac_read_fitted(
+            reading.delay_frames + self.staged as i64,
+            reading.qpc_ns,
+            reading.sync_qpc_ns,
+        );
         self.shared
             .delay_frames
             .store(reading.delay_frames, Ordering::Relaxed);
@@ -1262,10 +1282,11 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
         }
     }
 
-    /// Count the stream's new underruns into the driver's totals.
-    fn note_underruns(&mut self) {
+    /// Count the stream's new underruns into the driver's totals. Returns
+    /// how many are new.
+    fn note_underruns(&mut self) -> u64 {
         let Some(n) = self.dac.as_ref().map(Dac::underruns) else {
-            return;
+            return 0;
         };
         let new = n.saturating_sub(self.stream_underruns);
         self.stream_underruns = n;
@@ -1273,6 +1294,7 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
             self.shared.xrun_events.fetch_add(new, Ordering::Relaxed);
         }
         self.shared.xruns.store(n, Ordering::Relaxed);
+        new
     }
 
     /// The idle endpoint's share of one DAC period at its own rate.
@@ -1363,7 +1385,10 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
             Ordering::Relaxed,
         );
         s.periods.fetch_add(1, Ordering::Relaxed);
-        self.note_underruns();
+        if self.note_underruns() > 0 {
+            // Invalidate now, before the first post-underrun reading.
+            self.processor.output_gap(0);
+        }
     }
 }
 

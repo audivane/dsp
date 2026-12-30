@@ -1,7 +1,13 @@
+import { DEFAULT_ALSA_PERIODS } from "../../lib/device/bufferSize";
+import { codecChoice, codecDelayFrames } from "../../lib/liveCodec";
 // Status: what the daemon reports, its device and follower views, and the rate
 // and stage facts behind them. `validateOutputs` and `checkKeepPitch` carry
 // `this: MockDaemon`: TypeScript drops `never`-call narrowing under ThisType.
 
+import { mockStemsStatus } from "./stems";
+import { mockCustomFaults, mockCustomLive } from "./customCircuit";
+import { CUSTOM_TEXT } from "../../lib/harmonics/customCircuit";
+import { mockTuningStatus } from "./tuning";
 import { blockingCalibration, DEFAULT_MAX_FOLLOWERS, liveFollowers, validFollowerLimit } from "../../lib/device/followers";
 import { ALLOWED_SOURCE_RATES } from "../../lib/upsampling/upsamplerLimits";
 import { DEVICES, MOCK_LIMITS, clone, zeroLatency } from "./fixtures";
@@ -26,7 +32,8 @@ export const statusMethods = {
   },
   status(): Status {
     this.perRateEnd();
-    return this.currentStatus();
+    const st = this.currentStatus();
+    return this.music ? this.musicStatus(st) : st;
   },
   currentStatus(): Status {
     // The engine runs the overload fallback, not the saved upsampler.
@@ -39,6 +46,7 @@ export const statusMethods = {
     let rate = this.graphRate();
     if (sink === "direct" && directRates.length && !directRates.includes(rate)) rate = this.sinkRate(rate, directRates, direct.native);
     const dspPath = this.config.dsp_enabled && this.overload?.action !== "bypass" && sink !== "direct";
+    const tuning = mockTuningStatus(this);
     const upsamplerRates = this.upsamplerRates();
     const upsamplerFallbackNow = dspPath && this.feeding().length > 0 ? upsamplerRates.find((r) => r.source_rate === rate && r.fallback) : undefined;
     const caps = capsFor(this.config.device);
@@ -83,27 +91,37 @@ export const statusMethods = {
     const chainBlock = chainMaxBlock(this.config.quantum, rate);
     const overlapDelay = overlapActive ? Math.ceil(Math.min(overlapFrames, chainBlock) * rateRatio.up / rateRatio.down) : 0;
     const overlapLat = overlapDelay > 0 ? overlapDelay * 1000 / outputRate : 0;
-    this.latency = (quantum / rate) * 1000 * 2 + upLat + convLat + pitchLat + limLat + overlapLat;
+    const periods = this.config.alsa_periods ?? DEFAULT_ALSA_PERIODS;
+    const period = Math.round(quantum * outputRate / rate);
+    const stems = mockStemsStatus(this, this.config, dspPath && !this.released, quantum * 1000 / rate);
+    const outputs = this.outputsStatus(sink, outputRate);
+    const codecLat = dspPath && chain.codec?.enabled ? codecDelayFrames(codecChoice(chain.codec), quantum) / 48 : 0;
+    const filters = upLat + convLat + pitchLat + limLat + overlapLat + codecLat + varispeed.latency_frames * 1000 / rate;
+    this.latency = period * 1000 / outputRate * (periods - 1) + filters
+      + (dspPath ? (stems.latency_ms + outputs.alignment_ms) / varispeed.speed : 0);
     const loadBase = !dspPath ? 0.004 : 0.012 + convList(chain).filter((c) => c.enabled).length * 0.02 + (resampling ? (upTaps / 65536) * 0.03 * (Math.max(1, rateRatio.up / rateRatio.down) / 4) : 0);
     const partPresets = PRESET_PARTS.flatMap((part) => {
       const state = this.presetState(part);
       return state ? [{ part, ...state }] : [];
     });
+    // The mock plays chain A only.
+    const customLanes = this.config.dsp_enabled ? mockCustomFaults.lanes(this.config.chain.harmonics, Date.now(), mockCustomLive.revision) : [];
     return {
       version: this.engineVersion,
       state: !this.running ? "error" : this.released ? "idle" : feeding.length ? "playing" : "ready",
       conv_warnings: [],
       calibration: this.calibrationStatus(),
       device: this.config.device,
-      error: this.engineError,
+      error: this.engineError ?? (customLanes.some((lane) => lane.muted) ? CUSTOM_TEXT.muted : null),
       format,
       graph_rate: rate,
       output_rate: outputRate,
       rate_ratio: rateRatio,
       ratio,
       quantum,
+      alsa_buffer: this.running && !this.released && feeding.length ? { period_frames: period, buffer_frames: periods * period } : undefined,
       latency_ms: Math.round(this.latency * 10) / 10,
-      filter_latency_ms: Math.round((upLat + convLat + limLat + overlapLat) * 10) / 10,
+      filter_latency_ms: Math.round(filters * 10) / 10,
       stage_overlap: {
         state: overlapDelay > 0 ? "active" : overlapFrames > 0 ? "unavailable" : "off",
         requested_frames: overlapFrames,
@@ -112,6 +130,8 @@ export const statusMethods = {
       conv_latency_ms: convLat,
       xruns: this.xruns,
       dsp_load: Math.round(loadBase * 1000) / 1000,
+      custom_circuit_faults: customLanes,
+      ...(mockCustomLive.edit ? { custom_circuit_edit: { ...mockCustomLive.edit } } : {}),
       dsp_enabled: this.config.dsp_enabled,
       active_sink: sink,
       passthrough: {
@@ -132,6 +152,7 @@ export const statusMethods = {
       bypass_resampler: this.released ? null : this.bypassStatus(sink, rate, rateRatio, feeding),
       effective_default_rate: this.released ? null : eff.defaultRate,
       dither_bits: format ? Math.min(this.config.chain.output.bits, format === "s16" ? 16 : format === "s32" ? 32 : 24) : null,
+      dither_bits_b: format && this.config.ab ? Math.min(chainB(this.config.ab, this.config.chain).output.bits, format === "s16" ? 16 : format === "s32" ? 32 : 24) : null,
       limiter_held_db: this.config.chain.limiter?.mode !== "off" ? this.limHeld : 0,
       // System-wide routing makes Audivane DSP the default, so there is no
       // other "normal" output to name.
@@ -143,10 +164,12 @@ export const statusMethods = {
       ...(upsamplerFallbackNow ? { upsampler_fallback_now: upsamplerFallbackNow } : {}),
       rt_load_max: 0,
       varispeed,
+      stems,
+      ...(tuning ? { tuning } : {}),
       limits: { ...MOCK_LIMITS },
       waiting_for_device: false,
       pipewire_reconnecting: false,
-      outputs: this.outputsStatus(sink, outputRate),
+      outputs,
     };
   },
   /**
@@ -207,6 +230,7 @@ export const statusMethods = {
   },
   /** Like the daemon's `validate_outputs`. */
   validateOutputs(this: MockDaemon, c: EngineConfig) {
+    this.validateLiveStages(c);
     const list = c.outputs?.followers ?? [];
     const limit = this.legacyFollowers ? DEFAULT_MAX_FOLLOWERS : c.outputs.max_followers;
     if (!validFollowerLimit(limit)) this.bad("max_followers must be a whole number from 0 to 4294967295");
@@ -216,6 +240,8 @@ export const statusMethods = {
     const seen = new Set<string>();
     list.forEach((f, i) => {
       const at = `outputs.followers[${i}]`;
+      if (f.chain_patch?.speaker != null) this.bad(`${at}.speaker: virtual speaker cannot run on a follower`);
+      if (f.chain_patch?.codec != null) this.bad(`${at}.codec: Codec cannot run on a follower`);
       if (!f.device.startsWith("hw:") || f.device.trim() !== f.device) this.bad(`${at}.device "${f.device}" must be an ALSA \`hw:\` device such as "hw:CARD=USB,DEV=0"`);
       if (f.device === c.device) this.bad(`${at}.device ${f.device} is the main output device; a follower plays another one`);
       if (seen.has(f.device)) this.bad(`${at}.device ${f.device} is listed twice`);
@@ -250,9 +276,8 @@ export const statusMethods = {
     }
   },
   /**
-   * The varispeed stage, applied at once (no ramp). A quantum below 256 caps
-   * the speed at 1.25× (`period_quantum`), so the cap note can be seen in
-   * the preview.
+   * The varispeed stage, applied at once (no ramp). With equal device and graph periods,
+   * speedup needs four 1 ms cycle slots in half a period.
    */
   varispeedStatus(dspPath: boolean): VarispeedStatus {
     const v = this.config.varispeed;
@@ -261,8 +286,8 @@ export const statusMethods = {
     // is off (as the engine after a renegotiation).
     const keepPitchOver = v.enabled && v.keep_pitch && rate >= 176_400;
     const active = v.enabled && dspPath && !keepPitchOver;
-    const capped = scaledQuantum(this.config.quantum, rate) < 256;
-    const speedLimit = capped ? 1.25 : 2;
+    const capped = scaledQuantum(this.config.quantum, rate) * 1000 / rate < 8;
+    const speedLimit = capped ? 1 : 2;
     const target = active ? Math.min(v.speed, speedLimit) : 1;
     // The stretch's delay is about 135 ms (6 691 frames at 48 kHz).
     const latency = v.keep_pitch ? Math.round(0.1394 * rate) : 507.5;
@@ -274,7 +299,7 @@ export const statusMethods = {
       target,
       requested: v.speed,
       speed_limit: speedLimit,
-      cap_reason: capped ? "period_quantum" : null,
+      cap_reason: capped ? "quantum_too_small" : null,
       ramping: false,
       fading: false,
       latency_frames: active ? latency : 0,

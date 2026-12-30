@@ -92,6 +92,9 @@ pub struct Substitute {
     pub up: UpsamplerConfig,
     /// Its estimated load there, when the machine is measured.
     pub load: Option<f64>,
+    /// What of [`Self::load`] is held to the budget
+    /// ([`Worst::binding_load`]).
+    pub binding: Option<f64>,
 }
 
 /// The automatic budgets of the lighter forms of Recommended
@@ -155,6 +158,7 @@ pub(super) fn pick_at(
                 action: *action,
                 up: up.clone(),
                 load: None,
+                binding: None,
             });
         };
         let Ok(w) = landing_cost_at(k, &c, caps, rate, r, None, lanes, None) else {
@@ -164,11 +168,12 @@ pub(super) fn pick_at(
             action: *action,
             up: up.clone(),
             load: Some(w.load),
+            binding: Some(w.binding_load()),
         };
-        if w.load <= RT_BUDGET {
+        if w.binding_load() <= RT_BUDGET {
             return Some(s);
         }
-        if cheapest.as_ref().is_none_or(|c| c.load > s.load) {
+        if cheapest.as_ref().is_none_or(|c| c.binding > s.binding) {
             cheapest = Some(s);
         }
     }
@@ -301,9 +306,16 @@ fn landing_cost_at(
     let mut load = 0.0;
     let mut load_b = None;
     let mut load_conv = 0.0;
-    let mut stages = [0.0; 4];
+    let mut load_speaker = 0.0;
+    let mut load_advisory = 0.0;
+    let mut load_b_advisory = 0.0;
+    let mut stages = [0.0; 5];
     let output_rate = r.output_rate(rate).unwrap_or(rate);
     for (i, chain) in chains.iter().enumerate() {
+        let advisory = match callbacks {
+            Some(callbacks) => callbacks[i].is_advisory(),
+            None => super::load::advisory_upsampler(&chain.upsampler),
+        };
         let mut heaviest = if let Some(callbacks) = callbacks {
             callbacks[i]
                 .seconds_for_period(rates, rate, max_block, callback)
@@ -325,7 +337,31 @@ fn landing_cost_at(
             load
         };
         heaviest /= lanes as f64;
+        if advisory {
+            load_advisory += heaviest * CALLBACK_COST_MARGIN;
+            if i == 1 {
+                load_b_advisory = heaviest * CALLBACK_COST_MARGIN;
+            }
+        }
         stages[0] += heaviest;
+        // Both sides run even at the ends of the A/B fader. Their stereo
+        // front ends run before channel workers and cannot share lane credit.
+        #[cfg(not(target_family = "wasm"))]
+        let speaker = if crate::engine::speaker::active(chain) {
+            super::load::speaker_load(rates, callback)
+        } else {
+            0.0
+        };
+        #[cfg(target_family = "wasm")]
+        let speaker = 0.0;
+        load_speaker += speaker * CALLBACK_COST_MARGIN;
+        stages[1] += speaker;
+        heaviest += speaker;
+        if let Some(config) = chain.codec.filter(|c| c.enabled) {
+            let codec = super::load::codec_load(callback, config.kind);
+            stages[4] += codec;
+            heaviest += codec;
+        }
         let conv = room_convolution_load(rates, chain, rate, callback, lanes);
         heaviest += conv;
         load_conv += conv * CALLBACK_COST_MARGIN;
@@ -357,18 +393,24 @@ fn landing_cost_at(
         }
         load += heaviest * CALLBACK_COST_MARGIN;
     }
+
     Ok(Worst {
         source_rate: rate,
         output_rate,
         load,
+        load_codec: stages[4] * CALLBACK_COST_MARGIN,
         lanes,
         load_b,
-        load_conv,
+        load_conv: load_conv + load_speaker,
+        load_speaker,
+        load_advisory,
+        load_b_advisory,
         dominant_stage: [
             CpuStage::Upsampling,
             CpuStage::RoomCorrection,
             CpuStage::Binaural,
             CpuStage::Output,
+            CpuStage::Codec,
         ]
         .into_iter()
         .zip(stages)
@@ -409,7 +451,8 @@ pub(crate) fn callback_period(
     design::budget::CallbackPeriod::for_device(period, ratio)
 }
 
-/// The heaviest landing of `cfg` ([`landing_costs`]).
+/// The heaviest landing of `cfg` ([`landing_costs`]) by what admission
+/// holds to the budget ([`Worst::binding_load`]).
 pub fn worst_case(
     rates: &KernelRates,
     cfg: &EngineConfig,
@@ -418,7 +461,13 @@ pub fn worst_case(
     Ok(landing_costs(rates, cfg, caps)?
         .into_iter()
         .map(|(_, w)| w)
-        .reduce(|a, b| if b.load > a.load { b } else { a }))
+        .reduce(|a, b| {
+            if b.binding_load() > a.binding_load() {
+                b
+            } else {
+                a
+            }
+        }))
 }
 
 /// The follower runs at the master's graph rate, using its own PCM open plan.
@@ -435,7 +484,10 @@ pub(super) fn follower_worst_case(
         let capped = crate::engine::cap_dither_bits(cfg, format);
         let played = played_at_with_lanes(Some(rates), &capped, caps, rate, ratio, 1);
         let candidate = landing_cost_at(rates, &played, caps, rate, ratio, None, 1, None)?;
-        if worst.as_ref().is_none_or(|w| w.load < candidate.load) {
+        if worst
+            .as_ref()
+            .is_none_or(|w| w.binding_load() < candidate.binding_load())
+        {
             worst = Some(candidate);
         }
     }
@@ -455,8 +507,11 @@ pub fn admission_case(
     if let Some(w) = playing.and_then(|p| costs.iter().find(|(_, w)| w.source_rate == p)) {
         return Ok(Some(w.1.clone()));
     }
-    Ok(costs
-        .into_iter()
-        .map(|(_, w)| w)
-        .reduce(|a, b| if b.load > a.load { b } else { a }))
+    Ok(costs.into_iter().map(|(_, w)| w).reduce(|a, b| {
+        if b.binding_load() > a.binding_load() {
+            b
+        } else {
+            a
+        }
+    }))
 }

@@ -102,6 +102,10 @@ impl Publication {
         self.dsp_period_out = period_out;
     }
 
+    pub(super) fn dsp_period_out(&self) -> Option<u32> {
+        self.dsp_period_out
+    }
+
     pub(super) fn warm_chain_fits(&self, ratio: RateRatio, period_out: Option<u32>) -> bool {
         !self.built_resample
             && ratio == self.built_ratio
@@ -132,11 +136,6 @@ impl Publication {
 
     pub(super) fn load_deadline(&self) -> Option<Instant> {
         self.deferred.as_ref().and_then(|p| p.wait_load)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn expire_load_deadline(&mut self) {
-        self.deferred.as_mut().unwrap().wait_load = Some(Instant::now());
     }
 
     fn defer_for_retry(&mut self, publication: PendingPublication, waker: Option<&DriverWaker>) {
@@ -426,7 +425,14 @@ impl BuilderState {
         mirror.requested_swap_seq.store(swap_seq, Ordering::Release);
         // Every chain of the main output reaches the audio thread here.
         let mut chain = chain;
-        workers::attach(&mut chain, cfg);
+        // A warm-up or crossfade can render before the processor's steady
+        // hold target exists. Latch a failed attachment before handing off.
+        if !workers::attach(&mut chain, cfg)
+            && crate::control::config::expert::on_main(cfg)
+            && let ActiveChain::Single(c) = &chain
+        {
+            c.hold_custom_overload(c.custom_hold_token());
+        }
         self.publication.deferred = None;
         self.publication
             .has_pending_swap

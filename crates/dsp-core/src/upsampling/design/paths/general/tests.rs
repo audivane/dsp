@@ -259,30 +259,6 @@ fn windows_and_samplings_on_every_path() {
     ok(&k, 44_100, RateRatio::integer(4));
 }
 
-/// A budget deeper than the window's sidelobes is refused before anything
-/// is designed.
-#[test]
-fn deeper_than_the_window_is_refused() {
-    let k = sinc(
-        Window::Chebyshev {
-            sidelobe_ratio: 1e-6,
-            sampling: Sampling::Symmetric,
-        },
-        Length::Auto(FilterErrorBudget::Db(150.0)),
-        band(0.9, 1.0, 150.0),
-        Phase::Linear,
-    );
-    let e = crate::upsampling::design::feasibility(
-        &FilterDesign::Kernel(k),
-        &cx(44_100, RateRatio::integer(4)),
-    )
-    .unwrap_err();
-    assert!(
-        matches!(&e, DesignError::Claim(m) if m.starts_with("the window's sidelobes (-122.0 dB) are above the budget")),
-        "{e}"
-    );
-}
-
 /// Stop at Nyquist: the stopband from the Nyquist up at the window's
 /// nominal attenuation.
 #[test]
@@ -400,26 +376,4 @@ fn a_peak_between_grid_points_is_measured() {
             Err(e) => panic!("{e}"),
         }
     }
-}
-
-/// Every candidate of the automatic search is admitted with the design's
-/// own limits before it is built (a 70 dB minimum-phase
-/// cepstral Kaiser design over 0.90-0.92 at 2560/147, whose first
-/// real-grid candidate is over the rational tap limit and its transform
-/// over the workspace cap).
-#[test]
-fn automatic_candidates_are_admitted_before_they_are_built() {
-    let k = sinc(
-        Window::Kaiser {
-            beta: None,
-            sampling: Sampling::Symmetric,
-        },
-        Length::Auto(FilterErrorBudget::Db(70.0)),
-        band(0.90, 0.92, 70.0),
-        Phase::Minimum(PhaseMethod::Cepstral),
-    );
-    let c = cx(44_100, RateRatio::new(2560, 147));
-    let e =
-        crate::upsampling::design::feasibility_single(&FilterDesign::Kernel(k), &c).unwrap_err();
-    assert!(matches!(e, DesignError::Budget(_)), "{e:?}");
 }

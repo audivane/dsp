@@ -17,10 +17,20 @@ configuration and restore files.
 | `crates/io-pw` | | PipeWire sinks paced by the DAC clock, plus routing |
 | `crates/io-wasapi` | | WASAPI exclusive output, endpoints, DAC clock and MMCSS (Windows) |
 | `crates/io-win` | | Windows driver loop connecting virtual and player output endpoints to `io-wasapi` |
-| `crates/daemon` | `audivane-dsp` | Audio engine daemon (systemd user service on Linux) |
+| `crates/io-web` | | Browser audio output for the engine (`AudioWorklet` ring, `WebSystem`, `WebDac`) |
+| `crates/daemon` | `audivane-dsp`, `audivane-dsp-supervisor` | Audio engine daemon and Windows restart supervisor |
 | `crates/cli` | `avdsp` | Offline DSP tools, benchmarks and daemon control |
 | `crates/brir` | | SOFA, HeSuVi and Impulcifer binaural impulse response loaders |
+| `crates/stems` | | Stem separation: model import, separation workers and audio-thread stage |
 | `crates/platform` | | Per-OS paths, local IPC socket and Windows service helpers |
+| `crates/web` | `audivane-web` | Web gateway for controlling the engine from a paired browser |
+| `crates/web-firewall` | `audivane-web-firewall` | Root helper that opens or closes the web gateway port in `firewalld` or `ufw` |
+| `crates/web-decode` | | Browser player decoder (format probing, metadata, lossless/gapless decoding) |
+| `crates/engine-web` | `engine-web` | Browser engine module (`wasm32-wasip1-threads`) |
+| `crates/harmonics-wasm` | | Isolated Harmonics stage for the browser (raw C ABI over allowlisted stock systems) |
+| `crates/player-out` | | In-process Windows player output drivers (Audivane DSP, Audivane Direct) |
+| `crates/win-driver-contract` | | Windows virtual audio driver IOCTL contract bindings |
+| `crates/win-player-out-contract` | | Shared-memory layout between the engine and Windows player output driver |
 | `app/src-tauri` | `audivane-dsp-ui` | Tauri desktop app (GUI code behind the `gui` feature) |
 
 ## Build and test
@@ -35,8 +45,23 @@ cargo build --release             # fat LTO, single codegen unit for shipped bin
 python3 tests/reference/run.py    # NumPy/SciPy reference checks (requires avdsp)
 ```
 
+The browser builds (`tools/build-engine-wasm` and `tools/build-harmonics-wasm`)
+use `../scratchpad/tools/rigpace` when executable. Standalone checkouts run
+commands directly, as do builds already inside a Rigpace job (`RIGPACE_UNIT`).
+To reserve the entire build explicitly, run
+`rigpace build -- tools/build-engine-wasm` or
+`rigpace build -- tools/build-harmonics-wasm` from the checkout root.
+
 Code on the audio thread must not allocate, take locks or make syscalls other
 than the ALSA or PipeWire calls themselves.
+
+Native binaries compile for baseline `x86-64` without global `-C target-cpu`
+flags so shipped packages remain portable; hot DSP kernels in `dsp-core`
+(convolution/FFT, dot products, upsampling cascades, limiter, tilted clip, and
+the solid-state feedback circuit) detect `avx2` and `fma` at runtime via
+`is_x86_feature_detected!` and fall back to portable x86-64 otherwise. Only the
+browser engine target (`wasm32-wasip1-threads`) enables `+simd128` in
+`.cargo/config.toml`.
 
 The default nextest profile leaves out the tier A filter fingerprint shards.
 `tools/fingerprints-if-needed [BASE]` runs them (`--profile fingerprints`)
@@ -128,10 +153,6 @@ run it under real-time scheduling (fails if `rtkit` denies promotion):
 AUDIVANE_IT_RT=1 cargo nextest run -p audivane-io-alsa -E 'binary(/rt_overload/)'
 ```
 
-The daemon IPC and CLI suite runs raw protocol lines and the `avdsp` binary on
-a temporary socket against a `MockEngine`, building `avdsp` on demand (override
-with `AVDSP_BIN`):
-
 ```sh
 cargo nextest run -p audivane-dsp-daemon
 # Live PipeWire default-sink test (temporarily switches and restores default sink):
@@ -167,9 +188,8 @@ package with `makepkg` (see [packaging/arch/README.md](packaging/arch/README.md)
 
 Windows binaries cross-compile from Linux with
 [cargo-xwin](https://github.com/rust-cross/cargo-xwin) targeting
-`x86_64-pc-windows-msvc`. The C++ pitch bridge in `dsp-core` includes the MSVC
-STL and requires Clang 19 or newer as `clang-cl`, with LLVM 19 `lld-link` and
-`llvm-lib` first on `PATH`:
+`x86_64-pc-windows-msvc`. The cross build needs Clang 19 or newer as
+`clang-cl`, with LLVM 19 `lld-link` and `llvm-lib` first on `PATH`:
 
 ```sh
 rustup target add x86_64-pc-windows-msvc
@@ -205,24 +225,26 @@ Set `AUDIVANE_SOFT_ENDPOINTS=1` for in-process test endpoints.
 ## Release packages
 
 ```sh
-packaging/release/release.sh            # build committed HEAD into dist/release/<version>/
+packaging/release/release.sh            # Arch package with thin-LTO engine in dist/arch/
+packaging/release/release.sh --fast     # unoptimized Arch build for quick local UI iteration
 packaging/release/release.sh --worktree # include uncommitted changes
 packaging/release/release.sh --clean    # drop the cached target directory first
-packaging/release/release.sh --fast     # thin LTO test build into dist/release/<version>-fast/
-packaging/release/release.sh --skip-smoke
+packaging/release/release.sh --release  # Linux and Windows together (fat LTO engine)
+packaging/release/release.sh --release --skip-smoke
 ```
 
-To include the experimental Windows 11 x64 installer, follow the
+For a full release, follow the
 [Windows build guide](packaging/windows/README.md) to build the driver,
 player output DLL and driver helper from the same revision. On the Linux
 builder, set `AUDIVANE_WINDOWS_HELPER` to the helper executable and run
-`packaging/release/release.sh --windows` for both platforms or
-`packaging/release/release.sh --windows-only` for Windows alone.
+`packaging/release/release.sh --release`.
 The release asset is `Audivane-DSP-<version>-x64-setup.exe`. Verify its
 entry in `SHA256SUMS` and test the final installer on Windows before
 distribution. Neither command uploads files.
 
-By default the script produces `.deb`, `.rpm`, Arch `.pkg.tar.zst`, the AppImage and
+The default Arch build compiles `audivane-dsp-daemon` with thin LTO (`codegen-units=16`) and the CLI, web gateway and desktop UI with fast settings, sharing a single Cargo job budget across all crates. Pass `--fast` for an unoptimized local build, or set `ARCH_JOBS` to override the job budget without pinning CPUs.
+
+With `--release` the script produces `.deb`, `.rpm`, Arch `.pkg.tar.zst`, the AppImage and
 `SHA256SUMS` from a single staged tree. Compilation runs inside a rootless
 Ubuntu 24.04 sysroot (`packaging/release/baseline.sh`, without root or
 containers), producing binaries that require glibc 2.39 or newer for Ubuntu
@@ -298,9 +320,9 @@ Offline CLI subcommands (`avdsp process`, `render`, `eq`, `levelmatch`,
 `kernel`, `nulltest`, `bypass-test`, `gen` and `bench`) run without the daemon;
 see `avdsp --help`. `avdsp upgrade` updates a packaged install (see the README).
 
-### Laptop check for PipeWire recovery
+### PipeWire recovery check
 
-With this build installed on a laptop, start playback at a comfortable
+With this build installed, start playback at a comfortable
 volume in a player that reconnects to PipeWire. Enable a follower if one is
 configured. Open the app and run:
 
@@ -361,3 +383,15 @@ popped, dropped and drained, ALSA reopens, resumes, rate switches and fades,
 idle stops, prime and drain silence periods, and sink stream start and pause
 counts. Rig scripts print the final snapshot on failure so dropouts can be
 traced to the engine ring, upstream client or capture side.
+
+## Linux desktop codec bundle
+
+In the Ubuntu 24.04 baseline root, build the audio tools with
+`packaging/release/offline-tools.sh OUT` and then
+`packaging/release/live-tools.sh OUT`. They share the pinned source cache.
+The second build tests and stages the private worker library in `OUT/bin`.
+Use `packaging/release/build-ldac.sh ../abx OUT/bin` with the sibling
+ABX checkout and its cached browser materials. Set `AUDIVANE_CODEC_BIN`
+to the absolute path of `OUT/bin` when running the Linux package script.
+The installed app resolves the three private tools and the worker library together. For source
+builds, put the directory first on PATH before running the file tests.

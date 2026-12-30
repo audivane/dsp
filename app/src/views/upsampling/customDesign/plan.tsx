@@ -8,6 +8,7 @@ import { ENGINE_UPDATE_TIP } from "../../../lib/upsampling/upsamplerLimits";
 import { resolveRateRatio } from "../../../lib/upsampling/upsamplerRate";
 import { useApp } from "../../../store/store";
 import type { CustomProps } from "./types";
+import { Hint } from "../../../components/Hint";
 
 export function PlanReadout({ design: d, check, readoutRate, measured, target, off }: CustomProps) {
   const supported = useApp((s) => s.caps.designs) !== false;
@@ -23,24 +24,29 @@ export function PlanReadout({ design: d, check, readoutRate, measured, target, o
   const here = check.check?.plans.find((p) => p.source_rate === readoutRate);
   const measuredHere = measured && measured.source_rate === readoutRate ? measured : null;
   const lat = measuredHere ? (measuredHere.latency_samples / measuredHere.output_rate) * 1000 : here ? planLatencyMs(d, here.plan, readoutRate, quantum) : null;
+  const kernel = here ? planLatencyMs(d, here.plan, readoutRate) : null;
+  const block = kernel !== null && lat !== null ? lat - kernel : 0;
+  const breakdown = kernel !== null && block > 0.05
+    ? `Linear phase · ${kernel.toFixed(2)} ms\nFFT buffering · ${block.toFixed(2)} ms`
+    : null;
   // The engine plans each rate where it would open this device.
   const ratio = here?.ratio ?? resolveRateRatio(target, readoutRate);
   return (
     <div className={"ups-plan" + (check.pending ? " pending" : "")} aria-live="polite" aria-busy={check.pending}>
       <div className="ups-plan-head">
-        <span className="ups-plan-title" title="What the engine would build at each allowed source rate on this device: from its design check, before anything is designed">
+        <Hint className="ups-plan-title" text="What the engine would build at each allowed source rate on this device: from its design check, before anything is designed">
           Cost per rate
-        </span>
+        </Hint>
         {check.pending && <span className="hint">Checking…</span>}
         {check.failed && <span className="hint">The check failed: {check.failed}</span>}
         {ratio.up !== ratio.down && (
-          <span className="hint" title={
+          <span className="hint" title={breakdown ?? (
               measuredHere
                 ? "Measured by the engine for this design"
                 : quantum === undefined
                   ? "Half the kernel only (linear phase), without the engine's processing block; the measurement gives the whole delay and the other phases"
                   : "Half the kernel (linear phase) plus the engine's processing block, as the live engine counts it; the measurement gives the other phases"
-            }>
+            )}>
             Latency at {fmtRate(readoutRate)}: {lat === null ? "measured once applied" : `${measuredHere ? "" : "≈ "}${fmtMs(lat)}${!measuredHere && quantum === undefined ? " (kernel only)" : ""}`}
           </span>
         )}

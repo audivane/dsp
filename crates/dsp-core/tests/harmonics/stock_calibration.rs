@@ -6,7 +6,8 @@
 //! `cargo test -p audivane-dsp-core --test harmonics -- --ignored --exact
 //! stock_calibration::regenerate` writes the calibrated values to
 //! `target/stock_calibration.json` for the stock data
-//! (`crates/protocol/catalog/harmonics_systems.json`).
+//! (`crates/protocol/catalog/harmonics_systems.json`). Set `AUDIVANE_SYSTEMS`
+//! to a comma-separated list of stock IDs to regenerate only those systems.
 //!
 //! Routine runs check two representative systems. Run the whole catalog
 //! with `--features qualification` after a change to Harmonics physics,
@@ -45,10 +46,20 @@ fn parallel<J: Sync, T: Send>(jobs: &[J], f: impl Fn(&J) -> T + Sync) -> Vec<T> 
     results.into_iter().map(|(_, out)| out).collect()
 }
 
-/// Run `f` on every stock system, a few at a time (heavy renders).
+/// Run `f` on selected stock systems, a few at a time (heavy renders).
 fn each_system<T: Send>(f: impl Fn(&str, HarmonicsConfig) -> T + Sync) -> Vec<(String, T)> {
-    let systems = harmonics_systems();
-    let out = parallel(systems, |system| {
+    let catalog = harmonics_systems();
+    let systems = match std::env::var("AUDIVANE_SYSTEMS") {
+        Ok(ids) => ids
+            .split(',')
+            .map(|id| {
+                audivane_protocol::harmonics_system(id.trim())
+                    .unwrap_or_else(|| panic!("unknown stock system {id:?}"))
+            })
+            .collect::<Vec<_>>(),
+        Err(_) => catalog.iter().collect(),
+    };
+    let out = parallel(&systems, |system| {
         let mut config = system.to_config();
         config.enabled = true;
         f(&system.id, config)

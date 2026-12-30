@@ -10,6 +10,7 @@ import { ValueSlider } from "../../components/ValueSlider";
 import { ClipWarning } from "../../components/ClipWarning";
 import { useDacHeadroom, useHeadroomCovered } from "../../components/useLimiterMeter";
 import { liveFrameDue } from "../../lib/plot/frameCap";
+import { Hint } from "../../components/Hint";
 
 const GR_RANGE_DB = 12;
 const PEAK_HOLD_MS = 3000;
@@ -72,9 +73,9 @@ function ReductionMeter({ mode }: { mode: LimiterMode }) {
   return (
     <div className="gr">
       <div className="gr-head">
-        <span className="k" title={`Gain reduction: how far the limiter alone is pulling the level down now (bar) and the most in the last ${PEAK_HOLD_MS / 1000} s (marker). The virtual DAC headroom is applied before it and not counted. Scale 0 to ${GR_RANGE_DB} dB.`}>
+        <Hint className="k" text={`Gain reduction: how far the limiter alone is pulling the level down now (bar) and the most in the last ${PEAK_HOLD_MS / 1000} s (marker). The virtual DAC headroom is applied before it and not counted. Scale 0 to ${GR_RANGE_DB} dB.`} name="About Gain reduction">
           Gain reduction
-        </span>
+        </Hint>
         <span className="hint" ref={state} aria-live="polite" />
       </div>
       <div className="gr-track" role="img" aria-label="Gain reduction meter">
@@ -121,11 +122,7 @@ function ReductionMeter({ mode }: { mode: LimiterMode }) {
 function DacHeadroomPanel({ mode, disabled }: { mode: LimiterMode; disabled: boolean }) {
   const st = store();
   const { learned, applied } = useDacHeadroom();
-  const volume = useApp((s) => s.status?.volume?.volume_db ?? null);
-  const harmonics = useApp((s) => !!s.config?.chain.harmonics?.enabled);
   const covered = useHeadroomCovered();
-  const giveBack = covered ? "The volume gives it back."
-    : "With the Harmonics volume at a pot, a device's pot or after the path, the volume does not give it back: it is a cut that makes hot tracks quieter.";
   const auto = mode === "auto_headroom";
   const back = Math.max(0, learned - applied);
   return (
@@ -133,9 +130,6 @@ function DacHeadroomPanel({ mode, disabled }: { mode: LimiterMode; disabled: boo
       <div className="panel-title">
         <h2>Virtual DAC headroom</h2>
       </div>
-      <p className="lede">
-        Turns the signal down {harmonics ? "at the start of Harmonics" : "at the end of the chain"} when room correction or EQ push peaks over full scale, in 0.5 dB steps learned from the music. The output learns it once for everything it plays, so edits, presets and A/B keep it until the stream stops. {giveBack}
-      </p>
       <div className="row">
         <span className="k">Mode</span>
         <Seg<"auto" | "off">
@@ -144,8 +138,8 @@ function DacHeadroomPanel({ mode, disabled }: { mode: LimiterMode; disabled: boo
           disabled={disabled}
           onChange={(v) => st.setLimiterMode(v === "auto" ? "auto_headroom" : "limit")}
           options={[
-            ["auto", "Auto", `Learn what the music needs and hold the level that much lower for the rest of the stream (no pumping). ${giveBack}`],
-            ["off", "Off", "No headroom: overs reach the output limiter, which holds them at the ceiling."],
+            ["auto", "Auto", "Learn headroom in 0.5 dB steps and hold it until playback stops."],
+            ["off", "Off", "Leave peaks to the output limiter."],
           ]}
         />
       </div>
@@ -162,13 +156,6 @@ function DacHeadroomPanel({ mode, disabled }: { mode: LimiterMode; disabled: boo
           </span>
         </div>
       )}
-      {auto && covered && learned > 0 && volume !== null && volume > -learned && (
-        <p className="lede small">With the volume near its top there is not enough to give back, so a loud master plays up to {learned.toFixed(1)} dB lower there.</p>
-      )}
-      <p className="lede small">
-        Whether an amp clips is set per path on the{" "}
-        <button type="button" className="link-btn inline" onClick={() => st.setView("harmonics")}>Harmonics page</button> (Amp protection).
-      </p>
     </div>
   );
 }
@@ -180,24 +167,24 @@ export function LimiterView() {
   const outputRate = useApp((s) => s.status?.output_rate || s.status?.graph_rate || 0);
   const missing = useStageMissing("limiter");
   const lim: LimiterConfig = st.stage("limiter") ?? defaultLimiter();
-  const delay = limiterDelay(lim.lookahead_ms, outputRate);
+  const on = !missing && lim.mode !== "off";
+  const delay = limiterDelay(on ? lim.lookahead_ms : 0, outputRate);
   const edit = (fn: (c: LimiterConfig) => LimiterConfig, mode: "drag" | "commit" = "commit") => st.editStage("limiter", (c) => fn(c ?? defaultLimiter()), mode);
   return (
-    <section className="view" aria-labelledby="lim-title">
-      <StageHead id="lim-title" title="Limiter" part={missing ? undefined : "output"} on />
+    <section className="view stack-rows" aria-labelledby="lim-title">
+      <StageHead id="lim-title" title="Limiter" part={missing ? undefined : "output"} on={on} onPower={missing ? undefined : () => st.setStageEnabled("limiter", !on)} />
       {missing && <MissingNotice id="limiter" />}
       {!missing && <ClipWarning />}
       <div className="lim-cols">
       <div className="panel">
         <div className="panel-title">
           <h2>Output limiter</h2>
-          <span className="hint">Always on, last in the chain</span>
+          {!on && !missing && <span className="hint">Hard clipping at full scale</span>}
         </div>
-        <p className="lede">Keeps the DAC under the ceiling. It runs after Harmonics and the A/B mix, on every path; Direct and DSP off bypass it.</p>
         <div className="row">
-          <label className="k" htmlFor="lim-ceiling" title="The highest level allowed into the DAC, −6 to 0 dBTP (true peak: between samples too). −0.5 leaves room for the DAC's own filter.">
+          <Hint as="label" className="k" htmlFor="lim-ceiling" text="The highest level allowed into the DAC, −6 to 0 dBTP (true peak: between samples too). −0.5 leaves room for the DAC's own filter." name="About Ceiling">
             Ceiling
-          </label>
+          </Hint>
           <ValueSlider
             id="lim-ceiling"
             label="Limiter ceiling"
@@ -205,7 +192,7 @@ export function LimiterView() {
             min={LIMITER_CEILING.min}
             max={LIMITER_CEILING.max}
             step={0.1}
-            disabled={missing}
+            disabled={!on}
             format={(v) => `${fmtDb(v, 1)} dBTP`}
             title="−6 to 0 dBTP (default −0.5)"
             onChange={(v, mode) => edit((c) => ({ ...c, ceiling_dbfs: v }), mode)}
@@ -213,9 +200,9 @@ export function LimiterView() {
           />
         </div>
         <div className="row">
-          <label className="k" htmlFor="lim-release" title="How fast the gain recovers after a peak, 10 to 2000 ms. Short is transparent on single peaks but can pump on dense music; long is smoother.">
+          <Hint as="label" className="k" htmlFor="lim-release" text="How fast the gain recovers after a peak, 10 to 2000 ms. Short is transparent on single peaks but can pump on dense music; long is smoother." name="About Release">
             Release
-          </label>
+          </Hint>
           <ValueSlider
             id="lim-release"
             label="Limiter release"
@@ -224,7 +211,7 @@ export function LimiterView() {
             max={LIMITER_RELEASE.max}
             step={1}
             log
-            disabled={missing}
+            disabled={!on}
             format={(v) => `${Math.round(v)} ms`}
             title="10 to 2000 ms (default 100)"
             onChange={(v, mode) => edit((c) => ({ ...c, release_ms: v }), mode)}
@@ -232,9 +219,9 @@ export function LimiterView() {
           />
         </div>
         <div className="row">
-          <label className="k" htmlFor="lim-look" title="How far ahead the limiter looks to start lowering the gain before a peak, 5 to 20 ms. This is the delay the stage adds.">
+          <Hint as="label" className="k" htmlFor="lim-look" text="How far ahead the limiter looks to start lowering the gain before a peak, 5 to 20 ms. This is the delay the stage adds." name="About Look-ahead">
             Look-ahead
-          </label>
+          </Hint>
           <ValueSlider
             id="lim-look"
             label="Limiter look-ahead"
@@ -242,21 +229,21 @@ export function LimiterView() {
             min={LIMITER_LOOKAHEAD.min}
             max={LIMITER_LOOKAHEAD.max}
             step={0.5}
-            disabled={missing}
+            disabled={!on}
             format={(v) => `${v.toFixed(1)} ms`}
             title="5 to 20 ms (default 5)"
             onChange={(v, mode) => edit((c) => ({ ...c, lookahead_ms: v }), mode)}
             onEnd={() => st.endStageDrag("limiter")}
           />
           <span className="hint" title="ceil(output rate × look-ahead): whole frames at the rate the DAC runs at">
-            Adds {delay.ms.toFixed(2)} ms
+            Adds {on ? delay.ms.toFixed(2) : "0"} ms
             {outputRate ? ` (${fmtInt(delay.frames)} frames at ${fmtRate(outputRate)})` : ""}
           </span>
         </div>
         <InlineError slot="limiter" />
-        <ReductionMeter mode={lim.mode} />
+        {on && <ReductionMeter mode={lim.mode} />}
       </div>
-      <DacHeadroomPanel mode={lim.mode} disabled={missing} />
+      <DacHeadroomPanel mode={lim.mode} disabled={!on} />
       </div>
     </section>
   );

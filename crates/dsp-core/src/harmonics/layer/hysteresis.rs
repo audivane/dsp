@@ -137,9 +137,9 @@ use std::fmt;
 /// across the full parameter range.
 const ALPHA_TILDE: f64 = 5.0e-3;
 
-/// State flush threshold (`2^-100`, about -602 dBFS, matching `eq/dc_block.rs`
-/// and [`super::flux`]), preventing IEEE-754 subnormals during silence.
-const FLUSH_BELOW: f64 = 7.888_609_052_210_118e-31;
+/// State flush threshold (`2^-100`, about -602 dBFS), preventing IEEE-754
+/// subnormals during silence.
+const FLUSH_BELOW: f64 = crate::FLUSH_BELOW_2_POW_MINUS_100;
 
 /// Switch from Padé `[5/5]` rational evaluation of `L(q)` and `L'(q)` to the
 /// exact `exp(-2|q|)` branch above this `|q|`. Across `|q| <= 3.0`, Padé `[5/5]`

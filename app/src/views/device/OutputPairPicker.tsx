@@ -1,5 +1,6 @@
 import type { OutputChannels } from "../../api/types";
 import { pairKey, pairLabel, pairOptions, parsePairKey, showPairSelector } from "../../lib/device/outputChannels";
+import { Hint } from "../../components/Hint";
 
 const TITLE =
   "The device channels the left and right play on. This device has more than two outputs; the others play silence. Changing it reopens the device.";
@@ -30,9 +31,9 @@ export function OutputPairPicker({
   const options = pairOptions(Math.max(channels, opened), pair);
   return (
     <div className="row">
-      <label className="k" htmlFor={id} title={TITLE}>
+      <Hint as="label" className="k" htmlFor={id} text={TITLE} name="About Output channels">
         Output channels
-      </label>
+      </Hint>
       <select id={id} className="chip" aria-label={label} title={TITLE} value={pairKey(pair)} onChange={(e) => onChange(parsePairKey(e.target.value))}>
         {options.map((p) => (
           <option key={pairKey(p)} value={pairKey(p)}>

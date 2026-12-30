@@ -247,8 +247,6 @@ pub(crate) fn any_applies(config: &HarmonicsAnalysisConfig, indices: &[usize]) -
     })
 }
 
-// -------------------------------------------------------------- emphasis
-
 /// `|g|` of the law at relative load magnitude `z` (soft-limited).
 /// Exact 0 dB at `z = 1`; when `low_exponent` differs from `exponent`,
 /// blends smoothly across `ln(z) = 0`.
@@ -363,8 +361,6 @@ pub(crate) fn current(stage: &OutputStage, rate: f64) -> Result<Arc<OutputFilter
 pub(crate) fn clear_cache() {
     lock(&FILTERS).clear();
 }
-
-// ------------------------------------------------------------------ core
 
 /// Per-channel state of a [`LoadCore`].
 #[derive(Clone, Copy, Debug, Default)]

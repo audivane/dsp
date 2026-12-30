@@ -45,6 +45,11 @@ pub struct HarmonicsConfig {
     #[serde(default, skip_serializing_if = "AmpGain::is_unity")]
     #[cfg_attr(feature = "ts", ts(as = "Option<AmpGain>", optional))]
     pub amp_gain: AmpGain,
+    /// Output compensation after the loaded path, in dB (±24, default 0).
+    /// Leaves device drive, jack voltages and automatic load calibration alone.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<f64>", optional))]
+    pub post_gain_db: f64,
     /// The system preset this config was loaded from (its id; the app sets
     /// it when it loads a system, and part edits keep it). The engine
     /// measures the output calibration for the load in use when this, the
@@ -257,9 +262,7 @@ pub enum AmpProtection {
     #[default]
     Off,
     /// A clean look-ahead peak limiter before the amp, at the threshold
-    /// (as powered speakers and pro amps with clip limiters do). Reads the
-    /// dropped `cap_volume` too (pre-release migration, 2026-12-01: those
-    /// configs keep their amp protected).
+    /// (as powered speakers and pro amps with clip limiters do).
     #[serde(alias = "cap_volume")]
     Limiter,
 }
@@ -379,6 +382,11 @@ pub enum HarmonicsDeviceKind {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[serde(deny_unknown_fields)]
 pub struct HarmonicsAmplifier {
+    /// Fresh identity when a custom deck or standalone Quick fit replaces this
+    /// device, even for identical wiring. Part edits retain the revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub import_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub preset: Option<String>,
@@ -666,6 +674,22 @@ impl HarmonicsOutputNetwork {
 }
 
 impl HarmonicsDevice {
+    /// Channels loading each fitted supply, even when the source circuit
+    /// is inactive. Approximation-only devices retain their original span.
+    pub fn fitted_supply_channels(&self) -> usize {
+        if let HarmonicsDeviceKind::Amplifier(amp) = &self.kind
+            && let Some(circuit) = &amp.circuit
+            && match &circuit.model {
+                CircuitModel::PpPentode(c) => c.dual_mono,
+                CircuitModel::SeTriode(c) => c.dual_mono,
+                _ => false,
+            }
+        {
+            return 1;
+        }
+        self.channels.count as usize
+    }
+
     pub fn active_circuit(&self) -> Option<&HarmonicsCircuitModel> {
         let HarmonicsDeviceKind::Amplifier(amp) = &self.kind else {
             return None;
@@ -731,7 +755,9 @@ impl HarmonicsDevice {
         output_peak_v: f64,
     ) -> Self {
         let mut device = Self::fitted_line(id, Vec::new());
-        device.outputs[0].level = circuit.output_level();
+        if let Some(level) = circuit.output_level() {
+            device.outputs[0].level = level;
+        }
         device.outputs[0].nominal_peak_v = output_peak_v;
         let HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind else {
             unreachable!()
@@ -750,6 +776,7 @@ impl HarmonicsDevice {
             outputs: vec![HarmonicsOutputJack::line()],
             kind: HarmonicsDeviceKind::Amplifier(Box::new(HarmonicsAmplifier {
                 preset: None,
+                import_revision: None,
                 trim_db: 0.0,
                 input_gain_db: 0.0,
                 pot: HarmonicsPot::default(),
@@ -791,13 +818,16 @@ impl HarmonicsOutputJack {
 }
 
 impl HarmonicsCircuitModel {
-    pub fn output_level(&self) -> HarmonicsJackLevel {
-        if matches!(&self.model, CircuitModel::LineStage(line) if matches!(line.load, LineLoad::Resistor { .. }))
-        {
-            HarmonicsJackLevel::Line
-        } else {
-            HarmonicsJackLevel::Speaker
-        }
+    /// The output jack level the topology fixes; `None` for a custom
+    /// circuit, whose `.out` level is the jack's own.
+    pub fn output_level(&self) -> Option<HarmonicsJackLevel> {
+        Some(match &self.model {
+            CircuitModel::Custom(_) => return None,
+            CircuitModel::LineStage(line) if matches!(line.load, LineLoad::Resistor { .. }) => {
+                HarmonicsJackLevel::Line
+            }
+            _ => HarmonicsJackLevel::Speaker,
+        })
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
@@ -891,6 +921,7 @@ impl HarmonicsConfig {
             volume_position: HarmonicsVolumePosition::Digital,
             amp_protection: AmpProtection::Off,
             amp_gain: AmpGain::Unity,
+            post_gain_db: 0.0,
             system: None,
         }
     }
@@ -953,6 +984,9 @@ impl HarmonicsConfig {
         }
         if self.edges.len() > 4 * HARMONICS_MAX_DEVICES {
             return Err("too many Harmonics edges".into());
+        }
+        if !(-24.0..=24.0).contains(&self.post_gain_db) {
+            return Err("post_gain_db must be between -24 and 24".into());
         }
         if let Some(v) = self.volume_db
             && v.is_nan()
@@ -1171,7 +1205,10 @@ impl HarmonicsAmplifier {
             return Err("active_model has no implementation".into());
         }
         if let Some(circuit) = &self.circuit {
-            if circuit.output_level() != output.level {
+            if circuit
+                .output_level()
+                .is_some_and(|level| level != output.level)
+            {
                 return Err(
                     "circuit topology does not support the specified output jack level".into(),
                 );

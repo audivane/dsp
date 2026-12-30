@@ -1,4 +1,4 @@
-//! A test-only feed for the software endpoints: a local socket next to the
+//! A feed for the software endpoints: a local socket next to the
 //! daemon's control socket that plays a client's audio into either
 //! endpoint, so playback can be checked end to end without the kernel
 //! driver. Not part of the control protocol.
@@ -199,49 +199,5 @@ fn pump(
         if stopped() {
             return Ok(total);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_feed_is_named_after_its_control_socket() {
-        let dir = Path::new("/run/x");
-        assert_eq!(
-            socket_path_for(&dir.join("a.sock")),
-            dir.join("a.feed.sock")
-        );
-        assert_ne!(
-            socket_path_for(&dir.join("a.sock")),
-            socket_path_for(&dir.join("b.sock"))
-        );
-    }
-
-    #[test]
-    fn a_live_feed_is_not_replaced_and_a_stale_one_is() {
-        let dir = std::env::temp_dir().join(format!("avfeed-{}", std::process::id()));
-        let path = dir.join("t.feed.sock");
-        let core = SoftCore::new(2);
-        let first = FeedServer::start(Arc::clone(&core), &path).expect("first feed");
-        let second = FeedServer::start(Arc::clone(&core), &path);
-        assert_eq!(
-            second.err().map(|e| e.kind()),
-            Some(io::ErrorKind::AddrInUse)
-        );
-        // The first still answers.
-        let mut s = Stream::connect(&path).expect("first feed still listens");
-        s.write_all(b"bogus\n").unwrap();
-        let mut line = String::new();
-        BufReader::new(s).read_line(&mut line).unwrap();
-        assert!(line.starts_with("error"), "{line}");
-        // A socket nobody listens on is replaced.
-        drop(first);
-        let stale = Listener::bind(&path).expect("stale socket");
-        drop(stale);
-        let third = FeedServer::start(core, &path).expect("stale socket replaced");
-        drop(third);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

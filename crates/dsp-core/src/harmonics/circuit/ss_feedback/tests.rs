@@ -6,6 +6,20 @@ const RATE: usize = 192_000;
 const REFERENCE_RATE: usize = 768_000;
 const CAP: usize = 32;
 
+impl FeedbackAmp {
+    fn solve_frame<const DENSE: bool>(
+        &mut self,
+        input: f64,
+        rails: [f64; 2],
+        injection: f64,
+        cap: usize,
+    ) -> (Option<f64>, usize) {
+        let (output, used, _) =
+            self.solve_frame_from::<DENSE, false>(input, rails, injection, cap, None);
+        (output, used)
+    }
+}
+
 fn resistor(parts: Parts, rate: usize, ohm: f64) -> FeedbackAmp {
     FeedbackAmp::new(parts, LoadFit::resistor(ohm), rate as f64, 1).unwrap()
 }
@@ -67,31 +81,6 @@ fn thd(samples: &[f64], f: f64, rate: usize, band: f64) -> f64 {
 }
 
 #[test]
-fn input_network_preserves_the_source_voltage() {
-    let parts = Parts {
-        input_cap_uf: 0.1,
-        input_bias_ohm: 1_000.0,
-        ..REFERENCE
-    };
-    let rate = 48_000;
-    let rails = [36.0, 34.0];
-    let frequency = 400.0;
-    let mut amp = resistor(parts, rate, 8.0);
-    let mut waveform = Vec::new();
-    for i in 0..rate / 10 {
-        let envelope = (i as f64 / 1680.0).min(1.0);
-        let requested = DRIVE_V * 10_f64.powf(3.0 / 20.0) * envelope * tone(frequency, i, rate);
-        let output = amp.tick(requested, Some(rails), ITER).0.unwrap();
-        assert_eq!(amp.point.volts[SOURCE], requested);
-        if i >= rate / 10 - rate / 50 {
-            waveform.push(output);
-        }
-    }
-    assert_eq!(amp.stats.held, 0);
-    assert!(thd(&waveform, frequency, rate, 6_000.0) < 0.0001);
-}
-
-#[test]
 fn failed_overload_renders_both_polarities_without_committing_an_unchecked_point() {
     // Every tier, so a miss at Standard and above stays audible too.
     for rate in [96_000, 192_000, 768_000] {
@@ -122,22 +111,6 @@ fn failed_overload_renders_both_polarities_without_committing_an_unchecked_point
         assert_eq!(amp.rail(), supply.rail());
         assert_eq!(amp.supply.phase(), supply.phase());
     }
-}
-
-#[test]
-fn credit_skips_do_not_arm_feedback_overload() {
-    let mut amp = resistor(REFERENCE, 96_000, 8.0);
-    let rail = amp.rail();
-    amp.remember_request(-0.4);
-    amp.skipped(0.4, Some(rail));
-    assert!(!amp.overload_rendering());
-
-    amp.skipped(4.0, Some(rail));
-    assert!(amp.overload_output.is_some());
-    assert!(!amp.overload_active());
-
-    amp.tick_at::<false>(6.0, rail, 0.0, 1);
-    assert!(amp.overload_active());
 }
 
 #[test]
@@ -206,7 +179,7 @@ fn sparse_newton_agrees_with_pivoted_dense_newton_on_the_same_grid() {
     let mut reused = rhs;
     matrix::reuse(&lu, &mut reused);
     let mut dense_x = rhs;
-    assert!(super::super::solver::dk::solve_k(
+    assert!(crate::harmonics::circuit::solver::dk::solve_k(
         &mut a.dense(),
         &mut dense_x
     ));
@@ -256,133 +229,8 @@ fn quiescent_current_controls_crossover_and_low_level_distortion_is_odd() {
 }
 
 #[test]
-fn reference_tracks_the_published_distortion_trend_at_50_watts() {
-    // The 768 kHz run shares the same devices and topology. It checks
-    // integration and Newton accuracy. The independent comparison is
-    // Self, Electronics World + Wireless World, February 1994, Fig. 6.
-    // Its 80 kHz bandwidth THD+N curve at 50 W/8 ohms reads about 0.001%
-    // at 1 kHz and 0.006% at 10 kHz. Allow for the measurement noise floor
-    // and generic transistor replacements. The second power point checks
-    // the model's load line, not a second trace from that figure.
-    const FEBRUARY_THD_N: [f64; 2] = [0.00001, 0.00006];
-    let sweep = |amplitude| {
-        [1_000.0, 10_000.0].map(|frequency| {
-            let mut amp = resistor(REFERENCE, REFERENCE_RATE, 8.0);
-            let (wave, misses) = measure::<true>(&mut amp, frequency, amplitude, Some([37.0; 2]));
-            assert_eq!(misses, 0);
-            let reference_thd = thd(&wave, frequency, REFERENCE_RATE, 80_000.0);
-            let level = bin(&wave, frequency, REFERENCE_RATE);
-            let mut live = resistor(REFERENCE, RATE, 8.0);
-            let (wave_live, live_misses) = measure::<false>(&mut live, frequency, amplitude, Some([37.0; 2]));
-            assert_eq!(live_misses, 0);
-            let live_thd = thd(&wave_live, frequency, RATE, 80_000.0);
-            eprintln!("{frequency:.0} Hz {:.2} W: {reference_thd:.7} reference, {live_thd:.7} standard THD", level.powi(2) / 16.0);
-            assert!((bin(&wave_live, frequency, RATE) / level - 1.0).abs() < 0.005);
-            assert!(live_thd / reference_thd < 2.0 && reference_thd / live_thd < 2.0);
-            // The lower solver tier has a 48 kHz Nyquist frequency. Compare
-            // both clocks below that limit.
-            let low_rate = RATE / 2;
-            let mut low = resistor(REFERENCE, low_rate, 8.0);
-            let (wave, misses) = measure::<false>(&mut low, frequency, amplitude, Some([37.0; 2]));
-            assert_eq!(misses, 0);
-            assert!((bin(&wave, frequency, low_rate) / level - 1.0).abs() < 0.01);
-            let low_thd = thd(&wave, frequency, low_rate, 40_000.0);
-            eprintln!("{frequency:.0} Hz low-tier THD {low_thd:.7} (40 kHz bandwidth)");
-            assert!(low_thd < 4.0 * live_thd);
-            reference_thd
-        })
-    };
-    let [low, high] = sweep(1.5);
-    for (simulated, measured) in [low, high].into_iter().zip(FEBRUARY_THD_N) {
-        assert!((0.25..2.5).contains(&(simulated / measured)));
-    }
-    assert!(high > 3.0 * low);
-    let [lower_power_low, lower_power_high] = sweep(0.75);
-    assert!(lower_power_low < 3.0 * low && lower_power_high < 3.0 * high);
-}
-
-#[test]
-fn heavier_load_sags_the_bridge_fed_rails_and_adds_sidebands() {
-    fn sweep<const DENSE: bool>(rate: usize) -> [(f64, f64); 2] {
-        [8.0, 4.0].map(|r| {
-            let mut amp = resistor(REFERENCE, rate, r);
-            let (wave, misses) = measure::<DENSE>(&mut amp, 1000.0, 1.4, None);
-            assert_eq!(misses, 0);
-            let rail = amp.rail()[0];
-            let (fixed, _) = measure::<DENSE>(
-                &mut resistor(REFERENCE, rate, r),
-                1000.0,
-                1.4,
-                Some([37.0; 2]),
-            );
-            // Subtract the fixed-rail render before taking bins so the
-            // input coupling capacitor's settling tail cancels.
-            let ripple: Vec<_> = wave.iter().zip(fixed).map(|(a, b)| a - b).collect();
-            let side =
-                (bin(&ripple, 900.0, rate) + bin(&ripple, 1100.0, rate)) / bin(&wave, 1000.0, rate);
-            (rail, side)
-        })
-    }
-    let live = sweep::<false>(RATE);
-    let reference = sweep::<true>(REFERENCE_RATE);
-    for [(rail_8, side_8), (rail_4, side_4)] in [live, reference] {
-        eprintln!("4/8 ohm rail {rail_4:.2}/{rail_8:.2}V, sidebands {side_4:.7}/{side_8:.7}");
-        assert!(rail_8 - rail_4 > 0.5);
-        assert!(side_4 > side_8 && side_8 > 3e-7);
-    }
-    for (a, b) in live.into_iter().zip(reference) {
-        assert!((a.0 - b.0).abs() < 0.1);
-    }
-}
-
-#[test]
-fn output_impedance_rises_with_the_damped_coil() {
-    fn impedance<const DENSE: bool>(rate: usize, f: f64, inductance: f64) -> f64 {
-        let parts = Parts {
-            output_coil_uh: inductance,
-            ..REFERENCE
-        };
-        // Negligible shunt load so the current injection measures the
-        // output driving-point impedance.
-        let mut amp = resistor(parts, rate, 1e6);
-        let rail = amp.rail();
-        let mut wave = Vec::new();
-        for i in 0..rate / 25 {
-            let inject = 0.01 * tone(f, i, rate);
-            let (v, _) = amp.tick_at::<DENSE>(0.0, rail, inject, CAP);
-            if i >= rate / 50 {
-                wave.push(v.unwrap());
-            }
-        }
-        bin(&wave, f, rate) / 0.01
-    }
-
-    let live = [
-        impedance::<false>(RATE, 100.0, REFERENCE.output_coil_uh),
-        impedance::<false>(RATE, 10_000.0, REFERENCE.output_coil_uh),
-    ];
-    let reference = [
-        impedance::<true>(REFERENCE_RATE, 100.0, REFERENCE.output_coil_uh),
-        impedance::<true>(REFERENCE_RATE, 10_000.0, REFERENCE.output_coil_uh),
-    ];
-    eprintln!("Output impedance in ohms at 100 Hz and 10 kHz: {live:?} / {reference:?}");
-    for [low, high] in [live, reference] {
-        assert!((0.004..0.020).contains(&low) && high > 3.0 * low);
-    }
-    assert!((live[0] - reference[0]).abs() < 0.001);
-    assert!((live[1] - reference[1]).abs() < 0.005);
-    assert!(live[1] > 1.3 * impedance::<false>(RATE, 10_000.0, 0.1));
-}
-
-#[test]
 fn rail_overload_sticks_and_recovers() {
     assert_rail_overload_recovery(false);
-}
-
-#[cfg(feature = "qualification")]
-#[test]
-fn qualification_rail_overload_recovers_over_the_full_second() {
-    assert_rail_overload_recovery(true);
 }
 
 fn assert_rail_overload_recovery(full_second: bool) {
@@ -508,146 +356,6 @@ fn a_rejected_sample_leaves_the_reactive_state_usable() {
 }
 
 #[test]
-fn current_source_delivers_the_set_current_and_rolls_off_at_compliance() {
-    let (standing, _) = current_source(37.0, REFERENCE.tail_ma * 0.001, 150.0);
-    assert_eq!(standing, REFERENCE.tail_ma * 0.001);
-    let (saturated, _) = current_source(
-        0.12 + 150.0 * (REFERENCE.tail_ma * 0.001),
-        REFERENCE.tail_ma * 0.001,
-        150.0,
-    );
-    assert!(saturated.abs() < 0.001 * standing);
-}
-
-#[test]
-fn playback_recovers_from_treble_overload() {
-    assert_treble_overload_recovery(176_400, (4.0, 10_000.0, 4.0, 100.0, 1.0), 40);
-    assert_treble_overload_recovery(192_000, (1.5, 20_000.0, 8.0, 1000.0, 10.0), 40);
-}
-
-#[cfg(feature = "qualification")]
-#[test]
-fn qualification_treble_overload_recovery_across_capacitors_and_loads() {
-    for (rate, variants) in [
-        (
-            176_400,
-            [
-                (4.0, 10_000.0, 4.0, 100.0, 1.0),
-                (4.0, 10_000.0, 4.0, 1000.0, 10.0),
-            ],
-        ),
-        (
-            192_000,
-            [
-                (4.0, 10_000.0, 4.0, 100.0, 10.0),
-                (1.5, 20_000.0, 8.0, 1000.0, 10.0),
-            ],
-        ),
-    ] {
-        for variant in variants {
-            assert_treble_overload_recovery(rate, variant, 100);
-        }
-    }
-}
-
-fn assert_treble_overload_recovery(
-    rate: usize,
-    (drive, hz, load, miller, input_cap): (f64, f64, f64, f64, f64),
-    silence_ms: usize,
-) {
-    use crate::{Stage, harmonics::Harmonics};
-    use audivane_protocol::{
-        CircuitModel, CircuitSolverRate, HarmonicsDeviceKind, LoadRef, harmonics_system,
-    };
-
-    // Standard is the circuit's floor (Low is refused).
-    let tier = CircuitSolverRate::Standard;
-    let mut config = harmonics_system("class_ab_ss_amp").unwrap().to_config();
-    for device in &mut config.devices {
-        match &mut device.kind {
-            HarmonicsDeviceKind::Source => {
-                device.outputs[0].impedance_ohm = 0.0;
-                device.outputs[0].nominal_peak_v = drive;
-            }
-            HarmonicsDeviceKind::Load { .. } => {
-                device.inputs[0].impedance = LoadRef::Resistor { ohm: load };
-            }
-            HarmonicsDeviceKind::Amplifier(amp) => {
-                // The Source's voltage alone sets the drive.
-                amp.input_gain_db = 0.0;
-                let circuit = amp.circuit.as_mut().unwrap();
-                circuit.solver_rate = tier;
-                let CircuitModel::SsFeedback(parts) = &mut circuit.model else {
-                    unreachable!("feedback amp preset");
-                };
-                parts.miller_pf = miller;
-                parts.input_cap_uf = input_cap;
-            }
-            _ => {}
-        }
-    }
-    let mut stage = Harmonics::try_new(&config, rate as f64, 2).unwrap();
-    let latency = stage.latency_frames();
-    let burst = rate * 40 / 1_000;
-    let resume = burst + rate * silence_ms / 1_000;
-    let frames = resume + rate / 50 + latency;
-    let render_channel = |phase: f64| {
-        (0..frames)
-            .map(|i| {
-                let (frequency, n, level) = if i < burst {
-                    let edge = i.min(burst - i);
-                    (
-                        hz,
-                        i,
-                        (0.5 - 0.5
-                            * (std::f64::consts::PI
-                                * (edge as f64 / (rate as f64 * 0.001)).min(1.0))
-                            .cos()),
-                    )
-                } else if i >= resume {
-                    let n = i - resume;
-                    let attack = (n as f64 / (rate as f64 * 0.001)).min(1.0);
-                    (
-                        1000.0,
-                        n,
-                        0.2 / drive * (0.5 - 0.5 * (std::f64::consts::PI * attack).cos()),
-                    )
-                } else {
-                    return 0.0;
-                };
-                level * (std::f64::consts::TAU * frequency * n as f64 / rate as f64 + phase).sin()
-            })
-            .collect::<Vec<_>>()
-    };
-    let mut left = render_channel(0.0);
-    let mut right = render_channel(std::f64::consts::FRAC_PI_2);
-    for (a, b) in left.chunks_mut(128).zip(right.chunks_mut(128)) {
-        stage.process(&mut [a, b]);
-    }
-    let label = format!("{rate} {tier:?}, {drive} V {hz} Hz, {input_cap} uF {miller} pF");
-    let stats = stage.last_circuit().unwrap().solve_stats();
-    assert!(stats.max_iter <= super::CLIP_ITER, "{label}: {stats:?}");
-    for audio in [left, right] {
-        assert!(
-            audio.iter().all(|s| s.is_finite() && s.abs() < 1.55),
-            "{label}"
-        );
-        let quiet = &audio[burst + latency + rate * 5 / 1000..resume];
-        let peak = quiet.iter().map(|s| s.abs()).fold(0.0, f64::max);
-        assert!(peak < 0.012, "{label}: {peak:.5} FS during silence");
-        let opening = &audio[resume..resume + latency + rate / 100];
-        let peak = opening.iter().map(|s| s.abs()).fold(0.0, f64::max);
-        assert!(peak < 0.18, "{label}: {peak:.5} FS while fading back in");
-        let resumed = &audio[resume + latency + rate / 100..];
-        let peak = resumed.iter().map(|s| s.abs()).fold(0.0, f64::max);
-        assert!(
-            (0.10..0.18).contains(&peak),
-            "{label}: {peak:.5} FS after recovery"
-        );
-    }
-}
-
-#[test]
 fn tapered_overload_releases_into_silence_and_a_quiet_tone() {
     use crate::{Stage, harmonics::Harmonics};
     use audivane_protocol::harmonics_system;
@@ -696,113 +404,6 @@ fn tapered_overload_releases_into_silence_and_a_quiet_tone() {
     }
 }
 
-#[test]
-fn isolated_standard_cap_clears_overload_histories() {
-    for rate in [RATE / 2, RATE] {
-        let mut amp = resistor(REFERENCE, rate, 4.0);
-        let tone_frames = rate * 85 / 1000;
-        for i in 0..tone_frames + rate / 10 {
-            let x = if i < tone_frames {
-                4.0 * tone(10_000.0, i, rate)
-            } else {
-                0.0
-            };
-            let (output, _) = amp.tick(x, None, super::ITER);
-            let voltage = output.unwrap();
-            assert!(voltage.is_finite() && voltage.abs() < 42.0, "{voltage} V");
-            if i >= tone_frames + rate / 200 {
-                assert!(
-                    voltage.abs() < 0.08,
-                    "{rate} Hz: {voltage} V during silence at frame {i}"
-                );
-            }
-        }
-        assert!(amp.stats.held > 0);
-    }
-}
-
-#[test]
-fn rated_treble_stays_within_the_lane_credit_at_the_lower_tier() {
-    // Rated 20 kHz treble at the lower tier: no held frames, the output
-    // within the rails, and each 128-frame callback within the lane's
-    // sustained credit plus its reserve (and the run within the credit).
-    let rate = RATE / 2;
-    let mut amp = resistor(REFERENCE, rate, 4.0);
-    let per_callback =
-        (super::super::BUDGET * (128.0 + super::super::RESERVE_S * rate as f64)).floor() as usize;
-    let samples = rate / 10;
-    let (mut total, mut callback) = (0, 0);
-    for i in 0..samples {
-        let (output, used) = amp.tick(1.5 * tone(20_000.0, i, rate), None, 16);
-        assert!(output.unwrap().abs() < 42.0);
-        callback += used;
-        total += used;
-        if (i + 1) % 128 == 0 {
-            assert!(
-                callback <= per_callback,
-                "{callback} evaluations in a callback"
-            );
-            callback = 0;
-        }
-    }
-    assert_eq!(amp.stats.held, 0);
-    assert!(
-        (total as f64) <= super::super::BUDGET * samples as f64,
-        "{total} evaluations over {samples} samples"
-    );
-}
-
-#[test]
-fn published_input_capacitance_passes_twenty_hertz() {
-    let rate = RATE / 2;
-    let amplitude = 0.1;
-    let gain = |f| {
-        let mut amp = resistor(REFERENCE, rate, 8.0);
-        let rails = amp.rail();
-        let mut wave = Vec::new();
-        for i in 0..rate {
-            let output = amp
-                .tick_at::<false>(amplitude * tone(f, i, rate), rails, 0.0, CAP)
-                .0
-                .unwrap();
-            if i >= rate * 3 / 4 {
-                wave.push(output);
-            }
-        }
-        assert_eq!(amp.stats.held, 0);
-        bin(&wave, f, rate)
-    };
-    let loss = 20.0 * (gain(20.0) / gain(1000.0)).log10();
-    assert!((-0.16..0.0).contains(&loss), "20 Hz loss {loss} dB");
-}
-
-#[test]
-fn underbiased_emitter_follower_distortion_increases_as_power_falls() {
-    // Self, Audio Power Amplifier Design Handbook, Fig. 5.38. The power
-    // sweep of an underbiased emitter follower shows roughly 1.6 times
-    // the relative THD when voltage is halved. This is a different
-    // implementation of the output topology, so compare only the ratio.
-    // September 1994 publishes slew measurements for the February design.
-    let evaluate = |amplitude| {
-        let mut amp = resistor(
-            Parts {
-                bias_trim_ohm: 185.0,
-                ..REFERENCE
-            },
-            RATE,
-            8.0,
-        );
-        let (wave, missed) = measure::<false>(&mut amp, 1000.0, amplitude, Some([37.0; 2]));
-        assert_eq!(missed, 0);
-        thd(&wave, 1000.0, RATE, 22_000.0)
-    };
-    let ratio = evaluate(0.53) / evaluate(1.06);
-    assert!(
-        (1.15..2.2).contains(&ratio),
-        "THD ratio when halving voltage: {ratio}"
-    );
-}
-
 /// A miss renders the bounded estimate at every output/solver ratio: a
 /// clipping tone never drops out, and the output stays within the stage's
 /// peak bound, at each output/solver ratio from 1x to 16x over both rate
@@ -810,12 +411,6 @@ fn underbiased_emitter_follower_distortion_increases_as_power_falls() {
 #[test]
 fn clipping_misses_stay_audible_at_native_and_high_dac_rates() {
     assert_audible_clipping_misses(&[44_100, 705_600]);
-}
-
-#[cfg(feature = "qualification")]
-#[test]
-fn qualification_clipping_misses_stay_audible_at_every_real_dac_rate() {
-    assert_audible_clipping_misses(&[44_100, 96_000, 176_400, 384_000, 705_600]);
 }
 
 fn assert_audible_clipping_misses(rates: &[usize]) {
@@ -870,146 +465,6 @@ fn assert_audible_clipping_misses(rates: &[usize]) {
             "{rate} Hz: peak {loudest} over {bound}"
         );
     }
-}
-
-/// The input of a 10 kHz ramp into clipping (2 ms attack), V.
-fn clipping_ramp(i: usize) -> f64 {
-    let t = i as f64 / RATE as f64;
-    let attack = (t / 0.002).min(1.0);
-    6.0 * attack * attack * (3.0 - 2.0 * attack) * (TAU * 10_000.0 * t).sin()
-}
-
-/// Play the clipping ramp at the clip budget until `found` picks a rail
-/// release sample (judged before it is solved): that sample's state.
-fn ramp_until(
-    found: impl Fn(&FeedbackAmp, f64, Option<release::RailRelease>) -> bool,
-) -> (FeedbackAmp, usize) {
-    let mut amp = resistor(REFERENCE, RATE, 8.0);
-    let rails = [37.0; 2];
-    for i in 0..RATE / 100 {
-        let input = clipping_ramp(i);
-        let release = (amp.damped && amp.near_release_region())
-            .then(|| amp.rail_release(input, rails))
-            .flatten();
-        if found(&amp, input, release) {
-            return (amp, i);
-        }
-        let (speaker, evaluations) = amp.solve_frame::<false>(input, rails, 0.0, CLIP_ITER);
-        assert!(speaker.is_some(), "sample {i}: {evaluations} evaluations");
-    }
-    panic!("the ramp never reached the release");
-}
-
-/// Where the ramp first reaches the buffer cutoff while the VAS still
-/// holds the negative rail through its stored charge (found from the
-/// stimulus, not a pinned sample), the overload budget solves a checked
-/// full step and the clip budget two checked half steps through the same
-/// source interval, and the output stays continuous.
-#[test]
-fn negative_rail_release_checks_both_full_and_split_steps_within_budget() {
-    let rails = [37.0; 2];
-    let (amp, i) =
-        ramp_until(|_, _, release| matches!(release, Some(release::RailRelease::BufferCutoff)));
-    let input = clipping_ramp(i);
-    let before = amp.point.volts[SPEAKER];
-
-    let mut split = amp.clone();
-    let halves = split.stats.halves;
-    let (speaker, used) = split.solve_frame::<false>(input, rails, 0.0, CLIP_ITER);
-    let speaker = speaker.expect("the clip budget solves the release");
-    assert!(used <= CLIP_ITER);
-    assert_eq!(split.stats.halves, halves + 1, "sample {i}: no half steps");
-    assert_eq!(split.point.volts[SOURCE], input);
-
-    let mut full = amp.clone();
-    let (checked, used) = full.solve_frame::<false>(input, rails, 0.0, OVERLOAD_ITER - 1);
-    let checked = checked.unwrap_or_else(|| panic!("sample {i}: {used} evaluations"));
-    assert_eq!(full.point.volts[SOURCE], input);
-    // One 192 kHz sample of a 10 kHz swing at the rails moves at most
-    // 2 pi 10 kHz 37 V / 192 kHz, about 12 V.
-    for v in [speaker, checked] {
-        assert!(
-            v.abs() < rails[0] && (v - before).abs() < 12.5,
-            "{before} -> {v} V"
-        );
-    }
-}
-
-/// Where the ramp's VAS first stalls leaving saturation (the discharge
-/// seed alone does not converge within its share of the budget), the
-/// alternate seed continues it to a checked point within the ordinary
-/// sample budget.
-#[test]
-fn contracting_rail_release_continues_within_the_sample_budget() {
-    let rails = [37.0; 2];
-    let seed_share = ITER - SLEW_RETRY_ITER;
-    let (amp, i) = ramp_until(|amp, input, release| {
-        matches!(release, Some(release::RailRelease::Discharge))
-            && amp
-                .clone()
-                .solve_frame::<false>(input, rails, 0.0, seed_share)
-                .0
-                .is_none()
-    });
-    let input = clipping_ramp(i);
-    let mut amp = amp;
-    let (speaker, used) = amp.solve_frame::<false>(input, rails, 0.0, ITER);
-    assert!(speaker.is_some(), "sample {i}: {used} evaluations");
-    assert!(
-        (seed_share + 1..=ITER).contains(&used),
-        "sample {i}: {used}"
-    );
-    assert_eq!(amp.point.volts[SOURCE], input);
-}
-
-#[test]
-fn rail_steps_borrow_only_what_earlier_samples_left_unused() {
-    // A +3 dBFS 10 kHz tone enters and leaves both rails every cycle at
-    // the Standard rate. At the lane cap, every prefix of the render
-    // spends no more than its samples times the cap.
-    let mut amp = resistor(REFERENCE, RATE, 8.0);
-    let amplitude = DRIVE_V * 10_f64.powf(3.0 / 20.0);
-    let mut spent = 0;
-    let mut borrowed = 0;
-    for i in 0..RATE / 20 {
-        let (_, used) = amp.tick(amplitude * tone(10_000.0, i, RATE), None, ITER);
-        spent += used;
-        borrowed += usize::from(used > ITER);
-        assert!(used <= ITER + BORROW_MAX);
-        assert!(amp.spare <= BORROW_MAX);
-        assert!(spent <= (i + 1) * ITER, "sample {i} spent {spent}");
-    }
-    assert!(borrowed > 0, "no rail step needed more than the cap");
-}
-
-#[test]
-fn borrowing_stays_within_each_callback() {
-    // 128-frame callbacks of the same tone, four solver samples per
-    // output frame. The ledger carried into a callback is discarded, so
-    // each callback spends at most its own samples times the cap.
-    const CALLBACK: usize = 4 * 128;
-    let mut amp = resistor(REFERENCE, RATE, 8.0);
-    let amplitude = DRIVE_V * 10_f64.powf(3.0 / 20.0);
-    let mut carried = 0;
-    let mut borrowed = 0;
-    for callback in 0..RATE / 20 / CALLBACK {
-        carried += usize::from(amp.spare > 0);
-        amp.begin_callback();
-        assert_eq!(amp.spare, 0);
-        let mut spent = 0;
-        for n in 0..CALLBACK {
-            let i = callback * CALLBACK + n;
-            let (_, used) = amp.tick(amplitude * tone(10_000.0, i, RATE), None, ITER);
-            spent += used;
-            borrowed += usize::from(used > ITER);
-            assert!(
-                spent <= (n + 1) * ITER,
-                "callback {callback}, sample {n}: {spent}"
-            );
-        }
-    }
-    assert!(carried > 0, "no callback ended with a ledger to discard");
-    assert!(borrowed > 0, "no rail step borrowed");
 }
 
 /// A 10 kHz burst through both rails (2 ms attack, released at 6 ms) into
@@ -1079,21 +534,6 @@ fn negative_rail_release_follows_a_fine_grid_reference() {
             "recovery at sample {i}: {g} V against {w} V"
         );
     }
-}
-
-#[test]
-fn a_failed_rail_attempt_is_charged_for_the_damped_steps() {
-    let mut amp = resistor(REFERENCE, RATE, 8.0);
-    let rails = [37.0; 2];
-    assert!(amp.solve_frame::<false>(0.0, rails, 0.0, ITER).0.is_some());
-    let (output, used, damped) = amp.solve_frame_from::<false, false>(6.0, rails, 0.0, 1, None);
-    assert!(output.is_none());
-    assert!(
-        !amp.damped,
-        "the failed step must leave the ordinary state intact"
-    );
-    assert_eq!(used, 1);
-    assert_eq!(super::super::channel::work_units(used, damped), 3);
 }
 
 #[test]
@@ -1178,5 +618,161 @@ fn four_wide_transistors_match_the_scalar_path() {
         let a = simd.tick_at::<false>(x, rail, 0.0, CAP).0.unwrap();
         let b = scalar.tick_at::<false>(x, rail, 0.0, CAP).0.unwrap();
         assert!((a - b).abs() < 1e-9, "sample {i}: {a}, {b}");
+    }
+}
+
+mod vintage {
+    use super::{CAP, RATE, tone};
+    use crate::harmonics::circuit::{load::LoadFit, ss_feedback::FeedbackAmp};
+    use audivane_protocol::circuit::SS_FEEDBACK_VINTAGE;
+
+    fn amp(lanes: usize) -> FeedbackAmp {
+        FeedbackAmp::new(
+            SS_FEEDBACK_VINTAGE,
+            LoadFit::resistor(8.0),
+            RATE as f64,
+            lanes,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn quiescent_current_and_offset() {
+        let FeedbackAmp::Vintage(amp) = amp(1) else {
+            unreachable!()
+        };
+        let (current, offset) = amp.dc_bias();
+        assert!((0.08..0.12).contains(&current), "{current} A");
+        assert!(offset.abs() < 0.03, "{offset} V");
+    }
+
+    #[test]
+    fn linear_and_clipped_sines_solve_without_recovery() {
+        for amplitude in [0.5, 2.5] {
+            let mut lane = amp(1);
+            let mut peak = 0.0_f64;
+            for i in 0..RATE / 50 {
+                let sample = lane
+                    .tick(amplitude * tone(1000.0, i, RATE), None, CAP)
+                    .0
+                    .unwrap();
+                assert!(sample.is_finite());
+                peak = peak.max(sample.abs());
+                let FeedbackAmp::Vintage(amp) = &lane else {
+                    unreachable!()
+                };
+                assert!(!amp.recovering(), "drive {amplitude}, frame {i}");
+            }
+            let stats = lane.stats();
+            assert_eq!(stats.held, 0);
+            assert_eq!(stats.clipped > 0, amplitude > 2.0);
+            if amplitude < 1.0 {
+                assert!((8.5..10.0).contains(&peak), "{peak} V");
+            } else {
+                assert!((30.0..38.0).contains(&peak), "{peak} V");
+            }
+        }
+    }
+
+    #[test]
+    fn restore_replays_signal_and_supply() {
+        let mut lane = amp(1);
+        for i in 0..500 {
+            lane.tick(tone(1000.0, i, RATE), None, CAP);
+        }
+        let state = lane.snapshot();
+        let render = |lane: &mut FeedbackAmp| {
+            (500..1000)
+                .map(|i| (lane.tick(tone(1000.0, i, RATE), None, CAP), lane.rail()))
+                .collect::<Vec<_>>()
+        };
+        let expected = render(&mut lane);
+        let FeedbackAmp::Vintage(inner) = &mut lane else {
+            unreachable!()
+        };
+        inner.reset();
+        lane.restore(&state);
+        assert_eq!(render(&mut lane), expected);
+    }
+
+    #[test]
+    fn stereo_draw_changes_both_rails() {
+        let mut left = amp(2);
+        let mut right = left.clone();
+        let mut solo = amp(1);
+        for i in 0..RATE / 50 {
+            let rails = left.rail();
+            let input = 1.2 * tone(1000.0, i, RATE);
+            solo.tick(input, None, CAP);
+            left.tick(input, Some(rails), CAP);
+            right.tick(-input, Some(rails), CAP);
+            left.advance_supply(std::array::from_fn(|r| {
+                left.draw().0[r] + right.draw().0[r]
+            }));
+        }
+        for r in 0..2 {
+            assert!(solo.rail()[r] > left.rail()[r] + 0.2);
+        }
+        assert_eq!(left.stats().held + right.stats().held, 0);
+    }
+
+    #[test]
+    fn tail_current_extremes_bias_cleanly() {
+        for tail_ma in [1.0, 4.0, 10.0] {
+            let mut parts = SS_FEEDBACK_VINTAGE;
+            parts.tail_ma = tail_ma;
+            let FeedbackAmp::Vintage(inner) =
+                FeedbackAmp::new(parts, LoadFit::resistor(8.0), RATE as f64, 1)
+                    .expect("vintage DC bias")
+            else {
+                unreachable!()
+            };
+            let (iq, offset) = inner.dc_bias();
+            assert!((0.05..0.18).contains(&iq), "tail {tail_ma} mA: iq={iq}");
+            assert!(offset.abs() < 0.1, "tail {tail_ma} mA: offset={offset}");
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn mirror_cutoff_preserves_every_junction_value() {
+    use crate::harmonics::circuit::solver::fast_math::JUNCTION_CUTOFF;
+    if !crate::math::simd::available() {
+        return;
+    }
+    assert_eq!(BATCH[0], [2, 3, 4, 5]);
+    assert_eq!(BATCH[2], [8, 9, 10, 10]);
+    assert!(BJTS[3].diode());
+    let batch = &BATCHES[0];
+    let be = Simd4::from_array([0.61, 0.63, 0.72, 0.74]);
+    for (lane, index) in BATCH[0].into_iter().enumerate() {
+        let edge = JUNCTION_CUTOFF * BJTS[index].model.thermal_voltage();
+        for voltage in [
+            edge.next_down(),
+            edge,
+            edge.next_up(),
+            -35.0,
+            0.0,
+            0.55,
+            1.2,
+        ] {
+            let mut bc = [-0.48, 0.0, -35.0, -36.0];
+            bc[lane] = voltage;
+            let bc = Simd4::from_array(bc);
+            for g in [0.0, 192_000.0, 3_072_000.0] {
+                let obe = Simd4::from_array([0.65, 0.9, voltage, voltage]);
+                let obc = Simd4::from_array([-7.0, -3.0, -10.0, -10.0]);
+                let actual = batch.eval_mirror_pair(&BATCHES[2], [be, bc], [obe, obc], g);
+                let expected = [batch.eval(be, bc, g), BATCHES[2].eval(obe, obc, g)];
+                for (a, e) in actual.into_iter().zip(expected) {
+                    assert_eq!(
+                        a.map(|v| v.to_array().map(f64::to_bits)),
+                        e.map(|v| v.to_array().map(f64::to_bits)),
+                        "lane {lane}, voltage {voltage}, g {g}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -14,7 +14,7 @@ use audivane_protocol::ipc::{
     DeviceCapabilities, EngineState, OutputChannels, RatePolicy, SinkChoice,
 };
 use audivane_protocol::{RateRatio, RateTarget, SampleFormat};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,24 @@ enum OpenEvent {
     Open,
     End,
     SetClock(bool),
+}
+
+/// What the master clock told the processor, in order ([`World::clock`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClockEv {
+    /// The fake DAC's reading: its open (index into [`World::opens`]),
+    /// the frames written to it, the raw delay and whether it reported a
+    /// clock gap.
+    Reading {
+        open: usize,
+        written: u64,
+        delay: i64,
+        gap: bool,
+    },
+    /// `output_gap(frames)` on a processor that logs it.
+    Gap(usize),
+    /// `dac_read`: the frames that processor rendered and the delay given.
+    Read { rendered: u64, delay: i64 },
 }
 
 /// What the fake platform does and saw (one test at a time).
@@ -60,6 +78,14 @@ pub(crate) struct World {
     /// Streams the engine said the DAC plays (endpoint, `seq`), first time
     /// each.
     started: Mutex<Vec<(usize, u64)>>,
+    /// The clock's readings and what a logging processor heard of them.
+    clock: Mutex<Vec<ClockEv>>,
+    /// Device period override, frames (0: 10 ms at the open's rate).
+    period_frames: AtomicU32,
+    /// Readings left that report a clock gap.
+    clock_gaps: AtomicUsize,
+    /// The device's underrun count.
+    underruns: AtomicU64,
 }
 
 pub(crate) fn world() -> &'static World {
@@ -95,6 +121,10 @@ pub(crate) fn reset_world(rates: &[u32]) -> Arc<SoftCore> {
     *w.maintenance.lock().unwrap() = (0, 0);
     *w.block_open.lock().unwrap() = None;
     *w.reopen_inhibit.lock().unwrap() = None;
+    w.clock.lock().unwrap().clear();
+    w.period_frames.store(0, Ordering::SeqCst);
+    w.clock_gaps.store(0, Ordering::SeqCst);
+    w.underruns.store(0, Ordering::SeqCst);
     core
 }
 
@@ -158,6 +188,10 @@ pub(crate) struct FakeDac {
     endpoint_id: Arc<str>,
     output_pair: OutputChannels,
     next: Option<Instant>,
+    /// Index of this open in [`World::opens`].
+    open: usize,
+    /// Frames written, silent periods included.
+    frames: u64,
 }
 
 impl Dac for FakeDac {
@@ -203,9 +237,24 @@ impl Dac for FakeDac {
     }
 
     fn reading(&mut self) -> Result<Reading, FakeError> {
+        let w = world();
+        let gap = w
+            .clock_gaps
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        let delay = i64::from(self.params.period_frames);
+        w.clock.lock().unwrap().push(ClockEv::Reading {
+            open: self.open,
+            written: self.frames,
+            delay,
+            gap,
+        });
+        let qpc_ns = FakeSystem::now_ns();
         Ok(Reading {
-            delay_frames: i64::from(self.params.period_frames),
-            qpc_ns: FakeSystem::now_ns(),
+            delay_frames: delay,
+            qpc_ns,
+            sync_qpc_ns: (!gap).then_some(qpc_ns),
+            clock_gap: gap,
         })
     }
 
@@ -216,16 +265,18 @@ impl Dac for FakeDac {
         );
         tap(&[]);
         world().written.lock().unwrap().extend_from_slice(samples);
+        self.frames += u64::from(self.params.period_frames);
         Ok(())
     }
 
     fn write_silence(&mut self) -> Result<(), FakeError> {
         world().silent_periods.fetch_add(1, Ordering::SeqCst);
+        self.frames += u64::from(self.params.period_frames);
         Ok(())
     }
 
     fn underruns(&self) -> u64 {
-        0
+        world().underruns.load(Ordering::SeqCst)
     }
 
     fn steady(&self) -> bool {
@@ -368,14 +419,22 @@ impl DacSystem for FakeSystem {
                 refused.push(q);
                 continue;
             }
-            w.opens.lock().unwrap().push(out);
+            let open = {
+                let mut opens = w.opens.lock().unwrap();
+                opens.push(out);
+                opens.len() - 1
+            };
             w.devices.lock().unwrap().push(req.device.clone());
+            let period_frames = match w.period_frames.load(Ordering::SeqCst) {
+                0 => (u64::from(out) * PERIOD_MS / 1000) as u32,
+                n => n,
+            };
             let params = DacParams {
                 format: SampleFormat::S32,
                 rate: out,
                 channels: req.channels,
                 device_channels: req.channels,
-                period_frames: (u64::from(out) * PERIOD_MS / 1000) as u32,
+                period_frames,
                 latency_frames: 0,
             };
             let endpoint_id = w
@@ -394,6 +453,8 @@ impl DacSystem for FakeSystem {
                     endpoint_id,
                     output_pair,
                     next: None,
+                    open,
+                    frames: 0,
                 },
                 RatioOpen {
                     ratio: q,
@@ -1614,3 +1675,5 @@ mod composite_rt {
         d.stop();
     }
 }
+
+mod master_clock;

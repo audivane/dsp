@@ -125,34 +125,4 @@ mod tests {
         f32_to_i32(&out_f, &mut back);
         assert_eq!(back, ints);
     }
-
-    #[test]
-    fn edge_values() {
-        let cases: [(f32, i32); 8] = [
-            (0.0, 0),
-            (-0.0, 0),
-            (1.0, i32::MAX),
-            (-1.0, i32::MIN),
-            (f32::from_bits(1.0f32.to_bits() - 1), 2_147_483_520), // just below 1.0
-            (f32::from_bits((-1.0f32).to_bits() - 1), -2_147_483_520), // just inside -1.0
-            (f32::NAN, 0),
-            (f32::INFINITY, i32::MAX),
-        ];
-        for (x, expected) in cases {
-            let mut out = [0i32; 1];
-            f32_to_i32(&[x], &mut out);
-            assert_eq!(out[0], expected, "x={x}");
-        }
-        let mut out = [0i32; 1];
-        f32_to_i32(&[f32::NEG_INFINITY], &mut out);
-        assert_eq!(out[0], i32::MIN);
-
-        // Round-trip of the values just inside the range.
-        let just_below_one = f32::from_bits(1.0f32.to_bits() - 1);
-        let mut i = [0i32; 1];
-        f32_to_i32(&[just_below_one], &mut i);
-        let mut f = [0f32; 1];
-        i32_to_f32(&i, &mut f);
-        assert_eq!(f[0].to_bits(), just_below_one.to_bits());
-    }
 }

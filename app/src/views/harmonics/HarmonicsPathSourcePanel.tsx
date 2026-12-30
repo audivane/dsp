@@ -1,6 +1,7 @@
 import { fmtDb } from "../../lib/format";
 import type { HarmonicsPath } from "../../lib/harmonics/harmonicsDevices";
 import { store, useApp } from "../../store/store";
+import { ExpertSetting } from "./ExpertSetting";
 import { HarmonicsNumber } from "./HarmonicsNumber";
 import { PanelHead } from "./HarmonicsPathPanelParts";
 import { HarmonicsStageOverlap } from "./HarmonicsStageOverlap";
@@ -44,6 +45,7 @@ export function SourcePanel({ source, dcBlock, disabled, setPeak, setImpedance, 
           <span>Remove DC from even orders</span>
         </label>
         <HarmonicsStageOverlap />
+        <ExpertSetting disabled={disabled} />
       </div>
     </div>
   </>;

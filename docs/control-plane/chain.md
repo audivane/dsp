@@ -4,22 +4,127 @@
 
 ## Chain wire shapes (EQ & convolution)
 
-DC block, pitch, stereo image, EQ, convolution, upsampling and Harmonics can
+Codec, pitch, Speaker Lab, stereo image, EQ, convolution, upsampling and Harmonics can
 be switched off or left out of the chain. DSP playback always applies the
 output limiter, volume and output quantizer, with the configured dither.
+
+### Live codec
+
+**Stages → Codec** processes the 48 kHz stereo stream before pitch.
+Use a single main output and **Set fixed 48 kHz** on desktop. Browser Player
+and DSP file preprocessing require a 48 kHz track. Downstream upsampling
+can still change the output rate. Direct playback bypasses the stage.
+
+`set_codec` sets `chain.codec` or clears it with `null`. An absent stage
+is off. A disabled object retains its settings. The bitrate is the total
+for both channels. Omitting `kind` selects Opus for compatibility.
+
+```json
+{"method":"set_codec","params":{"enabled":true,"kind":"lc3","kbps":128}}
+```
+
+| Kind | Supported kbps | Added frames | Delay at 48 kHz |
+| --- | --- | ---: | ---: |
+| `pcm16` | 1536, signed 16-bit quantization | 0 | 0 ms |
+| `aptx` | 384 | 94 | 1.96 ms |
+| `aptx_hd` | 576 | 94 | 1.96 ms |
+| `sbc` | 96, 128, 160, 192, 256, 320 targets | 201 | 4.19 ms |
+| `ldac` | 330, 660, 990 | 256 | 5.33 ms |
+| `opus` | 32 through 256, whole numbers | 360 | 7.5 ms |
+| `lc3` | 32, 48, 64, 96, 128, 160, 192, 256, 320 | 600 | 12.5 ms |
+| `aac` | 48, 64, 80, 96, 128, 160, 192, 256, 320 | 5120 | 106.67 ms |
+| `mp2` | 64, 96, 128, 160, 192, 224, 256, 320, 384 | 3840 | 80 ms |
+| `ogg_vorbis` | 64, 96, 128, 160, 192, 256, 320 | 5888 | 122.67 ms |
+| `mp3` | 64 | 10240 | 213.33 ms |
+| `mp3` | 96 | 9216 | 192 ms |
+| `mp3` | 128, 160 | 7936 | 165.33 ms |
+| `mp3` | 192, 256, 320 | 6912 | 144 ms |
+
+The worker rows use a 1024-frame example. At the 256-frame default and 48 kHz,
+AAC adds 80 ms, MP2 53.33 ms, Vorbis 96 ms and MP3 117.33 to 186.67 ms.
+The ALSA queue depth does not change the codec deadline by itself. The Codec page estimates
+delay using the requested buffer. The engine sizes it at device open using
+the negotiated period converted to input frames, allowing for the longest
+fractional cycle. Unnegotiated and standalone builds use 2048 frames.
+For period Q, round `P - 1 + Q + max(Q, 512)` up to a multiple of 256.
+P covers input through the packet that unlocks decoded output. It is 3072
+for AAC, 1761 for MP2, 3776 for Vorbis and 8145, 6993, 5841 or 4689 for the
+four MP3 tiers in table order. The worker keeps the MP3 bit reservoir enabled.
+
+These delays include packet buffering and priming. Device buffers, other DSP
+stages and actual wireless transmission can add further delay. SBC rounds
+to an available bitpool. LDAC uses one frame at a time. The model does not
+simulate radio transmission, link adaptation or packet loss.
+
+AAC, MP2, Vorbis and MP3 require `status.codec_workers` on the Linux bundle
+and a quantum of at most 2048 frames. Each side has a worker and a constant delay for that
+configuration. Negotiated input periods above 4096 frames are rejected. A missed deadline or invalid sample mutes the pair and sets
+`status.codec_fault`. Reset or re-enable the stage after correcting the
+problem. File rendering can wait for worker progress and strips the reported
+delay once. The seven other choices run inline on native and WASI engines.
+
+A/B runs both pipelines continuously and aligns their total delays before
+switching. For fractional conversion, codec differences are compensated on
+the input grid so the two sides keep the same resampling phase. Two Opus sides add 360 frames together. With Opus and LC3 the
+Opus path receives 240 frames of alignment delay. Each side counts toward
+admission, including any packet carried into the next callback.
+
+In `set_ab`, omit `b.patch.codec` or `b.patch.speaker` to follow A. Use
+`null` to remove the stage. Partial patches inherit unspecified settings.
+For compatibility, a complete codec object with enabled and kbps but no
+kind pins Opus. For example, `{"codec":{"enabled":true,"kind":"opus","kbps":64},"speaker":null}`
+selects 64 kbps Opus without a fitted speaker on B.
+
+### Speaker Lab on desktop
+
+In **Virtual speaker**, choose a library entry and **Apply speaker**.
+Alternatively, choose **Load** and select a
+`speaker-native.json` downloaded from **Full render → Native model**.
+Keep this file in place. An editable fit or a target curve alone does
+not contain the filters for playback. The chain needs a fixed 48 kHz
+stereo input and a single main output. Keep binaural rendering off on the
+same side. The output can still be upsampled. A and B can select different
+native models, or compare a model against bypass. Each side has its own
+filter history, driver state, gains and destination checks. A selected B
+path resolves its correction flag from the file. A gain-only patch follows
+the file on A. Analytic matching includes drive and trim at small signal.
+Use measured matching for differences in model response or compression.
+
+`set_speaker` accepts a `SpeakerConfig` object or `null` to remove the stage.
+A disabled object keeps the file and settings. For example
+
+```json
+{"method":"set_speaker","params":{"path":"/path/to/speaker-native.json","enabled":true,"drive_db":-6,"trim_db":-24}}
+```
+
+Optional `woofer_db` and `tweeter_db` set each fitted driver's contribution
+after its room path and before summation and the linked ceiling. Each defaults
+to 0 dB and accepts −24 through +6 dB. A single-driver fit requires zero
+tweeter gain. Physical designs have separate offline controls.
+
+The daemon reads a local `coupled-fit-1` file up to 64 MiB and sets
+`chain.speaker.compensated` from the file. Each live room path may contain
+up to 131,072 taps. The stage follows pitch and precedes stereo processing,
+EQ and convolution. It adds 128 frames at the input rate. Drive ranges from
+−36 to 0 dB relative to the fitted input peak, with a hard bound at that
+peak. Trim scales the pressure output by −60 to 0 dB before a stereo-linked
+sample ceiling. The normal output limiter still runs when enabled.
+`status.speaker_fault` reports a latched render fault. Reset or reload
+the stage after resolving the cause.
+
+For an export without destination EQ, load a neutral Roomcal calibration
+for the actual speakers. The calibration runs downstream of the virtual
+speaker. A custom target on that calibration will color the result.
+If the model already contains `destination: "neutral-roomcal"`, disable
+the separate Roomcal calibration first. The daemon refuses to apply both.
+
+### EQ and stereo processing
 
 - **Per-channel EQ (`EqProfile`):** shape in `eq.rs`: a linked section
   (`bands`, `linked_enabled`) plus optional `left`/`right` `ChannelEq`, which
   apply only to channels 0 and 1 (channels 2 and up get the preamp and the
   linked section only). Analytic A/B level matching uses the mean power
   response of left and right. See "EQ layout".
-- **DC blocker (`ChainConfig.dc_block`, `set_dc_block`):** first stage, at
-  the source rate before pitch and the stereo image; `null` or
-  `enabled: false` is off, absent by default. Shape: `DcBlockConfig` in
-  `chain.rs` (`{}` enables it at 5 Hz). `set_dc_block` updates chain A, accepts
-  `null` to clear, returns `null`. Zero latency. Its worst-case peak gain is
-  +7.7 dB with no gain compensation, so the limiter has to catch it. It breaks passthrough when enabled; Direct and DSP-off
-  paths skip it. CLI: `avdsp ctl dc-block`.
 - **Stereo image (`ChainConfig.crossfeed`, `set_crossfeed`):** stereo only
   (2 channels required when active), before the EQ: headphone crossfeed plus
   a width control. Shape: `CrossfeedConfig` in `crates/protocol/src/crossfeed.rs`. `mode` is
@@ -27,12 +132,18 @@ output limiter, volume and output quantizer, with the configured dither.
   `bs2b_jan_meier` (650 Hz, 9.5 dB), `bs2b_custom` (uses `cutoff_hz` and
   `feed_db`), `linkwitz` (796.4 Hz, 6.0 dB, mono-flat, 0.3 ms delay) or
   `none` (the stage runs for its width alone). Active when `enabled` and
-  (`mode` is not `none` or `width` is not 1); width 1 with a crossfeed mode is
+  (`mode` is not `none`, `width` is not 1 or `mono_bass` is on); width 1 with a crossfeed mode is
   the crossfeed alone, bit for bit, and the mid is never touched, so mono
   passes bit-exact at every width. `width` is the side gain `k`, never
   loudness-compensated (wider is louder); `width_shape: above_bass` applies
-  the change above `width_corner_hz` only. A width change rebuilds the chain
-  and crossfades like any other crossfeed edit.
+  the change above `width_corner_hz` only. `mono_bass` (default off) removes
+  the side below `mono_bass_hz` (default 100, 40 to 300) with a second-order
+  Butterworth high-pass on the side after the width; the mid is untouched,
+  so mono still passes bit-exact. It composes with every mode (binaural
+  included), width and shape and, like the width, is not
+  loudness-compensated. A width or mono bass change rebuilds the chain
+  and crossfades like any other crossfeed edit. CLI: `avdsp ctl crossfeed
+  mono-bass <HZ|on|off>`.
 
   **Measured binaural (`mode: binaural`).** Instead of the filter model,
   four measured responses run through the convolution engine's matrix
@@ -41,7 +152,10 @@ output limiter, volume and output quantizer, with the configured dither.
   right `LR·L + RR·R`. `binaural_path` names one of:
   - a SOFA file (`SimpleFreeFieldHRIR`, `SingleRoomSRIR` or
     `MultiSpeakerBRIR`; pure-Rust HDF5 reader, contiguous and chunked/deflate
-    storage), or
+    storage),
+  - a four-channel WAV in `LL, LR, RL, RR` order (source first, ear second),
+    such as a BRIR `ir.wav` or an HRIR `pair.wav` exported with the left
+    direction first and the right direction second, or
   - a HeSuVi 14-channel `hesuvi.wav` (channel order as HeSuVi documents it) or
     an Impulcifer 16-channel `hrir.wav`; the 14/16 counts are distinguished
     automatically and only the front left/right pair is used.
@@ -163,12 +277,12 @@ output limiter, volume and output quantizer, with the configured dither.
 
   **Edits with a convolution loaded.** An edit rebuilds the chain; how it
   swaps in depends on what it changed (master and followers alike).
-  - *Before an unchanged convolution* (an EQ band, crossfeed, the DC block, a
+  - *Before an unchanged convolution* (an EQ band, crossfeed, a
     commit that changes nothing; the convolution and everything after it the
     same; no pitch shift; a single chain): the new chain takes the playing one
     over in place and replaces it in the next period, with no warm-up. The
     convolver and the stages after it keep their state, and the old and new
-    DC block, crossfeed and EQ fade against each other at the convolver's
+    Crossfeed and EQ fade against each other at the convolver's
     input, so the output never jumps. The fade is held off while the fresh
     sections settle on the live input, unheard (6.9 time constants of the
     slowest), then runs over 10 ms or over the shortest length whose measured
@@ -186,7 +300,7 @@ output limiter, volume and output quantizer, with the configured dither.
     busy on a worker, an edit before the convolution on an A/B pair): the
     convolution starts from silence and the new chain warms up for its ring
     too, past the reported latency (the IR's length less one, at most 1 s),
-    and for its fresh EQ, DC block and crossfeed to settle (at most 5 s).
+    and for its fresh EQ and crossfeed to settle (at most 5 s).
 
   When two single chains run push-pull tube circuits and an in-place
   takeover cannot apply, the current chain fades to silence before the
@@ -248,7 +362,9 @@ output limiter, volume and output quantizer, with the configured dither.
     reply of the call that installed the config: `set_convolution`,
     `set_convolution_safety`, `set_config` and `load_preset` reply
     `{"notes": [message, ...]}` instead of `null` when there are any;
-    `set_ab` adds them to its `notes`.
+    `set_ab` adds them to its `notes`; `bundle_load`, `bundle_gain` and
+    `bundle_enable` append them to `CalibrationStatus.warnings` (the
+    manifest's `notes` string stays in `notes`).
   - Followers run chain A as the master does, its limiter included, so the
     guards cover them too; a follower with its own chain
     (`outputs.followers[].chain_patch`) is guarded on its own.
@@ -277,6 +393,39 @@ output limiter, volume and output quantizer, with the configured dither.
   `pitch.rs`. At most one of `cents` (non-zero), `semitones`, or the
   `reference_hz`/`target_hz` pair may be set. Quality steps down at high rates
   to stay inside the callback deadline: `max` runs as `high` above 96 kHz,
-  `high` as `low` above 192 kHz. With `enabled: false` or an effective shift
+  `high` as `low` above 192 kHz. `preserve_formants` (default off) keeps the
+  spectral envelope (a voice's formants) in place while the pitch moves; it
+  costs about a sixth more CPU on average with the worst callback unchanged,
+  so the step-down is the same. With `enabled: false` or an effective shift
   of `0.0` the stage is bypassed bit for bit. `set_pitch` validates, persists
-  and applies chain A's pitch config. CLI: `avdsp ctl pitch`.
+  and applies chain A's pitch config (a change rebuilds the chain, as for
+  `cents`). CLI: `avdsp ctl pitch` (`--preserve-formants`,
+  `--no-preserve-formants`).
+- **Tuning detection (`detect_tuning`, `Status.tuning`):** `detect_tuning`
+  (no params) starts a scan of the source, or restarts the one running, and
+  returns its scan id. It changes nothing. The RT thread copies the source
+  frames the DSP sink consumes (after a planned pull's trim, before Stems,
+  speed and the measurement mute) into a ring of its own, only while a scan
+  listens. The spectrum thread decimates them to 44.1/48 kHz and reads
+  32768-point Hann frames every 8192 frames (channel-mean power). It
+  rejects quiet, transient and noisy frames, folds interpolated tonal
+  peaks between 100 Hz and 2 kHz into ±50 cents around A = 440 Hz equal
+  temperament with likely upper partials weighing less, and refines the
+  dominant cluster by a circular mean. Confidence (0..=1) combines
+  concentration, the margin over a runner-up cluster and agreement across
+  four time slices. `Status.tuning` (`TuningStatus` in `ipc/analysis.rs`,
+  absent before the first scan) carries `scan`, `state`, `seconds` (tonal
+  seconds, 8 needed), `source_seconds`, `confidence` and `cents`:
+  `listening`, then `found` (`cents` set) once 8 tonal seconds are
+  confident, or `unclear` (`cents` null) after 20 source seconds without a
+  usable result, including estimates within 6 cents of ±50 (between two
+  semitones). A reset, gap, rate change, measurement, another sink or about
+  2 s of silence restarts a listening scan's collection; after a result the
+  same events, or 30 s, make it `stale` (`cents` kept for display only). A
+  scan that gains no tonal time for 30 s also goes `stale`. Whole semitones
+  are ambiguous, and a gapless track change may go unnoticed. To correct a
+  `found` result a client sends `set_pitch` with `reference_hz = 440 ×
+  2^(cents / 1200)`, `target_hz = 440`, `enabled`, `cents: 0` and no
+  `semitones`, keeping quality and formants. The scan hears the source
+  before varispeed, so tape speed still moves the pitch afterwards. CLI:
+  `avdsp ctl pitch detect` (`--no-wait`).

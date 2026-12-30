@@ -63,7 +63,7 @@ export function clipMarks(v: Pick<VolumeStatus, "amp_clip_db"> | null | undefine
     {
       db,
       over: true,
-      title: `The amp clips above here (${fmtDb(db, 1)} dB): from this volume up, a full-scale recording drives the amp in Harmonics into clipping at its current Gain. Moves with Gain, the A/B side's level and the learned DAC headroom where the volume does not cover it.`,
+      title: `The amp clips above here (${fmtDb(db, 1)} dB): from this volume up, a full-scale recording drives the amp in Circuit Lab into clipping at its current Gain. Moves with Gain, the A/B side's level and the learned DAC headroom where the volume does not cover it.`,
     },
   ];
 }

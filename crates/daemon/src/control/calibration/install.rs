@@ -259,25 +259,50 @@ fn valid_items(v: &Value, device: &str, warnings: &mut Vec<String>) -> Option<Va
 
 /// At start-up: a calibration whose IR files are not all readable is
 /// dropped (unloaded, the followers' settings from before it put back
-/// where valid), the rest of the config kept. The warnings say why.
+/// where valid), the rest of the config kept. Side B's own calibration
+/// (`ab.calibration_b`) is dropped the same way when its master's IRs
+/// are unreadable. The warnings say why.
 pub fn drop_if_unreadable(cfg: &mut EngineConfig) -> Vec<String> {
-    let Some(cal) = &cfg.calibration else {
-        return Vec::new();
-    };
-    let Err(e) = check_files(cal) else {
-        return cal
-            .followers
-            .iter()
-            .filter(|p| p.removed.is_some())
-            .filter_map(|p| ir_files_readable(&p.item).err())
-            .map(|e| format!("a removed room-calibration part is waiting for its IR: {e}"))
-            .collect();
-    };
-    let label = cal.label.clone();
-    let mut warnings = vec![format!(
-        "the room calibration {label:?} is not loaded: {e}; load it again once its files are back"
-    )];
-    warnings.extend(uninstall(cfg).unwrap_or_default());
+    let mut warnings = Vec::new();
+    if let Some(cal) = &cfg.calibration {
+        match check_files(cal) {
+            Ok(()) => {
+                warnings.extend(
+                    cal.followers
+                        .iter()
+                        .filter(|p| p.removed.is_some())
+                        .filter_map(|p| ir_files_readable(&p.item).err())
+                        .map(|e| {
+                            format!("a removed room-calibration part is waiting for its IR: {e}")
+                        }),
+                );
+            }
+            Err(e) => {
+                let label = cal.label.clone();
+                warnings.push(format!(
+                    "the room calibration {label:?} is not loaded: {e}; load it again once its files are back"
+                ));
+                warnings.extend(uninstall(cfg).unwrap_or_default());
+            }
+        }
+    }
+    let dropped_b = cfg
+        .ab
+        .as_ref()
+        .and_then(|ab| ab.calibration_b.as_ref())
+        .and_then(|side| {
+            side.master
+                .as_ref()
+                .and_then(|m| ir_files_readable(m).err())
+        });
+    if let Some(e) = dropped_b {
+        warnings.push(format!(
+            "the A/B side B room calibration is not loaded: {e}; load side B again once its files are back"
+        ));
+        if let Some(ab) = cfg.ab.as_mut() {
+            ab.calibration_b = None;
+        }
+    }
     warnings
 }
 
@@ -342,6 +367,11 @@ pub fn normalize(cfg: &mut EngineConfig) {
     }
 }
 
+fn is_calibration_item(v: &Value) -> bool {
+    v.get("calibration").and_then(Value::as_bool) == Some(true)
+        || serde_json::from_value::<ConvolutionConfig>(v.clone()).is_ok_and(|c| c.calibration)
+}
+
 /// A follower outside the calibration keeps no tagged item in its patch (a
 /// hand-edited config).
 fn strip_patch(f: &mut FollowerConfig) {
@@ -352,7 +382,7 @@ fn strip_patch(f: &mut FollowerConfig) {
         return;
     };
     let before = list.len();
-    list.retain(|v| v.get("calibration").and_then(Value::as_bool) != Some(true));
+    list.retain(|v| !is_calibration_item(v));
     if list.len() != before && list.is_empty() {
         patch.remove("convolution");
         let p = f.chain_patch.take();

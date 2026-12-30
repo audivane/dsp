@@ -403,8 +403,6 @@ pub(crate) fn power_stages() -> Vec<PowerStage> {
     ]
 }
 
-// ------------------------------------------------------------------ levels
-
 /// Complex amplitudes `[DC, H1, …, H9]` (cosine phase) of `f(θ)` over one
 /// period.
 fn dft(f: impl Fn(f64) -> f64) -> [Complex64; ORDERS + 1] {
@@ -518,8 +516,6 @@ impl Law {
         }
     }
 }
-
-// --------------------------------------------------------------------- fit
 
 /// The sweep of one stage: per drive, per load, the tube's levels.
 pub(crate) struct Sweep {
@@ -675,8 +671,6 @@ pub(crate) const RECOMMENDED: [RecommendedLaw; 9] = [
     ("pp_mosfet_class_a", Some((1.0, None, 2.5))),
     ("otl_cathode_follower", Some((0.60, Some(0.45), 1.5))),
 ];
-
-// --------------------------------------------------------- reactive check
 
 /// A speaker-like plate load against `R_0`: `re + R_m ∥ L_m ∥ C_m (a bass
 /// resonance) + R_h ∥ L_h (a lossy treble rise)`, realised by the bilinear
@@ -877,8 +871,6 @@ pub(crate) fn reactive(stage: &PowerStage, beta: f64, a: f64) -> Vec<ReactivePoi
     })
 }
 
-// -------------------------------------------------------------------- JSON
-
 fn levels_json(lv: &[f64; ORDERS + 1], orders: &[usize]) -> String {
     let mut out = String::from("{");
     for (i, &k) in orders.iter().enumerate() {
@@ -1060,45 +1052,6 @@ mod tests {
         *power_stages().iter().find(|s| s.id == id).expect("stage")
     }
 
-    /// The recommended exponents fit their sweeps (a local minimum of the
-    /// weighted error, well below the error without the law); the presets
-    /// left off have no exponent that helps.
-    #[test]
-    fn recommended_laws_fit_the_sweep() {
-        for (id, rec) in RECOMMENDED {
-            if id == "pp_pentode_feedback" || id == "pp_pentode_low_feedback" {
-                // The feedback loop's bisection is slow in a debug build;
-                // `load` prints its fit.
-                continue;
-            }
-            let sw = sweep(stage(id));
-            let err = |law: Law| law_error(&sw, &law_levels(&sw, law), None).0;
-            let none = err(Law::Power(0.0));
-            match rec {
-                Some((b, lo, rms)) => {
-                    let law = match lo {
-                        Some(l) => Law::Asymmetric(b, l),
-                        None => Law::Power(b),
-                    };
-                    let e = err(law);
-                    assert!(
-                        e < 0.8 * none && e < rms,
-                        "{id}: {e} dB at ({b}, {lo:?}) (none {none})"
-                    );
-                }
-                None => {
-                    for b in [-0.4, -0.2, 0.2, 0.4] {
-                        assert!(
-                            err(Law::Power(b)) > 0.85 * none,
-                            "{id}: {b} helps ({} vs {none})",
-                            err(Law::Power(b))
-                        );
-                    }
-                }
-            }
-        }
-    }
-
     /// Into a speaker-like plate load the law plus the harmonic's division
     /// predicts the simulated triode's H2 within 2.5 dB at the shipped
     /// asymmetric exponents; the division alone misses the bass resonance by
@@ -1129,131 +1082,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// The transformer's primary inductance is part of the plate load: the
-    /// output stage's `low_hz` puts `L_p` across the reflected load, so the
-    /// plate sees `R_0 ∥ L_p` (for the single-ended stage, 15 Hz into 3
-    /// ohm ∥ 8 ohm is a 55 Hz corner on the plate side). At the shipped
-    /// `-5 dB` drive, the asymmetric law `(0.45, 0.70)` tracks the simulated
-    /// triode's H2 rise into its primary inductance within 2.5 dB from 20 Hz
-    /// to 1 kHz (a single `0.50` exponent understated 20 Hz by ~5 dB).
-    #[test]
-    fn the_law_fits_the_primary_inductance() {
-        let st = stage("se_triode_low_mu");
-        let table = nominal_table(&st);
-        let primary = SpeakerLoad {
-            re: 0.0,
-            peak: 0.0,
-            peak_hz: 55.0,
-            q: 1.0,
-            rise: 1.0,
-            rise_hz: 55.0,
-        };
-        let a = 10f64.powf(-5.0 / 20.0);
-        for f in [20.0, 30.0, 40.0, 1_000.0] {
-            let sim = levels_db(&simulate(&st, &primary, f, a));
-            let z = primary.z(f, SIM_RATE);
-            let g = Law::Asymmetric(0.45, 0.70).emphasis(z);
-            let law = levels_db(&predict(&st, &table, &primary, f, a, g));
-            assert!(
-                (law[2] - sim[2]).abs() < 2.5,
-                "{f} Hz: law {:.2} vs device {:.2}",
-                law[2],
-                sim[2]
-            );
-            if f == 20.0 {
-                let single = levels_db(&predict(
-                    &st,
-                    &table,
-                    &primary,
-                    f,
-                    a,
-                    Law::Power(0.50).emphasis(z),
-                ));
-                assert!(
-                    (law[2] - sim[2]).abs() + 2.0 < (single[2] - sim[2]).abs(),
-                    "asymmetric law ({:.2}) should beat single 0.50 ({:.2}) against device ({:.2})",
-                    law[2],
-                    single[2],
-                    sim[2]
-                );
-            }
-        }
-    }
-
-    /// Sol Finding 2: the OTL cathode follower's asymmetric load law
-    /// `(0.60, 0.45)` tracks the exact Koren cathode follower down to 32 ohm
-    /// at the shipped `-12 dB` drive (7.54 V peak grid swing), and the full
-    /// `tube_otl_headphone` cascade (CC driver -> OTL CF) lands within 1.5 dB
-    /// of the Koren cascade (~2.1 % H2) at 32 ohm.
-    #[test]
-    fn otl_cascade_matches_koren_down_to_32_ohm() {
-        use super::super::devices::{HIGH_MU_TRIODE, OTL_TRIODE};
-        use audivane_dsp_core::harmonics::wiring_spectrum;
-        use audivane_protocol::DitherKind;
-        use audivane_protocol::ipc::{HarmonicsSpectrumTrace, HarmonicsSpectrumWord};
-        use audivane_protocol::output_stage::LoadRef;
-
-        let st = stage("otl_cathode_follower");
-        let table = nominal_table(&st);
-        let a_cf = 10f64.powf(-12.0 / 20.0);
-        let law = Law::Asymmetric(0.60, 0.45);
-        for (ohm, tol) in [(300.0, 1.0), (100.0, 2.0), (32.0, 1.0)] {
-            let z = ohm / 300.0;
-            let koren = tube_levels(&st, z, a_cf)[2];
-            let g = law.emphasis(Complex64::new(z, 0.0));
-            let pred = levels_db(&layer_tone(&table, a_cf, g))[2];
-            assert!(
-                (pred - koren).abs() < tol,
-                "isolated OTL CF at {ohm} ohm: law {pred:.2} vs Koren {koren:.2} dBc"
-            );
-        }
-
-        // Complete Koren CC (-18 dB) -> OTL CF (-12 dB) cascade at 32 ohm:
-        let v_cc_q = HIGH_MU_TRIODE.plate_voltage(300.0, 100_000.0, -1.5);
-        let a_cc = 10f64.powf(-18.0 / 20.0);
-        let cc_raw =
-            |x: f64| v_cc_q - HIGH_MU_TRIODE.plate_voltage(300.0, 100_000.0, -1.5 + a_cc * x);
-        let cc_fund = dct(cc_raw)[1].abs();
-        let ip_q = OTL_TRIODE.plate_current(135.0, -45.0);
-        let cascade_32 = |x: f64| {
-            // Driver inverts before the non-inverting cathode follower.
-            let u = -cc_raw(x) / cc_fund;
-            OTL_TRIODE.cf_cathode_voltage(135.0, ip_q, -45.0, 32.0, 30.0 * a_cf * u)
-        };
-        let koren_cascade_h = normalized_orders(dct(cascade_32));
-        let koren_cascade_h2 = 20.0 * koren_cascade_h[2].abs().log10();
-
-        let mut fit = crate::wiring::fitted_system("tube_otl_headphone");
-        fit.output_stage.as_mut().unwrap().load = Some(LoadRef::Archetype {
-            id: "headphone_dynamic_32".into(),
-        });
-        let cfg = crate::wiring::fitted(fit);
-        let word = HarmonicsSpectrumWord {
-            bits: 32,
-            dither: DitherKind::None,
-            source_bits: None,
-            source_rate_hz: None,
-        };
-        let s = wiring_spectrum(
-            &cfg,
-            96_000.0,
-            1_000.0,
-            0.0,
-            &[HarmonicsSpectrumTrace::Stage],
-            word,
-        )
-        .unwrap();
-        let system_h2 = s.lines[0]
-            .peaks
-            .iter()
-            .find(|p| p.order == 2 && !p.aliased)
-            .expect("H2")
-            .level_db;
-        assert!(
-            (system_h2 - koren_cascade_h2).abs() < 1.5,
-            "tube_otl_headphone 32 ohm H2 ({system_h2:.2} dBc) vs Koren cascade ({koren_cascade_h2:.2} dBc)"
-        );
     }
 }

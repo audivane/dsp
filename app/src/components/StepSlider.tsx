@@ -3,11 +3,15 @@
 // `onDraft` so a field next to it can show the moving value). After a commit
 // it keeps showing the committed value until the edit has landed (the
 // promise `onCommit` returns settles, or `value` reaches it), so a slow edit
-// never shows the old value in between.
+// never shows the old value in between. Touch in the compact and medium
+// layouts moves it only by a drag that starts on the thumb
+// (`lib/touch/sliderPointer.ts`).
 
 import { useEffect, useRef, useState } from "react";
+import { RangeTouch } from "../lib/touch/sliderPointer";
 import { WHEEL_HINT, WHEEL_IDLE_MS, WheelAccumulator, attachSliderWheelGate, wheelNotchPx, wheelDirection } from "./sliderWheel";
 import { stepValue } from "./valueSliderKeys";
+import "../styles/touch.css";
 
 /** How long a committed value stays shown when `onCommit` returns no promise and `value` never reaches it, ms. */
 const HOLD_FALLBACK_MS = 3000;
@@ -50,6 +54,7 @@ export function StepSlider({
   const lastRef = useRef<number | null>(null);
   const wheelTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wheelAcc = useRef(new WheelAccumulator());
+  const touch = useRef(new RangeTouch());
   const now = useRef({ value, onCommit, onDraft, range, disabled });
   now.current = { value, onCommit, onDraft, range, disabled };
   const setDraft = (v: number | null) => {
@@ -143,6 +148,16 @@ export function StepSlider({
     if (finalV !== null && finalV !== (held ?? value)) commit(finalV);
     if (draft !== null) setDraft(null);
   };
+  /** A value from the slider itself (native or touch). */
+  const slide = (next: number) => {
+    if (wheelTimer.current) {
+      clearTimeout(wheelTimer.current);
+      wheelTimer.current = null;
+    }
+    lastRef.current = next;
+    setDraft(next);
+  };
+  const span = range.max - range.min;
   return (
     <div className={className}>
       <input
@@ -157,17 +172,42 @@ export function StepSlider({
         aria-label={label}
         aria-valuetext={format(v)}
         title={WHEEL_HINT}
-        onPointerDown={(e) => e.currentTarget.focus()}
-        onChange={(e) => {
-          if (wheelTimer.current) {
-            clearTimeout(wheelTimer.current);
-            wheelTimer.current = null;
+        onPointerDown={(e) => {
+          const at = span > 0 ? (Math.max(range.min, Math.min(range.max, v)) - range.min) / span : 0;
+          const kind = disabled ? "other" : touch.current.down(e, e.currentTarget.getBoundingClientRect(), at);
+          if (kind === "miss") return;
+          if (kind === "grab") {
+            // No compatibility mouse events: the browser's own slider
+            // would jump to the press.
+            e.preventDefault();
+            e.currentTarget.setPointerCapture(e.pointerId);
           }
-          const next = Number(e.target.value);
-          lastRef.current = next;
-          setDraft(next);
+          e.currentTarget.focus();
         }}
-        onPointerUp={finish}
+        onPointerMove={(e) => {
+          const at = touch.current.move(e);
+          if (at === null) return;
+          const raw = range.min + at * span;
+          const q = Math.round((raw - range.min) / range.step) * range.step + range.min;
+          const next = Number(Math.max(range.min, Math.min(range.max, q)).toFixed(6));
+          if (next !== (lastRef.current ?? v)) slide(next);
+        }}
+        onPointerCancel={(e) => {
+          if (touch.current.end(e)) finish();
+        }}
+        onLostPointerCapture={(e) => {
+          if (touch.current.end(e)) finish();
+        }}
+        onChange={(e) => {
+          // A touch moves the slider through `onPointerMove` only.
+          if (touch.current.owns()) return;
+          slide(Number(e.target.value));
+        }}
+        onPointerUp={(e) => {
+          touch.current.end(e);
+          finish();
+        }}
+        onKeyDown={() => touch.current.release()}
         onKeyUp={finish}
       />
       {showValue && <output>{format(v)}</output>}

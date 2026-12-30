@@ -1,7 +1,9 @@
 // Events and lifecycle: subscribe, the status/config/presets echoes, the meters
 // tick, and starting or stopping the engine.
 
+import { mockCustomFaults } from "./customCircuit";
 import { MOCK_APP_VERSION, clone, newInstance } from "./fixtures";
+import { mockTuningChanged } from "./tuning";
 import type { DaemonEvent, Topic } from "../types";
 import type { Listener, MockDaemon } from "./daemon";
 
@@ -81,8 +83,9 @@ export const eventsMethods = {
       if (!this.running || this.listeners.size === 0) return;
       this.tickCount++;
       this.emit({ event: "meters", data: this.meters() });
-      // Followers lock over a few seconds: push their status as it moves.
-      if (this.followerSince.size && this.tickCount % 15 === 0) this.emitStatus();
+      // Followers lock and tuning scans progress over a few seconds: push
+      // their status as it moves.
+      if (this.tickCount % 15 === 0 && (mockTuningChanged(this) || this.followerSince.size || mockCustomFaults.active(this.config.chain.harmonics))) this.emitStatus();
       if (this.spectrumEnabled && this.tickCount % 2 === 0 && this.feeding().length > 0 && !this.released && !this.volume.muted) {
         this.emit({ event: "spectrum", data: this.spectrum() });
       }

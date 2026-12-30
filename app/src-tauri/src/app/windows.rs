@@ -305,8 +305,6 @@ pub(crate) fn present_main(app: &AppHandle, token: Option<String>) {
     });
 }
 
-// ---------------------------------------------------------------- popup
-
 /// Left click on the tray icon.
 pub(crate) fn on_tray_click(app: &AppHandle, click: (i32, i32), token: Option<String>) {
     let state = app.state::<AppState>();

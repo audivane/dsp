@@ -68,3 +68,54 @@
 @media (max-width: 900px) {
   .ups-landing, .ups-preset-detail { padding-left: 0; }
 }
+/* Tunable cascade: the stage rows (input side first), the draft bar, the stage picker and readouts. */
+.tc { display: flex; flex-direction: column; gap: 10px; padding-left: 152px; min-width: 0; }
+.tc-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+.tc-ratio { font-size: 12.5px; color: var(--fg); flex: 1 1 24ch; }
+.tc-starts { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.tc-note { font-size: 12.5px; }
+.tc-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; border-top: 1px solid var(--line); }
+.tc-row { display: flex; flex-direction: column; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--line); min-width: 0; }
+.tc-row.refused { box-shadow: inset 2px 0 0 var(--warn); padding-left: 10px; }
+.tc-row-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.tc-stage { font-weight: 600; font-size: 12.5px; min-width: 6ch; }
+.tc-rates { font-family: var(--mono); font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; flex: 1 1 auto; }
+.tc-type { height: 28px; font-size: 12.5px; }
+.tc-move { display: inline-flex; gap: 2px; }
+.tc-move .icon-btn { width: 26px; height: 26px; }
+.tc-move .icon-btn.up svg { transform: rotate(180deg); }
+.tc-fields { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
+.tc-fields .field.invalid { border-color: var(--warn); }
+.tc-fields .hint { font-size: 12px; color: var(--faint); }
+.tc-phase { cursor: help; }
+.tc-err { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--warn); }
+.tc-err-detail { color: var(--muted); }
+.tc-notes { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
+.tc-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font-size: 12.5px; color: var(--muted); }
+.tc-bar > span:first-child { flex: 1 1 24ch; }
+.tc-bar.is-draft > span:first-child { color: var(--fg); }
+.tc-bar-btns { display: inline-flex; gap: 6px; }
+.tc-show { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 10px 0 0; font-size: 12.5px; }
+.tc-show-k { color: var(--muted); cursor: help; }
+.tc-show .hint { color: var(--muted); font-size: 12px; flex: 1 1 30ch; }
+.tc-facts { margin-top: 8px; }
+.tc-facts .fact.warn .v { color: var(--warn); }
+.tc-image-warn { margin-top: 8px; font-size: 12.5px; }
+.ups-plots.stale { opacity: .6; transition: opacity .2s; }
+@media (max-width: 900px) { .tc { padding-left: 0; } }
+.tc-bar .btn.primary[aria-disabled="true"] { background: var(--panel-2); color: var(--faint); border-color: var(--line); }
+/* Compact and medium (lib/layoutClass.ts sets `.app.compact` or `.app.medium`
+   below 901 px): nothing from here on applies in the wide layout. */
+/* Compact: each label above its control, so the controls get the width. */
+.app.compact .ups-view .row > .k { width: 100%; min-height: 0; }
+.app.compact .ups-view .row { row-gap: 6px; }
+.app.compact .ups-view .ups-adv-body .row-pair > .row:first-child { min-width: 0; }
+.app.compact .ups-view .ups-starts { display: flex; min-width: 0; max-width: 100%; }
+.app.compact .ups-view .ups-from-preset { flex: 1 1 160px; min-width: 0; max-width: 100%; }
+.app.compact .ups-view .tc-show { margin-top: 12px; }
+/* A landscape phone has the width: labels beside their controls again. */
+@media (max-height: 479.98px) and (min-width: 600px) {
+  .app.compact .ups-view .row > .k { width: 140px; }
+}
+/* The (i) of a Hint label keeps the label's own look. */
+.ups-plan-title .hint-i, .tc-show-k .hint-i { text-decoration: none; }

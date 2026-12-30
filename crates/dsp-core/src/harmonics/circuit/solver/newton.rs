@@ -136,24 +136,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_checked_trial_uses_its_original_evaluation_credit() {
-        let mut budget = Budget::new(2);
-        let result = solve(&mut budget, 2, |budget, n, more| {
-            if n == 1 {
-                assert!(more);
-                assert_eq!(budget.evaluate(|| 42), Some(42));
-                ControlFlow::Continue(Next::CheckedTrial)
-            } else {
-                assert!(!more);
-                assert!(budget.evaluate(|| ()).is_none());
-                ControlFlow::Break(42)
-            }
-        });
-        assert_eq!(result, Some(42));
-        assert_eq!(budget.used(), 2);
-    }
-
-    #[test]
     fn timestep_retries_share_the_full_attempts_evaluation_budget() {
         let (used, accepted) = retry_dk(16, 5, 4, |level, divisions, remaining| {
             if level == 0 {

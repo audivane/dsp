@@ -26,3 +26,54 @@ table.streams .muted { color: var(--muted); }
 .big-ab button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
 .big-ab button small { display: block; font-size: 12px; font-weight: 400; margin-top: 2px; }
 .big-ab button:disabled { opacity: .5; }
+
+/* Device, Output and the effect pages (`.stack-rows`) in the compact
+   layout: each label over its control, sliders the full width, two facts
+   to a line. */
+.app.compact .stack-rows .row > .k { width: 100%; }
+.app.compact .stack-rows .row > .k:empty { display: none; }
+.app.compact .stack-rows .row:has(> input[type="checkbox"]) > .k { width: auto; }
+.app.compact .stack-rows .row > .vslider { display: flex; flex: 1 1 100%; min-width: 0; }
+.app.compact .stack-rows .row > .vslider .vslider-track { flex: 1; min-width: 0; }
+.app.compact .stack-rows .row > .vslider input[type="range"] { width: 100%; }
+.app.compact .stack-rows .dither-notes { flex-basis: 100%; }
+.app.compact .stack-rows .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.app.compact .stack-rows .fact .k { white-space: normal; }
+/* Impulse cards: power, name and remove on the first line, the gain slider
+   (or a second button) the full width under them. */
+.app.compact .ir-card { grid-template-columns: 28px minmax(0, 1fr) auto; row-gap: 6px; }
+.app.compact .ir-card > .gain { grid-column: 1 / -1; grid-row: 2; display: flex; min-width: 0; }
+.app.compact .ir-card > .gain input { flex: 1; width: auto; min-width: 0; }
+.app.compact .ir-card > .btn + .btn { grid-column: 2 / -1; justify-self: end; }
+@media (pointer: coarse) {
+  .app:is(.compact, .medium) .ir-card { grid-template-columns: 40px minmax(0, 1fr) auto auto; }
+  .app.compact .ir-card { grid-template-columns: 40px minmax(0, 1fr) auto; }
+  .app:is(.compact, .medium) .ir-card > :is(.pwr, .icon-btn) { width: 40px; height: 40px; }
+  .app:is(.compact, .medium) .stack-rows .check input { width: 22px; height: 22px; }
+  .app:is(.compact, .medium) .stack-rows .row select, .app:is(.compact, .medium) .stack-rows .chip select { min-height: 40px; }
+}
+/* A fact with a slider (Convolution's safety limits): the whole line, the slider the full width. */
+.app.compact .stack-rows .fact:has(> .gain) { grid-column: 1 / -1; }
+.app.compact .stack-rows .fact > .gain { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.app.compact .stack-rows .fact > .gain input { flex: 1; width: auto; min-width: 0; }
+/* A landscape phone (compact by height, at least 600 px wide) has the width:
+   labels beside their controls and facts in columns, as in medium. */
+@media (max-height: 479.98px) and (min-width: 600px) {
+  .app.compact .stack-rows .row > .k { width: 140px; }
+  .app.compact .stack-rows .row > .vslider { flex: 1 1 0; }
+  .app.compact .stack-rows .dither-notes { flex-basis: 0; }
+  .app.compact .stack-rows .facts { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+}
+
+.app .speaker-lab .ir-card { grid-template-columns: minmax(0, 1fr) auto; }
+.speaker-lab .ir-card .m { white-space: normal; }
+.speaker-actions { display: flex; align-items: center; gap: 6px; }
+.speaker-setup { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.speaker-levels { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 8px; }
+.speaker-levels .gain { display: flex; align-items: center; gap: 8px; }
+.speaker-levels .gain input { flex: 1; min-width: 0; }
+.speaker-levels output { font-size: 12px; font-variant-numeric: tabular-nums; }
+
+.row select.library-select { flex: 1 1 180px; min-width: 0; max-width: min(100%, 400px); text-overflow: ellipsis; }
+.binaural-editor { display: flex; flex-direction: column; gap: 12px; }
+.binaural-editor .hint { overflow-wrap: anywhere; }

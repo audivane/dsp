@@ -4,9 +4,12 @@
 // value lets you type one, and double-clicking the track resets (balance:
 // centre). The native range input is not used because its value would be the
 // travel, not the dB; a `role="slider"` keeps the accessible value in dB.
+// Touch in the compact and medium layouts follows the thumb-only rules in
+// `lib/touch/sliderPointer.ts`, so a swipe over the slider scrolls the page.
 
 import { useEffect, useRef, useState } from "react";
 import { parseNumber } from "../lib/format";
+import { SliderPointer } from "../lib/touch/sliderPointer";
 import { keyStepDb, quantiseDb, stepDb, wheelStepDb, type Taper } from "../lib/volume/taper";
 import {
   WHEEL_IDLE_MS,
@@ -15,6 +18,7 @@ import {
   wheelNotchPx,
   wheelDirection,
 } from "./sliderWheel";
+import "../styles/touch.css";
 
 export interface FineSliderProps {
   id?: string;
@@ -67,7 +71,10 @@ export function FineSlider(props: FineSliderProps) {
   const value = props.value ?? taper.max;
   const disabled = (props.disabled ?? false) || !known;
   const track = useRef<HTMLDivElement>(null);
-  const dragging = useRef<number | null>(null);
+  const press = useRef(new SliderPointer());
+  // A touch on the track (not the thumb) also ignores the double tap that
+  // would reset the slider.
+  const missed = useRef(false);
   const wheelTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Each input has its own gesture, alive until that input completes (a
   // pointer until its release, a wheel burst until its pause): a wheel
@@ -171,33 +178,33 @@ export function FineSlider(props: FineSliderProps) {
     props.onChange(db, "commit", g);
   };
 
-  const posOf = (clientX: number): number => {
-    const r = track.current!.getBoundingClientRect();
-    return r.width > 0 ? Math.max(0, Math.min(1, (clientX - r.left) / r.width)) : 0;
-  };
-
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (disabled || e.button !== 0) return;
+    if (disabled || e.button !== 0 || press.current.held) return;
+    const r = track.current!.getBoundingClientRect();
+    const hit = press.current.press(e, { start: r.left, length: r.width }, taper.pos(value));
+    missed.current = hit === null && e.pointerType === "touch";
+    if (!hit) return;
     e.preventDefault();
     e.currentTarget.focus();
     // The gesture's base is what is shown now, also when the press lands
     // on the knob and the value does not change until the first move.
     const g = props.onBegin ? props.onBegin() : undefined;
-    if (g === null) return;
+    if (g === null) {
+      press.current.end(e);
+      return;
+    }
     pointer.current = { gesture: g, last: value };
-    dragging.current = e.pointerId;
     e.currentTarget.setPointerCapture(e.pointerId);
-    drag(quantiseDb(taper.db(posOf(e.clientX)), taper));
+    if (hit.at !== undefined) drag(quantiseDb(taper.db(hit.at), taper));
   };
 
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (dragging.current !== e.pointerId) return;
-    drag(quantiseDb(taper.db(posOf(e.clientX)), taper));
+    const at = press.current.move(e);
+    if (at !== null) drag(quantiseDb(taper.db(at), taper));
   };
 
   const endDrag = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (dragging.current !== e.pointerId) return;
-    dragging.current = null;
+    if (!press.current.end(e)) return;
     const d = pointer.current;
     pointer.current = null;
     if (d) props.onChange(d.last, "commit", d.gesture);
@@ -258,7 +265,7 @@ export function FineSlider(props: FineSliderProps) {
         onPointerCancel={endDrag}
         onLostPointerCapture={endDrag}
         onKeyDown={onKeyDown}
-        onDoubleClick={() => !disabled && props.onReset?.()}
+        onDoubleClick={() => !disabled && !missed.current && props.onReset?.()}
       >
         <div className="fine-track">
           {props.marks?.map((m) => {

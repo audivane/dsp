@@ -13,8 +13,9 @@ import type { OverloadAction } from "./OverloadAction";
 export type OverloadReport = { 
 /**
  * The stage the step acts on: `"varispeed"` (its budget pinned, its
- * speed capped at 1×, or the stage retired), `"upsampler"`, or
- * `"chain"` when it ran without one.
+ * speed capped at 1×, or the stage retired), `"upsampler"`,
+ * `"output"` (the browser output lead raised), or `"chain"` when it
+ * ran without one.
  */
 stage: string, 
 /**

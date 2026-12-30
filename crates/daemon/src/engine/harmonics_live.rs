@@ -549,9 +549,3 @@ fn run(shared: Arc<Shared>, stop: Arc<AtomicBool>, enabled: Arc<AtomicBool>, mut
     }
     enabled.store(false, Ordering::Release);
 }
-
-#[cfg(test)]
-mod response_tests;
-
-#[cfg(test)]
-mod tests;

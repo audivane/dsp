@@ -380,6 +380,7 @@ pub(crate) fn cached_cores() -> usize {
 
 /// `f` over `items` on up to `threads` scoped threads, the caller's included
 /// (at most the machine's cores; results in order).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn par_map<T: Sync, R: Send>(
     items: &[T],
     threads: usize,
@@ -420,6 +421,17 @@ pub(crate) fn par_map<T: Sync, R: Send>(
     out.into_iter()
         .map(|r| r.expect("every item is mapped"))
         .collect()
+}
+
+/// [`par_map`] in the browser build, which has no threads: `f` over `items`
+/// on the caller's thread, in order (the threaded version's results).
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) fn par_map<T: Sync, R: Send>(
+    items: &[T],
+    _threads: usize,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    items.iter().map(f).collect()
 }
 
 #[cfg(test)]

@@ -3,10 +3,15 @@
 // nearest that time. Validation takes a power of two from `MIN_QUANTUM` to
 // `MAX_QUANTUM`; the app offers the useful middle.
 
-import { scaledQuantum } from "../upsampling/filterDesign";
+import type { EngineConfig, FilterPreset, Status, UpsamplerConfig } from "../../api/types";
+import { codecChoice, codecDelayFrames } from "../liveCodec";
+import { isKernel, scaledQuantum, upsamplerEngineBlock } from "../upsampling/filterDesign";
+import { presetEntry } from "../upsampling/filterPresets";
+import { isRecommendedUpsampler } from "../upsampling/upsamplerRecommended";
 import { fmtMs } from "../format";
 
-export const DEFAULT_QUANTUM = 1024;
+export const DEFAULT_QUANTUM = 256;
+export const DEFAULT_ALSA_PERIODS = 3;
 export const MIN_QUANTUM = 32;
 export const MAX_QUANTUM = 8192;
 /** The sizes offered in the app, smallest first. */
@@ -24,23 +29,62 @@ export function quantumChoices(current: number): number[] {
   return all.sort((a, b) => a - b);
 }
 
-/** The target time of a setting, ms (frames at 48 kHz). */
-export function targetMs(quantum: number): number {
-  return (quantum / 48000) * 1000;
-}
-
-/** A setting's label: its target time, such as "21 ms". */
-export function bufferLabel(quantum: number): string {
-  return fmtMs(targetMs(quantum));
-}
-
 /** The frames one buffer holds at `rate`, as the engine scales it. */
 export function bufferFrames(quantum: number, rate: number): number {
   return rate > 0 ? scaledQuantum(quantum, rate) : quantum;
 }
 
-/** How long one buffer lasts at `rate`, ms, with the engine's scaling (a power of two at every rate). */
-export function bufferMs(quantum: number, rate: number): number {
-  if (!(rate > 0)) return targetMs(quantum);
-  return (bufferFrames(quantum, rate) / rate) * 1000;
+export function processingBlockTiming(cfg: EngineConfig, status: Status | null) {
+  const graphRate = status && status.state !== "idle" ? status.graph_rate : 0;
+  const rate = graphRate > 0 ? graphRate : status?.effective_default_rate ?? cfg.rate.default_rate;
+  const duration = (q: number) => fmtMs((1000 * bufferFrames(q, rate)) / rate);
+  return { rate, duration };
+}
+
+function hasFirBlock(u: UpsamplerConfig) {
+  if (u.design) return isKernel(u.design);
+  if (isRecommendedUpsampler(u)) return true;
+  const family = u.preset && presetEntry(u.preset as FilterPreset)?.family;
+  return family && !["block", "interp", "cascade"].includes(family);
+}
+
+// The driver samples delay just before writing a period. Subtract only
+// that queue, keeping the measured device offset and active DSP delay.
+export function blockEstimateLabel(cfg: EngineConfig, status: Status | null, q: number, periods: number): string {
+  const { rate } = processingBlockTiming(cfg, status);
+  const block = (size: number) => bufferFrames(size, rate);
+  const queue = (periods - 1) * block(q) * 1000 / rate;
+  if (!status || status.state !== "playing" || !status.graph_rate || !(status.latency_ms > 0)) {
+    return `≈ ${fmtMs(queue)} queue`;
+  }
+  const currentPeriods = cfg.alsa_periods ?? DEFAULT_ALSA_PERIODS;
+  if (q === cfg.quantum && periods === currentPeriods) return `≈ ${fmtMs(status.latency_ms)} total`;
+  const actual = status.alsa_buffer;
+  const queued = actual && status.output_rate > 0
+    ? Math.max(0, actual.buffer_frames - actual.period_frames) * 1000 / status.output_rate
+    : (currentPeriods - 1) * block(cfg.quantum) * 1000 / rate;
+  const processing = status.active_sink === "dsp" && status.dsp_enabled;
+  const speed = status.varispeed?.active && status.varispeed.speed > 0 ? status.varispeed.speed : 1;
+  const stems = processing ? status.stems : undefined;
+  const alignment = processing ? status.outputs?.alignment_ms ?? 0 : 0;
+  const floor = (status.filter_latency_ms ?? 0) + (alignment + (stems?.latency_ms ?? 0)) / speed;
+  let other = Math.max(floor, status.latency_ms - queued);
+  if (processing && cfg.quantum !== q) {
+    // Stems keeps one or two cycles of worker lead. The reported deadline
+    // already includes a possible second cycle from the runtime guard.
+    if (stems && stems.deadline_ms > 0 && stems.latency_ms > 0) {
+      other += stems.deadline_ms * (block(q) / block(cfg.quantum) - 1) / speed;
+    }
+    if (!status.ab?.enabled && !status.upsampler_fallback_now) {
+      const { codec, upsampler } = cfg.chain;
+      if (codec?.enabled && rate === 48000) {
+        const choice = codecChoice(codec);
+        other += (codecDelayFrames(choice, q) - codecDelayFrames(choice, cfg.quantum)) / 48;
+      }
+      if (status.ratio > 1 && hasFirBlock(upsampler)) {
+        other += (upsamplerEngineBlock(q, rate) - upsamplerEngineBlock(cfg.quantum, rate)) * 1000 / rate;
+      }
+    }
+  }
+  return `≈ ${fmtMs(queue + Math.max(0, other))} total`;
 }

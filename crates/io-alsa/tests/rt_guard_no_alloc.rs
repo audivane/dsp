@@ -6,53 +6,22 @@ use audivane_io_alsa::{
     RunGuard, demote_current_thread, install_overload_guard, overload_signals,
     restore_rttime_limits,
 };
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::time::{Duration, Instant};
+
+#[path = "../../../test-support/no_alloc.rs"]
+mod no_alloc;
 
 /// Naps the test needs to see: the guard working more than once, each one
 /// the run limit again without a sleep.
 const NAPS: u64 = 3;
 
-struct Counting;
-
-thread_local! {
-    static ARMED: Cell<bool> = const { Cell::new(false) };
-    static COUNT: Cell<usize> = const { Cell::new(0) };
-}
-
-fn note() {
-    let _ = ARMED.try_with(|armed| {
-        if armed.get() {
-            COUNT.with(|c| c.set(c.get() + 1));
-        }
-    });
-}
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        note();
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        note();
-        unsafe { System.dealloc(ptr, layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        note();
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
 #[global_allocator]
-static ALLOC: Counting = Counting;
+static ALLOC: no_alloc::Counting = no_alloc::Counting::new(None);
 
 fn allocations(f: impl FnOnce()) -> usize {
-    COUNT.with(|c| c.set(0));
-    ARMED.with(|a| a.set(true));
+    no_alloc::arm();
     f();
-    ARMED.with(|a| a.set(false));
-    COUNT.with(|c| c.get())
+    no_alloc::disarm()
 }
 
 #[test]

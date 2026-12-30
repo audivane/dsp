@@ -135,17 +135,27 @@ pub fn check_design(
             design::fractional::plan(d, &cx, true, Some(rates))
         }
     };
-    let push_plan = |out: &mut DesignCheck, rate: u32, ratio: RateRatio, plan: design::Plan| {
+    // A tunable cascade's plan carries the engine's own report of the
+    // designed list (its achieved depth, limiting stage, bounded-input
+    // peak and image warning), from the verdict its gates keep.
+    let push_plan = |out: &mut DesignCheck,
+                     rate: u32,
+                     ratio: RateRatio,
+                     design: &FilterDesign,
+                     plan: design::Plan| {
         let period = crate::control::cpu_budget::callback_period(cfg, rate, ratio, None);
         let load = plan
             .callback
             .seconds_for_period(rates, rate, context(rate, ratio).max_block, period)
             .ok()
             .map(|secs| crate::control::cpu_budget::thread_load(secs, cfg));
+        let tunable = design::tunable::report(design, rate);
+        let mut plan = plan.wire(load, tunable.as_ref().map(|t| t.bounded_peak_db));
+        plan.tunable = tunable;
         out.plans.push(RatePlan {
             source_rate: rate,
             ratio,
-            plan: plan.wire(load, None),
+            plan,
         });
     };
     // A device preview replaces the whole ladder. Missing rates are
@@ -164,7 +174,7 @@ pub fn check_design(
         match &error {
             None => {
                 if let Ok(plan) = plan_at(&d, rate, q) {
-                    push_plan(&mut out, rate, q, plan);
+                    push_plan(&mut out, rate, q, &d, plan);
                 }
                 // A pinned passband end that falls back here: at the
                 // landing, whose lower rate the band is of.
@@ -181,9 +191,10 @@ pub fn check_design(
                 if let Some(sub) =
                     crate::control::cpu_budget::design_substitute(Some(rates), &c, None, rate, q)
                     && let Ok(named) = design::Named::of(&sub.up)
-                    && let Ok(plan) = plan_at(&named.design.with_output(output), rate, q)
+                    && let sub_design = named.design.with_output(output)
+                    && let Ok(plan) = plan_at(&sub_design, rate, q)
                 {
-                    push_plan(&mut out, rate, q, plan);
+                    push_plan(&mut out, rate, q, &sub_design, plan);
                     plays.push((rate, plays_name(sub.action)));
                 }
             }

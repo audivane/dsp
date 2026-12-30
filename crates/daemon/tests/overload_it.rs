@@ -142,11 +142,11 @@ fn a_saved_config_that_overloads_falls_back_and_is_kept() {
         Reply::Ok(v) => panic!("admitted: {v}"),
     }
     // An edit elsewhere in the chain is not refused and keeps the fallback.
-    h.client().ok(Call::SetDcBlock(Some(
-        audivane_protocol::DcBlockConfig::default(),
+    h.client().ok(Call::SetCrossfeed(Some(
+        audivane_protocol::CrossfeedConfig::default(),
     )));
     let running = h.engine.config_now();
-    assert!(running.chain.dc_block.is_some());
+    assert!(running.chain.crossfeed.is_some());
     assert_eq!(running.chain.upsampler.target, RateTarget::Off);
     assert!(status(&h).overload.is_some());
 

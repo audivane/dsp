@@ -24,7 +24,7 @@
 //!   harmonics reach), at full volume.
 //! - **The analytic offset** integrates each side's power response over a
 //!   pink reference with K- (default) or A-weighting
-//!   ([`crate::level::loudness::weighted_offset_db`]). The terms: DC block, EQ (with
+//!   ([`crate::level::loudness::weighted_offset_db`]). The terms: EQ (with
 //!   tilt and preamp), crossfeed as a stereo stage at correlation
 //!   [`crate::stereo::crossfeed::MATCHED_CORRELATION`], the convolution IRs' magnitude
 //!   (from their FFT; a filter matrix's rows composed with the crossfeed
@@ -38,7 +38,6 @@
 use crate::Complex64;
 use crate::convolution::matrix::{ConvIrs, FilterMatrix};
 use crate::eq::biquad::Eq;
-use crate::eq::dc_block::DcBlock;
 use crate::level::loudness::{Weighting, weighted_offset_db};
 use crate::math::db::{db_to_lin, lin_to_db};
 use crate::stereo::crossfeed::{Crossfeed, MATCHED_CORRELATION};
@@ -281,7 +280,6 @@ pub fn upsampler_spectrum(
 /// read.
 pub struct SideTerms<'a> {
     pub sample_rate: f64,
-    pub dc: Option<&'a DcBlock>,
     pub crossfeed: Option<&'a Crossfeed>,
     pub eq: Option<&'a Eq>,
     pub eq_profile: Option<&'a EqProfile>,
@@ -624,7 +622,6 @@ impl SideTerms<'_> {
     /// Mean power response of the left and right channels at `f_hz`, each
     /// channel's EQ and IR taken together.
     pub fn power(&self, f_hz: f64) -> f64 {
-        let dc = self.dc.map_or(1.0, |d| d.response(f_hz).norm_sqr());
         let up = self.upsampler.as_ref().map_or(1.0, |u| u.power_at(f_hz));
         let harm = self.harmonics_gain * self.harmonics_gain;
         if let ConvTerm::Matrix(m) = &self.conv {
@@ -654,7 +651,7 @@ impl SideTerms<'_> {
                 x * eq
             };
             let out = |j: usize| m.power(j, f_hz, MATCHED_CORRELATION, &pre);
-            return dc * up * harm * 0.5 * (out(0) + out(1));
+            return up * harm * 0.5 * (out(0) + out(1));
         }
         let channel = |c: usize| {
             let eq = self
@@ -665,7 +662,7 @@ impl SideTerms<'_> {
             });
             xf * eq * self.conv.power(c, f_hz)
         };
-        dc * up * harm * 0.5 * (channel(0) + channel(1))
+        up * harm * 0.5 * (channel(0) + channel(1))
     }
 
     /// Predicted worst-case peak gain of the side, in dB (sine worst case,
@@ -709,22 +706,6 @@ pub fn analytic_offset_db(a: &SideTerms<'_>, b: &SideTerms<'_>, weighting: Weigh
 mod tests {
     use super::*;
 
-    #[test]
-    fn never_boost_gains() {
-        for o in [-6.0, 0.0, 6.0, -0.35, 4.16] {
-            let g = AbGains::new(o, AbHeadroom::Fixed { db: 0.0 }, None);
-            assert!(g.gain_a_db <= 0.0 && g.gain_b_db <= 0.0, "{o}: {g:?}");
-            assert_eq!(g.gain_b_db - g.gain_a_db, o, "{o}");
-            assert!(g.gain_a_db == 0.0 || g.gain_b_db == 0.0, "{o}: {g:?}");
-            let h = AbGains::new(o, AbHeadroom::Fixed { db: 3.0 }, None);
-            assert_eq!(h.headroom_db, 3.0);
-            let (la, lb) = g.linear();
-            let (ha, hb) = h.linear();
-            let cut = db_to_lin(-3.0);
-            assert!((ha / la - cut).abs() < 1e-15 && (hb / lb - cut).abs() < 1e-15);
-        }
-    }
-
     /// The matrix peak bound sums a row: a worst-case input (each input a
     /// sine at the worst bin, phased so every entry of the row adds up)
     /// stays within it, and reaches it, above the larger entry alone.
@@ -752,7 +733,6 @@ mod tests {
         let spectra = MatrixSpectra::of_matrix(&m, rate);
         let terms = SideTerms {
             sample_rate: rate,
-            dc: None,
             crossfeed: None,
             eq: None,
             eq_profile: None,

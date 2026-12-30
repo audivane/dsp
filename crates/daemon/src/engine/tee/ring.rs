@@ -16,9 +16,6 @@ pub fn ring_frames() -> usize {
         + 4 * 8192
 }
 
-// ---------------------------------------------------------------------------
-// The tee ring.
-
 /// Where the reader's index jumps: the frame `at` of the sample stream
 /// carries source index `index`.
 #[derive(Clone, Copy, Debug)]

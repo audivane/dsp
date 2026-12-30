@@ -10,6 +10,10 @@
  */
 export type HarmonicsAliasing = { 
 /**
+ * When present, the measurement is unavailable. Ignore its numerical placeholders.
+ */
+failure?: string, 
+/**
  * The test tone, Hz.
  */
 tone_hz: number, 

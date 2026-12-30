@@ -9,10 +9,20 @@
 //! the socket semantics the code relies on (a cloned handle read on one
 //! thread and written on another, `shutdown` to wake a blocked reader,
 //! read and write timeouts, non-blocking accept) are the same everywhere.
+//! On wasm (`target_os = "wasi"`) the same transport runs over the shared
+//! memory IPC table the host claims connections from.
+
+#![cfg_attr(
+    all(target_os = "wasi", target_feature = "atomics"),
+    feature(stdarch_wasm_atomic_wait)
+)]
 
 #[cfg(windows)]
 pub mod autostart;
+pub mod host;
+pub mod identity;
 pub mod install;
+pub mod memory;
 pub mod paths;
 #[cfg(windows)]
 mod registry;

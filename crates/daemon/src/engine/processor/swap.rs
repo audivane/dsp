@@ -572,7 +572,9 @@ impl DaemonProcessor {
             && !self.active_chain.uses_stage_overlap()
             && !new_chain.uses_stage_overlap();
         let combined = outgoing_load + incoming_load;
-        if combined > RT_BUDGET
+        if self.active_chain.expert_active()
+            || new_chain.expert_active()
+            || combined > RT_BUDGET
             || same_kind
                 && if load_edit {
                     !can_overlap
@@ -713,7 +715,7 @@ impl DaemonProcessor {
     }
 
     /// Ready a chain to join the stream: its frame grid, the latest A/B
-    /// side, the outgoing chain's limiter and DC-block state.
+    /// side and the outgoing chain's limiter state.
     pub(super) fn prepare_incoming(&self, new_chain: &mut ActiveChain) {
         // A rational chain joins the stream on its frame grid, so it writes
         // the same output counts as the chain it runs next to. It has not
@@ -737,7 +739,6 @@ impl DaemonProcessor {
                 new_chain.land_load_calibration(key, db);
             }
         }
-        new_chain.inherit_dc_block_state(&self.active_chain);
     }
 
     /// `f` on every chain the processor holds: the audible one, any in a
@@ -793,7 +794,6 @@ impl DaemonProcessor {
                 .bind_rate(out_rate(self.active_rate, incoming.ratio()));
         }
         incoming.attach_headroom(&self.dac_headroom);
-        incoming.inherit_dc_block_state(&self.active_chain);
         incoming.set_limiter_audible(true);
         self.meters.clear_ab_headroom();
         self.chain_installs = self.chain_installs.wrapping_add(1);
@@ -815,7 +815,9 @@ impl DaemonProcessor {
         let new_lat = new_chain.latency_out_frames();
         let ratio = new_chain.ratio();
 
-        if !crossfade {
+        // Keep the failed pair installed for reporting and reset. An
+        // outgoing chain must never supply audio in place of its mute.
+        if !crossfade || new_chain.stage_faulted() {
             let old = self.install_chain(new_chain);
             self.set_active_swap(generation, swap_seq);
             self.push_recycle(old);

@@ -4,7 +4,12 @@ import type { HarmonicsCircuitModel } from "./HarmonicsCircuitModel";
 import type { HarmonicsModelKind } from "./HarmonicsModelKind";
 import type { HarmonicsPot } from "./HarmonicsPot";
 
-export type HarmonicsAmplifier = { preset?: string, 
+export type HarmonicsAmplifier = { 
+/**
+ * Fresh identity when a custom deck or standalone Quick fit replaces this
+ * device, even for identical wiring. Part edits retain the revision.
+ */
+import_revision?: string, preset?: string, 
 /**
  * The device's own pot at its input, as a fixed trim, dB
  * (`HARMONICS_TRIM_MIN_DB..=0`; 0: fully open, the default). The

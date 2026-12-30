@@ -7,3 +7,16 @@
 pub mod devices;
 pub mod lifecycle;
 pub mod rt;
+
+/// CPUs this process may use: the host's `audivane::cpus` import on wasm
+/// (std's `available_parallelism` returns 1 there), std otherwise.
+pub(crate) fn cpus() -> usize {
+    #[cfg(target_os = "wasi")]
+    {
+        audivane_platform::host::cpus().max(1) as usize
+    }
+    #[cfg(not(target_os = "wasi"))]
+    {
+        std::thread::available_parallelism().map_or(1, usize::from)
+    }
+}

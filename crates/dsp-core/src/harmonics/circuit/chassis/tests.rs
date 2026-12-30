@@ -1,7 +1,7 @@
 use super::super::{HarmonicsCircuit, ss_feedback};
 use super::exchange::{TEST_WAIT, TestWait};
 use super::*;
-use audivane_protocol::circuit::{PP_TRIODE_REFERENCE, circuit_preset};
+use audivane_protocol::circuit::{PP_TRIODE_REFERENCE, SS_FEEDBACK_VINTAGE, circuit_preset};
 use audivane_protocol::{CircuitModel, CircuitSolverRate, LoadRef, ipc::ClassAbWorkCap};
 use std::f64::consts::TAU;
 use std::sync::atomic::Ordering;
@@ -10,11 +10,15 @@ use std::time::Instant;
 const RATE: f64 = 48_000.0;
 
 fn stereo_class_ab(rate: f64, tier: CircuitSolverRate) -> CircuitStage {
+    class_ab(rate, tier, CircuitModel::SsFeedback(ss_feedback::REFERENCE))
+}
+
+fn class_ab(rate: f64, tier: CircuitSolverRate, model: CircuitModel) -> CircuitStage {
     let model = HarmonicsCircuit {
         solver_rate: tier,
         line_input: None,
         input_network: None,
-        model: CircuitModel::SsFeedback(ss_feedback::REFERENCE),
+        model,
     };
     CircuitStage::new_wired(
         &model,
@@ -323,80 +327,110 @@ fn lanes_match_across_threads_timeouts_and_callback_sizes() {
     }
 }
 
-/// Research exchange lengths: 16 is playback's coupling, and a shorter
-/// length couples differently but stays deterministic across threads
-/// and stalls.
-#[cfg(feature = "classab-research")]
+/// Compare the scheduler with the split-lane algorithm at 445c9779.
+/// That loop advanced each local supply even on the last sample, then
+/// replaced both copies with the shared replay at the boundary.
 #[test]
-fn research_exchange_lengths() {
-    let stage = stereo_class_ab(RATE, CircuitSolverRate::Standard);
-    let input = signal(9_600, RATE, 1.5);
-    let want = render(stage.clone(), &input, 128, Mode::Inline);
-    let with = |samples| {
-        let mut stage = stage.clone();
-        stage.chassis.as_deref_mut().unwrap().set_exchange(samples);
-        stage
-    };
-    assert_same("16", &render(with(16), &input, 128, Mode::Inline), &want);
-    for samples in [1, 2, 4, 8] {
-        let inline = render(with(samples), &input, 128, Mode::Inline);
-        assert_ne!(inline.0, want.0, "{samples}: a different coupling");
-        let worker = render(with(samples), &input, 128, Mode::Worker);
-        assert_same(&format!("{samples}, worker"), &worker, &inline);
-        let stalled = render(with(samples), &input, 128, Mode::Stalled);
-        assert_same(&format!("{samples}, stalled"), &stalled, &inline);
+fn partial_carry_and_reconciliation_match_original_exchange() {
+    let vintage = class_ab(
+        RATE,
+        CircuitSolverRate::Standard,
+        CircuitModel::SsFeedback(SS_FEEDBACK_VINTAGE),
+    );
+    for stage in [
+        stereo_class_ab(RATE, CircuitSolverRate::Standard),
+        vintage,
+        cathode_set(),
+        pp_triode(),
+    ] {
+        let mut state = *blocks(&stage);
+        let mut a = stage.chans[0].solver.clone();
+        let mut b = stage.chans[1].solver.clone();
+        let mut shared = Supply::of(&mut a);
+        if !state.split {
+            state.begin_split(&a, &mut b, shared);
+        }
+        let mut lanes = [a.clone(), b.clone()];
+        let mut local = state.local;
+        let mut mean = state.mean;
+        let mut sums = [[0.0; 2]; 2];
+        let mut pos = 0;
+        let size = state.exchange();
+        let bits = |rails: Rails| rails.map(f64::to_bits);
+        let mut worker = Worker::default();
+        // A partial start, one-sample finish, uninterrupted exchange,
+        // then a partial run using the newly reconciled supply.
+        for len in [size - 1, 1, size, 1] {
+            let staged = [0.7, -0.3].map(|input| vec![Staged { input, drive: None }; len]);
+            let mut solved = [(); 2].map(|_| vec![0.0; len]);
+            let mut run = Exchanged::begin(
+                &mut state,
+                &mut a,
+                &mut b,
+                &mut worker,
+                0,
+                len,
+                Duration::ZERO,
+            );
+            run.solve(&mut a, &mut b, &staged, &mut solved);
+
+            for c in 0..2 {
+                for (i, entry) in staged[c].iter().enumerate() {
+                    let y = lanes[c].sample_at_rail(entry.input, Some(local[c].rail()));
+                    assert_eq!(solved[c][i].to_bits(), y.to_bits());
+                    let draw = lanes[c].amp.shared_draw().0;
+                    assert_eq!(bits(run.draws[c][i]), bits(draw));
+                    local[c].advance(total(draw, mean[1 - c], [0.0; 2]));
+                    sums[c] = total(sums[c], draw, [0.0; 2]);
+                }
+            }
+            // Replay only after both lanes' draws have matched the reference.
+            for (&left, &right) in run.draws[0][..len].iter().zip(&run.draws[1]) {
+                shared.advance(total(left, right, [0.0; 2]));
+            }
+            pos += len;
+            if pos == size {
+                local = [shared; 2];
+                mean = sums.map(|sum| sum.map(|x| x / size as f64));
+                sums = [[0.0; 2]; 2];
+                pos = 0;
+            }
+            run.end(&mut a, &mut b);
+            assert_eq!(bits(Supply::of(&mut a).rail()), bits(shared.rail()));
+            assert_eq!((state.pos, state.count), (pos, pos));
+            assert_eq!(state.mean.map(bits), mean.map(bits));
+            assert_eq!(state.sum.map(bits), sums.map(bits));
+            assert_eq!(
+                state.local.map(|s| bits(s.rail())),
+                local.map(|s| bits(s.rail()))
+            );
+        }
     }
 }
 
-/// Identical channels share one solve and never wake the worker.
 #[test]
-fn identical_channels_share_one_solve() {
-    let stage = stereo_class_ab(RATE, CircuitSolverRate::Standard);
-    let tone: Vec<f64> = (0..4_800)
-        .map(|n| 1.2 * (TAU * 1_000.0 * n as f64 / RATE).sin())
-        .collect();
-    let input = [tone.clone(), tone];
-    let (out, bits, timeouts) = render(stage, &input, 128, Mode::Worker);
-    assert_eq!(out[0], out[1]);
-    assert_eq!(bits[2], 0, "still joined");
-    assert_eq!(timeouts, 0);
-}
-
-/// A solver rate below the output rate stages and drains whole
-/// decimation groups across callbacks.
-#[test]
-fn a_downsampling_solver_rate_matches_across_modes() {
-    let stage = stereo_class_ab(384_000.0, CircuitSolverRate::Standard);
-    let input = signal(19_200, 384_000.0, 1.2);
-    let want = render(stage.clone(), &input, 128, Mode::Inline);
-    assert_same(
-        "worker",
-        &render(stage.clone(), &input, 128, Mode::Worker),
-        &want,
+fn vintage_worker_matches_inline_across_partial_callbacks_and_timeouts() {
+    let stage = class_ab(
+        RATE,
+        CircuitSolverRate::Standard,
+        CircuitModel::SsFeedback(SS_FEEDBACK_VINTAGE),
     );
-    assert_same(
-        "131",
-        &render(stage.clone(), &input, 131, Mode::Inline),
-        &want,
-    );
-}
-
-/// Reset keeps each lane's cumulative counters: a lane that clipped
-/// alone does not hand its counts to the other.
-#[test]
-fn reset_keeps_each_lanes_counters() {
-    let mut stage = stereo_class_ab(RATE, CircuitSolverRate::Standard);
-    let [mut l, _] = signal(4_800, RATE, 2.2);
-    let mut r = vec![0.0; l.len()];
-    stage.process(&mut [&mut l, &mut r]);
-    let before = stage.solve_stats();
-    assert!(before.clipped > 0);
-    stage.reset();
-    stage.process(&mut [&mut [0.0][..], &mut [0.0][..]]);
-    let after = stage.solve_stats();
-    assert_eq!(after.clipped, before.clipped);
-    assert_eq!(after.skipped, before.skipped);
-    assert_eq!(after.failed, before.failed);
+    // Leave a partial exchange at the end too, so the fingerprint checks
+    // both local supplies before reconciliation.
+    let input = signal(29 * 131, RATE, 1.5);
+    let want = render(stage.clone(), &input, 131, Mode::Inline);
+    assert_ne!(want.1[1], 0, "partial exchange");
+    assert_eq!(want.1[2], 1, "lanes split");
+    for (name, mode) in [
+        ("healthy", Mode::Worker),
+        ("stall", Mode::Stalled),
+        ("abandon", Mode::Hurried),
+        ("pending hand-back", Mode::HeldHandback),
+    ] {
+        let got = render(stage.clone(), &input, 131, mode);
+        assert_same(name, &got, &want);
+        assert_eq!(got.2 == 0, matches!(mode, Mode::Worker), "{name}");
+    }
 }
 
 /// Reset returns the coupling to the joined state of a fresh build.
@@ -519,3 +553,5 @@ fn tube_lanes_match_across_threads_and_timeouts() {
         assert_same(&format!("{name}, 131 frames"), &odd, &want);
     }
 }
+
+mod coverage;

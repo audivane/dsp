@@ -12,8 +12,10 @@ import {
   crossfeedOn,
   crossfeedParams,
   crossfeedPeakDb,
-  crossfeedResponse,
+  crossfeedTypicalPeakDb,
   defaultCrossfeed,
+  MONO_BASS_HZ,
+  monoBassHz,
   STEREO_WIDTH,
   STEREO_WIDTH_DETENTS,
   STEREO_WIDTH_SHAPES,
@@ -24,12 +26,12 @@ import {
 import { fmtDb, fmtRate } from "../../lib/format";
 import { store, useApp } from "../../store/store";
 import { Seg } from "../../components/Seg";
-import { MiniPlot, plotFreqs } from "../../components/MiniPlot";
+import { IMAGE_PRESETS, imagePreset, WIDTH_CORNER_HZ } from "../../lib/crossfeedEffects";
+import { CrossfeedPlot } from "./CrossfeedPlot";
 import { CompareButton, InlineError, MissingNotice, StageHead, useStageMissing } from "../../components/StageParts";
 import { ValueSlider } from "../../components/ValueSlider";
 import { BinauralEditor } from "./BinauralEditor";
-
-const FREQS = plotFreqs(20, 20000, 160);
+import { Hint } from "../../components/Hint";
 
 export function CrossfeedView() {
   const st = store();
@@ -42,12 +44,9 @@ export function CrossfeedView() {
   const on = crossfeedOn(cfg);
   const shown: CrossfeedConfig = cfg ?? defaultCrossfeed();
   const { cutoffHz, feedDb } = crossfeedParams(shown);
-  const levelDb = crossfeedLevelDb(shown, rate);
-  const peakDb = crossfeedPeakDb(shown, rate);
-  const resp = crossfeedResponse(shown, rate, FREQS);
   const custom = shown.mode === "bs2b_custom";
   const binaural = crossfeedBinaural(shown);
-  const [settingUpBinaural, setSettingUpBinaural] = useState(false);
+  const [settingUpBinaural, setSettingUpBinaural] = useState(() => st.getState().viewSection === "binaural");
   const editingBinaural = binaural || settingUpBinaural;
   const binauralConfig = saved ?? defaultCrossfeed();
   const hasXf = shown.mode !== "none";
@@ -55,14 +54,20 @@ export function CrossfeedView() {
   const widthOn = width !== 1;
   const shape: StereoWidthShape = shown.width_shape ?? "flat";
   const cornerHz = shown.width_corner_hz ?? 700;
-  const loudDb = crossfeedLoudnessDb(shown, rate);
+  const monoBass = !!shown.mono_bass;
+  const bassHz = monoBassHz(shown);
+  const preview: CrossfeedConfig = editingBinaural && !binaural ? { ...shown, mode: "binaural" } : shown;
+  const levelDb = crossfeedLevelDb(preview, rate);
+  const peakDb = crossfeedPeakDb(preview, rate);
+  const typicalPeakDb = crossfeedTypicalPeakDb(preview, rate);
+  const loudDb = crossfeedLoudnessDb(preview, rate);
   const active = crossfeedActive(cfg);
   // Edits never switch the stage on or off: only the power button does.
   const edit = (fn: (c: CrossfeedConfig) => CrossfeedConfig, mode: "drag" | "commit" = "commit") =>
     st.editStage("crossfeed", (c) => fn(c ?? { ...defaultCrossfeed(), enabled: false }), mode);
   const notStereo = streams.some((s) => s.sink === "dsp" && s.channels !== null && s.channels !== 2);
   return (
-    <section className="view" aria-labelledby="xf-title">
+    <section className="view stack-rows" aria-labelledby="xf-title">
       <StageHead id="xf-title" title="Stereo image" part={missing ? undefined : "stereo"} on={on} onPower={missing ? undefined : () => st.setStageEnabled("crossfeed", !on)}>
         {!missing && <CompareButton stage="crossfeed" />}
       </StageHead>
@@ -70,9 +75,9 @@ export function CrossfeedView() {
       {notStereo && active && <div className="notice warn">A stream playing now is not stereo. The stereo image stage needs two channels.</div>}
       <div className="panel">
         <div className="row">
-          <span className="k" title="Feeds some of each channel into the other ear, as speakers do: one of the published presets, your own cutoff and feed level, or none.">
+          <Hint className="k" text="Feeds some of each channel into the other ear, as speakers do: one of the published presets, your own cutoff and feed level, or none." name="About Crossfeed">
             Crossfeed
-          </span>
+          </Hint>
           <Seg<CrossfeedMode>
             label="Crossfeed mode"
             value={editingBinaural ? "binaural" : shown.mode}
@@ -101,9 +106,9 @@ export function CrossfeedView() {
         {hasXf && !editingBinaural && (
           <>
             <div className="row">
-              <label className="k" htmlFor="xf-cutoff" title="Below this frequency the other channel is fed in; above it, less and less. 300 to 2000 Hz (custom only).">
+              <Hint as="label" className="k" htmlFor="xf-cutoff" text="Below this frequency the other channel is fed in; above it, less and less. 300 to 2000 Hz (custom only)." name="About Cutoff">
                 Cutoff
-              </label>
+              </Hint>
               <ValueSlider
                 id="xf-cutoff"
                 label="Crossfeed cutoff"
@@ -120,9 +125,9 @@ export function CrossfeedView() {
               />
             </div>
             <div className="row">
-              <label className="k" htmlFor="xf-feed" title="How much quieter the fed-in signal is than the direct one at low frequencies: 1 dB is a strong blend, 15 dB a faint one (custom only).">
+              <Hint as="label" className="k" htmlFor="xf-feed" text="How much quieter the fed-in signal is than the direct one at low frequencies: 1 dB is a strong blend, 15 dB a faint one (custom only)." name="About Feed level">
                 Feed level
-              </label>
+              </Hint>
               <ValueSlider
                 id="xf-feed"
                 label="Crossfeed feed level"
@@ -141,13 +146,27 @@ export function CrossfeedView() {
           </>
         )}
         <div className="row">
-          <label
+          <span className="k">Width presets</span>
+          <div className="btn-row" role="group" aria-label="Width and mono bass presets">
+            {(Object.keys(IMAGE_PRESETS) as (keyof typeof IMAGE_PRESETS)[]).map((preset) => (
+              <button key={preset} type="button" className="btn small" disabled={missing}
+                title={preset === "Reset" ? "Reset width and mono bass" : undefined}
+                onClick={() => edit((c) => imagePreset(c, preset))}>
+                {preset}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="row">
+          <Hint
+            as="label"
             className="k"
             htmlFor="xf-width"
-            title="The side (left minus right) level; the centre never changes. Mono at the left end, 0 leaves the image as it is, +1 and +2 are one and two steps wider."
+            text="Side level. Flat at minimum gives mono. Above bass keeps low frequencies stereo. 0 leaves width unchanged."
+            name="About Width"
           >
             Width
-          </label>
+          </Hint>
           <ValueSlider
             id="xf-width"
             label="Stereo width"
@@ -156,19 +175,19 @@ export function CrossfeedView() {
             max={STEREO_WIDTH.max}
             step={0.01}
             wide
-            detents={STEREO_WIDTH_DETENTS}
+            detents={STEREO_WIDTH_DETENTS.map(({ value }) => ({ value, label: stereoWidthLabel(value, shape) }))}
             snap={0.04}
             disabled={missing}
-            format={(v) => `${stereoWidthLabel(v)} · side ${stereoWidthSideDb(v)}`}
+            format={(v) => `${stereoWidthLabel(v, shape)} / ${shape === "flat" ? "side" : "highs"} ${stereoWidthSideDb(v)}`}
             title="Side gain 0 to 2 (1 is unchanged)"
             onChange={(v, mode) => edit((c) => ({ ...c, width: v }), mode)}
             onEnd={() => st.endStageDrag("crossfeed")}
           />
         </div>
         <div className="row">
-          <span className="k" title="Where the width acts.">
+          <Hint className="k" text="Where the width acts." name="About Width shape">
             Width shape
-          </span>
+          </Hint>
           <Seg<StereoWidthShape>
             label="Width shape"
             value={shape}
@@ -177,15 +196,55 @@ export function CrossfeedView() {
             options={STEREO_WIDTH_SHAPES.map((o) => [o.shape, o.label, o.title] as [StereoWidthShape, string, string])}
           />
         </div>
-        <p className="hint">Widening raises the side and the room sound, and is a little louder: +0.6 dB at +1, +1.2 dB at +2 on typical music.</p>
+        {shape === "above_bass" && (
+          <div className="row">
+            <label className="k" htmlFor="xf-width-corner">Width corner</label>
+            <ValueSlider
+              id="xf-width-corner"
+              label="Width corner"
+              value={cornerHz}
+              {...WIDTH_CORNER_HZ}
+              step={5}
+              log
+              disabled={missing}
+              format={(v) => `${Math.round(v)} Hz`}
+              title="200 to 2000 Hz"
+              onChange={(v, mode) => edit((c) => ({ ...c, width_corner_hz: v }), mode)}
+              onEnd={() => st.endStageDrag("crossfeed")}
+            />
+          </div>
+        )}
+        <div className="row">
+          <Hint className="k" text="Removes the side (left minus right) below the corner, 12 dB per octave, so the deep bass plays the same in both ears. The centre never changes. Works with any crossfeed and width." name="About Mono bass">
+            Mono bass
+          </Hint>
+          <label className={"ups-check" + (missing ? " disabled" : "")} title="Make the deep bass mono">
+            <input type="checkbox" checked={monoBass} disabled={missing} onChange={(e) => edit((c) => ({ ...c, mono_bass: e.target.checked }))} />
+            <span>On</span>
+          </label>
+          <ValueSlider
+            id="xf-mono-bass"
+            label="Mono bass corner"
+            value={bassHz}
+            min={MONO_BASS_HZ.min}
+            max={MONO_BASS_HZ.max}
+            step={1}
+            log
+            disabled={missing || !monoBass}
+            format={(v) => `below ${Math.round(v)} Hz`}
+            title="40 to 300 Hz"
+            onChange={(v, mode) => edit((c) => ({ ...c, mono_bass_hz: v }), mode)}
+            onEnd={() => st.endStageDrag("crossfeed")}
+          />
+        </div>
         {binaural && ([
           ["binaural_left_trim_db", "Left ear trim", "xf-left-trim"],
           ["binaural_right_trim_db", "Right ear trim", "xf-right-trim"],
         ] as const).map(([field, label, id]) => (
           <div className="row" key={field}>
-            <label className="k" htmlFor={id} title="Adjust this ear after stereo width.">
+            <Hint as="label" className="k" htmlFor={id} text="Adjust this ear after stereo width.">
               {label}
-            </label>
+            </Hint>
             <ValueSlider
               id={id}
               label={label}
@@ -203,7 +262,7 @@ export function CrossfeedView() {
         ))}
         <InlineError slot="crossfeed" />
         <div className="facts">
-          {!binaural && (
+          {!editingBinaural && (
             <div
               className="fact"
               title="The gain the stage applies so music is as loud with crossfeed on as off (A-weighted, for typical stereo). The width is not compensated. The stage is never turned down for safety, and the EQ preamp does not change for it."
@@ -212,24 +271,33 @@ export function CrossfeedView() {
               <div className="v">{fmtDb(levelDb, 1)} dB</div>
             </div>
           )}
-          {!binaural && (
+          {!editingBinaural && (
             <div
               className="fact"
-              title="How far over full scale the rarest worst-case signal could go (full-scale, opposite-polarity channels). Real music almost never gets there; the limiter and the output headroom catch it if it does."
+              title="The most the stage can ever raise a peak, for a rare signal built to hit it (full-scale channels in opposite polarity). No signal goes higher, and music almost never gets close. The limiter and the output headroom catch it if it does. Typical peak shows what music usually does."
             >
               <div className="k">Worst-case peak</div>
               <div className="v">{fmtDb(peakDb, 1)} dB</div>
             </div>
           )}
-          {widthOn && !binaural && (
-            <div className="fact" title="How much louder or quieter typical stereo music plays through the stage (A-weighted, level included). Mono music does not change with the width.">
+          <div
+            className="fact"
+            title={typicalPeakDb === null
+              ? "Not computed for binaural."
+              : "How much the peaks of typical stereo music rise or fall through the stage, level included: pink noise with the left-right similarity of typical stereo, peak out over peak in. Worst-case peak is the limit no signal can pass."}
+          >
+            <div className="k">Typical peak</div>
+            <div className="v">{typicalPeakDb === null ? "Unavailable" : `${fmtDb(typicalPeakDb, 1)} dB`}</div>
+          </div>
+          {(widthOn || monoBass) && !editingBinaural && (
+            <div className="fact" title="How much louder or quieter typical stereo music plays through the stage (A-weighted, level included). Mono music does not change with the width or mono bass.">
               <div className="k">Loudness</div>
               <div className="v">{fmtDb(loudDb, 1)} dB</div>
             </div>
           )}
-          {hasXf && !binaural && (
-            <div className="fact" title="Direct minus fed-in level at low frequencies">
-              <div className="k">Separation (bass)</div>
+          {hasXf && !editingBinaural && (
+            <div className="fact" title="Low-frequency separation before width and mono bass">
+              <div className="k">Base separation</div>
               <div className="v">{feedDb.toFixed(1)} dB</div>
             </div>
           )}
@@ -238,24 +306,7 @@ export function CrossfeedView() {
             <div className="v">{fmtRate(rate)}</div>
           </div>
         </div>
-        {!binaural && (
-          <MiniPlot
-            label="Stereo image response: own-ear and other-ear paths"
-            fMin={20}
-            freqs={FREQS}
-            yMin={-30}
-            yMax={3}
-            yStep={6}
-            marks={[
-              ...(hasXf ? [{ hz: cutoffHz, label: `${Math.round(cutoffHz)} Hz` }] : []),
-              ...(widthOn && shape === "above_bass" ? [{ hz: cornerHz, label: `width ${Math.round(cornerHz)} Hz` }] : []),
-            ]}
-            curves={[
-              { label: "Own ear (direct)", db: resp.direct, colour: active ? "var(--accent)" : "var(--faint)" },
-              { label: "Other ear (fed in)", db: resp.cross, colour: active ? "var(--ch-r)" : "var(--faint)", dash: true },
-            ]}
-          />
-        )}
+        <CrossfeedPlot config={preview} rate={rate} on={on && preview === shown} />
       </div>
     </section>
   );

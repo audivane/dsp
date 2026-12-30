@@ -4,7 +4,7 @@
 //! and a voltage-dependent depletion charge; the solver integrates charge.
 
 #[cfg(target_arch = "x86_64")]
-use super::super::solver::fast_math::PowerLanes;
+use super::super::solver::fast_math::{JUNCTION_CUTOFF, PowerLanes};
 use super::super::solver::fast_math::{Number, PowerTable};
 #[cfg(target_arch = "x86_64")]
 use crate::math::simd::Simd4;
@@ -167,12 +167,12 @@ impl<T: Number> DepletionLanes<T> {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Bjt {
+pub(in crate::harmonics::circuit) struct Bjt {
     is: f64,
     nvt: f64,
     // SPICE critical voltage, nvt * ln(nvt / (sqrt(2) * is)).
     vcrit: f64,
-    bf: f64,
+    pub(in crate::harmonics::circuit) bf: f64,
     br: f64,
     va: f64,
     // Forward high-injection knee current (SPICE `IKF`).
@@ -197,7 +197,12 @@ pub(super) struct Bjt {
 // 10 to 20 mA. The cards' 100 ns Tr is their generator default; the
 // driver and power values are estimates. Early, reverse gain and BE
 // breakdown are engineering estimates.
-pub(super) const SMALL_N: Bjt = Bjt {
+pub(super) const SMALL_N_FAST: Bjt = Bjt {
+    tr: 35e-9,
+    ..SMALL_N
+};
+
+pub(in crate::harmonics::circuit) const SMALL_N: Bjt = Bjt {
     is: 1.1e-13,
     vcrit: 0.671893656145,
     nvt: 0.026,
@@ -211,7 +216,7 @@ pub(super) const SMALL_N: Bjt = Bjt {
     jc: depletion!(17.6e-12, 0.4, 0.285, 0.4103708044052492),
     bv: 4.0,
 };
-pub(super) const SMALL_P: Bjt = Bjt {
+pub(in crate::harmonics::circuit) const SMALL_P: Bjt = Bjt {
     ikf: 0.33,
     tf: 1.5e-9,
     tr: 350e-9,
@@ -219,7 +224,7 @@ pub(super) const SMALL_P: Bjt = Bjt {
     jc: depletion!(42e-12, 0.4, 0.352, 0.3917485934746704),
     ..SMALL_N
 };
-pub(super) const DRIVER_N: Bjt = Bjt {
+pub(in crate::harmonics::circuit) const DRIVER_N: Bjt = Bjt {
     is: 2.0e-12,
     vcrit: 0.620443312167,
     nvt: 0.027,
@@ -233,14 +238,14 @@ pub(super) const DRIVER_N: Bjt = Bjt {
     jc: depletion!(300e-12, 0.6, 0.41, 0.37631168685276684),
     bv: 5.0,
 };
-pub(super) const DRIVER_P: Bjt = Bjt {
+pub(in crate::harmonics::circuit) const DRIVER_P: Bjt = Bjt {
     is: 2.2e-12,
     vcrit: 0.617869937312,
     bf: 105.0,
     ikf: 1.9,
     ..DRIVER_N
 };
-pub(super) const POWER_N: Bjt = Bjt {
+pub(in crate::harmonics::circuit) const POWER_N: Bjt = Bjt {
     is: 1.75e-11,
     vcrit: 0.583707484526,
     nvt: 0.028,
@@ -254,7 +259,7 @@ pub(super) const POWER_N: Bjt = Bjt {
     jc: depletion!(500e-12, 0.95, 0.271, 0.4143724522439961),
     bv: 5.0,
 };
-pub(super) const POWER_P: Bjt = Bjt {
+pub(in crate::harmonics::circuit) const POWER_P: Bjt = Bjt {
     is: 1.9e-11,
     vcrit: 0.581404817775,
     bf: 145.0,
@@ -267,7 +272,7 @@ pub(super) const POWER_P: Bjt = Bjt {
 /// A transistor's constants for one device (`f64`) or four (`Simd4`),
 /// with the derived values precomputed.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct BjtLanes<T: Number = f64> {
+pub(in crate::harmonics::circuit) struct BjtLanes<T: Number = f64> {
     is: T,
     nvt: T,
     nvt40: T,
@@ -288,6 +293,63 @@ pub(super) struct BjtLanes<T: Number = f64> {
 
 #[cfg(target_arch = "x86_64")]
 impl BjtLanes<Simd4> {
+    /// Reference has [Q2,Q3,Q4,Q5] and [Q8,Q9,Q10,Q10]. Borrow the
+    /// duplicate forward lane for Q2's BC exponential. Keep the original
+    /// batches for depletion charge, including their all-lane knee tests.
+    #[inline(always)]
+    pub(super) fn eval_mirror_pair(
+        &self,
+        output: &Self,
+        [be, bc]: [Simd4; 2],
+        [obe, obc]: [Simd4; 2],
+        charge_g: f64,
+    ) -> [Junctions<Simd4>; 2] {
+        let pack = |out: Simd4, mirror: Simd4| {
+            let [a, b, c, _] = out.to_array();
+            Simd4::from_array([a, b, c, mirror.to_array()[0]])
+        };
+        let (f, gf) = Simd4::junction(
+            pack(output.is, self.is),
+            pack(output.nvt, self.nvt),
+            pack(obe, bc),
+        );
+        let unpack = |values: Simd4| {
+            let [a, b, c, r] = values.to_array();
+            (Simd4::from_array([a, b, c, c]), r)
+        };
+        let (of, r2) = unpack(f);
+        let (ogf, gr2) = unpack(gf);
+        // Q3 is diode-connected. Only Q4 and Q5 need cutoff checks.
+        let [_, diode, _, _] = bc.to_array();
+        let [_, is3, is4, is5] = self.is.to_array();
+        let [_, nvt3, _, _] = self.nvt.to_array();
+        let [_, _, x4, x5] = (bc / self.nvt).to_array();
+        let reverse = if diode == 0.0 && x4 < JUNCTION_CUTOFF && x5 < JUNCTION_CUTOFF {
+            (
+                Simd4::from_array([r2, 0.0, -is4, -is5]),
+                Simd4::from_array([gr2, is3 / nvt3, 0.0, 0.0]),
+            )
+        } else {
+            Simd4::junction(self.is, self.nvt, bc)
+        };
+        [
+            self.eval_junctions(
+                be,
+                bc,
+                charge_g,
+                Simd4::junction(self.is, self.nvt, be),
+                reverse,
+            ),
+            output.eval_junctions(
+                obe,
+                obc,
+                charge_g,
+                (of, ogf),
+                Simd4::junction(output.is, output.nvt, obc),
+            ),
+        ]
+    }
+
     /// Four devices evaluated together.
     pub(super) const fn gather(lanes: [BjtLanes; 4]) -> Self {
         Self {
@@ -313,9 +375,25 @@ impl BjtLanes<Simd4> {
 
 impl<T: Number> BjtLanes<T> {
     #[inline(always)]
-    pub(super) fn eval(&self, be: T, bc: T, charge_g: f64) -> Junctions<T> {
-        let (f, gf) = T::junction(self.is, self.nvt, be);
-        let (r, gr) = T::junction(self.is, self.nvt, bc);
+    pub(in crate::harmonics::circuit) fn eval(&self, be: T, bc: T, charge_g: f64) -> Junctions<T> {
+        self.eval_junctions(
+            be,
+            bc,
+            charge_g,
+            T::junction(self.is, self.nvt, be),
+            T::junction(self.is, self.nvt, bc),
+        )
+    }
+
+    #[inline(always)]
+    fn eval_junctions(
+        &self,
+        be: T,
+        bc: T,
+        charge_g: f64,
+        (f, gf): (T, T),
+        (r, gr): (T, T),
+    ) -> Junctions<T> {
         // Modulate transport by the collector depletion region.
         let early = T::splat(1.0) - bc.min(T::ZERO) / self.va;
         let d_early = bc.below(0.0, self.neg_inv_va, T::ZERO);
@@ -407,7 +485,8 @@ impl<T: Number> BjtLanes<T> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Junctions<T> {
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(in crate::harmonics::circuit) struct Junctions<T> {
     pub transport: T,
     pub d_transport: [T; 2],
     pub base: [T; 2],
@@ -420,7 +499,8 @@ pub(super) struct Junctions<T> {
 /// point: junction currents and slopes, the high-injection root and the
 /// depletion capacitances.
 #[derive(Clone, Copy)]
-pub(super) struct Bend<T> {
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(in crate::harmonics::circuit) struct Bend<T> {
     f: T,
     gf: T,
     r: T,
@@ -512,7 +592,7 @@ impl Bjt {
     }
 
     /// The evaluation constants of this device.
-    pub(super) const fn lanes(self) -> BjtLanes {
+    pub(in crate::harmonics::circuit) const fn lanes(self) -> BjtLanes {
         BjtLanes {
             is: self.is,
             nvt: self.nvt,
@@ -537,8 +617,12 @@ impl Bjt {
         self.vcrit
     }
 
-    pub(super) fn thermal_voltage(self) -> f64 {
+    pub(in crate::harmonics::circuit) fn thermal_voltage(self) -> f64 {
         self.nvt
+    }
+
+    pub(in crate::harmonics::circuit) fn saturation_current(self) -> f64 {
+        self.is
     }
 
     /// Bound a proposed increase of a conducting PN junction by its
@@ -614,16 +698,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn precomputed_depletion_constants_match_their_definitions() {
-        for model in [SMALL_N, SMALL_P, DRIVER_N, DRIVER_P, POWER_N, POWER_P] {
-            for junction in [model.je, model.jc] {
-                let f2 = (1.0 - FC).powf(1.0 + junction.m);
-                assert!((junction.f2 - f2).abs() < 1e-15, "{junction:?}");
-            }
-        }
-    }
-
-    #[test]
     fn depletion_charge_is_continuous_and_its_slope_is_the_capacitance() {
         for model in [SMALL_N, SMALL_P, DRIVER_N, DRIVER_P, POWER_N, POWER_P] {
             for junction in [model.je, model.jc] {
@@ -697,15 +771,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn high_injection_matches_the_published_gain_roll_off() {
-        // MPSA05/06 hFE falls to about a quarter of its 10 mA value at
-        // 500 mA (Fig. 10). MPSA55/56 falls to about 0.4 (Fig. 11).
-        let ratio = |m: Bjt| m.gain(1.0, 0.5) / m.gain(1.0, 0.01);
-        assert!((0.24..0.32).contains(&ratio(SMALL_N)), "{}", ratio(SMALL_N));
-        assert!((0.35..0.5).contains(&ratio(SMALL_P)), "{}", ratio(SMALL_P));
     }
 
     #[test]

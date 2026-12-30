@@ -11,16 +11,26 @@ struct ConfigEdit {
 }
 
 impl Service {
-    // ------------------------------------------------------------ config
-
     /// Validate, apply, remember and queue a whole config.
     ///
     /// If the engine rejects it nothing changes. The disk write is coalesced
     /// (see [`Persister`]): a queued write failure is logged and reported in
     /// `Status.error`, never by failing this call (the reply may already be on
     /// the wire).
-    pub(super) fn apply_config(&self, cfg: EngineConfig) -> Result<Value, RpcError> {
-        self.replace_filters(
+    pub(super) fn apply_config(&self, mut cfg: EngineConfig) -> Result<Value, RpcError> {
+        // Snapshot the config's files (chain, A/B and the followers'
+        // patches; the calibration is the daemon's own and keeps its
+        // paths) before the edit builds from them. The tracker spans
+        // the whole edit, whose build runs off the mutation lock, and
+        // rollback re-checks references under that lock.
+        let mut tracker = self.snapshot_tracker();
+        if let Err(e) =
+            crate::control::uploads::snapshot_config(&mut tracker, &mut cfg, &self.config())
+        {
+            self.rollback_snapshot(tracker);
+            return Err(e);
+        }
+        match self.replace_filters(
             || self.prepare_config(cfg.clone()),
             |current, mut cfg, edit, landing| {
                 if landing == Landing::Full {
@@ -40,7 +50,13 @@ impl Service {
                 // Read the warnings before the next writer can replace them.
                 self.conv_notes_reply()
             },
-        )
+        ) {
+            Ok(ok) => Ok(ok),
+            Err(e) => {
+                self.rollback_snapshot(tracker);
+                Err(e)
+            }
+        }
     }
 
     /// Resolve the daemon-owned fields before classifying the replacement.
@@ -56,6 +72,10 @@ impl Service {
         // `bundle_unload`): a whole config keeps it, its record following
         // what the config does to the calibrated followers.
         cfg.calibration = current.calibration.clone();
+        // Windows: a follower named by friendly name is stored by its
+        // endpoint id before IDs are carried, so a saved slot addressed by
+        // name keeps its output ID.
+        self.select_endpoints(&current, &mut cfg)?;
         // So are the outputs' identities: a device the client kept keeps
         // its identity, one it changed takes the new card's.
         crate::control::id::carry_outputs(&current.outputs.followers, &mut cfg.outputs.followers)
@@ -158,6 +178,7 @@ impl Service {
         if self.save_unused_limit(&old, &next)? {
             return Ok(next);
         }
+        self.select_endpoints(&old, &mut next)?;
         let outputs_changed = device_identity::outputs_changed(&old, &next);
         let cards = self.cards_if(outputs_changed);
         if outputs_changed {

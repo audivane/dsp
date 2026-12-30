@@ -16,9 +16,9 @@ const PRESETTLE_STEPS: usize = 60;
 /// Top of the audio band, for the order cap (as in [`crate::harmonics`]).
 const AUDIO_BAND_HZ: f64 = 20_000.0;
 
-/// State below this (`2^-100`, as in `dc_block`) is snapped to exact zero,
+/// State below this (`2^-100`) is snapped to exact zero,
 /// so silence never leaves subnormal state.
-pub(super) const FLUSH_BELOW: f64 = 7.888_609_052_210_118e-31;
+pub(super) const FLUSH_BELOW: f64 = crate::FLUSH_BELOW_2_POW_MINUS_100;
 
 /// One-pole coefficient `1 − exp(−1/(τ f_s))` for a time constant in ms.
 fn one_pole(ms: f64, rate: f64) -> f64 {

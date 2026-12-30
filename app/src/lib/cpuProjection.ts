@@ -16,6 +16,6 @@ export function cpuProjectionWarning(status: ProjectionStatus | null | undefined
   ];
   const pinned = outputs.find((output) => output.price?.pinned_solver_overload);
   return pinned
-    ? `${pinned.label} at ${fmtRate(pinned.rate)} is over the CPU budget with a pinned Harmonics solver rate. The pin stays in effect.`
+    ? `${pinned.label} at ${fmtRate(pinned.rate)} is over the CPU budget with a pinned Circuit Lab solver rate. The pin stays in effect.`
     : null;
 }

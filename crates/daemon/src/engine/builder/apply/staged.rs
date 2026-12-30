@@ -156,8 +156,6 @@ impl ChainBuild {
                 .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e))?;
         }
 
-        #[cfg(test)]
-        build_pause::pause();
         let planned = rate_plan.apply(cfg, landing.graph_rate);
         self.plan.built = Some(BuiltEdit::dsp(
             &planned,
@@ -234,26 +232,5 @@ impl ChainBuild {
         std::mem::swap(&mut st.ir_cache, &mut self.cache);
         st.apply_accepted(cfg, &mut self.plan, mirror, driver)
             .expect("same-landing publication has no fallible RT commands");
-    }
-}
-
-#[cfg(test)]
-pub(in crate::engine) mod build_pause {
-    use std::{cell::RefCell, sync::mpsc, time::Duration};
-
-    thread_local! {
-        static GATE: RefCell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> =
-            const { RefCell::new(None) };
-    }
-
-    pub(in crate::engine) fn install(ready: mpsc::Sender<()>, release: mpsc::Receiver<()>) {
-        GATE.with_borrow_mut(|gate| *gate = Some((ready, release)));
-    }
-
-    pub(super) fn pause() {
-        if let Some((ready, release)) = GATE.with_borrow_mut(Option::take) {
-            ready.send(()).unwrap();
-            release.recv_timeout(Duration::from_secs(15)).unwrap();
-        }
     }
 }

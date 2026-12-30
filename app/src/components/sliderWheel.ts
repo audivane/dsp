@@ -11,7 +11,7 @@
 // - Never intercepts Ctrl+wheel (app zoom), and callers preventDefault only
 //   when a step is actually applied.
 
-export const WHEEL_NOTCH_PX = 100;
+const WHEEL_NOTCH_PX = 100;
 export const WHEEL_IDLE_MS = 350;
 export const POINTER_REST_MS = 300;
 export const SCROLL_GUARD_MS = POINTER_REST_MS;
@@ -125,8 +125,6 @@ export class WheelAccumulator {
     this.lastAt = -Infinity;
   }
 }
-
-// ---------- ancestor scroll guard & wheel capture gate ----------
 
 const recentScrolls = new WeakMap<object, number>();
 let lastGlobalScrollAt = -Infinity;

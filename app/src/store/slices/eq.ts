@@ -6,7 +6,7 @@
 import type { AppStore } from "../store";
 import type { Band, EqProfile } from "../../api/types";
 import { parseApo, presetNameFromFile, toApo } from "../../lib/eq/apo";
-import { addSection, bandCount, clearSection, deepEqual, emptyEq, EQ_PROFILE_VERSION, type EqSection, hasSection, removeSection, sectionBands, sectionEnabled, sectionSet, setSectionEnabled, withSectionBands } from "../../lib/chain";
+import { addSection, bandCount, clearSection, emptyEq, EQ_PROFILE_VERSION, type EqSection, hasSection, removeSection, sectionBands, sectionEnabled, sectionSet, setSectionEnabled, withSectionBands } from "../../lib/chain";
 import { freeBandFreq, profileAutoPreampDb } from "../../lib/eq/eqmath";
 import { History } from "../../lib/eq/history";
 import { type Throttle, throttleLatest } from "../../lib/throttle";
@@ -422,11 +422,6 @@ export const eqMethods = {
   isDirty(): boolean {
     return this.presetModified();
   },
-
-  /** For tests: whether the main EQ shown equals the daemon's. */
-  eqInSync(): boolean {
-    return deepEqual(this.mainEqShown(), this.state.config?.chain.eq ?? null);
-  }
 } satisfies ThisType<AppStore>;
 
 export type EqSlice = typeof eqMethods;

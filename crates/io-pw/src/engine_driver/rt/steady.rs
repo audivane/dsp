@@ -227,7 +227,6 @@ impl<P: EngineAudioProcessor> RtThread<P> {
             self.active_graph_rate,
         );
 
-        // Check if active sink switch, updated DesiredDspConfig, or rate switch requires ALSA reopen.
         let need_reopen = decide_rt_reopen(
             self.rt_dsp_cfg,
             live_key,

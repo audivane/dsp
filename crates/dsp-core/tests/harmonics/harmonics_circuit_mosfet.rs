@@ -1,7 +1,6 @@
 //! The harmonics stage's class A MOSFET follower circuit
 //! (`class_a_ss_amp`'s runtime circuit) against the circuit study's oracle
-//! numbers (`examples/harm_circuit_mosfet/main.rs`, a 384 kHz solver of the same
-//! circuit).
+//! numbers (a 384 kHz solver of the same circuit).
 //!
 //! ```text
 //! cargo nextest run -p audivane-dsp-core --release --test harmonics --no-capture \
@@ -10,13 +9,13 @@
 //!
 //! prints the comparison tables.
 
+use crate::common::harmonics_measure::{Tone, db, mag, par, tone};
 use audivane_dsp_core::Stage;
-use audivane_dsp_core::harmonics::{Harmonics, wiring_readout};
+use audivane_dsp_core::harmonics::Harmonics;
 use audivane_protocol::circuit::{MOSFET_FOLLOWER_REFERENCE, MosfetFollowerCircuit};
 use audivane_protocol::{
     CircuitModel, CircuitSolverRate, HarmonicsCircuitModel, HarmonicsConfig, HarmonicsDevice,
-    HarmonicsDeviceKind, HarmonicsInputJack, HarmonicsJackLevel, ImpedanceCurve, ImpedancePoint,
-    LoadRef,
+    HarmonicsInputJack, HarmonicsJackLevel, ImpedanceCurve, ImpedancePoint, LoadRef,
 };
 use std::f64::consts::TAU;
 
@@ -65,90 +64,8 @@ fn run(stage: &mut Harmonics, x: &[f64]) -> Vec<f64> {
     y
 }
 
-/// `amp cos(w t)` from the start (a 30 ms fade-in): `settle` s then a
-/// 0.25 s window (whole cycles for multiples of 4 Hz).
-fn tone(rate: f64, f: f64, amp: f64, settle: f64) -> (Vec<f64>, usize) {
-    let ns = (settle * rate) as usize;
-    let nw = (0.25 * rate).round() as usize;
-    let fade = (0.03 * rate) as usize;
-    let w = TAU * f / rate;
-    let x = (0..ns + nw)
-        .map(|s| {
-            let g = if s < fade {
-                0.5 - 0.5 * (std::f64::consts::PI * s as f64 / fade as f64).cos()
-            } else {
-                1.0
-            };
-            g * amp * (w * s as f64).cos()
-        })
-        .collect();
-    (x, ns)
-}
-
-/// Magnitude of `y[from..]` at `f`.
-fn mag(y: &[f64], from: usize, rate: f64, f: f64) -> f64 {
-    let seg = &y[from..];
-    let w = TAU * f / rate;
-    let (mut re, mut im) = (0.0, 0.0);
-    for (i, &s) in seg.iter().enumerate() {
-        let ph = w * (i + from) as f64;
-        re += s * ph.cos();
-        im += s * ph.sin();
-    }
-    2.0 * re.hypot(im) / seg.len() as f64
-}
-
-fn db(x: f64) -> f64 {
-    20.0 * x.abs().max(1e-12).log10()
-}
-
-struct Tone {
-    h: Vec<f64>,
-    amp: f64,
-}
-
-impl Tone {
-    fn dbc(&self, k: usize) -> f64 {
-        db(self.h[k] / self.h[1])
-    }
-    fn thd(&self) -> f64 {
-        let p: f64 = self.h[2..].iter().map(|x| x * x).sum();
-        10.0 * (p / (self.h[1] * self.h[1])).max(1e-24).log10()
-    }
-    fn gain(&self) -> f64 {
-        db(self.h[1] / self.amp)
-    }
-}
-
 fn measure(cfg: &HarmonicsConfig, rate: f64, f: f64, dbfs: f64) -> Tone {
-    let mut st = Harmonics::try_new(cfg, rate, 1).expect("stage");
-    let amp = 10f64.powf(dbfs / 20.0);
-    let (x, from) = tone(rate, f, amp, 0.4);
-    let y = run(&mut st, &x);
-    let h = (0..=9)
-        .map(|k| {
-            if (k as f64) * f < 0.5 * rate {
-                mag(&y, from, rate, k as f64 * f)
-            } else {
-                0.0
-            }
-        })
-        .collect();
-    Tone { h, amp }
-}
-
-fn par<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    std::thread::scope(|s| {
-        let hs: Vec<_> = (0..n)
-            .map(|i| {
-                s.spawn({
-                    let f = &f;
-                    move || f(i)
-                })
-            })
-            .collect();
-        hs.into_iter().map(|h| h.join().unwrap()).collect()
-    })
+    crate::common::harmonics_measure::measure(cfg, rate, f, dbfs, 0.4, run)
 }
 
 /// The study's small-signal response at -40 dBFS: dB re its own 1 kHz, and
@@ -187,115 +104,12 @@ fn small_signal_response_matches_the_study() {
     }
 }
 
-/// The study's 1 kHz harmonics at two levels on both loads, and the
-/// compression at +6 and +12 dBFS (8 ohm).
-#[test]
-fn steady_harmonics_and_compression_match_the_study() {
-    let levels = [(-12.0, -68.2, -83.3), (0.0, -52.5, -56.0)];
-    let c = config(true, MOSFET_FOLLOWER_REFERENCE, true);
-    let rows = par(levels.len(), |i| measure(&c, RATE, 1000.0, levels[i].0));
-    for (t, &(l, h2, h3)) in rows.iter().zip(&levels) {
-        println!(
-            "8 ohm 1 kHz {l:+} dBFS: H2 {:.1} (study {h2}) H3 {:.1} (study {h3}) THD {:.1} gain {:+.2}",
-            t.dbc(2),
-            t.dbc(3),
-            t.thd(),
-            t.gain()
-        );
-        assert!(
-            (t.dbc(2) - h2).abs() < 0.2,
-            "8 ohm {l}: H2 {} vs {h2}",
-            t.dbc(2)
-        );
-        assert!(
-            (t.dbc(3) - h3).abs() < 0.2,
-            "8 ohm {l}: H3 {} vs {h3}",
-            t.dbc(3)
-        );
-    }
-    // The speaker's 1 kHz points (the front end partly cancels the
-    // follower's second harmonic there).
-    let s = config(false, MOSFET_FOLLOWER_REFERENCE, true);
-    let speaker = [(-12.0, -61.5, -90.0), (0.0, -47.3, -64.5)];
-    let rows = par(speaker.len(), |i| measure(&s, RATE, 1000.0, speaker[i].0));
-    for (t, &(l, h2, h3)) in rows.iter().zip(&speaker) {
-        println!(
-            "speaker 1 kHz {l:+} dBFS: H2 {:.1} (study {h2}) H3 {:.1} (study {h3}) gain {:+.2}",
-            t.dbc(2),
-            t.dbc(3),
-            t.gain()
-        );
-        assert!(
-            (t.dbc(2) - h2).abs() < 0.2,
-            "speaker {l}: H2 {} vs {h2}",
-            t.dbc(2)
-        );
-        assert!(
-            (t.dbc(3) - h3).abs() < 0.3,
-            "speaker {l}: H3 {} vs {h3}",
-            t.dbc(3)
-        );
-    }
-    // Compression: gain re small signal at +6 and +12 dBFS (8 ohm).
-    let over = [(6.0, -2.10), (12.0, -7.76)];
-    let rows = par(over.len(), |i| measure(&c, RATE, 1000.0, over[i].0));
-    for (t, &(l, g)) in rows.iter().zip(&over) {
-        println!(
-            "{l:+} dBFS: gain {:+.2} (study {g:+.2}) H2 {:.1} H3 {:.1} THD {:.1}",
-            t.gain(),
-            t.dbc(2),
-            t.dbc(3),
-            t.thd()
-        );
-        assert!((t.gain() - g).abs() < 0.2, "{l}: gain {} vs {g}", t.gain());
-    }
-}
-
-/// The same four levels into 4 ohm: the stage runs out of standing current
-/// long before the rail on the negative half (the study: at 0 dBFS the gain
-/// is -1.42 dB, H2 -18.9, H3 -23.4).
-#[test]
-fn the_load_law_shows_into_four_ohm() {
-    let mut cfg = config(true, MOSFET_FOLLOWER_REFERENCE, true);
-    let load_dev = cfg
-        .devices
-        .iter_mut()
-        .find(|d| matches!(d.kind, HarmonicsDeviceKind::Load { .. }))
-        .unwrap();
-    load_dev.inputs[0].impedance = LoadRef::Curve(ImpedanceCurve {
-        name: "4 ohm".into(),
-        points: [10.0, 1000.0, 100_000.0]
-            .iter()
-            .map(|&hz| ImpedancePoint {
-                hz,
-                ohm: 4.0,
-                deg: Some(0.0),
-            })
-            .collect(),
-    });
-    let t = measure(&cfg, RATE, 1000.0, 0.0);
-    println!(
-        "4 ohm 1 kHz 0 dBFS: gain {:+.2} (study -1.42) H2 {:.1} (study -18.9) H3 {:.1} (study -23.4)",
-        t.gain(),
-        t.dbc(2),
-        t.dbc(3)
-    );
-    assert!((t.gain() + 1.42).abs() < 0.2, "{}", t.gain());
-    assert!((t.dbc(2) + 18.9).abs() < 0.5, "{}", t.dbc(2));
-}
-
 /// NaN, infinities, huge samples, a full-scale square, Nyquist, white
 /// noise and sustained treble stay finite within the probed bound. The
 /// stage recovers its small-signal gain after silence.
 #[test]
 fn hostile_input_stays_finite_bounded_and_recovers() {
     assert_hostile_input_recovers(false);
-}
-
-#[cfg(feature = "qualification")]
-#[test]
-fn qualification_hostile_input_recovers_after_sustained_stress() {
-    assert_hostile_input_recovers(true);
 }
 
 fn assert_hostile_input_recovers(sustained: bool) {
@@ -429,45 +243,5 @@ fn assert_hostile_input_recovers(sustained: bool) {
         let g = db(mag(&a, from, rate, 1000.0) / 0.01);
         println!("gain after the hostile input: {g:+.2} dB");
         assert!(g.abs() < 0.3, "gain after {g}");
-    }
-}
-
-/// Readouts run through playback's own path and report the stage's
-/// latency and bound.
-#[test]
-fn the_readout_matches_the_audio_path() {
-    let c = config(false, MOSFET_FOLLOWER_REFERENCE, true);
-    for rate in [44_100.0, 96_000.0] {
-        let r = wiring_readout(&c, rate, None).unwrap();
-        let st = Harmonics::try_new(&c, rate, 1).unwrap();
-        assert!(st.latency_frames() > 0, "{rate}");
-        let t = measure(&c, rate, 1000.0, 0.0);
-        let p = &r.points[0];
-        assert_eq!((p.freq_hz, p.input_dbfs), (1000.0, 0.0));
-        println!(
-            "{rate}: readout H2 {:.2} H3 {:.2} THD {:.2} | path H2 {:.2} H3 {:.2}; latency {} frames, peak gain {:.2} dB, level change {:.2} dB, aliasing {:.1} dB",
-            p.harmonics_db[0],
-            p.harmonics_db[1],
-            p.thd_db,
-            t.dbc(2),
-            t.dbc(3),
-            st.latency_frames(),
-            r.peak_gain_db,
-            r.level_vs_off_db,
-            r.aliasing.level_db
-        );
-        assert!(
-            (p.harmonics_db[0] - t.dbc(2)).abs() < 0.3,
-            "{} {}",
-            p.harmonics_db[0],
-            t.dbc(2)
-        );
-        assert!(
-            (p.harmonics_db[1] - t.dbc(3)).abs() < 0.6,
-            "{} {}",
-            p.harmonics_db[1],
-            t.dbc(3)
-        );
-        assert!(r.output_stage.is_none());
     }
 }

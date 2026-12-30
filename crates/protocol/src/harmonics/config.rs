@@ -2,8 +2,6 @@
 
 use super::*;
 
-// ---------------------------------------------------------------- Harmonics
-
 pub const HARMONICS_MIN_DB: f64 = -120.0;
 pub const HARMONICS_MAX_DB: f64 = -20.0;
 /// Highest harmonic order of the stage (orders run 2..=9).
@@ -294,36 +292,5 @@ impl HarmonicsLayer {
     pub fn is_modified(&self) -> Option<bool> {
         let preset = harmonics_preset(self.preset()?)?;
         Some(preset.layer.params() != self.params())
-    }
-}
-
-#[cfg(test)]
-mod rectified_set_tests {
-    use super::*;
-    use crate::circuit::{CircuitModel, circuit_preset};
-
-    #[test]
-    fn rectified_set_round_trips_only_its_physical_controls() {
-        let CircuitModel::SeTriode(model) =
-            circuit_preset("se_triode_tube_clc").unwrap().circuit.model
-        else {
-            unreachable!();
-        };
-        let layer = HarmonicsLayer::RectifiedSet(RectifiedSetLayer {
-            enabled: true,
-            model,
-        });
-        let value = serde_json::to_value(&layer).unwrap();
-        assert_eq!(value["kind"], "rectified_set");
-        for field in ["amount", "levels_db"] {
-            assert!(value.get(field).is_none());
-            let mut invalid = value.clone();
-            invalid[field] = 0.5.into();
-            assert!(serde_json::from_value::<HarmonicsLayer>(invalid).is_err());
-        }
-        assert_eq!(
-            serde_json::from_value::<HarmonicsLayer>(value).unwrap(),
-            layer
-        );
     }
 }

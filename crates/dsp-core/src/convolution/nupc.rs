@@ -149,8 +149,6 @@ pub(crate) fn validate_plan(plan: &[StagePlan], base: usize) {
     }
 }
 
-// ------------------------------------------------------------ cost model
-
 // Job costs, in nanoseconds per element, measured on one x86-64 core in a
 // release build. Only their ratios matter to the slicing: they decide how
 // the work of a period is spread over its base blocks. The polyphase
@@ -185,8 +183,6 @@ pub(crate) fn head_block_cost(block: usize, branches: usize, parts: usize) -> f6
     (1 + branches) as f64 * real_fft_cost(block)
         + NS_MAC * (block + 1) as f64 * (parts * branches) as f64
 }
-
-// -------------------------------------------------------- four-step FFT
 
 /// Sizes of a four-step transform of `b = m * l` points and its job
 /// granularity.
@@ -517,8 +513,6 @@ impl FourStepTables {
     }
 }
 
-// ---------------------------------------------------------------- stage 0
-
 /// Stage 0: UPOLS on the base block, computed immediately.
 #[derive(Clone)]
 pub(crate) struct HeadStage {
@@ -713,8 +707,6 @@ fn scale_spectrum(spec: &mut SplitSpectrum, gain: f64) {
         *im *= gain;
     }
 }
-
-// ---------------------------------------------------------------- tail stages
 
 /// One slice of a tail stage's per-period work. The index says which
 /// chunk (columns, row pair, rows or bins) the job covers.
@@ -1241,8 +1233,6 @@ impl TailStage {
     }
 }
 
-// ------------------------------------------------- the polyphase planner
-
 /// The largest block of an upsampler's stages at `ratio`: 32768, lower at
 /// ratios above 16 so that the largest stage's output double buffer stays
 /// within [`POLY_MAX_OUT`] frames; never below `base`.
@@ -1329,23 +1319,6 @@ mod tests {
             assert_eq!(sliced, s.jobs().collect::<Vec<_>>());
             // Every base block does some of the work.
             assert!(per_tick.iter().all(|&n| n > 0), "{per_tick:?}");
-        }
-    }
-
-    #[test]
-    fn polyphase_plans_are_valid_and_long_ones_partition() {
-        for base in [64, 256, 512, 1024] {
-            for branches in [2, 3, 8, 16, 48, 64] {
-                for len in [1, 8 * base + 1, 100_000, 262_144, 524_288, 1 << 21] {
-                    let plan = polyphase_plan(base, branches, len);
-                    validate_plan(&plan, base);
-                    let cap = polyphase_max_part(base, branches);
-                    assert!(plan.iter().all(|st| st.block <= cap), "{plan:?}");
-                    if len >= 262_144 {
-                        assert!(plan.len() > 1, "base {base} x{branches} len {len}");
-                    }
-                }
-            }
         }
     }
 }

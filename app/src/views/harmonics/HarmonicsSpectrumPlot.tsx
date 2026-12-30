@@ -4,7 +4,7 @@
 
 import { Fragment, useMemo, type ReactNode } from "react";
 import type { HarmonicsSpectrum, HarmonicsSpectrumLine, HarmonicsSpectrumPeak } from "../../api/types";
-import { RangePresets } from "../../components/RangePresets";
+import { GraphMenu, RangeSelect } from "../eq/EqNarrow";
 import { Seg } from "../../components/Seg";
 import { ValueSlider } from "../../components/ValueSlider";
 import { fmtDb, fmtRate, minus } from "../../lib/format";
@@ -44,7 +44,7 @@ const floorText = (w: HarmonicsSpectrum["word"]) => {
   return w.source_bits ? `${w.source_bits}-bit source + ${out} output floor` : `${out} floor`;
 };
 
-type Line = { line: HarmonicsSpectrumLine; label: string; colour: string };
+type Line = { index: number; line: HarmonicsSpectrumLine; label: string; colour: string };
 
 /** The analyser-style stats of the whole stage's line (and each compared line's THD), beside the plot or under it. */
 function StatsInset({ data, lines, unit, beside }: { data: HarmonicsSpectrum; lines: Line[]; unit: HarmUnit; beside: boolean }) {
@@ -59,7 +59,7 @@ function StatsInset({ data, lines, unit, beside }: { data: HarmonicsSpectrum; li
   return (
     <div className={"harm-stats " + (beside ? "beside" : "under")} aria-label="Measurements of the whole stage">
       <div className="harm-stats-title">
-        {fmtHz(data.freq_hz)} at {fmtDb(data.level_dbfs, 0, false)} dBFS · {fmtRate(data.rate_hz)}
+        {fmtHz(data.freq_hz)} at {fmtDb(data.level_dbfs, 0, false)} dBFS / {fmtRate(data.rate_hz)}
       </div>
       <div className="harm-stats-grid">
         {row("THD", fmtLevel(stage.thd_db, unit), "Every harmonic below Nyquist (any order), relative to the fundamental.")}
@@ -117,33 +117,34 @@ export function SpectrumSection({
   const { data, error, named, stageLine, view, scale, nyq, zoom } = s;
   const [wrap, w] = usePlotWidth(0, 0);
   const beside = w >= STATS_BESIDE_MIN;
-  const lines: Line[] = data
+  const traces: Line[] = data
     ? data.lines.map((l, i) => {
         const last = i === data.lines.length - 1;
         const label = data.lines.length === named.length ? named[i].label : last ? "Whole stage" : `Line ${i + 1}`;
-        return { line: l, label, colour: last ? "var(--accent)" : COMPARE_COLOURS[i % COMPARE_COLOURS.length] };
+        return { index: i, line: l, label, colour: last ? "var(--accent)" : COMPARE_COLOURS[i % COMPARE_COLOURS.length] };
       })
     : [];
+  const lines = traces.filter(t => !t.line.failure);
   const freqs = data?.freqs_hz ?? [];
   // Zoomed in: each bin's frequency, for the lines the engine still held.
   const binFreqs = useMemo(() => {
     const len = zoom?.lines.find((l) => l)?.length ?? 0;
     return zoom ? Array.from({ length: len }, (_, i) => (zoom.first_bin + i) * zoom.bin_hz) : [];
   }, [zoom]);
-  const stageBins = zoom?.lines[zoom.lines.length - 1] ?? null;
+  const stageBins = stageLine ? zoom?.lines[zoom.lines.length - 1] ?? null : null;
   const fmtY = (db: number) => (unit === "pct" ? `${fmtPctValue(db)} (${fmtDb(db, 1)} dBr)` : `${fmtDb(db, 1)} dBr`);
 
   const drawCurves = (ctx: CanvasRenderingContext2D, g: PlotGeom) => {
     const v = g.view;
     const bottom = g.top + g.h;
-    lines.forEach(({ line, colour }, li) => {
+    lines.forEach(({ line, colour, index }) => {
       ctx.strokeStyle = colour.startsWith("var(") ? cssVar(colour.slice(4, -1)) : colour;
       ctx.lineWidth = 1;
       ctx.globalAlpha = line === stageLine || lines.length === 1 ? 1 : 0.85;
       ctx.beginPath();
       const clampY = (db: number) => Math.max(g.top - 50, Math.min(bottom + 50, g.yOf(db)));
       // Zoomed in: a plain line through every bin, so a peak shows its true shape.
-      const bins = zoom?.lines[li];
+      const bins = zoom?.lines[index];
       if (bins) {
         let started = false;
         for (let i = 0; i < bins.length; i++) {
@@ -289,8 +290,6 @@ export function SpectrumSection({
   const yLabel = (db: number) => (pct ? `${pctTick(db)} %` : minus(String(db)));
   const fitY = yPresetRange("fit", s.floor).y0;
   const padL = pct ? pctAxisPad(view.y0, 52) : 52;
-  // The tone the analyser plays (snapped to its grid), when the data is for this slider position.
-  const plays = data && !followTone && !s.updating && !error && Math.abs(data.freq_hz - s.freq) >= 0.05 && Math.abs(data.freq_hz - s.freq) <= data.bin_hz ? data.freq_hz : null;
   // Followed sliders show what is plotted, not the request still on its way.
   const toneShown = followTone && data ? data.freq_hz : s.freq;
   const levelShown = followLevel && data ? data.level_dbfs : s.level;
@@ -304,7 +303,53 @@ export function SpectrumSection({
         <button type="button" className="btn small" aria-pressed={s.stats} onClick={() => s.setStats(!s.stats)} title="Show the measurements (THD, THD+N, H2–H9, gain, the output word) beside the plot, or under it when the plot is narrow">
           Stats
         </button>
-        <span className="hint" title="FFT bin spacing shared by all traces">{data ? `${data.bin_hz.toFixed(2)} Hz/bin` : ""}</span>
+        <div className="spectrum-options">
+          <RangeSelect value={xOn ?? null} onChange={(p) => s.setView(xPreset(p))} />
+          <GraphMenu summary={scale === "log" ? "Log" : "Linear"}>
+            {s.activeCount > 1 && <div className="row">
+              <span className="k">Show</span>
+              <Seg<HarmCompare>
+                label="Lines"
+                value={s.effCompare}
+                onChange={s.setCompare}
+                options={[
+                  ["stage", "Stage", "The whole stage: what plays"],
+                  ["alone", "+ each device", s.activeCount < 2 ? "Needs two active devices" : "Each active input device alone, fed the clean tone, under the whole stage"],
+                  ["after", "+ after each", s.activeCount < 2 ? "Needs two active devices" : "The chain after each device, in order"],
+                ]}
+              />
+            </div>}
+            {s.tracePages > 1 && (
+              <label className="row">
+                <span className="k">Compared devices</span>
+                <select className="plain" value={s.shownPage} onChange={(e) => s.setTracePage(Number(e.target.value))}>
+                  {Array.from({ length: s.tracePages }, (_, i) => (
+                    <option key={i} value={i}>{i * MAX_COMPARISON_TRACES + 1}–{Math.min((i + 1) * MAX_COMPARISON_TRACES, s.comparisonCount)}</option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <label className="eq-range-select">
+              <select aria-label="Level range" value={yOn ?? ""} onChange={e => s.setView(yPreset(e.target.value as YPreset))}>
+                {!yOn && <option value="" disabled>Custom</option>}
+                {Y_PRESETS.map(p => (
+                  <option key={p} value={p} title={p === "fit" ? yName(fitY) : yName(-Number(p))}>
+                    {p === "fit" ? "Fit" : yLabel(-Number(p))}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <Seg<XScale>
+              label="Frequency axis"
+              value={scale}
+              onChange={s.setScale}
+              options={[
+                ["log", "Log", "Logarithmic frequency axis"],
+                ["lin", "Linear", "Linear frequency axis"],
+              ]}
+            />
+          </GraphMenu>
+        </div>
         <div className="spacer" />
         {head}
       </div>
@@ -335,15 +380,6 @@ export function SpectrumSection({
               <span>Follow its centre</span>
             </label>
           )}
-          {/* Always laid out, so the rows after it hold still while it hides during an update. */}
-          <span
-            className="hint mono harm-plays"
-            style={plays === null ? { visibility: "hidden" } : undefined}
-            aria-hidden={plays === null || undefined}
-            title={plays === null ? undefined : `The analyser plays the nearest frequency that fits a whole number of cycles in its FFT window (a ${data?.bin_hz.toFixed(2)} Hz grid), so every harmonic lands on one bin.`}
-          >
-            {plays !== null && `plays ${fmtHzExact(plays)}`}
-          </span>
         </div>
         <div className="row">
           <label className="k" htmlFor="harm-spec-level" title="The test tone's peak level.">
@@ -366,57 +402,15 @@ export function SpectrumSection({
           </Followed>
           <FollowButton on={followLevel} status={follow.status} what="its level (and, if you tick it, its spectral centre as the tone)" onClick={() => follow.set(followLevel ? "off" : "level")} />
         </div>
-        {s.activeCount > 1 && <div className="row">
-          <span className="k">Show</span>
-          <Seg<HarmCompare>
-            label="Lines"
-            value={s.effCompare}
-            onChange={s.setCompare}
-            options={[
-              ["stage", "Stage", "The whole stage: what plays"],
-              ["alone", "+ each device", s.activeCount < 2 ? "Needs two active devices" : "Each active input device alone, fed the clean tone, under the whole stage"],
-              ["after", "+ after each", s.activeCount < 2 ? "Needs two active devices" : "The chain after each device, in order"],
-            ]}
-          />
-        </div>}
-        {s.tracePages > 1 && (
-          <label className="row">
-            <span className="k">Compared devices</span>
-            <select className="plain" value={s.shownPage} onChange={(e) => s.setTracePage(Number(e.target.value))}>
-              {Array.from({ length: s.tracePages }, (_, i) => (
-                <option key={i} value={i}>{i * MAX_COMPARISON_TRACES + 1}–{Math.min((i + 1) * MAX_COMPARISON_TRACES, s.comparisonCount)}</option>
-              ))}
-            </select>
-          </label>
-        )}
-        <div className="row">
-          <span className="k">Range</span>
-          <RangePresets
-            y={yOn ?? null}
-            onY={(p) => s.setView(yPreset(p))}
-            yLabel={(p) => (p === "fit" ? "Fit" : yLabel(-Number(p)))}
-            yTitle={(p) => (p === "fit" ? `${yName(5)} down to just below the output word's floor (${yName(fitY)})` : `${yName(5)} down to ${yName(-Number(p))}`)}
-            x={xOn ?? null}
-            onX={(p) => s.setView(xPreset(p))}
-            xTitle={{ nyquist: "Up to half the output rate: harmonics above 20 kHz, and where aliases come from" }}
-          >
-            <Seg<XScale>
-              label="Frequency axis"
-              value={scale}
-              onChange={s.setScale}
-              options={[
-                ["log", "Log", "Logarithmic frequency axis"],
-                ["lin", "Linear", "Linear frequency axis"],
-              ]}
-            />
-          </RangePresets>
-        </div>
       </div>
       {error && <div className="notice warn">Spectrum unavailable: {error}</div>}
       {!data && <><div style={{ height }} />{resize}</>}
-      {data && (
+      {traces.map(({ line, label, index }) => line.failure && (
+        <div className="notice warn" key={index}>{label} unavailable / {line.failure}</div>
+      ))}
+      {data && lines.length > 0 && (
         <>
-          <div className={"harm-spectrum-body" + (s.stats && beside ? " beside" : "")}>
+          <div className={"harm-spectrum-body" + (s.stats && stageLine && beside ? " beside" : "")}>
           <div className="harm-spectrum-main">
           <ZoomPlot
             ariaLabel={`Distortion spectrum of a ${fmtHz(data.freq_hz)} sine at ${fmtDb(data.level_dbfs, 0, false)} dBFS`}
@@ -443,37 +437,27 @@ export function SpectrumSection({
           />
           {resize}
           </div>
-          {s.stats && <StatsInset data={data} lines={lines} unit={unit} beside={beside} />}
+          {s.stats && stageLine && <StatsInset data={data} lines={lines} unit={unit} beside={beside} />}
           </div>
           <div className="legend mp-legend">
-            {lines.length > 1 &&
+            {traces.length > 1 &&
               lines.map(({ line, label, colour }) => (
                 <span key={label} title={line.windowed ? "Blackman-Harris window" : "Unwindowed"}>
                   <i style={{ background: colour }} />
                   {label}
                 </span>
               ))}
-            <span title="Mean noise per FFT bin for the stage, including the window's noise bandwidth when used. The source word contributes below its own Nyquist when its bit depth is known.">
+            {stageLine && <span title="Mean noise per FFT bin for the stage, including the window's noise bandwidth when used. The source word contributes below its own Nyquist when its bit depth is known.">
               <i className="dash harm-key-floor" />
-              {floorText(data.word)}{stageLine ? `, ${fmtDb(stageLine.floor_db, 0)} dBr/bin` : ""}
-            </span>
+              {floorText(data.word)}
+            </span>}
             {aliased && (
               <span title="A harmonic above half the output rate folds back to another frequency: aliasing, not a harmonic of the tone.">
                 <span className="harm-key-alias">↶k</span>
-                order k folded back from above Nyquist
+                Alias
               </span>
             )}
-            <span
-              title={
-                stageLine?.windowed
-                  ? "The stage plot uses a 7-term Blackman-Harris window to reduce leakage from signals that can extend beyond the coherent bins. Each peak spans several bins. The noise is a four-frame average."
-                  : "The stage plot shows each coherent harmonic in one bin. The noise is a four-frame average."
-              }
-            >
-              {stageLine?.windowed ? "Blackman-Harris window, 4 averages" : "unwindowed, 4 averages"}
-            </span>
           </div>
-          <p className="harm-plot-help">drag to zoom, shift-drag for both axes, ctrl-drag to pan · over an axis the wheel zooms it and a drag pans it, click its end to type a limit · double-click to reset</p>
         </>
       )}
     </div>

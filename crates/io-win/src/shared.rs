@@ -58,6 +58,8 @@ pub(crate) struct Shared {
     pub stream_starts_dsp: AtomicU64,
     pub stream_starts_direct: AtomicU64,
     pub probes: AtomicU64,
+    /// Events the audio thread dropped because the ring and its stash were full.
+    pub event_drops: Arc<AtomicU64>,
     pub missed_events: AtomicU64,
     pub periods: AtomicU64,
     pub frames_out: AtomicU64,
@@ -91,6 +93,10 @@ pub(crate) struct Shared {
     /// The endpoints' Direct plays only rates the DAC takes natively
     /// ([`crate::endpoint::EndpointBackend::direct_native_only`]).
     pub direct_native_only: std::sync::atomic::AtomicBool,
+    /// Which sources are active and heard ([`crate::composite::InputsPort`],
+    /// shared with the endpoints through the handle's volume port): an
+    /// open's failure says what to do for the route that asked.
+    pub inputs: Arc<crate::composite::InputsPort>,
     pub before_release: Mutex<Option<ReleaseHook>>,
 }
 
@@ -173,6 +179,15 @@ impl Shared {
         if let Ok(mut g) = self.policies.lock() {
             *g = p;
         }
+    }
+
+    /// Whether a player output is the source heard on `sink`'s endpoint
+    /// (else a Windows input, or nobody).
+    pub fn player_heard_on(&self, sink: SinkChoice) -> bool {
+        let slot = crate::endpoint::ep_of(sink);
+        self.inputs
+            .inputs()
+            .any(|(s, player, heard)| s == slot && player && heard)
     }
 
     pub fn set_open_key(&self, key: NegotiatedKey) {

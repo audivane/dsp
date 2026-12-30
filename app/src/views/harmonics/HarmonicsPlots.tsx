@@ -121,6 +121,10 @@ function yAxisProps(unit: HarmUnit, y0: number, padL: number) {
 
 /** H2–H15 (dBc) against input level (dBFS) from the readout's sweep, zoomable like the spectrum. */
 export function LevelPlot({ readout, freq, unit, height: h, resize, now }: { readout: HarmonicsReadout; freq: number; unit: HarmUnit; height: number; resize: ReactNode; now: HarmonicsLive | null }) {
+  const failures = (pts: HarmonicsReadout["sweep"]) =>
+    new Map(pts?.filter(p => p.freq_hz === freq && p.failure).map(p => [p.input_dbfs, p.failure!] as const));
+  const restErrors = failures(readout.sweep);
+  const loadErrors = failures(readout.under_load);
   const { levels, orders } = sweepCurves(readout.sweep, freq);
   // Under load (sag/bias): the same tones simulated with the envelopes settled.
   const load = readout.under_load?.length ? sweepCurves(readout.under_load, freq) : null;
@@ -134,7 +138,7 @@ export function LevelPlot({ readout, freq, unit, height: h, resize, now }: { rea
   const setView = (v: ViewRange) => store().setHarmGraph({ levelView: sameView(v, home) ? null : v });
   if (levels.length < 2) return null;
   // How much quieter a full-scale sine comes out under load (the sag).
-  const gainAt = (pts: HarmonicsReadout["sweep"]) => pts?.find((p) => p.freq_hz === freq && p.input_dbfs === 0)?.gain_db;
+  const gainAt = (pts: HarmonicsReadout["sweep"]) => pts?.find((p) => !p.failure && p.freq_hz === freq && p.input_dbfs === 0)?.gain_db;
   const restGain = gainAt(readout.sweep);
   const loadGain = gainAt(readout.under_load);
   const sagDb = restGain !== undefined && loadGain !== undefined ? restGain - loadGain : 0;
@@ -144,11 +148,18 @@ export function LevelPlot({ readout, freq, unit, height: h, resize, now }: { rea
       ctx.lineWidth = width;
       ctx.setLineDash(dash);
       ctx.beginPath();
+      const gaps = at === levels ? restErrors : loadErrors;
+      let drawing = false;
       db.forEach((v, i) => {
+        if (gaps.has(at[i])) {
+          drawing = false;
+          return;
+        }
         const x = g.xOf(at[i]);
         const y = Math.min(g.top + g.h + 50, g.yOf(Math.max(-250, v)));
-        if (i) ctx.lineTo(x, y);
+        if (drawing) ctx.lineTo(x, y);
         else ctx.moveTo(x, y);
+        drawing = true;
       });
       ctx.stroke();
     };
@@ -183,6 +194,8 @@ export function LevelPlot({ readout, freq, unit, height: h, resize, now }: { rea
     // The nearest swept level: its loudest three orders.
     let i = 0;
     for (let j = 1; j < levels.length; j++) if (Math.abs(levels[j] - x) < Math.abs(levels[i] - x)) i = j;
+    const reason = restErrors.get(levels[i]);
+    if (reason) return { x: levels[i], y: null, text: `${fmtDb(levels[i], 0, false)} dBFS / ${reason}` };
     const top = curves
       .map((c) => ({ k: c.k, db: c.db[i] }))
       .sort((a, b) => b.db - a.db)
@@ -217,7 +230,7 @@ export function LevelPlot({ readout, freq, unit, height: h, resize, now }: { rea
         <div className="legend mp-legend">
           <ToggleLegend items={all} hidden={hidden} onToggle={toggle} />
           <span>
-            {fmtHz(freq)} · {unit === "pct" ? "% of" : "dB relative to"} the fundamental
+            {fmtHz(freq)} / {unit === "pct" ? "% of" : "dB relative to"} the fundamental
           </span>
           {now && (
             <span className="harm-legend-now" title={`The dotted line is the music playing now, at its level (${fmtDb(now.music_level_dbfs, 1, false)} dBFS: RMS + 3 dB, the level of a sine of the same power). The curves are for a single ${fmtHz(freq)} sine at each level, not for the music: read them at the line to see what a ${fmtHz(freq)} tone at the music's level would get.`}>
@@ -239,9 +252,13 @@ export function LevelPlot({ readout, freq, unit, height: h, resize, now }: { rea
           )}
         </div>
       ) : (
-        <p className="stage-note">No harmonics at this tone.</p>
+        !restErrors.size && <p className="stage-note">No harmonics at this tone.</p>
       )}
-      {all.length > 0 && <p className="harm-plot-help">click an order to hide it · drag to zoom · wheel or drag over an axis · double-click to reset</p>}
+      {[restErrors, loadErrors].map((errors, i) => errors.size > 0 && (
+        <p key={i} className="stage-note warn-t">
+          {i ? "Under load" : "Level sweep"} / {errors.size} failed / {errors.values().next().value}
+        </p>
+      ))}
       {load && Math.abs(sagDb) >= 0.05 && (
         <p className="stage-note" title="Under load: a steady sine after the sag envelope settles. The sagging rail compresses the curve, so loud passages come out quieter and more distorted.">
           Under load, a full-scale sine comes out {fmtDb(sagDb, 2, false)} dB quieter than at rest.
@@ -265,14 +282,16 @@ export function FreqPlot({ readout, levelDbfs, unit, height, resize, now }: { re
   const w = outerW - 2;
   const h = height - 2;
   const floor = HARM_Y_FLOOR_DB[unit];
+  const failed = readout.freq_sweep?.filter(p => p.input_dbfs === levelDbfs && p.failure) ?? [];
+  const gaps = new Set(failed.map(p => p.freq_hz));
   const { freqs, thd, orders, above } = freqCurves(readout.freq_sweep, levelDbfs);
   const [hidden, toggle] = useHiddenOrders();
   if (freqs.length < 2) return null;
   const x = (f: number) => PL + (Math.log(f / F_MIN) / Math.log(F_MAX / F_MIN)) * (w - PL - PR);
   const y = (db: number) => harmY(unit, db, PT, h - PB);
   const all = [
-    { k: 1, label: "THD", db: thd, gap: thd.map(() => false), colour: "var(--fg)", width: 2.5 },
-    ...orders.map((db, i) => ({ k: i + 2, label: `H${i + 2}`, db, gap: above[i], colour: bandColor(i), width: i + 2 > 9 ? 1 : 1.5 })),
+    { k: 1, label: "THD", db: thd, gap: freqs.map(f => gaps.has(f)), colour: "var(--fg)", width: 2.5 },
+    ...orders.map((db, i) => ({ k: i + 2, label: `H${i + 2}`, db, gap: above[i].map((alias, j) => alias || gaps.has(freqs[j])), colour: bandColor(i), width: i + 2 > 9 ? 1 : 1.5 })),
   ].filter((c) => c.db.some((v, i) => v > floor && !c.gap[i]));
   const curves = all.filter((c) => !hidden.has(c.k));
   const xTicks = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
@@ -328,7 +347,7 @@ export function FreqPlot({ readout, levelDbfs, unit, height, resize, now }: { re
         <div className="legend mp-legend">
           <ToggleLegend items={all} hidden={hidden} onToggle={toggle} />
           <span>
-            {fmtDb(levelDbfs, 0, false)} dBFS · {unit === "pct" ? "% of" : "dB relative to"} the fundamental
+            {fmtDb(levelDbfs, 0, false)} dBFS / {unit === "pct" ? "% of" : "dB relative to"} the fundamental
           </span>
           {now && (
             <span className="harm-legend-now" title={`Shaded: where the music playing now has its energy (darker is louder, within 30 dB of its loudest band); the dotted line marks its centre, ${fmtHz(now.centroid_hz)}. The curves are for a single sine at ${fmtDb(levelDbfs, 0, false)} dBFS swept across the band, not for the music.`}>
@@ -338,9 +357,9 @@ export function FreqPlot({ readout, levelDbfs, unit, height, resize, now }: { re
           )}
         </div>
       ) : (
-        <p className="stage-note">No harmonics above {floorText(unit)} at this level.</p>
+        !failed.length && <p className="stage-note">No harmonics above {floorText(unit)} at this level.</p>
       )}
-      {all.length > 0 && <p className="harm-plot-help">click an order to hide it</p>}
+      {failed.length > 0 && <p className="stage-note warn-t">Frequency sweep / {failed.length} failed / {failed[0].failure}</p>}
       {aliasedFrom !== undefined && (
         <p className="stage-note" title={"A harmonic above half the output rate folds back to another frequency: it is aliasing, not a harmonic of the tone, so it is left out of THD and the curves.\n\n" + aliasedLines(readout.freq_sweep, levelDbfs, unit)}>
           From {fmtHz(aliasedFrom)} up, some orders land above Nyquist at {fmtRate(readout.rate_hz)} and fold back: their lines end there, left out of THD{loudestText(readout.freq_sweep, levelDbfs, unit)}.

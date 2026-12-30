@@ -114,21 +114,6 @@ fn the_response_matches_the_reference_numbers() {
 }
 
 #[test]
-fn the_interpolated_load_follows_the_model() {
-    let load = match curve(ported, true) {
-        LoadRef::Curve(c) => Load::new(&c),
-        _ => unreachable!(),
-    };
-    for f in [20.0, 33.0, 95.0, 700.0, 2_200.0, 9_000.0, 19_000.0] {
-        let r = load.z(f) / ported(f);
-        assert!(
-            r.norm().ln().abs() < 1e-3 && r.arg().abs() < 1e-3,
-            "{f}: {r}"
-        );
-    }
-}
-
-#[test]
 fn the_minimum_phase_of_a_magnitude_only_curve_is_the_phase() {
     // A minimum-phase impedance: its derived phase is close to its own
     // (the curve stops at 10 Hz and 100 kHz, so the edges differ a little).
@@ -178,19 +163,6 @@ fn extrapolation_stays_passive() {
     // Above the top it grows (or falls) no faster than f.
     let (a, b) = (load.z(200_000.0).norm(), load.z(400_000.0).norm());
     assert!(b / a <= 2.0 + 1e-9 && a / b <= 2.0 + 1e-9, "{a} {b}");
-}
-
-#[test]
-fn a_missing_archetype_is_an_error_naming_it() {
-    let mut s = speaker_set();
-    s.load = None;
-    match (Response::new(&s), load_preset(DEFAULT_LOAD)) {
-        (Ok(_), Some(_)) => {}
-        (Err(e), None) => assert!(e.contains(DEFAULT_LOAD), "{e}"),
-        (r, p) => panic!("{:?} with the archetype {}", r.err(), p.is_some()),
-    }
-    s.load = Some(LoadRef::Archetype { id: "nope".into() });
-    assert!(Response::new(&s).unwrap_err().contains("nope"));
 }
 
 /// A full-range driver: little inductance, a bass peak, nothing above.

@@ -19,6 +19,15 @@ it("groups the strip: recording first, then preamps and the power amp", () => {
   expect(stripGroups(path("tube_output_stage"))).toEqual({ recording: [], chain: [0], hasPower: false, addPreAt: 1 });
 });
 
+it("loads the Vintage stack with the tube line stage ahead of the classic Lin power amp", () => {
+  const stack = path("tube_pre_vintage_ss_power");
+  expect(stripGroups(stack)).toEqual({ recording: [], chain: [0, 1], hasPower: true, addPreAt: 1 });
+  expect(stack.devices).toMatchObject([
+    { circuit: { model: { kind: "line_stage" } } },
+    { circuit: { model: { kind: "ss_feedback", front_end: "vintage" } } },
+  ]);
+});
+
 it("knows which devices follow the volume in each position", () => {
   const p = path("tube_pre_ss_power");
   const pre = p.devices[0].id!;
@@ -64,9 +73,12 @@ it("words the clip point and the DAC headroom", () => {
   expect(clipPointText(-3.04, { kind: "digital" })).toEqual({ value: "−3.0 dB", sub: "on the volume" });
   expect(clipPointText(1.2, { kind: "digital" }).value).toBe("Above the top");
   expect(clipPointText(undefined, { kind: "pot" }).value).toBe("-");
-  // Measured, and the amp never compressed: it does not clip on the volume.
-  expect(clipPointText(undefined, { kind: "digital" }, true)).toEqual({ value: "Above the top", sub: "no clip up to +3 dB on the volume" });
-  expect(clipPointText(undefined, { kind: "digital" }, false).value).toBe("-");
+  const probe = { status: "no_crossing" as const, channels: 2, rate_hz: 48000 };
+  expect(clipPointText(undefined, { kind: "digital" }, probe).value).toBe("No crossing");
+  expect(clipPointText(-1, { kind: "digital" }, { ...probe, status: "unavailable" }).value).toBe("-");
+  const upstream = { ...probe, upstream_compression_db: 5.834 };
+  expect(clipPointText(undefined, { kind: "device", device: "power" }, upstream).value).toBe("Upstream");
+  expect(clipPointText(-1, { kind: "device", device: "power" }, { ...upstream, status: "crossing" }).value).toBe("Upstream");
   expect(clipPointText(-3, { kind: "after_harmonics" }).sub).toBe("volume after the amp");
   expect(dacHeadroomText(0, -10)).toBeNull();
   expect(dacHeadroomText(1.5, -10)).toBe("DAC headroom 1.5 dB, given back");

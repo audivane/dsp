@@ -4,7 +4,7 @@ import type { AppStore } from "../store";
 import { isUnknownMethod } from "../../api/transport";
 import type { BypassResampler, ConvolutionSafety, DeviceLostAction, EngineConfig, OutputConfig, RateConflict, SampleFormat } from "../../api/types";
 import { convSafety } from "../../lib/chain";
-import { fmtInt, fmtRate } from "../../lib/format";
+import { fmtRate } from "../../lib/format";
 import { validQuantum } from "../../lib/device/bufferSize";
 import { toggleRate, withDefaultRate } from "../../lib/device/rates";
 import { validStageOverlapFrames } from "../../lib/harmonics/stageOverlap";
@@ -81,27 +81,33 @@ export const outputMethods = {
     });
   },
 
-  /**
-   * The buffer size (`quantum`, frames at 48 kHz). The engine reopens the
-   * device to apply it. A refusal (validation or CPU budget) leaves the
-   * config as it was; `onError` gets it instead of a toast.
-   */
-  setQuantum(quantum: number, onError?: (e: unknown) => void) {
-    if (!this.state.config || !validQuantum(quantum)) return Promise.resolve(false);
+  /** Apply both edits in one device reopen, preserving untouched fields from the daemon. */
+  setProcessingTiming(quantum: number | undefined, periods: number | undefined, onError: (e: unknown) => void) {
+    if (!this.state.config || (quantum !== undefined && !validQuantum(quantum)) ||
+        (periods !== undefined && periods !== 2 && periods !== 3)) return Promise.resolve(false);
     return this.mutate(
       async () => {
         const cur = await this.freshConfig();
-        if (cur.quantum !== quantum) await this.call("set_config", { ...cur, quantum });
+        const next = { ...cur };
+        if (quantum !== undefined) next.quantum = quantum;
+        if (periods !== undefined && cur.alsa_periods !== undefined) next.alsa_periods = periods;
+        if (cur.quantum !== next.quantum || cur.alsa_periods !== next.alsa_periods) await this.call("set_config", next);
       },
-      `Buffer size: ${fmtInt(quantum)} frames`,
       undefined,
-      onError
-        ? (e) => {
-            onError(e);
-            return true;
-          }
-        : undefined,
+      undefined,
+      (e) => {
+        onError(e);
+        return true;
+      },
     );
+  },
+
+  setCustomCircuitExpert(custom_circuit_expert: boolean) {
+    if (!this.state.config) return Promise.resolve(false);
+    return this.mutate(async () => {
+      const cur = await this.freshConfig();
+      await this.call("set_config", { ...cur, custom_circuit_expert });
+    });
   },
 
   setStageOverlapFrames(stage_overlap_frames: number) {

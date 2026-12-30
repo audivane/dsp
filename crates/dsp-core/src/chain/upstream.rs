@@ -1,16 +1,12 @@
 //! Upstream edits: filter state handover between chains and the fade at the
 //! convolution's input.
 
-use super::pipeline::Pipeline;
-use super::tail::ChannelTail;
+use super::pipeline::{Pipeline, Readiness};
+use super::tail::{ChannelTail, SplitTail};
 use super::{AbChain, Chain, MAX_CHANNELS};
 use crate::Stage;
-use crate::chain::workers::{Lane, LaneWork};
 use crate::eq::biquad::Eq;
-use crate::eq::dc_block::DcBlock;
 use crate::harmonics::Harmonics;
-use crate::harmonics::layer::input_hp::InputHighPass;
-use crate::harmonics::process::InputHighPassSnapshot;
 use crate::stereo::crossfeed::Crossfeed;
 use std::f64::consts::PI;
 
@@ -23,7 +19,6 @@ use std::f64::consts::PI;
 /// until the chain is dropped (off the audio thread).
 #[derive(Default)]
 pub(super) struct Outgoing {
-    pub(super) dc_block: Option<DcBlock>,
     pub(super) crossfeed: Option<Crossfeed>,
     /// The whole EQ (a split pipeline without a matrix keeps each
     /// channel's in its lane: [`ChannelTail::out_eq`]).
@@ -128,6 +123,12 @@ impl Pipeline {
             .map_or([1.0; 2], Crossfeed::binaural_ear_gain)
     }
 
+    pub(super) fn can_inherit_filter_state(&self) -> bool {
+        // Acquire every job before ready() checks poison. Recovered
+        // pipelines still need a reset after a discarded block.
+        self.split.as_ref().is_none_or(SplitTail::all_idle) && self.ready() == Readiness::Ready
+    }
+
     /// [`Chain::inherit_filter_state`] on this pipeline: unchanged stages
     /// before the convolution take `from`'s state ([`Eq::inherit_state`]).
     /// The convolution takes `from`'s only when its input is then the same
@@ -139,6 +140,33 @@ impl Pipeline {
     /// was handed over (true without one, a measured crossfeed's included).
     /// Real-time safe.
     pub(super) fn inherit_filter_state(&mut self, from: &mut Pipeline, copy: bool) -> bool {
+        // The codec and nonlinear speaker have no transferable history.
+        if self.has_codec_history()
+            || from.has_codec_history()
+            || self.speaker.is_some()
+            || from.speaker.is_some()
+            || !self.can_inherit_filter_state()
+        {
+            return false;
+        }
+        if !from.can_inherit_filter_state() {
+            // Use the same pre-dispatch instant on every channel, even
+            // if a worker returns while we copy. Never read the late block.
+            if self.channels == from.channels
+                && let Some(split) = &from.split
+                && split.can_use_input_hp_snapshot()
+            {
+                for (c, saved) in split.input_hp.iter().enumerate() {
+                    if let Some((next, nc)) = harmonics_of_channel(self, c) {
+                        next.inherit_input_high_pass(nc, &|owner| {
+                            saved.filter(owner).map(|hp| (hp, 0))
+                        });
+                    }
+                }
+                return self.conv_bytes == 0;
+            }
+            return false;
+        }
         if self.channels != from.channels {
             return !self.has_conv;
         }
@@ -150,18 +178,9 @@ impl Pipeline {
         let trimmed = new_trim != [1.0; 2] || old_trim != [1.0; 2];
         let mut same_input = self.pitch.is_none() && from.pitch.is_none();
         let mut decay = 0.0f64;
-        let dc_kept = match (&mut self.dc_block, &from.dc_block) {
-            (None, None) => true,
-            (Some(d), Some(s)) => d.inherit_state(s),
-            _ => false,
-        };
-        if !dc_kept {
-            decay = self.dc_block.as_ref().map_or(0.0, DcBlock::decay_frames);
-        }
-        same_input &= dc_kept;
         let cf_kept = match (&mut self.crossfeed, &from.crossfeed) {
             (None, None) => true,
-            (Some(d), Some(s)) => d.inherit_state(s, copy && (dc_kept || !trimmed)),
+            (Some(d), Some(s)) => d.inherit_state(s, copy),
             _ => false,
         };
         let trim_ratio = if same_input && new_trim != old_trim {
@@ -206,16 +225,12 @@ impl Pipeline {
             (None, Some(_)) => false,
         };
         same_input &= eq_decay(&mut self.eq, &from.eq);
-        // The lanes' EQs (a split pipeline without a matrix), only from
-        // lanes no worker holds (a stalled one is still running: its state
-        // is not the chain's).
+        // The lanes' EQs (a split pipeline without a matrix). The
+        // preflight above acquired every lane before any state was copied.
         let lanes_fit = match (&mut self.split, &mut from.split) {
             (None, None) => true,
             (Some(d), Some(s)) => {
-                let fits = !s.stalled
-                    && d.lanes.len() == s.lanes.len()
-                    && d.lanes.iter().all(Lane::is_idle)
-                    && s.lanes.iter().all(Lane::is_idle);
+                let fits = d.lanes.len() == s.lanes.len();
                 if fits {
                     for (dl, sl) in d.lanes.iter_mut().zip(s.lanes.iter_mut()) {
                         let (Some(dw), Some(sw)) = (dl.get_mut(), sl.get_mut()) else {
@@ -288,6 +303,15 @@ impl Pipeline {
     /// lanes and no pending fade or pitch shifter. A live upstream fade
     /// also keeps the downstream stages and requires their matching layout.
     fn can_take_over(&mut self, from: &mut Pipeline, keep_output: bool) -> bool {
+        if self.has_codec_history()
+            || from.has_codec_history()
+            || self.speaker.is_some()
+            || from.speaker.is_some()
+            || !self.can_inherit_filter_state()
+            || !from.can_inherit_filter_state()
+        {
+            return false;
+        }
         let same_conv = match (&self.conv, &from.conv) {
             (None, None) => true,
             (Some(d), Some(s)) => d.can_inherit(s),
@@ -311,16 +335,24 @@ impl Pipeline {
         let same_split = match (&mut self.split, &mut from.split) {
             (None, None) => true,
             (Some(d), Some(s)) => {
-                !s.stalled
-                    && !d.stalled
-                    && d.lanes.len() == s.lanes.len()
+                // A retained Harmonics stage brings its internal worker with it.
+                // Keep the destination's worker policy and pool, including a
+                // follower's requirement to run the fitted stage inline.
+                if keep_output {
+                    let attached = |h: &Option<Harmonics>| {
+                        h.as_ref().is_some_and(Harmonics::has_fitted_supply_worker)
+                    };
+                    let incoming = attached(&self.harmonics);
+                    if incoming != attached(&from.harmonics)
+                        || (incoming && !std::sync::Arc::ptr_eq(&d.pool, &s.pool))
+                    {
+                        return false;
+                    }
+                }
+                d.lanes.len() == s.lanes.len()
                     && (!keep_output
                         || d.overlap.as_ref().map(|o| o.block_frames)
                             == s.overlap.as_ref().map(|o| o.block_frames))
-                    && d.all_idle()
-                    && s.all_idle()
-                    && !d.poisoned()
-                    && !s.poisoned()
             }
             // Room history alone moves with whole input filters.
             (Some(split), None) | (None, Some(split)) => {
@@ -424,22 +456,7 @@ impl Pipeline {
             };
         // The stages before the convolution: what runs unchanged carries
         // its state over; what changed starts fresh and fades in.
-        let mut same = true;
         let mut decay = 0.0f64;
-        let dc_kept = match (&mut self.dc_block, &from.dc_block) {
-            (None, None) => true,
-            (Some(d), Some(s)) => d.inherit_state(s),
-            _ => false,
-        };
-        if !dc_kept {
-            // The copied BRIR history would contain the old blocker's
-            // output. A trim fade needs both responses on settled input.
-            if trimmed {
-                return false;
-            }
-            same = false;
-            decay = decay.max(self.dc_block.as_ref().map_or(0.0, DcBlock::decay_frames));
-        }
         // The hold covers a fresh filter or width pole. A measured
         // convolver's history is copied only after the fade is accepted.
         let cf_kept = binaural_width
@@ -449,7 +466,7 @@ impl Pipeline {
                 (Some(d), Some(s)) => d.inherit_state(s, false),
                 _ => false,
             });
-        same &= cf_kept;
+        let mut same = cf_kept;
         let fresh_width = trimmed && binaural_width == Some(false);
         if !cf_kept && !trimmed {
             decay = decay.max(fade_min as f64 / SETTLE_TIME_CONSTANTS);
@@ -521,8 +538,7 @@ impl Pipeline {
                             old_trim[ear] * old_peak[ear] + new_trim[ear] * new_peak[ear],
                         )
                     } else {
-                        // Common BRIR and width, with a common DC filter
-                        // (sine gain at most unity). Bound the EQ change
+                        // With common BRIR and width, bound the EQ change
                         // and the trim change before multiplying them
                         // by the untrimmed row peak.
                         let peak = old_peak[ear].max(new_peak[ear]);
@@ -539,9 +555,8 @@ impl Pipeline {
                     &mut self.edit_buf,
                 );
             } else {
-                // A changed DC block or crossfeed: their part taken at
-                // twice full scale (no response kept for them).
-                let flat = if dc_kept && cf_kept { 0.0 } else { 2.0 };
+                // Bound a changed crossfeed at twice full scale.
+                let flat = if cf_kept { 0.0 } else { 2.0 };
                 crate::convolution::fade_bound::edit_size(old, new, flat, &mut self.edit_buf);
             }
             let Some((l, t)) = bound.fade_len(&self.edit_buf) else {
@@ -571,7 +586,6 @@ impl Pipeline {
             std::mem::swap(&mut next.ring_pos, &mut playing.ring_pos);
         }
         // `from`'s stages before it: the fade's outgoing ones.
-        std::mem::swap(&mut self.out.dc_block, &mut from.dc_block);
         std::mem::swap(&mut self.out.crossfeed, &mut from.crossfeed);
         std::mem::swap(&mut self.out.eq, &mut from.eq);
         if let (Some(d), Some(s)) = (&mut self.split, &mut from.split) {
@@ -606,8 +620,8 @@ impl Chain {
 
     /// Carry the playing chain's filter state over to this one, which is
     /// about to warm up next to it for a swap. The stages before the
-    /// convolution take what runs exactly as in `from` (unchanged DC
-    /// block, each EQ channel's unchanged start; a changed section starts
+    /// convolution take what runs exactly as in `from` (unchanged crossfeed,
+    /// each EQ channel's unchanged start; a changed section starts
     /// fresh, as in a new chain). The convolution, when its filter and its
     /// input are the same (every stage before it taken over whole) and its
     /// state is at most `max_copy_bytes`, takes `from`'s input history,
@@ -620,6 +634,13 @@ impl Chain {
     /// copies into this chain's own buffers, at most `max_copy_bytes` for
     /// the convolution.
     pub fn inherit_filter_state(&mut self, from: &mut Chain, max_copy_bytes: usize) -> bool {
+        if self.pipeline.has_codec_history()
+            || from.pipeline.has_codec_history()
+            || self.pipeline.speaker.is_some()
+            || from.pipeline.speaker.is_some()
+        {
+            return false;
+        }
         if self.passthrough {
             return true;
         }
@@ -680,7 +701,6 @@ impl Chain {
             || from.passthrough
             || self.sample_rate != from.sample_rate
             || self.max_block != from.max_block
-            || c.dc_block != f.dc_block
             || c.pitch != f.pitch
             || (!measured && c.crossfeed != f.crossfeed)
             || c.eq != f.eq
@@ -692,16 +712,6 @@ impl Chain {
         // These filters are on the shared input grid, ahead of any
         // upsampler or circuit that may change the output latency.
         if !d.can_take_over(s, false) {
-            return false;
-        }
-        // Installation also inherits the blocker's state. Leave it in the
-        // outgoing chain so that copy cannot reset the incoming filter.
-        let same_dc = match (&mut d.dc_block, &s.dc_block) {
-            (None, None) => true,
-            (Some(d), Some(s)) => d.inherit_state(s),
-            _ => false,
-        };
-        if !same_dc {
             return false;
         }
         // The measured taps, width and trim must match. A change here
@@ -810,7 +820,7 @@ impl Chain {
     }
 
     /// Take over `from`, the playing chain, for an edit of the stages
-    /// before its convolution only (EQ, crossfeed, DC block): when the
+    /// before its convolution only (EQ, crossfeed): when the
     /// convolution and everything after it are the same (filter, upsampler,
     /// harmonics, limiter, output; no pitch shift), this chain takes
     /// `from`'s convolution, upsampler, harmonics, limiter and quantizer
@@ -905,6 +915,9 @@ impl Chain {
         from: &mut AbChain,
         max_copy_bytes: usize,
     ) -> bool {
+        if !from.can_inherit_filter_state() {
+            return false;
+        }
         if self.passthrough {
             return true;
         }
@@ -913,68 +926,37 @@ impl Chain {
     }
 }
 
-/// A channel's Harmonics, or its input high-pass history while a worker
-/// owns the live stage.
-enum ChannelHarmonics<'a> {
-    Live(&'a mut Harmonics, usize),
-    Saved(&'a InputHighPassSnapshot),
-}
-
-impl ChannelHarmonics<'_> {
-    fn input_high_pass_of(&self, owner: &str) -> Option<(&InputHighPass, usize)> {
-        match self {
-            Self::Live(harmonics, c) => harmonics.input_high_pass_of(owner).map(|hp| (hp, *c)),
-            Self::Saved(saved) => saved.filter(owner).map(|hp| (hp, 0)),
-        }
-    }
-}
-
-fn worker_harmonics<'a, W: LaneWork + 'static>(
-    lane: &'a mut Lane<W>,
-    saved: &'a InputHighPassSnapshot,
-    harmonics: impl FnOnce(&mut W) -> Option<&mut Harmonics>,
-) -> Option<ChannelHarmonics<'a>> {
-    if !lane.is_idle() {
-        return Some(ChannelHarmonics::Saved(saved));
-    }
-    if lane.is_poisoned() {
-        return None;
-    }
-    lane.get_mut()
-        .and_then(harmonics)
-        .map(|harm| ChannelHarmonics::Live(harm, 0))
-}
-
-fn harmonics_of_channel(p: &mut Pipeline, c: usize) -> Option<ChannelHarmonics<'_>> {
+/// A channel's live Harmonics after the handover preflight has acquired
+/// every job and ruled out poison.
+fn harmonics_of_channel(p: &mut Pipeline, c: usize) -> Option<(&mut Harmonics, usize)> {
     if let Some(harmonics) = &mut p.harmonics {
-        return Some(ChannelHarmonics::Live(harmonics, c));
+        return Some((harmonics, c));
     }
     let split = p.split.as_mut()?;
-    let saved = &split.input_hp[c];
     if let Some(jobs) = split.overlap.as_mut().and_then(|o| o.jobs.as_mut()) {
-        return worker_harmonics(&mut jobs[c], saved, |job| job.tail.harmonics.as_mut());
+        return Some((jobs[c].get_mut()?.tail.harmonics.as_mut()?, 0));
     }
     // Invert the channel ranges assigned by Pipeline::split without
     // reading any other lane's work.
     let lanes = split.lanes.len();
     let lane = ((c + 1) * lanes - 1) / p.channels;
     let first_channel = lane * p.channels / lanes;
-    worker_harmonics(&mut split.lanes[lane], saved, |work| {
-        work.tails[c - first_channel].harm.harmonics.as_mut()
-    })
+    let work = split.lanes[lane].get_mut()?;
+    Some((work.tails[c - first_channel].harm.harmonics.as_mut()?, 0))
 }
 
-/// Carry compatible input high-passes from the playing pipeline, wherever
-/// Harmonics runs. Busy source lanes contribute their pre-dispatch history.
-pub(super) fn carry_input_high_passes(d: &mut Pipeline, s: &mut Pipeline) {
+/// Carry compatible input high-passes between two ready pipelines.
+fn carry_input_high_passes(d: &mut Pipeline, s: &mut Pipeline) {
     if d.channels != s.channels {
         return;
     }
     for c in 0..d.channels {
-        if let (Some(ChannelHarmonics::Live(next, nc)), Some(old)) =
+        if let (Some((next, nc)), Some((old, oc))) =
             (harmonics_of_channel(d, c), harmonics_of_channel(s, c))
         {
-            next.inherit_input_high_pass(nc, &|owner| old.input_high_pass_of(owner));
+            next.inherit_input_high_pass(nc, &|owner| {
+                old.input_high_pass_of(owner).map(|hp| (hp, oc))
+            });
         }
     }
 }

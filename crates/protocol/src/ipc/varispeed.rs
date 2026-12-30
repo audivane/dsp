@@ -2,8 +2,6 @@
 
 use super::*;
 
-// ---------------------------------------------------------------- varispeed
-
 pub const VARISPEED_MIN_SPEED: f64 = 0.5;
 pub const VARISPEED_MAX_SPEED: f64 = 2.0;
 pub const VARISPEED_MAX_RAMP_MS: f64 = 10_000.0;

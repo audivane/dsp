@@ -17,3 +17,7 @@ HANDOVER*.md
 
 # ts-rs default export folder (the app uses app/src/api/generated)
 crates/protocol/bindings/
+
+# Stem model weights and archives never enter Git (packaging/stems-bundle.sh).
+*.onnx
+Audivane-Stems-*.zip

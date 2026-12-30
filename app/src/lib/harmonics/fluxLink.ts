@@ -1,4 +1,3 @@
-import type { LayerSettings } from "./harmonicsDevices";
 // A flux layer that follows the output stage's transformer: the mirror of
 // `audivane_protocol::flux_link` (docs/control-plane.md, flux layers). The
 // editor and explainers show the fields the engine runs with.
@@ -12,7 +11,7 @@ export const FLUX_POWER_RATIO = { min: 1, max: 20 } as const;
 export const FLUX_SINGLE_ENDED_POWER_RATIO = 4.8;
 export const FLUX_PUSH_PULL_POWER_RATIO = 6;
 /** H3 of a full-power sine at the full-power low corner, dBc (1 %). */
-export const FLUX_FULL_POWER_H3_DB = -40;
+const FLUX_FULL_POWER_H3_DB = -40;
 /** Headroom range: how far 0 dBFS sits below rated power, dB. */
 export const FLUX_HEADROOM = { min: 0, max: 30 } as const;
 /** dB of H3 per dB of level below a core's knee. */
@@ -82,10 +81,4 @@ export function resolveFlux(l: FluxLayer, stage: OutputStage | null | undefined)
   const headroom = l.follow_output!.headroom_db ?? 0;
   const target = FLUX_FULL_POWER_H3_DB - FLUX_H3_DB_PER_DB * headroom + h3ShapeDb(corner, gain, cal) - h3ShapeDb(corner, gain, fp);
   return { ...l, corner_hz: corner, target_h3_db: clamp(target, FLUX_H3), calibration_hz: cal };
-}
-
-/** The config with every linked flux layer resolved (the same object when none follows). */
-export function resolveFluxLinks<T extends LayerSettings>(c: T): T {
-  if (!c.layers.some((l) => l.kind === "flux" && followedLowHz(l, c.output_stage) !== null)) return c;
-  return { ...c, layers: c.layers.map((l) => (l.kind === "flux" ? { ...resolveFlux(l, c.output_stage), kind: "flux" as const } : l)) };
 }

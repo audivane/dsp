@@ -2,6 +2,9 @@
 // Usage: npm run build && npm run screenshots:showcase -- <outDir> [--skins light,dark]
 // Add --set readme for the README captures, or --shots app,harmonics to select a subset.
 //
+// For Stems, build with VITE_STEMS=1 and use --set readme --shots stems.
+// Use --dist <path> to preview an isolated Vite build.
+//
 // Every shot runs the real UI against the in-memory mock daemon (no engine,
 // no audio): a split L/R EQ with no overlays, the live (simulated) spectrum,
 // meters, upsampling plots and scripted view selections. Output: PNG files
@@ -41,10 +44,14 @@ const WEBSITE_SHOTS = [
 ];
 
 const README_SHOTS = [
+  { name: "visualizer", view: "visualizer", viewport: [1440, 980], prepare: visualize, settleMs: 7500 },
+  { name: "stems", view: "stems", viewport: [1440, 1190], prepare: async (page) => page.locator(".stems-strips .strip").nth(6).waitFor({ timeout: 5000 }) },
+  { name: "codec", view: "opus", prepare: compareCodecs, viewport: [1200, 800], clip: "section.view", clipTo: ".view .panel:last-child" },
   WEBSITE_SHOTS.find((shot) => shot.name === "app"),
   { name: "upsampling", view: "ups", viewport: [1440, 2000], clip: "section.view", clipTo: ".ups-plots", prepare: customRecommended },
   { name: "upsampling-plots", view: "ups", viewport: [1440, 1100], clip: ".ups-plots", prepare: customRecommended },
-  { name: "harmonics", view: "harmonics", viewport: [1440, 960], prepare: stockTriode },
+  { name: "harmonics", view: "harmonics", viewport: [1440, 1180], prepare: stockTriode },
+  { name: "custom-circuit", view: "harmonics", viewport: [1440, 1500], clip: "section.view", clipTo: ".sp-panel", prepare: customCircuitEditor },
   { name: "harm-analysis", view: "harmonics", viewport: [1440, 1100], clip: ".harm-analysis > .harm-panel-head", clipTo: ".harm-stat-groups", prepare: stockPushPull },
   { name: "harm-output", view: "harmonics", viewport: [1440, 900], clip: ".harm-output-response", prepare: stockPushPull },
   { name: "harm-live", view: "harmonics", viewport: [1440, 900], clip: ".harm-live-spectrum", prepare: stockPushPull },
@@ -52,23 +59,53 @@ const README_SHOTS = [
   { name: "harm-spectrum", view: "harmonics", viewport: [1440, 1000], clip: ".harm-spectrum", prepare: stockPushPull },
   { name: "harm-level", view: "harmonics", viewport: [1440, 900], clip: ".harm-plot-section:has(#harm-sweep-freq)", prepare: stockPushPull },
   { name: "harm-freq", view: "harmonics", viewport: [1440, 900], clip: ".harm-plot-section:has(#harm-sweep-level)", prepare: stockPushPull },
-  { name: "harm-transfer", view: "harmonics", clip: '.miniplot:has(svg[aria-label^="Transfer curve"])', prepare: triodeCurve },
-  { name: "harm-flux", view: "harmonics", clip: 'details:has(> summary:has-text("Gapped output transformer"))', prepare: transformerCore },
-  { name: "harm-sag", view: "harmonics", clip: '.miniplot:has(svg[aria-label^="Input level and the level the curve sees"])', prepare: pushPullSag },
-  { name: "harm-tape", view: "harmonics", clip: '.miniplot:has(svg[aria-label^="Output against input for one cycle"])', prepare: tapeLoop },
-  { name: "stereo-image", view: "crossfeed", viewport: [1200, 880], clip: "section.view", clipTo: ".view .panel", prepare: measuredCrossfeed },
+  { name: "harm-flux", view: "harmonics", clip: ".cws-inspector", prepare: transformerCore },
+  { name: "stereo-image", view: "crossfeed", viewport: [1200, 880], clip: "section.view", clipTo: ".row:has(#xf-right-trim)", prepare: measuredCrossfeed },
   { name: "pitch", view: "pitch", viewport: [1200, 900], clip: "section.view", clipTo: ".view .panel:last-child", prepare: oneSemitone },
-  { name: "blind-test", view: "eq", viewport: [1280, 1250], clip: "section.view", clipTo: ".blind-setup", prepare: compareEq },
+  { name: "blind-test", view: "eq", viewport: [1280, 1250], clip: "section.view", clipTo: ".ab-layout", prepare: compareEq },
 ];
 
 const shotSet = opt("--set", "website");
 if (shotSet !== "website" && shotSet !== "readme") throw new Error(`Unknown screenshot set: ${shotSet}`);
 const selected = opt("--shots", "").split(",").filter(Boolean);
-const shots = (shotSet === "readme" ? README_SHOTS : WEBSITE_SHOTS).filter((shot) => !selected.length || selected.includes(shot.name));
+const shots = (shotSet === "readme" ? README_SHOTS : WEBSITE_SHOTS).filter((shot) => selected.length ? selected.includes(shot.name) : shot.name !== "stems");
 if (shots.length === 0) throw new Error("No matching screenshots");
+
+async function compareCodecs(page) {
+  await page.getByRole("button", { name: "Set fixed 48 kHz" }).click();
+  await page.locator(".view-head .stage-pwr").click();
+  await page.getByLabel("Codec in B").selectOption("lc3");
+}
+
+async function visualize(page) {
+  const panel = page.locator(".viz-live");
+  await panel.getByRole("button", { name: "Both", exact: true }).click();
+  await panel.getByRole("button", { name: "Peak hold", exact: true }).click();
+}
 
 async function stockTriode(page) {
   await loadSystem(page, "Single-ended triode amp");
+  const settingsBtn = page.getByRole("button", { name: "Device settings", exact: true });
+  if (await settingsBtn.getAttribute("aria-expanded") === "true") await settingsBtn.click();
+}
+
+async function customCircuitEditor(page) {
+  await loadSystem(page, "Single-ended triode amp");
+  // Collapse Device settings so the interactive custom schematic fills the view cleanly.
+  const settingsBtn = page.getByRole("button", { name: "Device settings", exact: true });
+  if (await settingsBtn.getAttribute("aria-expanded") === "true") await settingsBtn.click();
+  await page.getByRole("button", { name: "Replace circuit", exact: true }).click();
+  await page.getByRole("button", { name: "OTL headphone amp", exact: true }).click();
+  const apply = page.getByRole("button", { name: "Replace circuit", exact: true });
+  await apply.waitFor();
+  await page.waitForFunction(() => {
+    const btn = Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.trim() === "Replace circuit");
+    return !!btn && !btn.disabled;
+  });
+  await apply.click();
+  await page.locator(".cc-schematic svg").waitFor();
+  const fit = page.locator(".cc-panel").getByRole("button", { name: "Fit", exact: true });
+  if (await fit.isVisible()) await fit.click();
 }
 
 async function stockPushPull(page) {
@@ -77,9 +114,9 @@ async function stockPushPull(page) {
   await page.evaluate(() => {
     const daemon = window.avdspShell.daemon;
     const handle = daemon.handle.bind(daemon);
-    daemon.handle = (method, params) => {
-      const result = handle(method, params);
-      if (method !== "harmonics_live" || result.state !== "playing") return result;
+    daemon.handle = (call) => {
+      const result = handle(call);
+      if (call?.method !== "harmonics_live" || result?.state !== "playing") return result;
       return { ...result, nonlinear_db: result.added_db, nonlinear_spectrum: result.added };
     };
   });
@@ -93,7 +130,7 @@ async function loadSystem(page, name) {
   await page.getByRole("button", { name, exact: true }).click();
   const replace = page.getByRole("button", { name: "Replace", exact: true });
   if (await replace.count()) await replace.click();
-  await page.locator(".sp-grid").getByText(name, { exact: true }).first().waitFor();
+  await page.locator(".sys-btn").filter({ hasText: name }).waitFor();
   await page.locator(".harm-stat-group.sine").waitFor();
 }
 
@@ -101,9 +138,9 @@ async function loadSystem(page, name) {
 // the EQ view with its editor closed.
 async function harmonicsOn(page) {
   const side = page.getByRole("navigation", { name: "Signal path" });
-  await side.locator(".nav-main").filter({ hasText: "Harmonics" }).click();
-  await loadSystem(page, "Class AB solid-state power amp");
-  const power = side.getByRole("button", { name: "Harmonics on", exact: true });
+  await side.locator(".nav-main").filter({ hasText: "Circuit Lab" }).click();
+  await loadSystem(page, "Reference Class AB power amp");
+  const power = side.getByRole("button", { name: "Circuit Lab on", exact: true });
   if (await power.getAttribute("aria-pressed") !== "true") await power.click();
   await page.waitForFunction(() => window.avdsp.getState().config.chain.harmonics?.enabled);
   // The demo starts with only the room correction on in Convolution.
@@ -116,31 +153,12 @@ async function harmonicsOn(page) {
   if (await close.count()) await close.click();
 }
 
-async function openSineExplainer(page) {
-  await page.locator(".approx .harm-explain summary").filter({ hasText: "does to a sine" }).click();
-}
-
-async function triodeCurve(page) {
-  await loadSystem(page, "Single-ended triode amp");
-  await page.getByRole("button", { name: "Approximation", exact: true }).click();
-  await openSineExplainer(page);
-  await page.getByRole("checkbox", { name: "Bend ×10" }).check();
-}
-
 async function transformerCore(page) {
   await loadSystem(page, "Single-ended triode amp, direct coupled");
-  const part = page.locator('details:has(> summary:has-text("Gapped output transformer"))');
-  if (await part.getAttribute("open") === null) await part.locator("summary").click();
-}
-
-async function pushPullSag(page) {
-  await loadSystem(page, "Push-pull tube power amp");
-  await openSineExplainer(page);
-}
-
-async function tapeLoop(page) {
-  await loadSystem(page, "Mastering tape");
-  await openSineExplainer(page);
+  const search = page.locator(".cws-search input");
+  await search.fill("Gapped output transformer");
+  await page.locator('.cws-results [role="option"]').first().click();
+  await page.locator(".cws-inspector").getByText("Gapped output transformer").waitFor();
 }
 
 async function measuredCrossfeed(page) {
@@ -174,14 +192,14 @@ async function customRecommended(page) {
   await page.waitForFunction(() => window.avdsp.getState().config.chain.upsampler.design?.cutoff?.mode === "nyquist_stop");
 }
 
-const server = await preview({ preview: { port: 1432, strictPort: false }, logLevel: "warn" });
+const server = await preview({ build: { outDir: opt("--dist", "dist") }, preview: { port: 1432, strictPort: false }, logLevel: "warn" });
 const url = server.resolvedUrls.local[0];
 const browser = await chromium.launch();
 const errors = [];
 // Each shot gets its own browser context, so shots run in parallel: the
 // settle waits dominate, not CPU. AUDIVANE_CPUS (or the CPU count) sizes the pool.
 const jobs = skins.flatMap((skin) => shots.map((shot) => ({ skin, shot })));
-const poolSize = Math.max(1, Math.min(6, Number(process.env.AUDIVANE_CPUS) || Math.floor(availableParallelism() / 2), jobs.length));
+const poolSize = Math.max(1, Math.min(6, Number(process.env.AUDIVANE_CPUS || process.env.RIGPACE_CPUS) || Math.floor(availableParallelism() / 2), jobs.length));
 async function capture({ skin, shot }) {
   const [w, h] = shot.viewport ?? [1440, 900];
   const ctx = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: scale });
@@ -204,8 +222,12 @@ async function capture({ skin, shot }) {
   const toast = page.locator(".toast").getByRole("button", { name: "Dismiss" }).first();
   // The toast can leave on its own while we click: never wait on it.
   if (await toast.isVisible()) await toast.click({ timeout: 2000 }).catch(() => {});
+  // Keep hover hints from the last scripted click out of the frame.
+  await page.mouse.move(0, 0);
   // Let the simulated meters and spectrum settle.
   await page.waitForTimeout(shot.settleMs ?? 1500);
+  // A completed mock request can post a second toast after the click.
+  await page.locator(".toast").waitFor({ state: "hidden", timeout: 6000 });
   const file = resolve(outDir, `${shot.name}-${skin}.png`);
   if (shot.clipTo) {
     // From the top of `clip` to the bottom of `clipTo` (the view head to the plots).

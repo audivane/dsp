@@ -1,10 +1,11 @@
 //! The RT half of the taps: the two rings, the rate/epoch tags and the post
 //! tap's fold.
 
-use super::grid::{POST_RING_FRAMES, RING_FRAMES};
-use super::worker::{SpectrumShared, SpectrumWorker, run_analyzer};
+use super::grid::{POST_RING_FRAMES, RING_FRAMES, SOURCE_RING_FRAMES};
+use super::tuning::TuningShared;
+use super::worker::{AnalyzerRings, SpectrumShared, SpectrumWorker, run_analyzer};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 
 /// One queued sample plus the rate/epoch it was produced at. Tagging each
@@ -172,7 +173,8 @@ fn push_folded<T: Copy>(
     }
 }
 
-/// RT half: producers for the two taps and the shared control words.
+/// RT half: producers for the two display taps and the tuning scan's
+/// source tap, and the shared control words.
 pub struct SpectrumRt {
     pre: rtrb::Producer<TapSample>,
     post: rtrb::Producer<TapSample>,
@@ -182,6 +184,50 @@ pub struct SpectrumRt {
     post_epoch: TapEpoch,
     post_fold: PostFold,
     post_ring_frames: usize,
+    source: SourceTap,
+}
+
+/// The tuning scan's tap: the source frames the DSP path consumes, ahead
+/// of Stems and speed, gated by its own flag (on only while a scan
+/// listens). Its epoch is published even while off, so a finished result
+/// can tell a reset, rate change, gap or measurement happened since.
+pub(super) struct SourceTap {
+    ring: rtrb::Producer<TapSample>,
+    pub(super) enabled: Arc<AtomicBool>,
+    epoch: TapEpoch,
+    pub(super) published: Arc<AtomicU32>,
+}
+
+impl SourceTap {
+    pub(super) fn new(
+        ring: rtrb::Producer<TapSample>,
+        enabled: Arc<AtomicBool>,
+        published: Arc<AtomicU32>,
+    ) -> Self {
+        Self {
+            ring,
+            enabled,
+            epoch: TapEpoch::default(),
+            published,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, samples: &[f32], rate: u32, channels: usize) {
+        let tag = self.epoch.tag(rate);
+        self.published.store(tag.epoch, Ordering::Relaxed);
+        if !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        push_frames(
+            &mut self.ring,
+            &mut self.epoch,
+            rate,
+            channels,
+            samples,
+            |v| v,
+        );
+    }
 }
 
 impl SpectrumRt {
@@ -190,43 +236,59 @@ impl SpectrumRt {
         let channels = channels.max(1);
         let (pre_tx, pre_rx) = rtrb::RingBuffer::<TapSample>::new(RING_FRAMES * channels);
         let (post_tx, post_rx) = rtrb::RingBuffer::<TapSample>::new(POST_RING_FRAMES * channels);
+        let (source_tx, source_rx) =
+            rtrb::RingBuffer::<TapSample>::new(SOURCE_RING_FRAMES * channels);
         let enabled = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(SpectrumShared::new());
+        let tuning = Arc::new(TuningShared::new());
+        let source = SourceTap::new(
+            source_tx,
+            Arc::clone(&tuning.tap_enabled),
+            Arc::clone(&tuning.rt_epoch),
+        );
 
+        let rings = AnalyzerRings {
+            pre: pre_rx,
+            post: post_rx,
+            source: source_rx,
+        };
         let analyzer_enabled = Arc::clone(&enabled);
         let analyzer_shared = Arc::clone(&shared);
+        let analyzer_tuning = Arc::clone(&tuning);
         let analyzer_stop = Arc::clone(&stop);
         let handle = thread::Builder::new()
             .name("audivane-spectrum".into())
             .spawn(move || {
                 run_analyzer(
                     channels,
-                    pre_rx,
-                    post_rx,
+                    rings,
                     analyzer_enabled,
                     analyzer_shared,
+                    analyzer_tuning,
                     analyzer_stop,
                 );
             })?;
 
-        let rt = Self::from_rings(channels, pre_tx, post_tx, Arc::clone(&enabled));
+        let rt = Self::from_rings(channels, pre_tx, post_tx, Arc::clone(&enabled), source);
         Ok((
             rt,
             SpectrumWorker {
                 enabled,
                 shared,
+                tuning,
                 stop,
                 handle: Some(handle),
             },
         ))
     }
 
-    fn from_rings(
+    pub(super) fn from_rings(
         channels: usize,
         pre: rtrb::Producer<TapSample>,
         post: rtrb::Producer<TapSample>,
         enabled: Arc<AtomicBool>,
+        source: SourceTap,
     ) -> Self {
         let channels = channels.max(1);
         let post_ring_frames = post.buffer().capacity() / channels;
@@ -239,7 +301,31 @@ impl SpectrumRt {
             post_epoch: TapEpoch::default(),
             post_fold: PostFold::new(channels),
             post_ring_frames,
+            source,
         }
+    }
+
+    /// Copy the source frames the DSP path consumes this block
+    /// (interleaved `f32`, graph rate: after a planned pull's trim, before
+    /// Stems and speed) for a tuning scan. Off (one atomic store and load)
+    /// unless a scan listens. Never allocates.
+    #[inline]
+    pub fn push_source(&mut self, samples: &[f32], graph_rate: u32) {
+        self.source.push(samples, graph_rate, self.channels);
+    }
+
+    /// Whether a tuning scan listens (the source tap copies).
+    #[inline]
+    pub fn is_tuning(&self) -> bool {
+        self.source.enabled.load(Ordering::Relaxed)
+    }
+
+    /// The source is not what plays as itself for a while (a stream reset,
+    /// a gap, a measurement, another sink): the next source push starts a
+    /// new epoch, which a scan reads as a break.
+    #[inline]
+    pub fn break_source(&mut self) {
+        self.source.epoch.gap = true;
     }
 
     #[inline]

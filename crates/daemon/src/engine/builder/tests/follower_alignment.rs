@@ -38,7 +38,7 @@ impl AlignmentHarness {
         let cfg = &mut self.state.cfg;
         cfg.outputs.followers.push(FollowerConfig::new(device));
         self.state.tee.add_follower(device, cfg).unwrap();
-        self.state.followers.insert_idle(device, cfg, None);
+        self.state.followers.insert_idle(device, cfg);
         self.state.sync_followers(None);
         self.tee.poll_cmds(RATE);
     }
@@ -244,7 +244,7 @@ fn yielding_the_group_commits_an_applied_shrink_and_rearms_both_delays() {
     assert!(h.state.followers.rearm());
     let cfg = &h.state.cfg;
     h.state.tee.add_follower(FOLLOWER, cfg).unwrap();
-    h.state.followers.insert_idle(FOLLOWER, cfg, None);
+    h.state.followers.insert_idle(FOLLOWER, cfg);
     h.state.sync_followers(None);
     h.tee.poll_cmds(RATE);
     h.tick(34);
@@ -437,4 +437,60 @@ fn a_failed_clock_snapshot_keeps_the_latest_state_for_retry() {
         Some(38.0)
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn fewer_master_periods_raise_the_alignment_floor_with_the_same_follower_buffer() {
+    let mut h = AlignmentHarness::new(clocks::ClockStore::in_memory());
+    h.state.cfg.quantum = 256;
+    let period_ms = 256.0 * 1e3 / f64::from(RATE);
+    let expected = |periods| {
+        let lead = follower::master_lead_ms(period_ms, periods);
+        // The default 5 ms follower request rounds to 256 frames at 48 kHz.
+        follower::shrunk_alignment_ms(follower::expected_need_ms(period_ms, 3, lead)).unwrap()
+    };
+    h.state.floor_alignment(0.0);
+    h.tee.poll_cmds(RATE);
+    h.assert_applied(expected(3) as u32);
+
+    let old = h.state.cfg.clone();
+    h.state.cfg.alsa_periods = 2;
+    assert!(builder::follower_paths_differ(&old, &h.state.cfg));
+    h.state.invalidate_follower_need();
+    h.state.floor_alignment(1.0);
+    h.tee.poll_cmds(RATE);
+    h.assert_applied(expected(2) as u32);
+}
+
+#[test]
+fn rounded_down_master_buffer_raises_the_floor_at_the_negotiated_dac_rate() {
+    let mut h = AlignmentHarness::new(clocks::ClockStore::in_memory());
+    h.state.cfg.quantum = 256;
+    h.state.cfg.alsa_periods = 3;
+    h.state.landing.ratio = RateRatio::integer(2);
+    // At 96 kHz ALSA returns 2.25 periods instead of three. After the
+    // wake and late-cycle allowance, 384 DAC frames give 4 ms of lead.
+    h.state.landing.key = Some(NegotiatedKey {
+        graph_rate: RATE,
+        period_out: Some(512),
+        buffer_out: Some(1152),
+        rates: None,
+        refused: Rungs::EMPTY,
+        transient: Rungs::EMPTY,
+        generation: 0,
+        session: 0,
+    });
+    let expected = |lead| {
+        let need = follower::expected_need_ms(256.0 * 1e3 / f64::from(RATE), 3, lead);
+        follower::shrunk_alignment_ms(need).unwrap() as u32
+    };
+    h.state.floor_alignment(0.0);
+    h.tee.poll_cmds(RATE);
+    h.assert_applied(expected(4.0));
+
+    h.state.awaiting_output = true;
+    h.state.landing.key = None;
+    h.state.floor_alignment(1.0);
+    h.tee.poll_cmds(RATE);
+    h.assert_applied(expected(0.0));
 }

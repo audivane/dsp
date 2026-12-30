@@ -19,7 +19,7 @@
 //!
 //! The parts live in `app/`: `shared` (the state every one of them works on),
 //! `hub` (the webview event channel), `commands`, `updates`, `tray`,
-//! `windows`, `osd`, `keys` and `settings`.
+//! `windows`, `osd`, `keys`, `settings` and `phone` (phone control).
 
 const MAIN: &str = "main";
 const POPUP: &str = "popup";
@@ -34,9 +34,11 @@ const OSD_SHOW: Duration = Duration::from_millis(1200);
 const MAIN_CLOSE_WAIT: Duration = Duration::from_millis(500);
 
 mod commands;
+mod files;
 mod hub;
 mod keys;
 mod osd;
+mod phone;
 mod settings;
 mod shared;
 mod tray;
@@ -191,8 +193,18 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .manage(shared.clone())
+        .manage(phone::Phone::default())
+        .manage(std::sync::Arc::new(crate::files::Deck::default()))
         .invoke_handler(tauri::generate_handler![
             commands::daemon_call,
+            files::files_open,
+            files::files_read,
+            files::files_prepare,
+            files::inspect_physical_design,
+            files::files_export,
+            files::files_save_json,
+            files::files_cancel,
+            files::files_close,
             hub::daemon_subscribe,
             hub::meters_ack,
             hub::spectrum_ack,
@@ -208,10 +220,13 @@ pub fn run() {
             updates::appimage_setup,
             updates::appimage_install,
             commands::ir_info,
+            commands::speaker_response,
             commands::overlays_list,
             commands::overlay_save,
             commands::overlay_delete,
             commands::impedance_import,
+            commands::desktop_library,
+            commands::companion_open,
             windows::popup_hide,
             windows::show_main_window,
             osd::osd_show,
@@ -221,13 +236,29 @@ pub fn run() {
             settings::set_autostart,
             windows::main_view_save,
             windows::main_view_load,
-            windows::main_close_ready
+            windows::main_close_ready,
+            phone::phone_status,
+            phone::phone_check,
+            phone::phone_fix,
+            phone::phone_off,
+            phone::phone_pair,
+            phone::phone_pair_cancel,
+            phone::phone_devices,
+            phone::phone_rename,
+            phone::phone_unpair,
+            phone::phone_watch,
+            phone::phone_take_open
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
             if first_run {
                 first_run_defaults(&handle, &settings);
             }
+            shared
+                .tray
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pair_phone = phone::available(&handle);
             // The main window is not in the config's start-up windows
             // (`create: false`): with `--hidden` it is not made at all
             // until it is shown (after a few seconds if no tray comes up).
@@ -331,6 +362,9 @@ pub fn run() {
                 match window.label() {
                     MAIN => {
                         main_gone(app);
+                        app.state::<std::sync::Arc<crate::files::Deck>>()
+                            .close(None);
+                        phone::main_gone(app);
                         relaunch_when_away(app);
                     }
                     label => helper_gone(app, label),

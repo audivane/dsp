@@ -2,12 +2,14 @@
 //! shared headroom.
 
 mod build;
+mod fault;
+mod parallel;
+mod process;
+use parallel::Parallel;
 
-use super::block::{BlockIn, planar_peaks, silence};
-use super::pipeline::{Pipeline, Readiness};
-use super::{Chain, HarmonicsTap, MAX_CHANNELS};
+use super::pipeline::Pipeline;
+use super::{Chain, HarmonicsTap};
 use crate::chain::workers::LanePool;
-use crate::eq::dc_block::DcBlock;
 use crate::harmonics::volume::MatchTrim;
 use crate::harmonics::volume::load_gain::{
     CalibrationRamp, LOAD_GAIN_FALL_S, LOAD_GAIN_RISE_S, LoadCalibration,
@@ -16,26 +18,27 @@ use crate::level::ab_level::AbGains;
 use crate::level::ab_measure::{AbHop, AbHopMeter};
 use crate::level::gain::StereoGainRamp;
 use crate::output::dac_headroom::{DacHeadroom, NeedRamp, SwitchFall};
-use crate::output::dither::{ClipStats, Quantizer};
+use crate::output::dither::Quantizer;
 use crate::output::limiter::{Limiter, PeakNeed};
-use crate::{
-    Stage,
-    math::db::{db_to_lin, lin_to_db},
-};
+use crate::{Stage, math::db::db_to_lin};
 use audivane_protocol::{ChainConfig, RateRatio};
 use std::f64::consts::PI;
 use std::fmt;
 use std::sync::Arc;
 
 /// A fixed-length multichannel delay line used to time-align A/B.
-struct DelayLine {
+pub(super) struct DelayLine {
     len: usize,
     pos: usize,
     buf: Vec<Vec<f64>>,
 }
 
 impl DelayLine {
-    fn new(channels: usize, len: usize) -> Self {
+    pub(super) fn active(&self) -> bool {
+        self.len != 0
+    }
+
+    pub(super) fn new(channels: usize, len: usize) -> Self {
         Self {
             len,
             pos: 0,
@@ -48,7 +51,7 @@ impl DelayLine {
     }
 
     /// Delay every channel in place by exactly `len` frames.
-    fn process(&mut self, chans: &mut [Vec<f64>], frames: usize) {
+    pub(super) fn process(&mut self, chans: &mut [Vec<f64>], frames: usize) {
         if self.len == 0 {
             return;
         }
@@ -65,7 +68,7 @@ impl DelayLine {
         self.pos = (self.pos + frames) % self.len;
     }
 
-    fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         for buf in &mut self.buf {
             buf.fill(0.0);
         }
@@ -385,12 +388,14 @@ impl fmt::Display for Side {
 /// stages are built with A's bits and dither, so B's own settings change its
 /// quantization only.
 pub struct AbChain {
+    faults: fault::Faults,
     channels: usize,
     max_block: usize,
     ratio: RateRatio,
     sample_rate: u32,
     pub(super) a: Pipeline,
     pub(super) b: Pipeline,
+    parallel: Option<Parallel>,
     live_configs: [Arc<ChainConfig>; 2],
     delay_a: DelayLine,
     delay_b: DelayLine,
@@ -480,6 +485,42 @@ struct VolumeSides {
     side: [Option<SideEnd>; 2],
 }
 
+impl VolumeSides {
+    fn update_ends(&mut self, gain: &StereoGainRamp, knob: f64, vol_in: [bool; 2], recover: bool) {
+        // A Harmonics side's end: the caller's gain without the knob
+        // where its stage carries it. Never a boost (as a single
+        // chain's end).
+        for (k, side) in self.side.iter_mut().enumerate() {
+            let Some(side) = side else { continue };
+            let scale = if vol_in[k] {
+                let knob = db_to_lin(knob);
+                if knob.is_finite() && knob > 0.0 {
+                    1.0 / knob
+                } else {
+                    0.0
+                }
+            } else {
+                1.0
+            };
+            let normalize = |t: f64| (t * scale).min(1.0);
+            if recover {
+                side.end = gain.map_levels(normalize);
+            } else {
+                side.end
+                    .set_targets(gain.target().map(normalize), side.primed);
+            }
+            side.primed = true;
+        }
+    }
+
+    fn skip(&mut self, gain: &StereoGainRamp, knob: f64, vol_in: [bool; 2], frames: usize) {
+        self.update_ends(gain, knob, vol_in, true);
+        for side in self.side.iter_mut().flatten() {
+            side.end.advance(frames);
+        }
+    }
+}
+
 struct SideEnd {
     mix: Vec<Vec<f64>>,
     end: crate::level::gain::StereoGainRamp,
@@ -490,15 +531,31 @@ impl AbChain {
     /// [`Chain::attach_workers`] for both sides (one block hands out both
     /// sides' lanes, then waits). Returns whether either side uses them.
     pub fn attach_workers(&mut self, pool: &Arc<LanePool>) -> bool {
-        let a = self.a.split(pool, true);
-        let b = self.b.split(pool, true);
+        if self.parallel.is_some() {
+            return false;
+        }
+        // A/B sides keep a fitted chassis inline.
+        let a = self.a.split(pool, true, false);
+        let b = self.b.split(pool, true, false);
         a || b
+    }
+
+    /// Both sides skip frames if either cannot render. Even a handover
+    /// of A alone must reject history from that gap.
+    pub(super) fn can_inherit_filter_state(&self) -> bool {
+        !self.faults.muted()
+            && !self.parallel.as_ref().is_some_and(Parallel::pending)
+            && self.a.can_inherit_filter_state()
+            && self.b.can_inherit_filter_state()
     }
 
     /// [`Chain::inherit_filter_state`] for a pair: each side from the
     /// playing pair's same side, both sides' convolution state together at
     /// most `max_copy_bytes`. Real-time safe.
     pub fn inherit_filter_state(&mut self, from: &mut AbChain, max_copy_bytes: usize) -> bool {
+        if !self.can_inherit_filter_state() || !from.can_inherit_filter_state() {
+            return false;
+        }
         let copy = self.conv_state_bytes() <= max_copy_bytes;
         let a = self.a.inherit_filter_state(&mut from.a, copy);
         let b = self.b.inherit_filter_state(&mut from.b, copy);
@@ -512,13 +569,17 @@ impl AbChain {
         from: &mut Chain,
         max_copy_bytes: usize,
     ) -> bool {
+        if !self.can_inherit_filter_state() {
+            return false;
+        }
+        let cold = |p: &Pipeline| p.has_conv || p.has_codec_history() || p.speaker.is_some();
         let a = if from.passthrough {
-            !self.a.has_conv
+            !cold(&self.a)
         } else {
             let copy = self.a.conv_bytes <= max_copy_bytes;
             self.a.inherit_filter_state(&mut from.pipeline, copy)
         };
-        a && !self.b.has_conv
+        a && !cold(&self.b)
     }
 
     /// Bytes of convolution state [`Self::inherit_filter_state`] would copy
@@ -544,7 +605,9 @@ impl AbChain {
 
     /// [`Chain::worker_late_blocks`] of both sides together.
     pub fn worker_late_blocks(&self) -> u64 {
-        self.a.late_blocks() + self.b.late_blocks()
+        self.a.late_blocks()
+            + self.b.late_blocks()
+            + self.parallel.as_ref().map_or(0, Parallel::late)
     }
 
     /// The word A's quantizer writes, bits.
@@ -560,7 +623,7 @@ impl AbChain {
     fn side_has_harmonics(&self, side: Side) -> bool {
         match side {
             Side::A => self.a.harm_tap.is_some(),
-            Side::B => self.b.harm_tap.is_some(),
+            Side::B => self.b.harm_tap.is_some() || self.parallel.is_some(),
         }
     }
 
@@ -616,6 +679,9 @@ impl AbChain {
     /// [`Chain::harmonics_tap`] of the side the last block tapped
     /// ([`HarmonicsTap::side`] says which).
     pub fn harmonics_tap(&self) -> Option<HarmonicsTap<'_>> {
+        if self.faults.muted() {
+            return None;
+        }
         self.a
             .harm_tap
             .as_ref()
@@ -837,7 +903,8 @@ impl AbChain {
     /// [`crate::level::ab_measure`]). A new epoch restarts the meter.
     /// Allocation-free.
     pub fn set_measure_epoch(&mut self, epoch: u32) {
-        self.meter.set_epoch(epoch);
+        self.meter
+            .set_epoch(if self.faults.muted() { 0 } else { epoch });
     }
 
     /// The oldest completed measurement hop not yet taken.
@@ -893,22 +960,6 @@ impl AbChain {
         self.sample_rate
     }
 
-    pub fn dc_block_a(&self) -> Option<&DcBlock> {
-        self.a.dc_block.as_ref()
-    }
-
-    pub fn dc_block_a_mut(&mut self) -> Option<&mut DcBlock> {
-        self.a.dc_block.as_mut()
-    }
-
-    pub fn dc_block_b(&self) -> Option<&DcBlock> {
-        self.b.dc_block.as_ref()
-    }
-
-    pub fn dc_block_b_mut(&mut self) -> Option<&mut DcBlock> {
-        self.b.dc_block.as_mut()
-    }
-
     pub fn upsampler_callbacks(&self) -> [crate::upsampling::design::budget::Callback; 2] {
         [self.a.upsampler_callback, self.b.upsampler_callback]
     }
@@ -919,9 +970,10 @@ impl AbChain {
     }
 
     pub fn swap_load(&self) -> f64 {
-        self.a
-            .swap_load
-            .share([self.a.split.is_some(), self.b.split.is_some()])
+        self.a.swap_load.share([
+            self.a.split.is_some(),
+            self.b.split.is_some() || self.parallel.is_some(),
+        ])
     }
 
     pub fn set_callback_load(&mut self, load: super::SwapLoad) {
@@ -931,9 +983,10 @@ impl AbChain {
     pub fn callback_projection(
         &self,
     ) -> (Option<f64>, Option<audivane_protocol::ipc::CpuStage>, bool) {
-        self.a
-            .swap_load
-            .projection([self.a.split.is_some(), self.b.split.is_some()])
+        self.a.swap_load.projection([
+            self.a.split.is_some(),
+            self.b.split.is_some() || self.parallel.is_some(),
+        ])
     }
 
     pub fn set_swap_load(&mut self, load: f64) {
@@ -992,6 +1045,29 @@ impl AbChain {
         self.tail_out
     }
 
+    /// [`Chain::pre_mute_out_frames`] for the slower aligned side, including
+    /// the shared output limiter.
+    pub fn pre_mute_out_frames(&self) -> usize {
+        let history = |p: &Pipeline, pad: &DelayLine| {
+            p.tail_out
+                .saturating_add(p.pre_mute_extra)
+                .saturating_add(pad.len)
+        };
+        history(&self.a, &self.delay_a)
+            .max(history(&self.b, &self.delay_b))
+            .saturating_add(self.limiter.as_ref().map_or(0, Stage::latency_frames))
+    }
+
+    /// Only the side playing ([`Self::current`]) reports its custom
+    /// circuits in status. Real-time safe.
+    pub(super) fn mark_heard(&self) {
+        for (pipeline, side) in [(&self.a, Side::A), (&self.b, Side::B)] {
+            if let Some(counts) = &pipeline.circuit_counts {
+                counts.set_heard(side == self.current);
+            }
+        }
+    }
+
     /// The side being switched to (immediately after `select`, before the
     /// crossfade has finished).
     pub fn current(&self) -> Side {
@@ -1005,528 +1081,9 @@ impl AbChain {
     /// Restarts the over counts ([`Self::overs`]).
     pub fn select(&mut self, side: Side, crossfade_frames: usize) {
         self.current = side;
+        self.mark_heard();
         self.fade.start(side.weight_b(), crossfade_frames);
         self.overs = [0.0; 2];
-    }
-
-    /// `out`: interleaved left-justified i32, at least
-    /// [`Self::output_frames`]`(frames) * channels` samples.
-    pub fn process_f32(&mut self, input: &[f32], out: &mut [i32]) -> ClipStats {
-        let mut unity = StereoGainRamp::unity(self.output_rate());
-        self.process_f32_with_gain(input, out, &mut unity)
-    }
-
-    /// Like [`AbChain::process_f32`], applying `gain` in `f64` immediately
-    /// before the shared limiter and quantizer/dither.
-    pub fn process_f32_with_gain(
-        &mut self,
-        input: &[f32],
-        out: &mut [i32],
-        gain: &mut StereoGainRamp,
-    ) -> ClipStats {
-        self.process_f32_with_gain_tapped(input, out, gain, None)
-    }
-
-    /// Like [`AbChain::process_f32_with_gain`], additionally copying the
-    /// shared pre-quantizer mix into `tap` as interleaved `f32`.
-    pub fn process_f32_with_gain_tapped(
-        &mut self,
-        input: &[f32],
-        out: &mut [i32],
-        gain: &mut StereoGainRamp,
-        tap: Option<&mut [f32]>,
-    ) -> ClipStats {
-        self.process_block_in(BlockIn::F32(input), out, gain, tap)
-    }
-
-    /// Like [`AbChain::process_f32_with_gain_tapped`], from planar `f64`
-    /// input (see [`Chain::process_planar_with_gain_tapped`]; an A/B pair
-    /// has no passthrough shortcut, so the flag only documents the input).
-    pub fn process_planar_with_gain_tapped(
-        &mut self,
-        input: &[&[f64]],
-        out: &mut [i32],
-        gain: &mut StereoGainRamp,
-        tap: Option<&mut [f32]>,
-        transparent: bool,
-    ) -> ClipStats {
-        self.process_block_in(BlockIn::Planar { input, transparent }, out, gain, tap)
-    }
-
-    fn process_block_in(
-        &mut self,
-        input: BlockIn<'_>,
-        out: &mut [i32],
-        gain: &mut StereoGainRamp,
-        tap: Option<&mut [f32]>,
-    ) -> ClipStats {
-        let mut stats = self.process_block(input, out, gain, tap);
-        // Every block of a pair reports its headroom, a silent one too.
-        stats.ab_headroom_db = Some(self.gains.headroom_db);
-        stats
-    }
-
-    fn process_block(
-        &mut self,
-        input: BlockIn<'_>,
-        out: &mut [i32],
-        gain: &mut StereoGainRamp,
-        tap: Option<&mut [f32]>,
-    ) -> ClipStats {
-        let channels = self.channels;
-        let frames = input.frames(channels);
-        assert!(
-            frames <= self.max_block,
-            "{frames} frames is more than the {} frame max_block",
-            self.max_block
-        );
-        let out_frames = self.output_frames(frames);
-        assert!(
-            out.len() >= out_frames * channels,
-            "output buffer too small: {} samples for {out_frames} output frames x {channels}",
-            out.len()
-        );
-        self.a.clear_harmonics_tap();
-        self.b.clear_harmonics_tap();
-        self.route_harmonics_tap();
-        if frames == 0 {
-            return ClipStats::default();
-        }
-
-        let (ready_a, ready_b) = (self.a.ready(), self.b.ready());
-        if ready_a == Readiness::Silent || ready_b == Readiness::Silent {
-            self.a.skip(frames);
-            self.b.skip(frames);
-            return silence(out, out_frames, channels, tap, gain);
-        }
-        if ready_a == Readiness::Recovered || ready_b == Readiness::Recovered {
-            self.reset_to(self.a.pos);
-        }
-
-        if !self.levels.moving()
-            && let Some((db, seconds)) = self.queued_levels.take()
-        {
-            self.start_levels(db, seconds);
-        }
-        let Self {
-            a,
-            b,
-            delay_a,
-            delay_b,
-            mix,
-            weights,
-            quantizer,
-            quantizer_b,
-            discard,
-            limiter,
-            fade,
-            coef_a,
-            coef_b,
-            lvl_a,
-            lvl_b,
-            meter_gain,
-            weights_out,
-            weight_delay,
-            weight_pos,
-            overs,
-            meter,
-            cut,
-            fall,
-            volume_db: last_volume,
-            gains,
-            fixed_cut,
-            knob_db,
-            vol_in,
-            dac_src,
-            vol,
-            levels,
-            level_delays,
-            ..
-        } = self;
-        let vol_in = *vol_in;
-        let dac_src = *dac_src;
-        if !levels.has_played() {
-            reset_level_delays(level_delays, levels.gains());
-        }
-        let trims: [MatchTrim; 2] =
-            std::array::from_fn(|k| levels.match_trim(k, level_delays[k].gains.len()));
-        if knob_db.is_finite() {
-            for (k, side) in [&mut *a, &mut *b].into_iter().enumerate() {
-                side.harm_volume = *knob_db;
-                if vol_in[k] {
-                    side.match_trim = trims[k];
-                }
-            }
-        }
-        let measuring = meter.epoch() != 0;
-        // One virtual DAC headroom for the pair, the output's store: the
-        // need as the pair applies it, and a switch's fall, before the
-        // stages run (a reference count for the block: no allocation).
-        let store = Arc::clone(&a.dac);
-        let learning = a.learning;
-        let now = slots_db(gain.current());
-        match cut.as_mut() {
-            Some(cut) => {
-                cut.sync(&store);
-                fall.start_block(&store, cut.target_db(&now), learning);
-                let need = cut.source_need_db(&now);
-                for (k, side) in [&mut *a, &mut *b].into_iter().enumerate() {
-                    if let Some(s) = side.source.as_mut().filter(|_| dac_src[k]) {
-                        s.need_db = need;
-                        s.excess_db = fall.excess_db();
-                    }
-                }
-            }
-            None => {
-                // The fixed cut at the mix, a Harmonics side's Source cut
-                // on top. Continue from the cut heard on the selected
-                // side, or the active blend during a side fade.
-                let knob = if knob_db.is_finite() { *knob_db } else { 0.0 };
-                let source = [&mut *a, &mut *b].map(|side| match &mut side.source {
-                    Some(s) => {
-                        s.need_db = if s.auto {
-                            store.max_need_db(channels)
-                        } else {
-                            0.0
-                        };
-                        s.excess_db = 0.0;
-                        s.target_db(knob)
-                    }
-                    None => 0.0,
-                });
-                let heard = blended_cut_db(source, fade.value);
-                fall.start_block(&store, gains.headroom_db + heard, learning);
-            }
-        }
-
-        input.load(&mut a.planar, frames, channels);
-        input.load(&mut b.planar, frames, channels);
-        // Both sides' lanes go out before either side's own lane runs; the
-        // workers are checked once, before A's take them. A split stereo
-        // chassis on A solves on the worker in A's finish, so B's lanes
-        // then go out after it: each side gets the worker as it would alone
-        // (the price of the pair adds the sides' worker prices).
-        let idle = a.idle_lanes() | b.idle_lanes();
-        let a_chassis = a.has_chassis_worker();
-        a.start(frames, idle);
-        if !a_chassis {
-            b.start(frames, idle);
-        }
-        let sources = [a.source, b.source];
-        let a_out = a.finish(frames, out_frames);
-        if a_chassis {
-            b.start(frames, idle);
-        }
-        let b_out = b.finish(frames, out_frames);
-        let (Some((a_buf, _)), Some((b_buf, _))) = (a_out, b_out) else {
-            a.complete_feedback_block(frames);
-            b.complete_feedback_block(frames);
-            return silence(out, out_frames, channels, tap, gain);
-        };
-        delay_a.process(a_buf, out_frames);
-        delay_b.process(b_buf, out_frames);
-        let knob = if knob_db.is_finite() { *knob_db } else { 0.0 };
-        // While a measurement runs, each side's loudest sample as it would
-        // play alone ([`measure_sides`]).
-        let mut side_peaks = [0.0; 2];
-
-        // `auto`: each frame's peaks, then the cut at that frame's level
-        // gains and volume (a peek at the volume ramp, which runs after the
-        // mix), recomputed only while something moves.
-        if let Some(cut) = cut.as_mut() {
-            let volume_ramps = gain.is_ramping();
-            let mut volume = *gain;
-            let mut v = slots_db(gain.current());
-            // The need may have snapped and a fall started with the block.
-            let mut dirty = true;
-            for i in 0..out_frames {
-                let w = fade.next();
-                let ([ga, gb], [ca, cb]) =
-                    mix_levels(levels, level_delays, trims, vol_in, i, measuring);
-                let rose = learning && cut.push(a_buf, b_buf, i, (ga, gb), &store);
-                // The frame a rise or a fall ends on still moves the cut.
-                let moving = cut.need.moving() || fall.active();
-                cut.need.advance();
-                fall.advance();
-                if volume_ramps {
-                    v = slots_db(volume.next_frame());
-                }
-                if dirty || rose || moving || volume_ramps {
-                    cut.update(&v, fall.excess_db());
-                    dirty = false;
-                }
-                weights[i] = w;
-                // The shared cut on the plain sides (a Harmonics side
-                // takes it at its Source point).
-                let [a, b] = cut.side_lin;
-                lvl_a[i] = ga * a;
-                lvl_b[i] = gb * b;
-                if measuring {
-                    meter_gain[0][i] = ca * a;
-                    meter_gain[1][i] = cb * b;
-                }
-                coef_a[i] = (1.0 - w) * lvl_a[i];
-                coef_b[i] = w * lvl_b[i];
-            }
-            *last_volume = v;
-            // The cut heard: the plain sides' at the mix, a Harmonics
-            // side's at its Source point (the same need, so the same cut
-            // at a centred balance).
-            let mut heard = if cut.plain[0] || cut.plain[1] {
-                cut.db
-            } else {
-                0.0
-            };
-            for k in 0..2 {
-                if let Some(s) = sources[k].filter(|_| dac_src[k]) {
-                    heard = heard.max(s.heard_db(knob));
-                }
-            }
-            gains.headroom_db = heard;
-            if learning {
-                store.set_heard_db(heard);
-            }
-        } else {
-            let mut excess = db_to_lin(-fall.excess_db());
-            for i in 0..out_frames {
-                let w = fade.next();
-                let ([ga, gb], [ca, cb]) =
-                    mix_levels(levels, level_delays, trims, vol_in, i, measuring);
-                if fall.active() {
-                    fall.advance();
-                    excess = db_to_lin(-fall.excess_db());
-                }
-                weights[i] = w;
-                let cut = *fixed_cut * excess;
-                lvl_a[i] = ga * cut;
-                lvl_b[i] = gb * cut;
-                if measuring {
-                    meter_gain[0][i] = ca * cut;
-                    meter_gain[1][i] = cb * cut;
-                }
-                coef_a[i] = (1.0 - w) * lvl_a[i];
-                coef_b[i] = w * lvl_b[i];
-            }
-            if learning {
-                let source = sources.map(|s| s.map_or(0.0, |s| s.heard_db(knob)));
-                let heard = blended_cut_db(source, fade.value);
-                store.set_heard_db(gains.headroom_db + heard + fall.excess_db());
-            }
-        }
-        let chain_peaks = match vol {
-            None => {
-                if measuring {
-                    side_peaks = measure_sides(
-                        [a_buf, b_buf],
-                        out_frames,
-                        [lvl_a, lvl_b],
-                        *gain,
-                        [None, None],
-                        meter_gain,
-                    );
-                    meter.push_gains(a_buf, b_buf, out_frames, [&meter_gain[0], &meter_gain[1]]);
-                }
-                for (c, dst) in mix.iter_mut().enumerate() {
-                    let ac = &a_buf[c];
-                    let bc = &b_buf[c];
-                    for (i, s) in dst[..out_frames].iter_mut().enumerate() {
-                        *s = coef_a[i] * ac[i] + coef_b[i] * bc[i];
-                    }
-                }
-                let chain_peaks = planar_peaks(mix, out_frames);
-                gain.process_planar(mix, out_frames);
-                chain_peaks
-            }
-            Some(v) => {
-                // A Harmonics side's end: the caller's gain without the knob
-                // where its stage carries it. Never a boost (as a single
-                // chain's end).
-                for (k, side) in v.side.iter_mut().enumerate() {
-                    let Some(side) = side else { continue };
-                    let scale = if vol_in[k] {
-                        let knob = db_to_lin(knob);
-                        if knob.is_finite() && knob > 0.0 {
-                            1.0 / knob
-                        } else {
-                            0.0
-                        }
-                    } else {
-                        1.0
-                    };
-                    let target = gain.target().map(|t| (t * scale).min(1.0));
-                    side.end.set_targets(target, side.primed);
-                    side.primed = true;
-                }
-                for c in 0..channels {
-                    let (ac, bc) = (&a_buf[c], &b_buf[c]);
-                    for i in 0..out_frames {
-                        let (pa, pb) = (coef_a[i] * ac[i], coef_b[i] * bc[i]);
-                        let mut rest = 0.0;
-                        for (k, x) in [(0, pa), (1, pb)] {
-                            match &mut v.side[k] {
-                                Some(side) => side.mix[c][i] = x,
-                                None => rest += x,
-                            }
-                        }
-                        mix[c][i] = rest;
-                    }
-                }
-                if measuring {
-                    side_peaks = measure_sides(
-                        [a_buf, b_buf],
-                        out_frames,
-                        [lvl_a, lvl_b],
-                        *gain,
-                        [0, 1].map(|k| v.side[k].as_ref().map(|s| s.end)),
-                        meter_gain,
-                    );
-                    meter.push_gains(a_buf, b_buf, out_frames, [&meter_gain[0], &meter_gain[1]]);
-                }
-                gain.process_planar(mix, out_frames);
-                for side in v.side.iter_mut().flatten() {
-                    side.end.process_planar(&mut side.mix, out_frames);
-                    for (m, l) in mix.iter_mut().zip(&side.mix) {
-                        for (x, y) in m[..out_frames].iter_mut().zip(&l[..out_frames]) {
-                            *x += y;
-                        }
-                    }
-                }
-                planar_peaks(mix, out_frames)
-            }
-        };
-        let mut block_overs = [0.0; 2];
-        let count = |overs: &mut [f64; 2], w: f64| {
-            overs[0] += 1.0 - w;
-            overs[1] += w;
-        };
-        if let Some(limiter) = limiter {
-            make_chans!(limited, mix, channels, out_frames);
-            // The frame that caused an event entered `age` frames earlier:
-            // in this block, or still in the ring of the previous ones.
-            let len = weight_delay.len();
-            limiter.process_with(limited, |i, age| {
-                let w = if age <= i {
-                    weights[i - age]
-                } else {
-                    weight_delay[(*weight_pos + len - (age - i).min(len)) % len]
-                };
-                count(&mut block_overs, w);
-            });
-        }
-        // The frames leaving the limiter entered it its latency earlier.
-        if weight_delay.is_empty() {
-            weights_out[..out_frames].copy_from_slice(&weights[..out_frames]);
-        } else {
-            for (out, &w) in weights_out[..out_frames]
-                .iter_mut()
-                .zip(&weights[..out_frames])
-            {
-                *out = std::mem::replace(&mut weight_delay[*weight_pos], w);
-                *weight_pos = (*weight_pos + 1) % weight_delay.len();
-            }
-        }
-        make_chans_ref!(inputs, mix, channels, out_frames);
-        if let Some(tap) = tap {
-            assert!(
-                tap.len() >= out_frames * channels,
-                "tap buffer too small: {} samples for {out_frames} frames x {channels}",
-                tap.len()
-            );
-            for i in 0..out_frames {
-                for (ch, chan) in inputs.iter().enumerate() {
-                    tap[i * channels + ch] = chan[i] as f32;
-                }
-            }
-        }
-        let mut stats = match quantizer_b {
-            None => {
-                // One over per clipped frame, whatever the channels.
-                let mut last_clip = usize::MAX;
-                quantizer.process_with(inputs, &mut out[..out_frames * channels], |i| {
-                    if i != last_clip {
-                        last_clip = i;
-                        count(&mut block_overs, weights_out[i]);
-                    }
-                })
-            }
-            Some(quantizer_b) => {
-                // Runs of frames from one quantizer: B's where the frame's B
-                // weight is at least one half. Both quantize every frame;
-                // the other one's frames go to `discard`.
-                let mut stats = ClipStats::default();
-                let mut start = 0;
-                while start < out_frames {
-                    let from_b = weights_out[start] >= 0.5;
-                    let end = weights_out[start..out_frames]
-                        .iter()
-                        .position(|&w| (w >= 0.5) != from_b)
-                        .map_or(out_frames, |n| start + n);
-                    let mut run: [&[f64]; MAX_CHANNELS] = [&[]; MAX_CHANNELS];
-                    for (slot, chan) in run.iter_mut().zip(inputs.iter()) {
-                        *slot = &chan[start..end];
-                    }
-                    let run = &run[..channels];
-                    let (heard, other) = if from_b {
-                        (&mut *quantizer_b, &mut *quantizer)
-                    } else {
-                        (&mut *quantizer, &mut *quantizer_b)
-                    };
-                    let samples = start * channels..end * channels;
-                    let side = usize::from(from_b);
-                    let mut last_clip = usize::MAX;
-                    stats.merge(heard.process_with(run, &mut out[samples.clone()], |i| {
-                        if i != last_clip {
-                            last_clip = i;
-                            block_overs[side] += 1.0;
-                        }
-                    }));
-                    other.process(run, &mut discard[samples]);
-                    start = end;
-                }
-                stats
-            }
-        };
-        overs[0] += block_overs[0];
-        overs[1] += block_overs[1];
-        stats.chain_peak_ch = chain_peaks;
-        stats.ab_overs = block_overs;
-        stats.limiter = limiter.as_mut().map_or(
-            audivane_protocol::LimiterStatus::default(),
-            Limiter::take_status,
-        );
-        // Limiting (the cut is applied before the limiter): a measured
-        // match must not lock on it silently. On either side: the one not
-        // heard would be limited as much when selected.
-        let ceiling = limiter.as_ref().map_or(0.0, Limiter::ceiling_dbfs);
-        if stats.limiter.gain_reduction_db > LIMITED_DB
-            || side_peaks
-                .iter()
-                .any(|&p| lin_to_db(p) - ceiling > LIMITED_DB)
-        {
-            meter.note_block_limited(out_frames);
-        }
-        // The pair's virtual DAC headroom: the cut at the mix and the
-        // output's need.
-        if let Some(cut) = cut.as_mut() {
-            let l = &mut stats.limiter;
-            l.active = true;
-            l.headroom_db = gains.headroom_db;
-            l.learned_db = store.max_need_db(channels);
-            l.events += std::mem::take(&mut cut.events);
-        }
-        // The Harmonics sides' virtual DAC headroom (their Source points).
-        for side in [&mut *a, &mut *b] {
-            if let Some((headroom_db, learned_db, events)) = side.take_source_status() {
-                let l = &mut stats.limiter;
-                l.active = true;
-                l.headroom_db = l.headroom_db.max(headroom_db);
-                l.learned_db = l.learned_db.max(learned_db);
-                l.events += events;
-            }
-        }
-        a.complete_feedback_block(frames);
-        b.complete_feedback_block(frames);
-        stats
     }
 
     /// A new stream: [`Self::reset_to`] at 0, and the virtual DAC headroom
@@ -1539,6 +1096,27 @@ impl AbChain {
     /// [`Self::reset`], continuing the rational frame grid at `pos` (see
     /// [`Chain::reset_to`]).
     pub fn reset_to(&mut self, pos: u64) {
+        self.faults = Default::default();
+        self.reset_pair(pos, false);
+    }
+
+    fn reset_pair(&mut self, pos: u64, recovering: bool) {
+        if let Some((db, seconds)) = self.queued_levels.take() {
+            self.levels.set_levels_db(db, self.level_rate, 2, seconds);
+        }
+        self.levels.settle();
+        self.trim_in_flight = false;
+        reset_level_delays(&mut self.level_delays, self.levels.gains());
+        if recovering {
+            for (k, side) in [&mut self.a, &mut self.b].into_iter().enumerate() {
+                let trim = if self.vol_in[k] {
+                    self.levels.match_trim(k, 0)
+                } else {
+                    MatchTrim::default()
+                };
+                side.prepare_recovery(self.knob_db, trim);
+            }
+        }
         if let Some(limiter) = &mut self.limiter {
             limiter.reset();
         }
@@ -1560,12 +1138,6 @@ impl AbChain {
             cut.update(&self.volume_db, 0.0);
             self.gains.headroom_db = cut.db;
         }
-        if let Some((db, seconds)) = self.queued_levels.take() {
-            self.levels.set_levels_db(db, self.level_rate, 2, seconds);
-        }
-        self.levels.settle();
-        self.trim_in_flight = false;
-        reset_level_delays(&mut self.level_delays, self.levels.gains());
         self.weight_delay.fill(self.current.weight_b());
         self.weight_pos = 0;
     }
@@ -1574,76 +1146,4 @@ impl AbChain {
 fn reset_level_delays(delays: &mut [MatchDelay; 2], [a, b, ca, cb]: [f64; 4]) {
     delays[0].reset(a / ca);
     delays[1].reset(b / cb);
-}
-
-/// The knob has already applied its trim at the correct sample. Keep the
-/// actual trim history for the meter, and apply calibration now on both sides.
-#[inline]
-fn mix_levels(
-    levels: &mut CalibrationRamp<4>,
-    delays: &mut [MatchDelay; 2],
-    trims: [MatchTrim; 2],
-    vol_in: [bool; 2],
-    frame: usize,
-    measuring: bool,
-) -> ([f64; 2], [f64; 2]) {
-    let [a, b, ca, cb] = levels.next_frame();
-    let mut playback = [a, b];
-    let mut meter = [ca, cb];
-    for k in 0..2 {
-        if vol_in[k] {
-            let trim = delays[k].next(trims[k].gain(frame));
-            playback[k] = meter[k];
-            if measuring {
-                meter[k] /= trim.max(f64::MIN_POSITIVE);
-            }
-        }
-    }
-    (playback, meter)
-}
-
-/// Finish each side's meter gain by removing the master volume while
-/// retaining its calibration and headroom. Also return each side's peak
-/// as it would play alone, including volume and level match.
-fn measure_sides(
-    bufs: [&[Vec<f64>]; 2],
-    frames: usize,
-    lvl: [&[f64]; 2],
-    mut volume: StereoGainRamp,
-    mut ends: [Option<StereoGainRamp>; 2],
-    meter_gain: &mut [Vec<f64>; 2],
-) -> [f64; 2] {
-    let mut peaks = [0.0_f64; 2];
-    for i in 0..frames {
-        let vol = volume.next_frame();
-        for k in 0..2 {
-            let (play, applied) = match &mut ends[k] {
-                Some(end) => {
-                    let e = end.next_frame();
-                    (e, e[2] / vol[2])
-                }
-                None => (vol, 1.0),
-            };
-            let g = applied * meter_gain[k][i];
-            meter_gain[k][i] = if g.is_finite() && g > 0.0 { g } else { 1.0 };
-            for (c, chan) in bufs[k].iter().enumerate() {
-                let p = (chan[i] * lvl[k][i] * play[c.min(2)]).abs();
-                if p.is_finite() {
-                    peaks[k] = peaks[k].max(p);
-                }
-            }
-        }
-    }
-    peaks
-}
-
-/// The amplitude-weighted Source cut during a side fade.
-fn blended_cut_db([a, b]: [f64; 2], weight_b: f64) -> f64 {
-    if weight_b == 0.0 || a == b {
-        a
-    } else if weight_b == 1.0 {
-        b
-    } else {
-        -lin_to_db((1.0 - weight_b) * db_to_lin(-a) + weight_b * db_to_lin(-b))
-    }
 }

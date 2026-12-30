@@ -12,9 +12,6 @@ pub const QUIET_LEVEL: f32 = 1e-4;
 /// line's history restarts, ms.
 pub const ALIGN_FADE_MS: f64 = 5.0;
 
-// ---------------------------------------------------------------------------
-// The alignment delay.
-
 /// A delay line of whole source frames in front of the master's stage
 /// (interleaved `f32`, as the processor's blocks).
 ///

@@ -1,5 +1,6 @@
 /** The Chebyshev layers' clip, crossover and load-law editors. */
 
+import { Hint } from "../../components/Hint";
 import type { BiasClass, ChebyshevLayer, ClipDevice, ClipSide, CrossoverLaw, HarmonicsClip, HarmonicsCrossover, HarmonicsLoadLaw } from "../../api/types";
 import { Seg } from "../../components/Seg";
 import { ValueSlider } from "../../components/ValueSlider";
@@ -44,9 +45,9 @@ export function ClipEditor({ index, layer, disabled, edit, end }: { index: numbe
   const blocking = clip.blocking;
   return (
     <div className="harm-tilt">
-      <div className="side-label" title="What the stage does past its curve's edge: with the drive above 0 dB, or when an earlier approximation drives it past full scale. Presets carry curves fitted to their device.">
+      <Hint as="div" className="side-label" text="What the stage does past its curve's edge: with the drive above 0 dB, or when an earlier model drives it past full scale. Presets carry curves fitted to their device.">
         Past the edge
-      </div>
+      </Hint>
       <div className="row">
         <label className="k" htmlFor={`${id}-dev`} title="The device the clipping stands for. Picking one fills in its typical curve (tune it after).">
           Device
@@ -180,7 +181,7 @@ export function LoadLawEditor({ index, layer, disabled, edit, end }: { index: nu
     <div className="harm-tilt">
       <div className="row">
         <span className="k" />
-        <label className="check" title="Use this on the approximation that drives the speaker or headphone. A power stage's distortion depends on the load it drives: a triode or class-A follower distorts less at impedance peaks (bass resonance, treble rise) and more in dips. The curve is driven harder or softer with the output stage's load at each frequency; the frequency response stays the output stage's.">
+        <label className="check" title="Use this on the model that drives the speaker or headphone. A power stage's distortion depends on the load it drives: a triode or class-A follower distorts less at impedance peaks (bass resonance, treble rise) and more in dips. The curve is driven harder or softer with the output stage's load at each frequency; the frequency response stays the output stage's.">
           <input type="checkbox" checked={!!law} disabled={disabled} onChange={(e) => edit((c) => withLoadLaw(c, index, e.target.checked ? { exponent: DEFAULT_LOAD_EXPONENT } : null))} />
           <span>Distortion follows the load</span>
         </label>
@@ -275,7 +276,7 @@ function LoadLawAdvanced({ id, law, disabled, set, end }: { id: string; law: Har
   return (
     <details className="harm-advanced">
       <summary>
-        Advanced: transformer and supply coupling{on.length > 0 && <span className="hint"> · {on.join(", ")}</span>}
+        Advanced: transformer and supply coupling{on.length > 0 && <span className="hint"> / {on.join(", ")}</span>}
       </summary>
       <div className="row">
         <label className="k" htmlFor={`${id}-cutoff`} title="A single-ended tube's cutoff knee moves with the transformer primary's magnetizing current, so low bass into a small primary inductance pushes the tube toward cutoff. 0: off.">

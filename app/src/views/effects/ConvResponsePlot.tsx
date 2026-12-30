@@ -4,14 +4,17 @@
 // 1/N-octave smoothing; series toggle from the legend. Zoomable like the
 // other response plots.
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AbSide, ConvResponse, EngineConfig } from "../../api/types";
 import { convList, deepEqual } from "../../lib/chain";
 import { convSeries, fitRange, seriesShown, seriesValues, type ConvQuantity, type ConvSeries, type ConvSmoothing } from "../../lib/plot/convResponse";
 import { fmtDb, fmtFreq, fmtInt, fmtRate, minus } from "../../lib/format";
 import { sameView, type ViewLimits, type ViewRange } from "../../lib/plot/plotView";
-import { usePersistentHeight } from "../../lib/plot/plotHeight";
-import { errorText, store, useApp } from "../../store/store";
+import { clampPlotHeight, usePersistentHeight, type PersistentHeightState } from "../../lib/plot/plotHeight";
+import { useLayoutClass, type LayoutClass } from "../../lib/layoutClass";
+import { useCoarsePointer } from "../../lib/touch/zoomTools";
+import { errorText } from "../../store/shared";
+import { store, useApp } from "../../store/store";
 import { Seg } from "../../components/Seg";
 import { ResizeHandle } from "../../components/ResizeHandle";
 import { cssVar } from "../../theme";
@@ -26,6 +29,34 @@ const ITEM_COLOURS = [0, 1, 3, 4, 6, 8, 9].map((i) => BAND_COLORS[i]);
 const colourOf = (c: string) => (c.startsWith("var(") ? cssVar(c.slice(4, -1)) : c);
 
 const HEIGHT_KEY = "avdsp-conv-response-height";
+const DEFAULT_HEIGHT = 300;
+/** The tallest the plot starts in the compact layout, px. */
+const COMPACT_MAX_HEIGHT = 260;
+
+/**
+ * The plot height to use: the saved one in the wide layout; below it a
+ * session-only copy (from the saved height, at most `COMPACT_MAX_HEIGHT` in
+ * compact) whose grip, steps and reset never write the saved height. It
+ * starts again on a change of layout.
+ */
+function useLayoutHeight(saved: PersistentHeightState, layout: LayoutClass): PersistentHeightState {
+  const start = () => (layout === "compact" ? Math.min(saved.height ?? DEFAULT_HEIGHT, COMPACT_MAX_HEIGHT) : saved.height);
+  const [local, setLocal] = useState<number | null>(start);
+  useEffect(() => {
+    setLocal(start());
+    // Only a change of layout starts it again, not the saved height.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [layout]);
+  const { minHeight, maxHeight, defaultHeight } = saved;
+  const set = useCallback((next: number) => setLocal(clampPlotHeight(next, minHeight, maxHeight)), [minHeight, maxHeight]);
+  const step = useCallback(
+    (delta: number, fallback?: number) => setLocal((prev) => clampPlotHeight((prev ?? fallback ?? defaultHeight ?? minHeight) + delta, minHeight, maxHeight)),
+    [minHeight, maxHeight, defaultHeight],
+  );
+  const reset = useCallback(() => setLocal(layout === "compact" ? Math.min(defaultHeight ?? DEFAULT_HEIGHT, COMPACT_MAX_HEIGHT) : defaultHeight), [layout, defaultHeight]);
+  if (layout === "wide") return saved;
+  return { height: local, minHeight, maxHeight, defaultHeight, setHeight: set, commitHeight: set, stepHeight: step, resetHeight: reset };
+}
 const PREFS_KEY = "avdsp-conv-response";
 
 interface Prefs {
@@ -126,7 +157,12 @@ export function ConvResponsePanel({ target, setTarget, data, error }: { target: 
   };
   const { quantity, smoothing, toggled } = prefs;
   const [userView, setUserView] = useState<ViewRange | null>(null);
-  const size = usePersistentHeight({ storageKey: HEIGHT_KEY, defaultHeight: 300, minHeight: 160, maxHeight: 900 });
+  const savedSize = usePersistentHeight({ storageKey: HEIGHT_KEY, defaultHeight: DEFAULT_HEIGHT, minHeight: 160, maxHeight: 900 });
+  // Compact and medium: a height of this session only, and no grip for a finger.
+  const layout = useLayoutClass();
+  const size = useLayoutHeight(savedSize, layout);
+  const coarse = useCoarsePointer();
+  const grip = layout === "wide" || !coarse;
   const targets = convTargets(cfg);
   const targetKey = target.side === "b" ? "b" : target.device ? `f:${target.device}` : "a";
   // A follower removed or side B gone: back to the main chain.
@@ -228,7 +264,7 @@ export function ConvResponsePanel({ target, setTarget, data, error }: { target: 
     const first = list[0]?.values[k] ?? null;
     const parts = list.slice(0, 4).map((s) => `${s.label} ${fmtV(s.values[k])}`);
     if (list.length > 4) parts.push(`+${list.length - 4}`);
-    return { x: freqs[k] ?? x, y: first !== null && !(quantity === "mag" && first <= -199) ? first : null, text: `${fmtHz(freqs[k] ?? x)}  ${parts.join(" · ")}` };
+    return { x: freqs[k] ?? x, y: first !== null && !(quantity === "mag" && first <= -199) ? first : null, text: `${fmtHz(freqs[k] ?? x)}  ${parts.join(" / ")}` };
   };
 
   const toggle = (s: ConvSeries) => setPrefs({ toggled: { ...toggled, [s.key]: !seriesShown(s, toggled) } });
@@ -239,7 +275,7 @@ export function ConvResponsePanel({ target, setTarget, data, error }: { target: 
         <span className="k harm-graph-title" title="What the enabled filters do, from the files the engine plays at the current graph rate (resampled, every gain applied). Combined: all enabled filters in series per output; a matrix output sums its inputs.">
           Frequency response
         </span>
-        <span className="hint">{data ? `at ${fmtRate(data.rate_hz)} · combined ${fmtInt(data.combined_taps)} taps` : ""}</span>
+        <span className="hint">{data ? `at ${fmtRate(data.rate_hz)} / combined ${fmtInt(data.combined_taps)} taps` : ""}</span>
         <div className="spacer" />
         {targets.length > 1 && (
           <Seg<string>
@@ -277,13 +313,12 @@ export function ConvResponsePanel({ target, setTarget, data, error }: { target: 
         />
       </div>
       {error && <div className="notice warn">Response unavailable: {error}</div>}
-      {data && data.items.length === 0 && <p className="lede">No filters on: the convolution passes the sound unchanged.</p>}
       {data && data.items.length > 0 && (
         <>
           <ZoomPlot
             ariaLabel="Frequency response of the convolution"
             className="ups-canvas-wrap"
-            style={{ height: size.height ?? 300 }}
+            style={{ height: size.height ?? DEFAULT_HEIGHT }}
             scale="log"
             view={view}
             home={home}
@@ -300,16 +335,18 @@ export function ConvResponsePanel({ target, setTarget, data, error }: { target: 
             yTick={(v, step) => minus(v.toFixed(step < 1 ? (step < 0.1 ? 2 : 1) : 0))}
             pad={{ l: 52, r: 14, t: 24, b: 26 }}
           />
-          <ResizeHandle
-            label="Resize the response plot"
-            value={size.height}
-            min={size.minHeight}
-            max={size.maxHeight}
-            onChange={size.setHeight}
-            onCommit={size.commitHeight}
-            onStep={size.stepHeight}
-            onReset={size.resetHeight}
-          />
+          {grip && (
+            <ResizeHandle
+              label="Resize the response plot"
+              value={size.height}
+              min={size.minHeight}
+              max={size.maxHeight}
+              onChange={size.setHeight}
+              onCommit={size.commitHeight}
+              onStep={size.stepHeight}
+              onReset={size.resetHeight}
+            />
+          )}
           <div className="legend mp-legend">
             {legend.map(({ s, colour }) => (
               <button key={s.key} type="button" className="legend-toggle" aria-pressed={seriesShown(s, toggled)} title={seriesShown(s, toggled) ? `Hide ${s.label}` : `Show ${s.label}`} onClick={() => toggle(s)}>
@@ -318,7 +355,7 @@ export function ConvResponsePanel({ target, setTarget, data, error }: { target: 
               </button>
             ))}
           </div>
-          <p className="harm-plot-help">click a name to show or hide its curve · drag to zoom, ctrl-drag to pan · double-click to reset</p>
+          <p className="harm-plot-help">click a name to show or hide its curve / drag to zoom, ctrl-drag to pan / double-click to reset</p>
         </>
       )}
     </div>

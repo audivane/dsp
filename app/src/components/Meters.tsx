@@ -6,6 +6,10 @@ import { useApp } from "../store/store";
 import { cssVar } from "../theme";
 import { canvasScale, onCanvasScaleChange } from "../lib/plot/canvasScale";
 import { liveFrameDue } from "../lib/plot/frameCap";
+import { useLayoutClass } from "../lib/layoutClass";
+import { Hint } from "./Hint";
+
+const GR_TIP = "Limiter gain reduction in dB over the last meter window: how far the limiter is pulling the level down (0 = not limiting). Open the Limiter view for the meter.";
 
 const FLOOR = -60;
 const HOLD_MS = 1500;
@@ -271,6 +275,7 @@ export function Meters() {
   const limiterOnRef = useRef(limiterOn);
   limiterOnRef.current = limiterOn;
   const chanNames = ["Left", "Right"] as const;
+  const narrow = useLayoutClass() !== "wide";
   return (
     <div className="meters">
       <canvas ref={canvas} role="img" aria-label="Output level, left and right" />
@@ -288,14 +293,19 @@ export function Meters() {
       >
         {"chain -"}
       </span>
-      <span
-        className="gr-mini mono idle"
-        ref={gr}
-        hidden
-        title="Limiter gain reduction in dB over the last meter window: how far the limiter is pulling the level down (0 = not limiting). Open the Limiter view for the meter."
-      >
-        GR 0.0
-      </span>
+      {narrow ? (
+        // Compact and medium: the status sheet shows it, with its help on a tap.
+        // The frame loop writes the inner span; the wrapper shows only with it.
+        <Hint className="gr-hint" text={GR_TIP} name="About GR">
+          <span className="gr-mini mono idle" ref={gr} hidden>
+            GR 0.0
+          </span>
+        </Hint>
+      ) : (
+        <span className="gr-mini mono idle" ref={gr} hidden title={GR_TIP}>
+          GR 0.0
+        </span>
+      )}
       <div className="clip-leds" role="group" aria-label="Channel clip indicators">
         {([0, 1] as const).map((i) => {
           const count = clips[i];

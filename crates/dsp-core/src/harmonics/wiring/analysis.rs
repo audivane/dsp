@@ -4,6 +4,7 @@ use super::{Path, WiringTrace, empty, fit_config};
 use crate::harmonics::circuit::CircuitStage;
 use crate::harmonics::{Harmonics, HarmonicsError, ReadoutSweeps};
 use crate::math::db::db_to_lin;
+use audivane_protocol::ipc::{CustomCircuitReadout, CustomSignedPoint, CustomSolverCounts};
 use audivane_protocol::{
     HarmonicsApproximation, HarmonicsCircuitModel, HarmonicsConfig, HarmonicsDevice,
     HarmonicsDeviceKind, HarmonicsLayer, HarmonicsModelKind, LoadRef,
@@ -147,13 +148,35 @@ pub fn wiring_readout(
     let resting = has_dynamics
         .then(|| Harmonics::try_new(&rest, rate, 1))
         .transpose()?;
-    let measure = |stage: &Harmonics, tones: &[(f64, f64)]| {
-        crate::harmonics::circuit::par_map(tones.len(), |i| {
-            let (hz, level) = tones[i];
+    // Every grid's tones in one batch on the worker threads, the longest
+    // first, so no grid waits on another's slowest tone.
+    let measure = |grids: &[(&Harmonics, &[(f64, f64)])]| {
+        let jobs: Vec<(&Harmonics, f64, f64)> = grids
+            .iter()
+            .flat_map(|&(stage, tones)| tones.iter().map(move |&(hz, level)| (stage, hz, level)))
+            .collect();
+        let mut order: Vec<usize> = (0..jobs.len()).collect();
+        order.sort_by(|&a, &b| {
+            crate::harmonics::circuit::readout::tone_seconds(jobs[b].1)
+                .total_cmp(&crate::harmonics::circuit::readout::tone_seconds(jobs[a].1))
+        });
+        let measured = crate::harmonics::circuit::par_map(order.len(), |k| {
+            let (stage, hz, level) = jobs[order[k]];
             let amp = db_to_lin(level);
             let h = crate::harmonics::circuit::readout::mixed_tone(stage, rate, hz, amp);
-            crate::harmonics::spectrum_point(level, hz, amp, &h, &[], rate)
-        })
+            h.point(level, hz, amp, rate)
+        });
+        let mut points: Vec<_> = (0..jobs.len()).map(|_| None).collect();
+        for (k, point) in order.into_iter().zip(measured) {
+            points[k] = Some(point);
+        }
+        let mut points = points
+            .into_iter()
+            .map(|p| p.expect("every tone is measured"));
+        grids
+            .iter()
+            .map(|(_, tones)| points.by_ref().take(tones.len()).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
     };
     let tones: Vec<_> = READOUT_LEVELS_DBFS
         .into_iter()
@@ -180,22 +203,29 @@ pub fn wiring_readout(
         }
     }
     let reference = resting.as_ref().unwrap_or(&stage);
-    let under_load = || {
-        if has_dynamics {
-            measure(&stage, &level_tones)
-        } else {
-            Vec::new()
-        }
+    let no_tones: &[(f64, f64)] = &[];
+    let load_tones = if has_dynamics {
+        &level_tones[..]
+    } else {
+        no_tones
     };
     // The sliders only select tones. All fixed measurements belong to
     // the same wiring and rate, and the loaded sweep follows the level grid.
     if let Some((level_changed, freq_changed, mut data)) = previous {
+        let pick = |changed: bool, tones| if changed { tones } else { no_tones };
+        let [sweep, under_load, freq_sweep]: [Vec<_>; 3] = measure(&[
+            (reference, pick(level_changed, &level_tones[..])),
+            (&stage, pick(level_changed, load_tones)),
+            (reference, pick(freq_changed, &freq_tones[..])),
+        ])
+        .try_into()
+        .expect("three grids");
         if level_changed {
-            data.sweep = measure(reference, &level_tones);
-            data.under_load = under_load();
+            data.sweep = sweep;
+            data.under_load = under_load;
         }
         if freq_changed {
-            data.freq_sweep = measure(reference, &freq_tones);
+            data.freq_sweep = freq_sweep;
         }
         return save(data);
     }
@@ -273,23 +303,45 @@ pub fn wiring_readout(
             }
         }
     }
-    let points = measure(reference, &tones);
-    let sweep = measure(reference, &level_tones);
-    let freq_sweep = measure(reference, &freq_tones);
-    let under_load = under_load();
-    let quiet = crate::harmonics::circuit::readout::mixed_tone(&stage, rate, 1_000.0, 0.001);
+    // The tones on the worker threads; the level change, the aliasing,
+    // the quiet tone and the clip probe beside them.
+    let (grids, quiet, level_vs_off_db, aliasing, clip) = std::thread::scope(|scope| {
+        let level = scope.spawn(|| Harmonics::small_signal_loudness_db_at(config, rate));
+        let aliasing = scope.spawn(|| {
+            crate::harmonics::readouts::alias::measure(&empty(config.enabled, false), &stage, rate)
+        });
+        let clip = scope.spawn(|| super::clip_readout::measure(&path, rate));
+        let quiet = scope
+            .spawn(|| crate::harmonics::circuit::readout::mixed_tone(&stage, rate, 1_000.0, 0.001));
+        let grids = measure(&[
+            (reference, &tones[..]),
+            (reference, &level_tones[..]),
+            (reference, &freq_tones[..]),
+            (&stage, load_tones),
+        ]);
+        fn join<T>(h: std::thread::ScopedJoinHandle<'_, T>) -> T {
+            h.join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        }
+        (grids, join(quiet), join(level), join(aliasing), join(clip))
+    });
+    let (level_vs_off_db, level_failure) = match level_vs_off_db {
+        Ok(level) => (level, None),
+        Err(e) => (0.0, Some(e.to_string())),
+    };
+    let [points, sweep, freq_sweep, under_load]: [Vec<_>; 4] =
+        grids.try_into().expect("four grids");
+    let (amp_clip_db, clip_probe, amp_protection_db) = clip;
     let readout = HarmonicsReadout {
+        level_failure,
+        small_signal_failure: quiet.failure,
         rate_hz: rate,
         solver_rate_hz: stage.last_circuit().map(CircuitStage::circuit_rate),
-        level_vs_off_db: Harmonics::small_signal_loudness_db_at(config, rate)?,
+        level_vs_off_db,
         peak_gain_db: stage.peak_gain_db(),
-        small_signal_gain_db: crate::math::db::lin_to_db(quiet[1].norm() * 1_000.0)
+        small_signal_gain_db: crate::math::db::lin_to_db(quiet.h[1].norm() * 1_000.0)
             .max(crate::harmonics::READOUT_FLOOR_DB),
-        aliasing: crate::harmonics::readouts::alias::measure(
-            &empty(config.enabled, false),
-            &stage,
-            rate,
-        ),
+        aliasing,
         below_clean_rate,
         bias_limited: stage
             .series
@@ -314,16 +366,154 @@ pub fn wiring_readout(
         output_stage,
         circuit_load,
         drive_follow: None,
-        amp_protection_db: stage.amp_protection_db(),
+        amp_protection_db,
         // Cached by path apart from the readout: moving the volume or a
         // sweep never runs the clip sweep again.
-        amp_clip_db: stage.measure_amp_clip_db(),
+        amp_clip_db,
+        clip_probe,
+        custom_circuits: custom_readouts(config, &path, rate)?,
+        stale: false,
     };
     save(readout)
 }
 
+/// Custom circuit readouts kept, by path, rate and device: a live edit
+/// coming back to a revision reads it again at once.
+const CUSTOM_READOUTS: usize = 16;
+
+/// Each active custom circuit of `path` read at its output jack
+/// ([`CustomCircuitReadout`]): the path traced up to the device, the
+/// readout points through playback's own path, the signed harmonics and
+/// the solver's counts over them. Cached by the path (the circuit's values
+/// and load included) and rate.
+fn custom_readouts(
+    config: &HarmonicsConfig,
+    path: &Path,
+    rate: f64,
+) -> Result<Vec<CustomCircuitReadout>, HarmonicsError> {
+    use crate::harmonics::circuit::custom::{self, play};
+    use crate::harmonics::readouts::{READOUT_FREQS_HZ, READOUT_LEVELS_DBFS};
+    use std::sync::Mutex;
+    type Kept = Vec<(String, CustomCircuitReadout)>;
+    static KEPT: Mutex<Kept> = Mutex::new(Vec::new());
+    let mut out = Vec::new();
+    if !config.enabled {
+        return Ok(out);
+    }
+    for i in 1..path.order.len() - 1 {
+        let device = path.device(i);
+        let Some(circuit) = device.active_circuit() else {
+            continue;
+        };
+        let audivane_protocol::CircuitModel::Custom(stored) = &circuit.model else {
+            continue;
+        };
+        let key = format!("{config:?}|{rate}|{}", device.id);
+        let hit = KEPT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, r)| r.clone());
+        if let Some(hit) = hit {
+            out.push(hit);
+            continue;
+        }
+        let named = |e: String| HarmonicsError::Circuit(format!("device {:?}: {e}", device.id));
+        let (downstream, _) = path.termination(i);
+        let deck = super::custom_deck(device, stored).map_err(named)?;
+        let load = custom::terminal_load(&downstream).map_err(named)?;
+        let solver = custom::solver_rate(rate, circuit.solver_rate).map_err(named)?;
+        let ready = play::verdict(&deck, &load, solver).map_err(named)?;
+        let traced = Harmonics::trace_wiring(config, rate, &device.id, false)?;
+        let tones: Vec<(f64, f64)> = READOUT_LEVELS_DBFS
+            .into_iter()
+            .flat_map(|level| READOUT_FREQS_HZ.map(|hz| (hz, level)))
+            .collect();
+        let runs = crate::harmonics::circuit::par_map(tones.len(), |k| {
+            let (hz, level) = tones[k];
+            crate::harmonics::circuit::readout::custom_tone(&traced, rate, hz, db_to_lin(level))
+        });
+        let mut solver_counts = CustomSolverCounts::default();
+        let mut evals = 0u64;
+        let mut signed = Vec::with_capacity(tones.len());
+        let mut bounded_ticks = 0u64;
+        let mut attenuation = 0.0f64;
+        for (&(hz, level), (h, stats, (ticks, db))) in tones.iter().zip(&runs) {
+            bounded_ticks += ticks;
+            attenuation = attenuation.max(*db);
+            signed.push(CustomSignedPoint {
+                input_dbfs: level,
+                freq_hz: hz,
+                failure: h.failure.clone(),
+                signed: if h.failure.is_none() {
+                    signed_harmonics(&h.h)
+                } else {
+                    Default::default()
+                },
+            });
+            solver_counts.full += stats.full;
+            solver_counts.halves += stats.halves;
+            solver_counts.failed += stats.failed;
+            solver_counts.skipped += stats.skipped;
+            solver_counts.faults += stats.resets;
+            solver_counts.max_evals = solver_counts
+                .max_evals
+                .max(u32::try_from(stats.max_iter).unwrap_or(u32::MAX));
+            evals += stats.iters;
+        }
+        let ticks = solver_counts.full
+            + solver_counts.halves
+            + solver_counts.failed
+            + solver_counts.skipped;
+        solver_counts.mean_evals = evals as f64 / ticks.max(1) as f64;
+        let readout = CustomCircuitReadout {
+            device: device.id.clone(),
+            solver_rate_hz: solver,
+            ceiling_v: ready.ceiling,
+            rest_v: ready.admitted.compiled.rest_out,
+            signed,
+            solver: solver_counts,
+            bounded_ticks: deck.bounded().then_some(bounded_ticks),
+            peak_attenuation_db: deck.bounded().then_some(attenuation),
+            internal_meters: play::STOCK_METERS_UNAVAILABLE.into(),
+        };
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        kept.retain(|(k, _)| *k != key);
+        if kept.len() >= CUSTOM_READOUTS {
+            kept.remove(0);
+        }
+        kept.push((key, readout.clone()));
+        out.push(readout);
+    }
+    Ok(out)
+}
+
+/// H2..=H15 of `h` (`[DC, H1, ..]`) relative to H1, signed: each order's
+/// part in phase with H1's phase times the order.
+fn signed_harmonics(
+    h: &crate::harmonics::ToneSpectrum,
+) -> [f64; audivane_protocol::HARMONICS_READOUT_ORDERS] {
+    let mut out = [0.0; audivane_protocol::HARMONICS_READOUT_ORDERS];
+    let h1 = h[1];
+    let level = h1.norm();
+    if !(level.is_finite() && level > 0.0) {
+        return out;
+    }
+    let unit = h1 / level;
+    for (k, slot) in out.iter_mut().enumerate() {
+        let order = k + 2;
+        let Some(&hk) = h.get(order) else {
+            break;
+        };
+        *slot = (hk * unit.conj().powu(order as u32)).re / level;
+    }
+    out
+}
+
 /// Playback termination and calibration for an isolated device.
 pub(in crate::harmonics) struct FitWiring<'a> {
+    pub admission_cancel: Option<&'a std::sync::atomic::AtomicBool>,
     path: Path<'a>,
     position: usize,
     pub device: &'a HarmonicsDevice,
@@ -357,7 +547,8 @@ impl<'a> FitWiring<'a> {
                 .is_some_and(|next| circuit.can_couple_to(next));
         // The circuit's own input gain decides it, whichever model plays.
         let coupled_to_previous = path.knob != Some(i)
-            && path.input_db_with(i, HarmonicsModelKind::Circuit) == 0.0
+            && path.trim_at(i) == 0.0
+            && amp.input_gain_db == 0.0
             && path.series_after[i - 1] == 0.0
             && path
                 .device(i - 1)
@@ -371,6 +562,7 @@ impl<'a> FitWiring<'a> {
             None
         };
         Ok(Self {
+            admission_cancel: None,
             device,
             circuit,
             load,
@@ -434,7 +626,10 @@ impl<'a> FitWiring<'a> {
     /// measured from that device's own circuit (and added to saved fits by
     /// migration), so it never makes a fit after it look stale.
     pub fn drive_key(&self) -> serde_json::Value {
-        serde_json::json!((
+        let trim = self.path.trim_at(self.position);
+        // Keep existing fully open fit keys. At partial travel, the pot
+        // response depends on trim even when the combined gain is unchanged.
+        let mut key = serde_json::json!((
             &self.path.config.volume_position,
             self.path.config.amp_gain,
             self.path
@@ -458,7 +653,11 @@ impl<'a> FitWiring<'a> {
                     device
                 })
                 .collect::<Vec<_>>(),
-        ))
+        ));
+        if trim != 0.0 {
+            key.as_array_mut().unwrap().push(serde_json::json!(trim));
+        }
+        key
     }
 
     /// Certify the actual source-to-load chain with this model selected.
@@ -487,14 +686,18 @@ impl<'a> FitWiring<'a> {
     }
 
     pub fn reference(&self, load: Option<LoadRef>, rate: f64) -> Result<Harmonics, HarmonicsError> {
-        Harmonics::wired_circuit(
+        let mut reference = Harmonics::wired_circuit(
             self.device,
             self.circuit,
             None,
             load.map_or_else(|| (self.load.clone(), self.pad), |load| (load, 1.0)),
             rate,
             self.channels(),
-        )
+            false,
+            self.admission_cancel,
+        )?;
+        reference.for_each_circuit_mut(&mut super::CircuitStage::detach_custom_latch);
+        Ok(reference)
     }
 
     pub fn approximation(
@@ -516,5 +719,47 @@ impl<'a> FitWiring<'a> {
                 Ok(prefix.input_reach_db(self.device))
             },
         )
+    }
+}
+
+#[cfg(all(test, feature = "qualification"))]
+mod readout_tests {
+    use super::*;
+
+    use crate::harmonics::circuit::custom::{fixtures, install, wire_from_deck};
+    /// The stock line stage system with its amplifier playing the trimmed
+    /// tube output stage on an `r2` ohm plate resistor.
+    fn config(r2: f64) -> HarmonicsConfig {
+        let mut config = audivane_protocol::harmonics_system("tube_output_stage")
+            .unwrap()
+            .to_config();
+        let deck = fixtures::trimmed_output_stage(r2, 1e-9).unwrap();
+        let (circuit, jacks) = wire_from_deck(&deck).unwrap();
+        let device = config
+            .devices
+            .iter_mut()
+            .find(|d| d.id == "line_stage")
+            .unwrap();
+        install(device, circuit, &jacks).unwrap();
+        config
+    }
+
+    #[test]
+    fn custom_fit_plays_without_solver() {
+        let mut graph = config(22e3);
+        let fit = crate::harmonics::fit::fit_circuit(&graph, "line_stage", |_| {}).unwrap();
+        let device = graph
+            .devices
+            .iter_mut()
+            .find(|d| d.id == "line_stage")
+            .unwrap();
+        let HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind else {
+            unreachable!()
+        };
+        amp.approximation = Some(fit.approximation);
+        amp.active_model = HarmonicsModelKind::Approximation;
+        assert!(super::super::custom_admissions(&graph).is_empty());
+        let stage = Harmonics::build_wiring(&graph, 48_000.0, 2, true).unwrap();
+        assert!(stage.last_circuit().is_none());
     }
 }

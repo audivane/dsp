@@ -77,6 +77,7 @@ export const abMethods = {
   abMeasureLock(offset: number, seconds: number) {
     this.abMeasureEnd(null);
     if (this.config.ab) this.config.ab.level = { mode: "measured", offset_db: Math.round(offset * 100) / 100, seconds: Math.round(seconds * 10) / 10 };
+    this.music?.applyLevel(this.config.ab);
     this.emitConfig();
   },
   /** One control-plane tick: 2 s more of contributing audio. */
@@ -109,6 +110,7 @@ export const abMethods = {
   },
   /** Never boost: the louder side is cut (no shared headroom in the mock). */
   abStatus(): AbStatus {
+    if (this.music && this.config.ab) return this.musicAbStatus()!;
     const o = this.abOffset();
     const gain_a_db = Math.min(0, -o);
     if (!this.config.ab) this.abBlind = false;

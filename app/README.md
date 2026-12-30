@@ -18,6 +18,18 @@ app/
   scripts/             Type generation, screenshots and showcase captures
 ```
 
+## Desktop file playback
+
+See [Files](../docs/desktop-files.md) for routing and format limits.
+`src-tauri/src/files` owns decoded audio, codec preparation and offline
+delivery. Only the main window can call the file commands. The daemon's
+existing configuration is read once per DSP job. No new daemon RPCs are
+needed. `src/views/files` owns streaming playback and prepared trials.
+
+Run `npm run test:files` with Playwright Chromium installed for the muted
+desktop workflow using a synthetic command adapter. Native tests in
+`cargo nextest run -p audivane-dsp-ui` exercise FFmpeg when available.
+
 ## Browser development (mock daemon)
 
 ```sh
@@ -31,7 +43,29 @@ config, presets, streams, devices, A/B, volume and 30 Hz meters with daemon
 protocol semantics (including `BAD_STATE` on preset name conflicts, EQ-only
 imports, device capabilities and volume validation). In the browser console,
 `window.avdsp` exposes the store and `window.avdspShell` exposes the mock
-desktop shell.
+desktop shell. The demo build (`VITE_DSP_DEMO_MUSIC=1`) leaves both out, since
+the store holds a blind run's secret; `VITE_DSP_TEST_HOOKS=1` or the dev
+server brings them back.
+
+### Your music (demo build only)
+
+With `VITE_DSP_DEMO_MUSIC=1`, "Try your music" (in the website's demo bar, or
+the app's own bar without one) and `?music` open a mode where the visitor's
+own passage plays as side A ("Original") and its offline Harmonics render
+(`set_amp` or `class_a_ss_amp`, stock drive, pinned wasm in a module worker)
+as side B. `MusicEngine` (`src/api/music/engine.ts`) sits beside
+`MockDaemon`: the daemon delegates `set_ab`, `ab_select`, `ab_blind`,
+`ab_measure`, `status.ab` and meters to it, and refuses every hidden feature
+by the call table in `src/api/musicMode.ts` (`musicMode.test.ts` fails on an
+unclassified call). Only Your music and A/B compare show while it is on; "Back
+to the simulated demo" restores the saved config. Desktop only: phones, small
+screens, low-memory devices and browsers without WebAssembly, module workers,
+Web Audio or `crypto.subtle` are refused before any file is read.
+
+```sh
+npm run build:demo-music   # demo build into test-results/dist-demo, plus its gate report
+npx playwright test        # e2e/music.spec.ts in Chromium and Firefox (port 1441)
+```
 
 Supported URL query switches:
 
@@ -66,7 +100,7 @@ npm run typecheck      # tsc --noEmit
 npm test               # Vitest unit suite
 npm run build          # tsc + Vite production bundle into dist/
 npm run screenshots -- --views eq,conv,ups,out,routing,ab,device
-                       # effect views: dc_block,pitch,crossfeed,harmonics,limiter
+                       # effect views: pitch,crossfeed,harmonics,limiter
 ```
 
 Regenerate derived assets after protocol, DSP or target changes:
@@ -117,8 +151,8 @@ $R bash -lc "cd $W/app && CARGO_TARGET_DIR=$W/target/arch npx tauri build --no-b
 
 ## Daemon transport and state model
 
-- **Requests:** One pipelined socket connection (`src-tauri/src/client.rs`,
-  `client.rs`) handles `daemon_call({method, params?})`, preserving explicit
+- **Requests:** One pipelined socket connection (`src-tauri/src/client.rs`)
+  handles `daemon_call({method, params?})`, preserving explicit
   `params` (such as `null` to clear EQ with `set_eq(null)`) and reopening
   automatically on the next call after a disconnect. The shell selects the
   daemon socket through `audivane_platform::paths`. Set a nonempty
@@ -142,12 +176,12 @@ $R bash -lc "cd $W/app && CARGO_TARGET_DIR=$W/target/arch npx tauri build --no-b
   task (`src-tauri/src/win/systemd.rs` over `audivane_platform::service::task`),
   registering it on first use; "Start the engine when I log in" controls the
   task's logon trigger and startup errors come from
-  `%LOCALAPPDATA%\Audivane\DSP\engine.log` (`engine.log`).
+  `%LOCALAPPDATA%\Audivane\DSP\engine.log`.
 - **Serialized edits:** The daemon is the authority. Every mutation runs
   sequentially through `lib/queue.ts` as an intent (`config → config'`),
   reading current config via `get_config`, applying the intent and re-reading
   the daemon echo. Targeted methods (`set_eq`, `set_convolution`,
-  `set_upsampler`, `set_dc_block`, `set_pitch`, `set_varispeed`,
+  `set_upsampler`, `set_pitch`, `set_varispeed`,
   `set_crossfeed`, `set_harmonics`, `set_limiter`, `set_volume`,
   `set_dsp_enabled`, `set_ab`, `set_routing_mode`, `set_output`, `set_formats`,
   `set_rate`, `set_device`, `set_follower`, `set_stream_volume`) are preferred
@@ -164,13 +198,13 @@ $R bash -lc "cd $W/app && CARGO_TARGET_DIR=$W/target/arch npx tauri build --no-b
 
 ## UI mappings
 
-- **Effect stages and bypass:** Effect stages (DC block, pitch, stereo image,
+- **Effect stages and bypass:** Effect stages (pitch, stereo image,
   harmonics, limiter) each have a sidebar tab and view
-  (`views/effects/DcBlockView.tsx` and peers) and write through `AppStore.editStage`,
+  (`views/effects/PitchView.tsx` and peers) and write through `AppStore.editStage`,
   showing daemon refusals in `InlineError`. Bypass calls
   `set_dsp_enabled { enabled: false }`, keeping stage settings and routing
-  untouched. Stage power buttons preserve settings (`enabled: false` for DC
-  block, pitch, stereo image and harmonics). Because the protocol has no
+  untouched. Stage power buttons preserve settings (`enabled: false` for
+  pitch, stereo image and harmonics). Because the protocol has no
   separate disabled flag for EQ or upsampling, their power switches send
   `set_eq(null)` or target `off` while caching previous settings in local
   storage; Convolution off sets each IR's `enabled` flag to false and remembers

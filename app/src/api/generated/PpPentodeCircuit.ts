@@ -5,7 +5,11 @@ import type { PpTransformer } from "./PpTransformer";
 /**
  * Class-AB push-pull pentode amp with global feedback.
  */
-export type PpPentodeCircuit = { supply: PpSupply, transformer: PpTransformer, 
+export type PpPentodeCircuit = {
+/**
+ * Each channel has its own supply loaded by that channel alone.
+ */
+dual_mono?: boolean, supply: PpSupply, transformer: PpTransformer,
 /**
  * Shared resistor from B+ to the bypassed screen bus, before the
  * individual screen stoppers.

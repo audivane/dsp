@@ -7,7 +7,10 @@ import { CompareButton } from "../../components/StageParts";
 import { StepSlider } from "../../components/StepSlider";
 import { PresetControl } from "../../components/PresetMenu";
 import { useState } from "react";
+import { isEngineUi } from "../../lib/engineUi";
 import type { CalibrationConfig } from "../../api/types";
+import { LibraryApply, OpenCompanion, useDesktopLibrary } from "./DesktopLibrary";
+import { canEditSpeaker } from "../../lib/speaker";
 import { ConvResponsePanel, useConvResponse, type ConvTarget } from "./ConvResponsePlot";
 
 const GAIN_RANGE = { min: -24, max: 12, step: 0.5 } as const;
@@ -29,6 +32,8 @@ export function ConvolutionView() {
   const warnings = useApp((s) => s.status?.conv_warnings) ?? [];
   const safety = convSafety(useApp((s) => s.config));
   const list = st.convolution();
+  const library = useDesktopLibrary();
+  const headphones = library?.headphone.filter((path) => !list.some((c) => c.ir_path === path)) ?? [];
   // Every item, the room calibration's included: the facts and the response plot cover it.
   const all = convList(useApp((s) => s.config?.chain));
   const on = all.filter((c) => c.enabled);
@@ -39,7 +44,7 @@ export function ConvolutionView() {
   const measured = response.data && target.side === "a" && !target.device ? response.data : null;
   const combined = measured ? measured.combined_taps : combinedTaps(all, info);
   return (
-    <section className="view" aria-labelledby="conv-title">
+    <section className="view stack-rows" aria-labelledby="conv-title">
       <div className="view-head">
         <h1 id="conv-title">Convolution</h1>
         <div className="spacer" />
@@ -58,11 +63,17 @@ export function ConvolutionView() {
           ))}
         </div>
       )}
-      <CalibrationLine />
-      <div className="panel">
-        {list.length === 0 ? (
-          <p className="lede">No impulse responses yet. Add a WAV file to correct a room or a pair of headphones.</p>
-        ) : (
+      <CalibrationLine roomcal={library?.roomcal} />
+      {headphones.length > 0 && (
+        <div className="panel">
+          <div className="row">
+            <span className="k">Headphone EQ</span>
+            <LibraryApply label="Headphone EQ library" paths={headphones} action="Add filter"
+              disabled={single && list.length >= 1} apply={(path) => st.addImpulseResponse(path)} />
+          </div>
+        </div>
+      )}
+      {list.length > 0 && <div className="panel">
           <div className="ir-list">
             {list.map((c, i) => {
               const ir = info[c.ir_path];
@@ -71,9 +82,9 @@ export function ConvolutionView() {
               const files = irPaths(c).join("\n");
               // A matrix is shown read-only (no editor yet): its routes and longest entry.
               const facts = matrix
-                ? `${matrix}${taps === null ? "" : ` · up to ${fmtInt(taps)} taps`}`
+                ? `${matrix}${taps === null ? "" : ` / up to ${fmtInt(taps)} taps`}`
                 : ir
-                  ? `${ir.channels === 1 ? "Mono, both channels" : ir.channels === 2 ? "Stereo (L→L, R→R)" : `${ir.channels} channels`} · ${fmtInt(ir.frames)} taps · ${fmtRate(ir.rate)}, resampled per rate`
+                  ? `${ir.channels === 1 ? "Mono, both channels" : ir.channels === 2 ? "Stereo (L→L, R→R)" : `${ir.channels} channels`} / ${fmtInt(ir.frames)} taps / ${fmtRate(ir.rate)}, resampled per rate`
                   : c.ir_path;
               return (
                 <div key={irKey(c) + i} className={"ir-card" + (c.enabled ? "" : " off")}>
@@ -96,8 +107,7 @@ export function ConvolutionView() {
               );
             })}
           </div>
-        )}
-      </div>
+      </div>}
       {all.length > 0 && <ConvResponsePanel target={target} setTarget={setTarget} data={response.data} error={response.error} />}
       <div className="facts">
         <div className="fact">
@@ -136,10 +146,14 @@ export function ConvolutionView() {
 }
 
 /** The loaded room calibration (a bundle from a measurement tool): its label, its devices, Load and Unload. */
-function CalibrationLine() {
+function CalibrationLine({ roomcal }: { roomcal?: boolean }) {
   const st = store();
   const cal = useApp((s) => s.status?.calibration ?? null);
   const stored = useApp((s) => s.config?.calibration);
+  const transport = useApp((s) => s.transport);
+  const web = transport === "web";
+  const browser = isEngineUi(transport);
+  const speaker = useApp((s) => s.config?.chain.speaker);
   const parts = calibrationParts(stored);
   // The status is the daemon's word; the config's flag is the fallback (on unless switched off).
   const enabled = cal?.enabled ?? stored?.enabled ?? true;
@@ -172,7 +186,7 @@ function CalibrationLine() {
           ))}
         </div>
         <button className="btn" onClick={() => void st.loadCalibration()}>
-          {cal ? "Replace…" : "Load…"}
+          {cal ? "Replace…" : web || browser ? "Upload…" : "Load…"}
         </button>
         {cal && (
           <button className="btn" onClick={() => void st.unloadCalibration()}>
@@ -189,8 +203,6 @@ function CalibrationLine() {
                 <div className="n" title={p.device ?? undefined}>
                   {p.name}
                 </div>
-                <div className="m">Bundle level {fmtDb(p.manifest)} dB</div>
-                {p.removed && <div className="m">Removed. Its filters return when you add it back.</div>}
               </div>
               <GainSlider value={p.gain} label={`${p.name} calibration level`} onCommit={(v) => st.setCalibrationGain(p.device, v)} />
               <button className="btn" disabled={p.gain === p.manifest} title="Back to the bundle's level" onClick={() => void st.setCalibrationGain(p.device, null)}>
@@ -200,13 +212,24 @@ function CalibrationLine() {
           ))}
         </div>
       )}
+      {(roomcal || canEditSpeaker(transport)) && (
+        <div className="row">
+          {roomcal && <OpenCompanion app="roomcal" label="Measure room" />}
+          {canEditSpeaker(transport) && <>
+            <button className="link-btn" onClick={() => st.setView("speaker")}>Virtual speaker</button>
+            <span className="hint">{speaker?.enabled && speaker.compensated
+              ? "The model includes room correction. Turn it off before applying Roomcal."
+              : "Room calibration follows the virtual speaker and EQ."}</span>
+          </>}
+        </div>
+      )}
     </div>
   );
 }
 
 /** The loaded calibration's parts with their levels, from the config (what an edit's echo updates): the main one first, then the followers. */
-function calibrationParts(cal: CalibrationConfig | null | undefined): { device: string | null; name: string; gain: number; manifest: number; removed: boolean }[] {
+function calibrationParts(cal: CalibrationConfig | null | undefined): { device: string | null; name: string; gain: number; manifest: number }[] {
   if (!cal) return [];
-  const main = cal.master ? [{ device: null, name: "Main", gain: cal.master.gain_db, manifest: cal.master_manifest_gain_db ?? cal.master.gain_db, removed: false }] : [];
-  return [...main, ...cal.followers.map((f) => ({ device: f.device, name: f.device, gain: f.item.gain_db, manifest: f.manifest_gain_db ?? f.item.gain_db, removed: Boolean(f.removed) }))];
+  const main = cal.master ? [{ device: null, name: "Main", gain: cal.master.gain_db, manifest: cal.master_manifest_gain_db ?? cal.master.gain_db }] : [];
+  return [...main, ...cal.followers.map((f) => ({ device: f.device, name: f.device, gain: f.item.gain_db, manifest: f.manifest_gain_db ?? f.item.gain_db }))];
 }

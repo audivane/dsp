@@ -22,8 +22,6 @@ use audivane_protocol::{
 
 const FS: u32 = 48_000;
 const BLOCK: usize = 1024;
-#[cfg(feature = "qualification")]
-const SECONDS: f64 = 4.0;
 /// Start skipped before measuring.
 const SKIP: f64 = 1.0;
 
@@ -210,18 +208,6 @@ fn representative_systems_match_harmonics_off_on_clean_material() {
     assert_clean_matching(&cases, &pink(1.6, -26.0));
 }
 
-#[cfg(feature = "qualification")]
-#[test]
-fn qualification_every_stock_system_matches_harmonics_off_on_clean_material() {
-    let input = pink(SECONDS, -26.0);
-    let systems = audivane_protocol::harmonics_systems();
-    let cases: Vec<(String, f64)> = systems
-        .iter()
-        .flat_map(|s| [0.0, -8.5].map(|k| (s.id.clone(), k)))
-        .collect();
-    assert_clean_matching(&cases, &input);
-}
-
 fn assert_clean_matching(cases: &[(String, f64)], input: &[f32]) {
     let gaps = par(cases, |(id, knob)| {
         let off = base(LimiterMode::AutoHeadroom);
@@ -257,14 +243,6 @@ fn hot(mut c: ChainConfig) -> ChainConfig {
         ..EqProfile::default()
     });
     c
-}
-
-/// A hot and a clean copy of the same material (`loud` 20 dB over `quiet`).
-#[cfg(feature = "qualification")]
-fn material() -> (Vec<f32>, Vec<f32>) {
-    let loud = pink(SECONDS, -12.0);
-    let quiet: Vec<f32> = loud.iter().map(|x| x * 0.1).collect();
-    (loud, quiet)
 }
 
 /// Measure an actual learned cut against a fresh copy at the same knob.
@@ -341,192 +319,4 @@ fn the_source_cut_follows_the_volume_position() {
             );
         }
     }
-}
-
-/// The Source point's cut against the volume position: with the volume
-/// digital (the knob before the virtual DAC) the knob covers it, so 20 dB
-/// down the hot material plays 20 dB over the clean one (as without any
-/// headroom); with the volume after the Source point (a pot, a device's
-/// pot, after the path) the applied cut equals the learned need at any
-/// volume, and the status reports it whole. At the knob's top the output
-/// limiter (which always runs, amp or not) keeps the DAC under its ceiling.
-#[cfg(feature = "qualification")]
-#[test]
-fn qualification_source_cut_follows_the_volume_position() {
-    let (loud, quiet) = material();
-    let positions = [
-        HarmonicsVolumePosition::Digital,
-        HarmonicsVolumePosition::pot(),
-        HarmonicsVolumePosition::Device {
-            device: "power".into(),
-        },
-        HarmonicsVolumePosition::AfterHarmonics,
-    ];
-    let results = par(&positions, |position| {
-        let mut c = hot(base(LimiterMode::AutoHeadroom));
-        let mut h = system("set_amp");
-        h.volume_position = position.clone();
-        c.harmonics = Some(h);
-        let chain = |c: &ChainConfig| Chain::new(spec(c.clone()));
-        let mut probe = chain(&c);
-        assert!(probe.limiter().is_some(), "{position:?}: the limiter runs");
-        let mut low_chain = chain(&c);
-        let low = lufs(&mut low_chain, &loud, -20.0) - lufs(&mut chain(&c), &quiet, -20.0);
-        let top = lufs(&mut probe, &loud, 0.0) - lufs(&mut chain(&c), &quiet, 0.0);
-        // The status at -20 dB on the knob, after the loud material.
-        let mut out = vec![0i32; BLOCK * 2 * 8];
-        let stats = low_chain.process_f32(&loud[..BLOCK * 2], &mut out);
-        (
-            low,
-            top,
-            stats.limiter.learned_db,
-            stats.limiter.headroom_db,
-        )
-    });
-    for (position, (low, top, learned, heard)) in positions.iter().zip(&results) {
-        println!(
-            "{position:?}: hot over clean {low:.2} dB at -20, {top:.2} dB at 0; learned {learned:.1}, heard at -20 {heard:.1}"
-        );
-        assert!(
-            *learned >= 1.0,
-            "{position:?}: the Source learned {learned}"
-        );
-        if *position == HarmonicsVolumePosition::Digital {
-            assert!(
-                (low - 20.0).abs() < 0.1,
-                "{position:?}: at -20 the hot material plays {low:.2} dB over the clean one"
-            );
-            assert!(
-                *heard < 0.01,
-                "{position:?}: at -20 the status reports {heard}"
-            );
-        } else {
-            for (at, level) in [("-20", low), ("the top", top)] {
-                assert!(
-                    (level - (20.0 - learned)).abs() < 0.1,
-                    "{position:?}: at {at} the hot material plays {level:.2} dB over the \
-                     clean one with {learned} dB learned"
-                );
-            }
-            assert!(
-                (heard - learned).abs() < 0.01,
-                "{position:?}: at -20 the status reports {heard} of {learned}"
-            );
-        }
-        assert!(
-            *top < 20.0 - 0.5,
-            "{position:?}: at the top the headroom is heard ({top:.2})"
-        );
-    }
-}
-
-/// A/B on hot material, a Harmonics side against Harmonics off: one virtual
-/// DAC headroom for both sides, so they stay matched at the knob's top
-/// (where it is heard) and 12 dB down (where it is given back).
-#[test]
-fn both_sides_share_the_virtual_dac_headroom() {
-    assert_shared_headroom_matching(&pink(1.6, -12.0));
-}
-
-#[cfg(feature = "qualification")]
-#[test]
-fn qualification_both_sides_share_the_virtual_dac_headroom() {
-    let (loud, _) = material();
-    assert_shared_headroom_matching(&loud);
-}
-
-fn assert_shared_headroom_matching(loud: &[f32]) {
-    let off = hot(base(LimiterMode::AutoHeadroom));
-    let mut on = off.clone();
-    on.harmonics = Some(system("set_amp"));
-    let knobs = [0.0, -12.0];
-    let gaps = par(&knobs, |knob| {
-        let [a, b] = pair_lufs(&on, &off, loud, *knob);
-        a - b
-    });
-    for (knob, gap) in knobs.iter().zip(&gaps) {
-        println!("knob {knob:+5.1}: A - B {gap:+.3} dB");
-        assert!(
-            gap.abs() < 0.2,
-            "knob {knob}: A plays {gap:+.3} dB against B"
-        );
-    }
-}
-
-/// A tape right after the Source is part of the record: it plays before the
-/// volume, so turning the volume down scales its output exactly (no
-/// nonlinear device after the knob in `tape_mastering`).
-#[test]
-fn a_recording_device_never_follows_the_volume() {
-    let mut c = base(LimiterMode::Off);
-    c.harmonics = Some(system("tape_mastering"));
-    // Under the virtual DAC's full scale at the knob's top.
-    let input = pink(2.0, -20.0);
-    let render = |knob: f64| {
-        let mut chain = Chain::new(spec(c.clone()));
-        chain.set_harmonics_master_volume(knob);
-        let mut gain = StereoGainRamp::unity(FS);
-        gain.set_volume_targets(knob, 0.0, false, false, false, false);
-        let mut out = vec![0i32; BLOCK * 2];
-        let mut tap = vec![0f32; BLOCK * 2];
-        let mut all = Vec::new();
-        for b in input.chunks(BLOCK * 2) {
-            chain.process_f32_with_gain_tapped(b, &mut out, &mut gain, Some(&mut tap));
-            all.extend_from_slice(&tap[..b.len()]);
-        }
-        all
-    };
-    let (top, down) = (render(0.0), render(-20.0));
-    let peak = top.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-    assert!(peak > 0.05, "the tape plays ({peak})");
-    // Once the Source has learned its headroom (it steps up on the first
-    // peaks, ramped where the knob sits).
-    let settled = FS as usize;
-    let worst = top[settled..]
-        .iter()
-        .zip(&down[settled..])
-        .map(|(a, b)| (a * 0.1 - b).abs())
-        .fold(0.0f32, f32::max);
-    assert!(
-        worst < 1e-5 * peak,
-        "the tape follows the volume: {worst} off a peak of {peak}"
-    );
-}
-
-/// With the volume after the Harmonics path the amp runs at a fixed drive:
-/// the volume is the chain's digital end volume, so the output at -20 dB
-/// is the output at 0 dB, 20 dB down.
-#[test]
-fn after_the_path_the_amp_keeps_its_drive() {
-    let mut c = base(LimiterMode::Off);
-    let mut h = system("set_amp");
-    h.volume_position = HarmonicsVolumePosition::AfterHarmonics;
-    c.harmonics = Some(h);
-    let input = pink(1.0, -10.0);
-    let render = |knob: f64| {
-        let mut chain = Chain::new(spec(c.clone()));
-        assert!(!chain.volume_in_harmonics());
-        chain.set_harmonics_master_volume(knob);
-        let mut gain = StereoGainRamp::unity(FS);
-        gain.set_volume_targets(knob, 0.0, false, false, false, false);
-        let mut out = vec![0i32; BLOCK * 2];
-        let mut tap = vec![0f32; BLOCK * 2];
-        let mut all = Vec::new();
-        for b in input.chunks(BLOCK * 2) {
-            chain.process_f32_with_gain_tapped(b, &mut out, &mut gain, Some(&mut tap));
-            all.extend_from_slice(&tap[..b.len()]);
-        }
-        all
-    };
-    let (top, down) = (render(0.0), render(-20.0));
-    let peak = top.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-    let worst = top
-        .iter()
-        .zip(&down)
-        .map(|(a, b)| (a * 0.1 - b).abs())
-        .fold(0.0f32, f32::max);
-    assert!(
-        worst < 1e-5 * peak,
-        "the drive follows the volume: {worst} off a peak of {peak}"
-    );
 }

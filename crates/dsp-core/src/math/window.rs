@@ -56,11 +56,15 @@ pub fn kaiser(n: usize, beta: f64) -> Vec<f64> {
             };
             // Every tap on its own, so splitting the first half between
             // threads changes nothing.
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             let threads = if half >= KAISER_PARALLEL_TAPS {
                 crate::upsampling::design::budget::build_threads()
             } else {
                 1
             };
+            // The browser build fills on the calling thread.
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            let threads = 1;
             let per = half.div_ceil(threads);
             let fill = |c: usize, part: &mut [f64]| {
                 for (i, v) in part.iter_mut().enumerate() {

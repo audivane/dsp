@@ -12,13 +12,13 @@ export const SHORT_PART: Record<PresetPart, string> = {
   eq: "EQ",
   convolution: "Convolution",
   stereo: "Stereo",
-  harmonics: "Harmonics",
+  harmonics: "Circuit Lab",
   upsampling: "Upsampling",
   output: "Output side",
 };
 
 /** What the output part spans (four pages, loaded together). */
-export const OUTPUT_GROUP = "DC block, pitch, limiter and output";
+export const OUTPUT_GROUP = "Codec, pitch, limiter and output";
 
 /** The scope of a global preset in a few words, every part named. */
 export function scopeText(parts: PresetPart[]): string {
@@ -77,7 +77,7 @@ export function followerEqMode(f: FollowerConfig): OutputEqMode {
   return f.replace_eq ? "own" : "custom";
 }
 
-export function followerEq(outputs: OutputsConfig | null | undefined): FollowerEq | null {
+function followerEq(outputs: OutputsConfig | null | undefined): FollowerEq | null {
   const list = outputs?.followers ?? [];
   if (list.length === 0) return null;
   const limit = outputs?.max_followers ?? DEFAULT_MAX_FOLLOWERS;
@@ -148,7 +148,7 @@ export function presetPreview(name: string, s: PreviewInputs): PresetPreview | n
   return { name: info.name, legacy, parts, kept, globalAtRisk, followers, key };
 }
 
-/** One line per part for the pane, e.g. "Output: DC block, pitch, limiter and output". */
+/** One line per part for the pane, e.g. "Output: Codec, pitch, limiter and output". */
 export function partLabel(part: PresetPart): string {
   return part === "output" ? `${PART_NAME.output}: ${OUTPUT_GROUP}` : PART_NAME[part];
 }

@@ -9,7 +9,9 @@ use crate::harmonics::circuit::{
 };
 use crate::harmonics::layer::dispatch::LayerGroup;
 use crate::harmonics::layer::input_hp::InputHighPass;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::time::Instant;
 
 /// A mono worker channel's pre-dispatch history. The filters describe the
 /// same fixed path as the live channel. Only their section state is refreshed.
@@ -250,7 +252,7 @@ impl Harmonics {
         self.process_layers_with_circuit_workers(chans, time_circuit, allow_circuit_workers)
     }
 
-    fn prepare_feedback_block(
+    pub(super) fn prepare_feedback_block(
         &mut self,
         hot_input: &mut impl FnMut() -> bool,
         source: &[&mut [f64]],
@@ -296,7 +298,7 @@ impl Harmonics {
         scale
     }
 
-    fn process_layers_with_circuit_workers(
+    pub(super) fn process_layers_with_circuit_workers(
         &mut self,
         chans: &mut [&mut [f64]],
         time_circuit: bool,
@@ -333,10 +335,12 @@ impl Harmonics {
         }
         if self.fitted_supply.is_some() {
             clamp_series_input(chans);
-            self.process_fitted_supply(chans);
+            self.process_fitted_supply(chans, allow_circuit_workers);
             return CircuitTiming::default();
         }
         if let Some(c) = &mut self.circuit {
+            // The browser build never times the circuit (no clock there).
+            #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(unused_mut))]
             let mut upstream: CircuitTiming = self
                 .series
                 .iter_mut()
@@ -350,8 +354,10 @@ impl Harmonics {
                     elapsed
                 })
                 .sum();
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             let start = time_circuit.then(Instant::now);
             c.process_with_circuit_workers(chans, allow_circuit_workers);
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             if let Some(start) = start {
                 let elapsed = start.elapsed();
                 upstream.total += elapsed;

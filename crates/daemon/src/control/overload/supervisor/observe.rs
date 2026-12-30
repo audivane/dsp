@@ -26,7 +26,32 @@ impl Supervisor {
         plays: &dyn Fn(&EngineConfig) -> Landing,
     ) -> Step {
         let prev = self.last.replace(s);
-        self.clear_stale_floor_notice(requested, s.cap_landing());
+        let stale = self.clear_stale_floor_notice(requested, s.cap_landing());
+        let token = s.custom_hold_token;
+        if (token != 0 || prev.is_some_and(|p| p.custom_hold_token != 0))
+            && (stale
+                || !s.running
+                || !s.wanted
+                || s.error
+                || s.switching
+                || s.chain_generation < self.expect
+                || s.varispeed.hold_ack < self.expect_hold
+                || prev.is_some_and(|p| {
+                    p.custom_hold_token != token
+                        || p.device != s.device
+                        || p.chain_generation != s.chain_generation
+                        || p.cap_landing() != s.cap_landing()
+                }))
+        {
+            self.window.clear();
+            self.clear_custom_warning();
+        }
+        if token == crate::api::CUSTOM_HELD {
+            // A bypass would send dry audio while the user expects silence.
+            self.latched = false;
+            self.reset_window(0);
+            return Step::Nothing;
+        }
         // A demotion before the first sample counts too (the counters start
         // at 0 with the engine).
         let before = |f: fn(&Sample) -> u64| prev.as_ref().map_or(0, f);
@@ -111,7 +136,19 @@ impl Supervisor {
             return Step::Nothing;
         }
         let cap = s.class_ab_cap;
-        let adaptive = auto_requested(requested) || cap.is_some();
+        let custom = token != 0
+            && requested.dsp_enabled
+            && requested.ab.is_none()
+            && s.wanted
+            && !s.switching
+            && !s.error
+            && requested.chain.harmonics.as_ref().is_some_and(|h| {
+                let mut circuits = h.active_circuits();
+                circuits.next().is_some_and(|(_, c)| {
+                    matches!(c.model, audivane_protocol::CircuitModel::Custom(_))
+                }) && circuits.next().is_none()
+            });
+        let adaptive = custom || auto_requested(requested) || cap.is_some();
         if adaptive
             && prev.is_some_and(|p| {
                 p.chain_generation != s.chain_generation
@@ -127,6 +164,24 @@ impl Supervisor {
             self.window.clear();
         }
         let stages = s.stage_load.filter(|_| periods > 0 && s.wanted);
+        // No completed period means no fresh load evidence. A driver may
+        // keep reporting its last value long after callbacks have stalled.
+        if custom && periods == 0 && !self.latched {
+            self.reset_window(0);
+            return Step::Nothing;
+        }
+        // Harmonics and the upsampler are timed separately. Convolution
+        // and other work are visible only in total callback load.
+        let circuit_hot = |stage: StageLoad, total: f64| {
+            stage.circuit > 0.5 * total.max(1.0)
+                && stage.circuit > stage.upsampler
+                && stage.circuit > stage.class_ab
+        };
+        let lost_attribution = stages.is_none()
+            || ((s.load >= 1.0 || failed > 0) && !stages.is_some_and(|t| circuit_hot(t, s.load)));
+        if !custom || lost_attribution {
+            self.clear_custom_warning();
+        }
         self.window.push_back(Slot {
             load: s.load,
             failed,
@@ -180,6 +235,9 @@ impl Supervisor {
             return Step::Nothing;
         }
         let Some(cause) = cause else {
+            if self.window.len() == WINDOW {
+                self.clear_custom_warning();
+            }
             let key = (s.chain_generation, s.output_rate, s.ratio);
             if self.calm_key != Some(key) {
                 self.calm_key = Some(key);
@@ -197,6 +255,56 @@ impl Supervisor {
         };
         let load = self.window.iter().map(|w| w.load).sum::<f64>() / self.window.len() as f64;
         self.latched = false;
+        if custom
+            && !lost_attribution
+            && stage_load.is_some_and(|t| circuit_hot(t, load))
+            && self
+                .window
+                .iter()
+                .filter(|w| {
+                    w.periods > 0
+                        && w.stage_load.is_some_and(|t| circuit_hot(t, w.load))
+                        && (!matches!(cause, Cause::Load) || w.load >= 1.0)
+                })
+                .count()
+                >= LOADED_SAMPLES
+        {
+            let warned = self.floor_notice.as_ref().is_some_and(|n| n.custom_warning);
+            self.reset_window(0);
+            if warned {
+                return Step::HoldCustom { token };
+            }
+            self.episodes += 1;
+            let message = "The custom circuit cannot keep up with playback. Continued overload will silence it until reset.";
+            self.floor_notice = Some(super::FloorNotice {
+                custom_warning: true,
+                landing: s.cap_landing(),
+                harmonics: requested.chain.harmonics.clone(),
+                report: audivane_protocol::ipc::OverloadReport {
+                    stage: "harmonics".into(),
+                    output_rate: s.output_rate,
+                    source_rate: s.source_rate,
+                    load,
+                    action: audivane_protocol::ipc::OverloadAction::CircuitFloor,
+                    solver_rate_hz: None,
+                    message: message.into(),
+                    episode: self.episodes,
+                    applied: true,
+                },
+            });
+            return Step::CircuitFloor {
+                log: message.into(),
+            };
+        }
+        self.clear_custom_warning();
+        // The stock floor notice only compares circuit and upsampler.
+        // Do not route a minority custom cost back into that notice.
+        let stage_load = stage_load.map(|mut timing| {
+            if custom && !circuit_hot(timing, load) {
+                timing.circuit = 0.0;
+            }
+            timing
+        });
         let current = self.active.as_ref().map(|a| a.level.clone());
         self.next_step(
             current.as_ref(),

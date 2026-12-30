@@ -5,7 +5,8 @@ import type { HarmonicsConfig, HarmonicsLive, HarmonicsReadout } from "../../api
 import type { HarmGraphPrefs } from "../../lib/plot/graphPrefs";
 import { readoutVolumeKey } from "../../lib/harmonics/harmonicsDrive";
 import { MusicSmoother, followStatus, levelGate, toneGate, type FollowStatus } from "../../lib/harmonics/harmonicsFollow";
-import { errorText, store, useApp } from "../../store/store";
+import { errorText } from "../../store/shared";
+import { store, useApp } from "../../store/store";
 
 /**
  * The engine's readouts of `config` (as if on) with the level sweep at
@@ -14,25 +15,31 @@ import { errorText, store, useApp } from "../../store/store";
  */
 export function useReadout(config: HarmonicsConfig, skip: boolean, sweepFreq: number, sweepLevel: number) {
   const st = store();
-  const [result, setResult] = useState<{ configKey: string; key: string; readout: HarmonicsReadout } | null>(null);
+  const [result, setResult] = useState<{ probeKey: string; key: string; readout: HarmonicsReadout } | null>(null);
   const [failure, setFailure] = useState<{ key: string; message: string } | null>(null);
   const seq = useRef(0);
   // The master volume drives the path: the readouts are at the volume now.
   const volume = useApp((a) => readoutVolumeKey(config, a.status?.volume?.volume_db));
   const rate = useApp((a) => a.status?.output_rate || null);
+  const epoch = useApp((a) => a.connEpoch);
+  const settling = useApp((a) => a.status?.custom_circuit_edit?.state === "pending"
+    || !!a.status?.custom_circuit_faults?.some((lane) => lane.swap));
   // A landing output calibration for the load moves the level heard.
   const loadCal = useApp((a) => JSON.stringify(a.status?.load_calibration?.map((s) => s?.load_calibration_db) ?? null));
   const preview = { ...config, enabled: true };
-  const configKey = JSON.stringify([preview, volume, rate, loadCal]);
+  // The clip probe sweeps the knob itself. Only the other plots depend
+  // on its current position and the selected sweep coordinates.
+  const probeKey = JSON.stringify([preview, rate, loadCal, epoch, settling]);
+  const configKey = JSON.stringify([probeKey, volume]);
   const key = JSON.stringify([configKey, sweepFreq, sweepLevel]);
   useEffect(() => {
-    if (skip) return;
+    if (skip || settling) return;
     const my = ++seq.current;
     const t = setTimeout(() => {
       st.harmonicsReadout(preview, sweepFreq, sweepLevel)
         .then((r) => {
           if (my !== seq.current) return;
-          setResult({ configKey, key, readout: r });
+          setResult({ probeKey, key, readout: r });
           setFailure(null);
         })
         .catch((e) => {
@@ -48,8 +55,11 @@ export function useReadout(config: HarmonicsConfig, skip: boolean, sweepFreq: nu
   // between edits or followed moves.
   const readout = !skip && result && (rate === null || result.readout.rate_hz === rate) ? result.readout : null;
   const error = !skip && failure?.key === key ? failure.message : null;
-  const updating = !skip && !error && (!readout || result?.key !== key);
-  return { readout, error, updating };
+  const updating = !skip && !error && (settling || !readout || result?.key !== key);
+  // A baseline survives new values but never a different drive, rate, load
+  // calibration, daemon instance or sweep setting.
+  const conditions = JSON.stringify([volume, rate, loadCal, epoch, sweepFreq, sweepLevel]);
+  return { readout, error, updating, conditions, sameProbe: !settling && result?.probeKey === probeKey };
 }
 
 /** The sliders' ranges the followed values are kept within. */

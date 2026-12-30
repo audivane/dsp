@@ -1,10 +1,9 @@
 //! The chain, its swaps and what each call leaves for a measurement.
 
 use super::super::heard_level;
-use super::super::num::fixed;
 use super::super::status::PeriodTiming;
 use super::super::swaps::{CHAIN_QUEUE, OfferedChain, PlaybackIdentity, rise};
-use super::{FollowerRt, STAGE_FRAMES, Swap};
+use super::{FollowerRt, STAGE_FRAMES, Swap, fixed};
 use crate::engine::measure::MeasureFault;
 use crate::engine::processor::{
     ActiveChain, DspIn, FollowerSwapWindow, OutFade, SWAP_CROSSFADE_MS, SWAP_FADE_HALF_MS,
@@ -12,7 +11,7 @@ use crate::engine::processor::{
 };
 use audivane_dsp_core::chain::StageTiming;
 use audivane_dsp_core::level::gain::StereoGainRamp;
-use audivane_dsp_core::time::drift::{FRAME, Reading};
+use audivane_dsp_core::time::drift::{EPS_MAX, FRAME, Reading};
 use audivane_protocol::ipc::MeasureChain;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -687,14 +686,13 @@ impl FollowerRt {
     }
 
     /// Make `next` the playing chain (it reads the output's virtual DAC
-    /// headroom and takes over the DC state); returns the old one.
+    /// headroom); returns the old one.
     pub(super) fn install(&mut self, mut next: ActiveChain) -> ActiveChain {
         self.set_playback_identity(PlaybackIdentity {
             config: self.incoming_config,
             ..self.identity
         });
         next.attach_headroom(&self.dac_headroom);
-        next.inherit_dc_block_state(&self.chain);
         next.set_limiter_audible(true);
         std::mem::replace(&mut self.chain, next)
     }
@@ -886,6 +884,34 @@ impl FollowerRt {
     /// `first`).
     pub(super) fn note_measure_span(&mut self, first: u64, n_out: usize, p0: i128, p1: i128) {
         let Some((chain, s0)) = self.measure.tracking() else {
+            // While the master fades the source, report how far its mute
+            // has propagated here. Include the ring even in bypass: the
+            // background on every channel will be subject to the cap.
+            if let Some(job) = self.measure.inj.job()
+                && job.mute_others
+                && job.ceiling.is_some()
+                && job.s0().is_none()
+                && let Some(d) = self.measure.device()
+            {
+                // p1 subtracts latency at the current speed. Earlier
+                // frames can have advanced faster, so start at the stage
+                // cursor and bound the entire history at maximum drift.
+                let speed = self.stage.speed().max(1.0 + EPS_MAX);
+                // Include both halves of the drift filter, the alignment
+                // pad and the complete chain history.
+                let span = 2.0 * self.stage.latency_frames()
+                    + 0.5
+                    + self.out_graph(
+                        self.chain
+                            .pre_mute_out_frames()
+                            .saturating_add(self.pad.delay()),
+                    );
+                let end = self.here() - fixed(span * speed);
+                let history = (i128::from(self.want) * FRAME - end).max(0);
+                job.note_pre_mute_frames((history / FRAME) as u64);
+                d.drained_source
+                    .store((end.max(0) / FRAME) as u64, Ordering::Release);
+            }
             return;
         };
         let s = self.stage.speed();

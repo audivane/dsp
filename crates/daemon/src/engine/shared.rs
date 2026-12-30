@@ -12,6 +12,8 @@ pub(crate) struct SharedMirror {
     pub(crate) digital_gain: AtomicBool,
     /// Configured `chain.output.bits` ("Dither to"), before the format cap.
     pub(crate) output_bits: AtomicU32,
+    /// Configured `ab.chain_b.output.bits`, before the format cap; 0 when A/B is off.
+    pub(crate) output_bits_b: AtomicU32,
     pub(crate) ab_enabled: AtomicBool,
     /// A/B is configured, but the published fallback runs chain A alone.
     pub(crate) ab_unavailable: AtomicBool,
@@ -71,6 +73,7 @@ impl SharedMirror {
                     || cfg.volume.muted,
             ),
             output_bits: AtomicU32::new(cfg.chain.output.bits),
+            output_bits_b: AtomicU32::new(cfg.ab.as_ref().map_or(0, |ab| ab.chain_b.output.bits)),
             requested_swap_seq: Arc::default(),
             ab_enabled: AtomicBool::new(cfg.ab.is_some()),
             ab_unavailable: AtomicBool::new(false),

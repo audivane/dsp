@@ -2,8 +2,6 @@
 
 use super::*;
 
-// ---------------------------------------------------------------- Pitch
-
 /// Quality preset for tempo-preserving pitch shifting.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
@@ -40,9 +38,13 @@ pub struct PitchConfig {
     /// Convenience tuning target frequency in Hz (e.g. 432.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_hz: Option<f64>,
-    /// Quality preset.
     #[serde(default)]
     pub quality: PitchQuality,
+    /// Keep the spectral envelope (formants, a voice's character) where it
+    /// was while the pitch moves. Costs some CPU (about a sixth more on
+    /// average; the worst callback is unchanged).
+    #[serde(default)]
+    pub preserve_formants: bool,
 }
 
 impl Default for PitchConfig {
@@ -54,6 +56,7 @@ impl Default for PitchConfig {
             reference_hz: None,
             target_hz: None,
             quality: PitchQuality::High,
+            preserve_formants: false,
         }
     }
 }

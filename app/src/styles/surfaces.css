@@ -1,8 +1,4 @@
-/* ---------- Site surfaces ----------
-   audivane.app's look in the Dark and Light skins: the page's dot grid and
-   channel tints behind everything, chrome like the site header, and cards
-   with the site's accent-tinted gradient, edge and accent-tinted active
-   border. */
+/* Site surfaces: audivane.app look in Dark and Light skins. */
 :root:is([data-skin="dark"], [data-skin="light"]) body {
   background-color: var(--bg);
   background-image:

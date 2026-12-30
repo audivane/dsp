@@ -63,12 +63,6 @@ pub(super) struct Analyzer {
     /// The mono sum's input and output, decimated, for the spectra's low
     /// band.
     low: LowBand,
-    /// The last frame's log bins per resolution (linear): the window's for
-    /// the music and the added content, then the long span's.
-    #[cfg(test)]
-    probe: Option<[Vec<f64>; 4]>,
-    #[cfg(test)]
-    test_fixed_gain: bool,
     curve: Option<CurveCache>,
     /// The recent windows' sums behind the parts ([`AVERAGE_S`]).
     recent: VecDeque<WindowSums>,
@@ -135,10 +129,6 @@ impl Analyzer {
             seq: 0,
             spec: None,
             low: LowBand::new(0),
-            #[cfg(test)]
-            probe: None,
-            #[cfg(test)]
-            test_fixed_gain: false,
             curve: None,
             recent: VecDeque::new(),
             span: SpanFit::new(0),
@@ -469,23 +459,11 @@ impl Analyzer {
         out
     }
 
-    /// Tests only: the added content is `y − g x` with the stage's linear
-    /// gain as `g`, no fit (the truth for a stage at full drive without
-    /// sag; the headline's [`SpanFit`] also turns it down by the sag, as
-    /// the stage does).
-    fn fixed_gain(&self) -> bool {
-        #[cfg(test)]
-        return self.test_fixed_gain;
-        #[cfg(not(test))]
-        false
-    }
-
     fn analyse(&mut self) -> HarmonicsLive {
         let rate = self.rate;
         let n = fft_size(rate);
         let [x, y, x0, x1] = self.window();
         let low = self.low.window();
-        let fixed = self.fixed_gain();
         let spec = self.spec.get_or_insert_with(|| Spectral::new(n, rate));
         let mut frame = empty_frame(HarmonicsLiveState::Playing, self.seq, rate);
         frame.window_ms = n as f64 / f64::from(rate.max(1)) * 1e3;
@@ -535,10 +513,7 @@ impl Analyzer {
         }
         let sxx: f64 = w.iter().zip(&x).map(|(w, x)| w * x * x).sum();
         let proj = Projection::new(w, &x);
-        let g = match proj.of(&y) {
-            Some(g) if !fixed => g,
-            _ => self.linear_gain,
-        };
+        let g = proj.of(&y).unwrap_or(self.linear_gain);
         // Subtract the gain-matched input, then remove the residual's DC.
         // A scalar fit leaves any frequency-dependent gain or phase shift.
         let mut added: Vec<f64> = x.iter().zip(&y).map(|(a, b)| b - g * a).collect();
@@ -563,17 +538,13 @@ impl Analyzer {
         let music = spec.power(&x);
         frame.centroid_hz = round(spec.centroid(&music), 10.0);
         let a_pow = spec.power(&added);
-        let long = low.and_then(|(xl, yl)| spec.long_powers(&xl, &yl, g, fixed));
+        let long = low.and_then(|(xl, yl)| spec.long_powers(&xl, &yl, g));
         let (music_long, added_long) = match &long {
             Some((m, a)) => (Some(&m[..]), Some(&a[..])),
             None => (None, None),
         };
         frame.music = spec.bins(&music, music_long);
         frame.added = spec.bins(&a_pow, added_long);
-        #[cfg(test)]
-        {
-            self.probe = Some(spec.probe(&music, &a_pow, music_long, added_long));
-        }
 
         match self.curve.as_ref().map(|c| &c.curve) {
             Some(Ok(_)) if self.channels > 2 => {
@@ -674,7 +645,7 @@ impl Analyzer {
         while self.recent.front().is_some_and(|e| e.start < from) {
             self.recent.pop_front();
         }
-        self.average(&mut frame, fixed);
+        self.average(&mut frame);
         frame
     }
 
@@ -685,11 +656,11 @@ impl Analyzer {
     /// share of the added content in the recent windows split alike (each
     /// window's own split, weighted by what the span's fit reads there);
     /// its peak the window's, scaled as the span's fit reads that window.
-    fn average(&self, frame: &mut HarmonicsLive, fixed: bool) {
+    fn average(&self, frame: &mut HarmonicsLive) {
         let Some(newest) = self.recent.back() else {
             return;
         };
-        let segs = self.span.fit(self.linear_gain, fixed);
+        let segs = self.span.fit();
         let own = |e: &WindowSums| SpanRead {
             added: e.added,
             music: e.music_out,

@@ -11,6 +11,10 @@ export interface Curve {
   db: readonly number[];
   colour: string;
   dash?: boolean;
+  /** A thinner line, for a curve drawn over the main ones. */
+  thin?: boolean;
+  /** Break the curve at wrapped phase jumps. Nonfinite samples are gaps. */
+  wrapAt?: number;
 }
 
 export interface MiniPlotProps {
@@ -38,8 +42,8 @@ const PT = 8;
 const PB = 20;
 const DECADES = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
 
-/** About one character of the 10.5px mono label font. */
-const CHAR_W = 6.4;
+/** About one character of the 10.5px mono label font (measured 6.9px). */
+const CHAR_W = 7;
 
 /**
  * Where each marker's label goes: right of its line (left of it near the
@@ -76,7 +80,11 @@ export function MiniPlot({ label, fMin = 10, fMax = 20000, yMin, yMax, yStep, fr
   const y = (db: number) => PT + ((yMax - Math.max(yMin, Math.min(yMax, db))) / (yMax - yMin)) * (h - PT - PB);
   const ticks: number[] = [];
   for (let v = Math.ceil(yMin / yStep) * yStep; v <= yMax + 1e-9; v += yStep) ticks.push(Number(v.toFixed(6)));
-  const path = (db: readonly number[]) => db.map((v, i) => `${i ? "L" : "M"}${x(freqs[i]).toFixed(1)},${y(v).toFixed(1)}`).join("");
+  const path = ({ db, wrapAt }: Curve) => db.map((v, i) => {
+    if (!Number.isFinite(v)) return "";
+    const start = !Number.isFinite(db[i - 1]) || (wrapAt != null && Math.abs(v - db[i - 1]) > wrapAt);
+    return `${start ? "M" : "L"}${x(freqs[i]).toFixed(1)},${y(v).toFixed(1)}`;
+  }).join("");
   return (
     <div className="miniplot" ref={wrap}>
       <svg width={w} height={h} role="img" aria-label={label}>
@@ -106,7 +114,7 @@ export function MiniPlot({ label, fMin = 10, fMax = 20000, yMin, yMax, yStep, fr
           </g>
         ))}
         {curves.map((c) => (
-          <path key={c.label} d={path(c.db)} fill="none" style={{ stroke: c.colour }} strokeWidth={2} strokeDasharray={c.dash ? "5 4" : undefined} strokeLinejoin="round" />
+          <path key={c.label} d={path(c)} fill="none" style={{ stroke: c.colour }} strokeWidth={c.thin ? 1.5 : 2} strokeDasharray={c.dash ? "5 4" : undefined} strokeLinejoin="round" />
         ))}
       </svg>
       {curves.length > 1 && (

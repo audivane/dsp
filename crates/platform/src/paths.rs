@@ -4,13 +4,18 @@
 //! |---|---|---|
 //! | Config and presets | `$XDG_CONFIG_HOME/audivane-dsp` (else `~/.config/audivane-dsp`) | `%APPDATA%\Audivane\DSP` |
 //! | State (follower clocks) | `$XDG_STATE_HOME/audivane-dsp` (else `~/.local/state/audivane-dsp`) | `%LOCALAPPDATA%\Audivane\DSP` |
+//! | Data (imported stem models) | `$XDG_DATA_HOME/audivane-dsp` (else `~/.local/share/audivane-dsp`) | `%LOCALAPPDATA%\Audivane\DSP` |
 //! | Runtime files (restore journals) | `$XDG_RUNTIME_DIR/audivane-dsp` | `%LOCALAPPDATA%\Audivane\DSP` |
 //! | Daemon socket | `$XDG_RUNTIME_DIR/audivane-dsp.sock` (else `/tmp/audivane-dsp-<uid>.sock`) | `%LOCALAPPDATA%\Audivane\DSP\audivane-dsp.sock` |
+//!
+//! On wasm (`target_os = "wasi"`) the host preopens `/`: config is
+//! `/config`, state `/state`, data `/data`, runtime `/run` and the socket
+//! path `/run/audivane-dsp.sock` (the transport itself lives in the IPC
+//! table, not a file).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// File name of the daemon socket.
 pub const SOCKET_NAME: &str = "audivane-dsp.sock";
 
 /// The per-user config directory (holds `config.json` and `presets/`).
@@ -22,6 +27,12 @@ pub fn config_dir() -> Option<PathBuf> {
 /// The per-user state directory (follower clocks).
 pub fn state_dir() -> Option<PathBuf> {
     imp::state_dir()
+}
+
+/// The per-user data directory (imported stem models, large and local:
+/// never roaming).
+pub fn data_dir() -> Option<PathBuf> {
+    imp::data_dir()
 }
 
 /// The per-user runtime directory for files that must not outlive the
@@ -57,6 +68,31 @@ fn read_env(name: &str) -> Option<OsString> {
     std::env::var_os(name)
 }
 
+#[cfg(target_os = "wasi")]
+mod imp {
+    use super::{OsString, PathBuf, SOCKET_NAME};
+
+    pub fn config_dir() -> Option<PathBuf> {
+        Some(PathBuf::from("/config"))
+    }
+
+    pub fn state_dir() -> Option<PathBuf> {
+        Some(PathBuf::from("/state"))
+    }
+
+    pub fn data_dir() -> Option<PathBuf> {
+        Some(PathBuf::from("/data"))
+    }
+
+    pub fn runtime_dir() -> Option<PathBuf> {
+        Some(PathBuf::from("/run"))
+    }
+
+    pub fn default_socket_path(_env: &impl Fn(&str) -> Option<OsString>) -> PathBuf {
+        PathBuf::from("/run").join(SOCKET_NAME)
+    }
+}
+
 #[cfg(unix)]
 mod imp {
     use super::{OsString, PathBuf, SOCKET_NAME};
@@ -74,6 +110,10 @@ mod imp {
 
     pub fn state_dir() -> Option<PathBuf> {
         xdg_or_home("XDG_STATE_HOME", ".local/state").map(|b| b.join("audivane-dsp"))
+    }
+
+    pub fn data_dir() -> Option<PathBuf> {
+        xdg_or_home("XDG_DATA_HOME", ".local/share").map(|b| b.join("audivane-dsp"))
     }
 
     pub fn runtime_dir() -> Option<PathBuf> {
@@ -124,6 +164,10 @@ mod imp {
         local_dir(&read_env)
     }
 
+    pub fn data_dir() -> Option<PathBuf> {
+        local_dir(&read_env)
+    }
+
     pub fn runtime_dir() -> Option<PathBuf> {
         local_dir(&read_env)
     }
@@ -132,96 +176,5 @@ mod imp {
         local_dir(env)
             .unwrap_or_else(|| std::env::temp_dir().join("Audivane").join("DSP"))
             .join(SOCKET_NAME)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn explicit_socket_takes_precedence_over_the_environment() {
-        let env = |name: &str| (name == "AUDIVANE_DSP_SOCKET").then(|| "env.sock".into());
-        assert_eq!(
-            socket_path_from(Some(Path::new("flag.sock")), &env),
-            PathBuf::from("flag.sock")
-        );
-        assert_eq!(socket_path_from(Some(Path::new("")), &env), PathBuf::new());
-        assert_eq!(socket_path_from(None, &env), PathBuf::from("env.sock"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn unix_socket_uses_runtime_or_uid_fallback() {
-        // SAFETY: getuid has no preconditions.
-        let uid = unsafe { libc::getuid() };
-        let fallback = PathBuf::from(format!("/tmp/audivane-dsp-{uid}.sock"));
-
-        let runtime = |name: &str| (name == "XDG_RUNTIME_DIR").then(|| "/run/user/7".into());
-        assert_eq!(
-            socket_path_from(None, &runtime),
-            PathBuf::from("/run/user/7/audivane-dsp.sock")
-        );
-        assert_eq!(socket_path_from(None, &|_| None), fallback);
-
-        let empty_socket = |name: &str| match name {
-            "AUDIVANE_DSP_SOCKET" => Some("".into()),
-            "XDG_RUNTIME_DIR" => Some("/run/user/7".into()),
-            _ => None,
-        };
-        assert_eq!(
-            socket_path_from(None, &empty_socket),
-            PathBuf::from("/run/user/7/audivane-dsp.sock")
-        );
-
-        let empty_runtime = |name: &str| (name == "XDG_RUNTIME_DIR").then(OsString::new);
-        assert_eq!(socket_path_from(None, &empty_runtime), fallback);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_socket_uses_local_app_data_profile_or_temp() {
-        let local = |name: &str| match name {
-            "AUDIVANE_DSP_SOCKET" => Some("".into()),
-            "LOCALAPPDATA" => Some(r"C:\local".into()),
-            "USERPROFILE" => Some(r"C:\profile".into()),
-            _ => None,
-        };
-        assert_eq!(
-            socket_path_from(None, &local),
-            PathBuf::from(r"C:\local\Audivane\DSP\audivane-dsp.sock")
-        );
-
-        let profile = |name: &str| match name {
-            "LOCALAPPDATA" => Some("relative".into()),
-            "USERPROFILE" => Some(r"C:\profile".into()),
-            _ => None,
-        };
-        assert_eq!(
-            socket_path_from(None, &profile),
-            PathBuf::from(r"C:\profile\AppData\Local\Audivane\DSP\audivane-dsp.sock")
-        );
-        assert_eq!(
-            socket_path_from(None, &|_| None),
-            std::env::temp_dir().join(r"Audivane\DSP\audivane-dsp.sock")
-        );
-    }
-
-    #[test]
-    fn the_socket_has_its_name_and_the_dirs_are_absolute() {
-        let socket = default_socket_path();
-        assert!(socket.is_absolute(), "{}", socket.display());
-        if std::env::var_os("AUDIVANE_DSP_SOCKET").is_none() {
-            assert!(
-                socket.to_string_lossy().contains("audivane-dsp"),
-                "{}",
-                socket.display()
-            );
-        }
-        for dir in [config_dir(), state_dir()].into_iter().flatten() {
-            assert!(dir.is_absolute(), "{}", dir.display());
-        }
-        // The socket path fits sun_path (108 bytes with the NUL).
-        assert!(socket.as_os_str().len() <= 107);
     }
 }

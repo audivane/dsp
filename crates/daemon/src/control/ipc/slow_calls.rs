@@ -2,8 +2,9 @@
 
 use super::ServerInner;
 use super::connection::Replier;
-use super::request::{error_response, handle_call};
+use super::request::{error_response, handle_call, handle_cancellable_call};
 use audivane_protocol::ipc::{Call, RpcError};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -14,6 +15,8 @@ use std::thread::{self, JoinHandle};
 ///
 /// Per connection and kind, at most one call runs and one waits; a newer
 /// call replaces the waiting one, which is answered `SUPERSEDED` at once.
+/// A newer custom circuit import also cancels the running one, which then
+/// answers `SUPERSEDED`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum SlowKind {
     /// Simulates the harmonics stage (~10–60 ms, more with a sweep).
@@ -23,6 +26,9 @@ pub(super) enum SlowKind {
     HarmonicsSpectrum,
     /// Builds the wired prefix that drives the selected stock curve.
     HarmonicsStockCurveGain,
+    /// Parses a custom circuit deck and runs the offline gate at two
+    /// rates (seconds; capped by the gate's tick budget).
+    HarmonicsCustomImport,
     /// Designs and measures a kernel when the design is not cached
     /// (0.1–1.5 s on an uncached preset; ~0.3 ms cached).
     UpsamplerResponse,
@@ -32,17 +38,24 @@ pub(super) enum SlowKind {
 }
 
 impl SlowKind {
-    const COUNT: usize = 5;
+    const COUNT: usize = 6;
 
     pub(super) fn of(call: &Call) -> Option<Self> {
         match call {
             Call::HarmonicsReadout { .. } => Some(Self::HarmonicsReadout),
             Call::HarmonicsSpectrum { .. } => Some(Self::HarmonicsSpectrum),
             Call::HarmonicsStockCurveGain { .. } => Some(Self::HarmonicsStockCurveGain),
+            Call::HarmonicsCustomImport { .. } => Some(Self::HarmonicsCustomImport),
             Call::UpsamplerResponse { .. } => Some(Self::UpsamplerResponse),
             Call::ConvResponse { .. } => Some(Self::ConvResponse),
             _ => None,
         }
+    }
+
+    /// Whether a newer call cancels the running one, not only the waiting
+    /// one.
+    fn cancels_running(self) -> bool {
+        matches!(self, Self::HarmonicsCustomImport)
     }
 
     fn method(self) -> &'static str {
@@ -50,6 +63,7 @@ impl SlowKind {
             Self::HarmonicsReadout => "harmonics_readout",
             Self::HarmonicsSpectrum => "harmonics_spectrum",
             Self::HarmonicsStockCurveGain => "harmonics_stock_curve_gain",
+            Self::HarmonicsCustomImport => "harmonics_custom_import",
             Self::UpsamplerResponse => "upsampler_response",
             Self::ConvResponse => "conv_response",
         }
@@ -62,6 +76,8 @@ struct Lane {
     running: bool,
     /// The call waiting for it (request id and call).
     queued: Option<(u64, Call)>,
+    /// The running call's cancel flag.
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 pub(super) struct SlowCalls {
@@ -89,6 +105,11 @@ impl SlowCalls {
         let (start, superseded) = {
             let mut state = lane.lock().unwrap_or_else(|e| e.into_inner());
             let superseded = state.queued.replace((id, call)).map(|(old, _)| old);
+            if kind.cancels_running()
+                && let Some(cancel) = &state.cancel
+            {
+                cancel.store(true, Ordering::Relaxed);
+            }
             let start = !state.running;
             state.running = true;
             (start, superseded)
@@ -153,19 +174,24 @@ impl Drop for SlowCalls {
 
 fn run_lane(inner: &ServerInner, conn_id: u64, lane: &Mutex<Lane>, replier: &Replier) {
     loop {
+        let cancel = Arc::new(AtomicBool::new(false));
         let job = {
             let mut state = lane.lock().unwrap_or_else(|e| e.into_inner());
             match state.queued.take() {
-                Some(job) => job,
+                Some(job) => {
+                    state.cancel = Some(Arc::clone(&cancel));
+                    job
+                }
                 None => {
                     state.running = false;
+                    state.cancel = None;
                     return;
                 }
             }
         };
         let (id, call) = job;
         let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            handle_call(inner, conn_id, id, call).0
+            handle_cancellable_call(inner, conn_id, id, call, &cancel).0
         }))
         .unwrap_or_else(|_| error_response(id, RpcError::INTERNAL, "the call panicked"));
         if !replier.send(reply) {
@@ -173,6 +199,7 @@ fn run_lane(inner: &ServerInner, conn_id: u64, lane: &Mutex<Lane>, replier: &Rep
             let mut state = lane.lock().unwrap_or_else(|e| e.into_inner());
             state.queued = None;
             state.running = false;
+            state.cancel = None;
             return;
         }
     }

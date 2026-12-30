@@ -8,8 +8,10 @@ import { fractionalRungs, pastTermLimit } from "../../lib/upsampling/upsamplerRa
 import type { DesignAdvice, DesignCheck, DesignFix, DesignPlan, FieldError, FilterDesign, Length, RateNote, RateRatio, Window } from "../types";
 import { catalogueDesign } from "./mockCatalogue";
 import { polyphaseSeconds } from "./polyphasePlan";
-import { kaiserAttenuationDb } from "../../lib/upsampling/upsamplerLimits";
-import { bandPassbandEnd, bandPinMisfit, bandRate, type PinnedBand } from "../../lib/upsampling/filterDesign";
+import { RATIONAL_MAX_GRID_TAPS, RATIONAL_MAX_MACS, kaiserAttenuationDb } from "../../lib/upsampling/upsamplerLimits";
+import { DEFAULT_BAND, NW_RANGE, OPTIMAL_MAX_DB, OPTIMAL_MAX_TAPS, bandPassbandEnd, bandPinMisfit, bandRate, type PinnedBand } from "../../lib/upsampling/filterDesign";
+import { RECOMMENDED_PRESET } from "../../lib/upsampling/upsamplerRecommended";
+import { checkTunable, tunableFieldErrors } from "./mockTunable";
 
 export { bandPassbandEnd };
 
@@ -19,12 +21,9 @@ const MAX_PER_INPUT = 4_194_304;
 const MAX_LOBES = 65535;
 const BAND_RANGE: [number, number] = [55, 225];
 const REFLECT_BETA: [number, number] = [2, 20];
-const NW_RANGE: [number, number] = [1, 10];
 /** `window_model::DPSS_SHORTFALL_DB`: the DPSS model is Kaiser's at β = π·NW, this much shallower. */
 const DPSS_SHORTFALL_DB = 12;
 const REFLECT_MAX_DB = 190;
-const OPTIMAL_MAX_DB = { equiripple: 150, least_squares: 135 } as const;
-const OPTIMAL_MAX_TAPS = { equiripple: 4095, least_squares: 65535 } as const;
 /** `optimal::EQUIRIPPLE_LEVEL_DB`, `LEAST_SQUARES_LEVEL_DB`: the deepest estimated depth of a fixed length. */
 const OPTIMAL_LEVEL_DB = { equiripple: 160, least_squares: 200 } as const;
 
@@ -143,6 +142,7 @@ function stepsShape(c: Checker, path: string, bounds: (number | null)[]) {
 /** `check_all`: every per-field bound of the design. */
 export function checkAll(d: FilterDesign, maxKernelTaps: number): FieldError[] {
   const c = new Checker();
+  if (d.kind === "tunable_cascade") return tunableFieldErrors(d);
   if (d.kind === "block_fft") {
     if ("input" in d.block) {
       const n = d.block.input;
@@ -312,7 +312,7 @@ function kernelTaps(k: Kernel, rate: number, r: RateRatio, autoDb: number, rung?
         break;
       }
       default: {
-        const band = k.cutoff.mode === "band" ? k.cutoff : { passband_end: 0.9, stopband_start: 1, attenuation_db: 150 };
+        const band = k.cutoff.mode === "band" ? k.cutoff : { ...DEFAULT_BAND };
         const atten = l.rule === "auto" ? (l.budget === "match_output" ? autoDb : l.budget.db) : band.attenuation_db;
         // The band is of the lower Nyquist (`design::band_rate`).
         const delta = Math.max(0.005, band.stopband_start - bandPassbandEnd(band, bandRate(rate, r)));
@@ -342,8 +342,6 @@ export interface MockCheckContext {
 }
 
 /** The rational kernel's grid size and multiply-add budgets (the daemon's `check_rational_budget`). */
-const RATIONAL_MAX_GRID = 1_048_576;
-const RATIONAL_MAX_MACS = 800e6;
 
 const ratioText = (r: RateRatio) => (r.down === 1 ? `x${r.up}` : `${r.up}/${r.down}`);
 const isPow2 = (n: number) => Number.isInteger(Math.log2(n));
@@ -387,7 +385,7 @@ function plan(d: FilterDesign, rate: number, r: RateRatio, ctx: MockCheckContext
   } else {
     const macs = out * Math.ceil(taps / r.up);
     cpu = 2 * macs / 5e9;
-    let best = !pastTermLimit(r) && taps <= RATIONAL_MAX_GRID && macs * ctx.pipelines <= RATIONAL_MAX_MACS ? cpu : Infinity;
+    let best = !pastTermLimit(r) && taps <= RATIONAL_MAX_GRID_TAPS && macs * ctx.pipelines <= RATIONAL_MAX_MACS ? cpu : Infinity;
     for (const bridge of fractionalRungs(rate, r)) {
       const k = kernelTaps(d as Kernel, rate, r, ctx.autoDb, bridge.rung);
       const optimalLimit = d.kind === "optimal" ? OPTIMAL_MAX_TAPS[d.method] : ctx.maxKernelTaps;
@@ -456,13 +454,12 @@ function rateRefusal(d: FilterDesign, rate: number, r: RateRatio, ctx: MockCheck
   if (r.down > 1 && p.grid_taps > 0 && !p.bridge) {
     if (pastTermLimit(r)) return [field, `the ${ratioText(r)} filter has no supported playback geometry at this length`];
     const macs = ((rate * r.up) / r.down) * Math.ceil(p.grid_taps / r.up) * ctx.pipelines;
-    if (p.grid_taps > RATIONAL_MAX_GRID) return [field, `the ${ratioText(r)} kernel needs ${p.grid_taps} taps, more than ${RATIONAL_MAX_GRID}`];
+    if (p.grid_taps > RATIONAL_MAX_GRID_TAPS) return [field, `the ${ratioText(r)} kernel needs ${p.grid_taps} taps, more than ${RATIONAL_MAX_GRID_TAPS}`];
     if (macs > RATIONAL_MAX_MACS) return [field, `the ${ratioText(r)} kernel needs ${Math.round(macs / 1e6)} M multiply-adds per second with the ${ctx.pipelines} pipelines that can run at once, more than the ${RATIONAL_MAX_MACS / 1e6} M budget`];
   }
   return null;
 }
 
-// ------------------------------------------------------------ plain words
 // The mock's `design::explain`: each refusal classified by trying other
 // lengths, the rates grouped by reason, fixes checked at every rate.
 
@@ -485,7 +482,6 @@ function knob(d: FilterDesign): Knob {
 }
 
 /** `catalogue::RECOMMENDED`: what a rate the design does not build at plays. */
-const RECOMMENDED_PRESET = "recommended";
 
 function withLength(d: FilterDesign, length: Length): FilterDesign {
   return { ...d, length } as FilterDesign;
@@ -671,6 +667,7 @@ export function designFallbacks(d: FilterDesign, ctx: MockCheckContext): { sourc
  * same advice.
  */
 export function checkDesign(d: FilterDesign, ctx: MockCheckContext): DesignCheck {
+  if (d.kind === "tunable_cascade") return checkTunable(d, ctx);
   const errors = checkAll(d, ctx.maxKernelTaps);
   if (errors.length > 0) return { errors, plans: [], notes: [] };
   const cases: Case[] = ctx.rates

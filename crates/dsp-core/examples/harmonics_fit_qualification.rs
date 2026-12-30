@@ -1,5 +1,5 @@
 //! Compare the fitted device chain and original circuits on each stock load.
-//! Run under `heavy`, or `heavy --solo` with `--timing`.
+//! Run under `rigpace run --`, or `rigpace exclusive --` with `--timing`.
 
 #[path = "../../../test-support/callback_signal.rs"]
 mod callback_signal;

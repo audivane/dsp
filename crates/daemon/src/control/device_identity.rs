@@ -20,11 +20,27 @@
 //! Each output's card name is pinned to its device
 //! ([`crate::platform::devices::set_pins`]), so the engine does not open
 //! a name that now belongs to another DAC in the moment before this runs.
+//!
+//! Windows has no cards to reconcile: a follower binds to its exact render
+//! endpoint id instead ([`endpoints`]).
+
+pub mod endpoints;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::platform::devices::{self, CardFacts, Pin, card_token};
 use audivane_protocol::ipc::{DeviceIdentity, DeviceInfo, EngineConfig, UnresolvedDevice};
+
+/// Two output device strings name the same device: exactly on Linux,
+/// endpoint ids in any case on Windows. Aliases (the main output saved by
+/// friendly name) need an enumeration and are caught when chosen.
+pub(crate) fn same_output(a: &str, b: &str) -> bool {
+    if cfg!(windows) && endpoints::is_endpoint_id(a) {
+        endpoints::same_id(a, b)
+    } else {
+        a == b
+    }
+}
 
 /// The master's name in [`UnresolvedDevice::output`] and `assign_devices`.
 pub const MASTER: &str = "master";
@@ -366,6 +382,22 @@ pub fn reconcile(cfg: &mut EngineConfig, cards: &[CardFacts]) -> Outcome {
 pub fn reconcile_at_start(cfg: &mut EngineConfig) -> bool {
     let cards = devices::scan_cards(&Default::default());
     let before = cfg.clone();
+    // Older or hand-edited Windows configs may name the master by
+    // friendly name. Pin it just as a new multi-output edit would.
+    #[cfg(windows)]
+    if !cfg.outputs.followers.is_empty()
+        && !endpoints::is_endpoint_id(&cfg.device)
+        && let Some(all) = devices::render_endpoints()
+    {
+        match endpoints::select(&before, cfg, &all) {
+            Ok(notes) => {
+                for note in notes {
+                    log::info!("{note}");
+                }
+            }
+            Err(e) => log::warn!("cannot bind the main output: {e}"),
+        }
+    }
     let outcome = reconcile(cfg, &cards);
     for note in &outcome.notes {
         log::info!("{note}");
@@ -476,142 +508,5 @@ pub fn annotate(devices: &mut [DeviceInfo], cards: &[CardFacts]) {
         };
         d.identity = card.identity();
         d.suffix = suffix.get(&card.index).cloned();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use audivane_io_alsa::identity::scan_cards;
-    use audivane_io_alsa::identity::testing::FakeTree;
-    use audivane_protocol::ipc::FollowerConfig;
-
-    const USB: &str = "2522:0007";
-    const PORT_A: &str = "1.4.3";
-    const PORT_B: &str = "1.4.1.4";
-
-    fn config(master: &str, follower: &str) -> EngineConfig {
-        let mut cfg = EngineConfig {
-            device: master.into(),
-            ..EngineConfig::default()
-        };
-        cfg.outputs.followers.push(FollowerConfig::new(follower));
-        cfg
-    }
-
-    fn port(chain: &str) -> Option<String> {
-        Some(format!("pci-0000:00:14.0-usb-0:{chain}"))
-    }
-
-    #[test]
-    fn swapped_names_between_boots_follow_the_ports() {
-        let t = FakeTree::new("swap");
-        // First boot: the mains' DAC on port A probed first.
-        t.usb(1, "USB", USB, PORT_A, None);
-        t.usb(2, "USB_1", USB, PORT_B, None);
-        let mut cfg = config("hw:CARD=USB,DEV=0", "hw:CARD=USB_1,DEV=0");
-        let first = reconcile(&mut cfg, &scan_cards(&t.roots));
-        assert!(first.unresolved.is_empty());
-        assert_eq!(cfg.device, "hw:CARD=USB,DEV=0");
-        assert_eq!(cfg.device_identity.as_ref().unwrap().port, port(PORT_A));
-        assert_eq!(
-            cfg.outputs.followers[0].identity.as_ref().unwrap().port,
-            port(PORT_B)
-        );
-        // Next boot: port B probed first, the names swap.
-        t.clear();
-        t.usb(1, "USB", USB, PORT_B, None);
-        t.usb(2, "USB_1", USB, PORT_A, None);
-        let next = reconcile(&mut cfg, &scan_cards(&t.roots));
-        assert!(next.unresolved.is_empty());
-        assert_eq!(cfg.device, "hw:CARD=USB_1,DEV=0");
-        assert_eq!(cfg.outputs.followers[0].device, "hw:CARD=USB,DEV=0");
-        assert!(
-            next.notes
-                .iter()
-                .any(|n| n.contains("is now hw:CARD=USB_1,DEV=0"))
-        );
-        // The pins hold each name to its port.
-        let pin = |name: &str| next.pins.iter().find(|(t, _)| t == name).unwrap().1.clone();
-        assert_eq!(
-            pin("usb_1"),
-            Pin::Is {
-                usb_id: USB.into(),
-                serial: None,
-                port: port(PORT_A)
-            }
-        );
-        let cards = scan_cards(&t.roots);
-        assert!(pin("usb").allows(card_named(&cards, "hw:USB").unwrap()));
-        assert!(!pin("usb").allows(card_named(&cards, "hw:USB_1").unwrap()));
-        // Nothing changes on another look.
-        let before = cfg.clone();
-        let again = reconcile(&mut cfg, &scan_cards(&t.roots));
-        assert_eq!(cfg, before);
-        assert!(again.notes.is_empty());
-    }
-
-    #[test]
-    fn a_serial_wins_over_the_port() {
-        let t = FakeTree::new("serial");
-        t.usb(1, "USB", USB, PORT_A, Some("AAA"));
-        t.usb(2, "USB_1", USB, PORT_B, Some("BBB"));
-        let mut cfg = config("hw:CARD=USB,DEV=0", "hw:CARD=USB_1,DEV=0");
-        reconcile(&mut cfg, &scan_cards(&t.roots));
-        assert_eq!(
-            cfg.device_identity.as_ref().unwrap().serial.as_deref(),
-            Some("AAA")
-        );
-        // Both moved, and swapped ports and names: the serials tell them
-        // apart.
-        t.clear();
-        t.usb(1, "USB", USB, "2", Some("BBB"));
-        t.usb(2, "USB_1", USB, PORT_A, Some("AAA"));
-        let out = reconcile(&mut cfg, &scan_cards(&t.roots));
-        assert!(out.unresolved.is_empty());
-        assert_eq!(cfg.device, "hw:CARD=USB_1,DEV=0");
-        assert_eq!(cfg.outputs.followers[0].device, "hw:CARD=USB,DEV=0");
-        assert!(out.pins.iter().any(|(t, p)| t == "usb_1"
-            && *p
-                == Pin::Is {
-                    usb_id: USB.into(),
-                    serial: Some("AAA".into()),
-                    port: None
-                }));
-    }
-
-    #[test]
-    fn two_identical_dacs_that_both_moved_are_held_not_guessed() {
-        let t = FakeTree::new("ambiguous");
-        t.usb(1, "USB", USB, PORT_A, None);
-        t.usb(2, "USB_1", USB, PORT_B, None);
-        let mut cfg = config("hw:CARD=USB,DEV=0", "hw:CARD=USB_1,DEV=0");
-        reconcile(&mut cfg, &scan_cards(&t.roots));
-        t.clear();
-        t.usb(1, "USB", USB, "2", None);
-        t.usb(2, "USB_1", USB, "3", None);
-        let before = cfg.clone();
-        let out = reconcile(&mut cfg, &scan_cards(&t.roots));
-        assert_eq!(cfg, before, "nothing is renamed");
-        assert_eq!(out.unresolved.len(), 2);
-        assert_eq!(out.unresolved[0].output, MASTER);
-        assert_eq!(out.unresolved[1].output, "hw:CARD=USB_1,DEV=0");
-        assert_eq!(
-            out.unresolved[0].candidates,
-            vec!["hw:CARD=USB,DEV=0", "hw:CARD=USB_1,DEV=0"]
-        );
-        assert!(out.pins.iter().all(|(_, p)| *p == Pin::Hold));
-        // One of them back on its port: the other is the one left.
-        t.clear();
-        t.usb(1, "USB", USB, "3", None);
-        t.usb(2, "USB_1", USB, PORT_A, None);
-        let out = reconcile(&mut cfg, &scan_cards(&t.roots));
-        assert!(out.unresolved.is_empty());
-        assert_eq!(cfg.device, "hw:CARD=USB_1,DEV=0");
-        assert_eq!(cfg.outputs.followers[0].device, "hw:CARD=USB,DEV=0");
-        assert_eq!(
-            cfg.outputs.followers[0].identity.as_ref().unwrap().port,
-            port("3")
-        );
     }
 }

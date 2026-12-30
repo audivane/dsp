@@ -40,7 +40,9 @@ impl BuilderState {
 
     /// The followers the config lists run, with its controls.
     pub(crate) fn sync_followers(&mut self, outgoing: Option<&EngineConfig>) {
-        let reservation = self.follower_master_reservation(outgoing);
+        // The stem stage's threads keep their cores from here on.
+        let reservation =
+            self.follower_master_reservation(outgoing) + self.stems.reserve_for_followers();
         let master = self.cfg.device.clone();
         let before = self.followers.devices();
         let changing_master = outgoing.is_some_and(|cfg| cfg.device != master);
@@ -102,15 +104,51 @@ impl BuilderState {
         landed
     }
 
+    /// Cores a stem stage built now may use ([`workers::stems_thread_budget`]).
+    pub(crate) fn stems_thread_budget(&mut self) -> usize {
+        let cores = crate::platform::cpus();
+        let master = self.follower_master_reservation(None);
+        workers::stems_thread_budget(&self.cfg, cores, master, self.followers.worker_slots())
+    }
+
     fn follower_master_reservation(&mut self, outgoing: Option<&EngineConfig>) -> usize {
         self.publication.prune_in_flight();
-        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let cores = crate::platform::cpus();
         std::iter::once(&self.cfg)
             .chain(outgoing)
             .chain(self.publication.in_flight_configs())
             .map(|cfg| workers::master_worker_reservation(cfg, cores))
             .max()
             .unwrap_or(0)
+    }
+
+    fn master_lead_ms(&self, rate: u32) -> f64 {
+        // A forced reopen clears the old device's key. Until the new open
+        // and the tee agree, credit no queued audio from the outgoing PCM.
+        if self.awaiting_output {
+            return 0.0;
+        }
+        if let Some(key) = self.landing.key {
+            if key.graph_rate != rate || self.landing.graph_rate != rate {
+                return 0.0;
+            }
+            if let (Some(period), Some(buffer), Some(dac_rate)) = (
+                key.period_out,
+                key.buffer_out,
+                self.landing.ratio.output_rate(rate),
+            ) && period > 0
+                && dac_rate > 0
+            {
+                // One period to wake, half a period for a late cycle. ALSA
+                // can return a buffer containing a fractional last period.
+                let frames = (f64::from(buffer) - 1.5 * f64::from(period)).max(0.0);
+                return frames * 1e3 / f64::from(dac_rate);
+            }
+        }
+        // Before the first open, estimate from the requested geometry.
+        let quantum_ms = f64::from(audivane_protocol::scaled_quantum(self.cfg.quantum, rate)) * 1e3
+            / f64::from(rate);
+        follower::master_lead_ms(quantum_ms, self.cfg.alsa_periods)
     }
 
     /// Until the followers' need is measured, the alignment starts at what
@@ -122,9 +160,7 @@ impl BuilderState {
         }
         let rate = self.tee.shared().graph_rate.load(Ordering::Relaxed);
         let rate = if rate > 0 { rate } else { 48_000 };
-        let quantum_ms = f64::from(audivane_protocol::scaled_quantum(self.cfg.quantum, rate)) * 1e3
-            / f64::from(rate);
-        let lead = follower::master_lead_ms(quantum_ms, DEFAULT_BUFFER_PERIODS);
+        let lead = self.master_lead_ms(rate);
         let expected = self.followers.expected_need_ms(&self.cfg, rate, lead);
         self.followers.floor_lag(&self.cfg, rate, lead);
         if let Some(ms) = self.align.floor(now_s, expected) {
@@ -140,7 +176,8 @@ impl BuilderState {
     /// the cap, a follower that needs more plays late by the rest.
     pub(crate) fn tick_followers(&mut self) {
         if !self.followers.is_empty() {
-            let reservation = self.follower_master_reservation(None);
+            let reservation =
+                self.follower_master_reservation(None) + self.stems.reserved_for_followers();
             self.followers
                 .reconcile_master_workers(&self.cfg, reservation);
         }
@@ -149,6 +186,7 @@ impl BuilderState {
         if self.followers.is_empty() {
             return;
         }
+        self.followers.recover_panicked_workers(&self.cfg);
         self.tee
             .set_command_lead_ms(self.followers.command_lead_ms());
         let now_s = self.alignment_time();
@@ -374,7 +412,7 @@ pub(in crate::engine) fn follower_chain(
             && (measured.is_some() || ratio.is_integer())
             && let Ok(worst) =
                 cpu::follower_landing_cost(rates, &own, graph_rate, ratio, None, Some(period))
-            && worst.load > cpu::RT_BUDGET
+            && worst.binding_load() > cpu::RT_BUDGET
         {
             refusal = Some(cpu::refusal(rates, &worst));
             continue;
@@ -408,7 +446,7 @@ pub(in crate::engine) fn follower_chain(
                     continue;
                 }
             };
-            if worst.load > cpu::RT_BUDGET {
+            if worst.binding_load() > cpu::RT_BUDGET {
                 refusal = Some(cpu::refusal(rates, &worst));
                 continue;
             }
@@ -433,7 +471,7 @@ pub(in crate::engine) fn follower_chain(
 }
 
 /// Whether an edit from `a` to `b` changes what the followers need of the
-/// master's alignment: either path (the chains, the quantum, the master's
+/// master's alignment: either path (the chains, master buffering, the master's
 /// device) or a follower's own (its device, period, chain, output pair).
 pub(crate) fn follower_paths_differ(a: &EngineConfig, b: &EngineConfig) -> bool {
     let own = |c: &EngineConfig| {
@@ -451,7 +489,11 @@ pub(crate) fn follower_paths_differ(a: &EngineConfig, b: &EngineConfig) -> bool 
             })
             .collect::<Vec<_>>()
     };
-    a.chain != b.chain || a.quantum != b.quantum || a.device != b.device || own(a) != own(b)
+    a.chain != b.chain
+        || a.quantum != b.quantum
+        || a.alsa_periods != b.alsa_periods
+        || a.device != b.device
+        || own(a) != own(b)
 }
 
 /// The followers' host: their chains are built as the master's, for the
@@ -481,168 +523,148 @@ pub(crate) fn follower_host(rate_plan: Arc<Mutex<crate::api::RatePlan>>) -> foll
 }
 
 #[cfg(test)]
-#[test]
-fn preparing_follower_lanes_does_not_wait_for_the_worker() {
-    use audivane_dsp_core::chain::workers::LanePool;
-    use std::sync::Condvar;
+mod tests {
+    use super::*;
 
-    let gate = Arc::new((Mutex::new(false), Condvar::new()));
-    let pool = LanePool::spawn(1, {
-        let gate = Arc::clone(&gate);
-        move |_| {
-            let (ready, wake) = &*gate;
-            let _result = wake
-                .wait_timeout_while(ready.lock().unwrap(), Duration::from_secs(5), |ready| {
-                    !*ready
-                })
-                .unwrap();
-        }
-    })
-    .unwrap();
-    let worker = workers::FollowerWorker::with_test_pool(Arc::clone(&pool));
-    let mut cfg = EngineConfig {
-        dsp_enabled: true,
-        ..Default::default()
-    };
-    cfg.chain.eq = Some(audivane_protocol::EqProfile {
-        preamp_db: -1.0,
-        ..Default::default()
-    });
-    let plan = Mutex::new(crate::api::RatePlan::default());
-    let build = || {
-        follower_chain(
-            &plan,
-            &cfg,
-            48_000,
-            RateRatio::ONE,
-            SampleFormat::S32,
-            256,
-            Some(&worker),
-            None,
-        )
-        .unwrap()
-    };
+    #[test]
+    fn preparing_follower_lanes_does_not_wait_for_the_worker() {
+        use audivane_dsp_core::chain::workers::LanePool;
+        use std::sync::Condvar;
 
-    let before = build();
-    assert!(!pool.is_started());
-    assert!(matches!(&before.chain, ActiveChain::Single(chain) if chain.uses_workers()));
-
-    *gate.0.lock().unwrap() = true;
-    gate.1.notify_one();
-    assert!(pool.wait_started(Duration::from_secs(2)));
-    let after = build();
-    assert!(matches!(&after.chain, ActiveChain::Single(chain) if chain.uses_workers()));
-}
-
-#[cfg(test)]
-#[test]
-fn a_measured_follower_prefers_its_local_substitute_over_the_shared_plan() {
-    use crate::control::{config, cpu_budget as cpu};
-    use audivane_dsp_core::upsampling::cpu_bench::KernelRates;
-    use audivane_protocol::RateTarget;
-
-    let mut cfg = EngineConfig {
-        dsp_enabled: true,
-        ..Default::default()
-    };
-    let graph = 44_100;
-    let ratio = RateRatio::from_rates(graph, 48_000);
-    cfg.chain.upsampler = config::tests::equiripple_1279(RateTarget::Rate(48_000));
-    assert!(config::chain_a_builds_at(&cfg, graph, ratio).is_err());
-
-    let rates = KernelRates::floor();
-    let local = config::recommended_upsampler(&cfg.chain.upsampler);
-    let shared = cpu::fallback_upsamplers(&cfg.chain.upsampler)
-        .pop()
-        .unwrap()
-        .1;
-    let mut with_candidate = cfg.clone();
-    let price = |cfg: &EngineConfig| {
-        cpu::follower_landing_cost(&rates, cfg, graph, ratio, None, None)
-            .unwrap()
-            .load
-    };
-    with_candidate.chain.upsampler = local.clone();
-    let local_load = price(&with_candidate);
-    with_candidate.chain.upsampler = shared.clone();
-    assert!(price(&with_candidate) < local_load && local_load <= cpu::RT_BUDGET);
-
-    let build = |plan, cfg: &EngineConfig| {
-        let built = follower_chain(
-            &plan,
-            cfg,
-            graph,
-            ratio,
-            SampleFormat::S32,
-            ratio.scale_to_output(256),
-            None,
-            Some(&rates),
-        )
-        .expect("an admissible one-lane follower");
-        let ActiveChain::Single(chain) = built.chain else {
-            panic!("expected DSP chain");
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let pool = LanePool::spawn(1, {
+            let gate = Arc::clone(&gate);
+            move |_| {
+                let (ready, wake) = &*gate;
+                let _result = wake
+                    .wait_timeout_while(ready.lock().unwrap(), Duration::from_secs(5), |ready| {
+                        !*ready
+                    })
+                    .unwrap();
+            }
+        })
+        .unwrap();
+        let worker = workers::FollowerWorker::with_test_pool(Arc::clone(&pool));
+        let mut cfg = EngineConfig {
+            dsp_enabled: true,
+            ..Default::default()
         };
-        assert!(chain.swap_load() <= cpu::RT_BUDGET);
-        chain.config().upsampler.clone()
-    };
-    // Both candidates also fit when priced using their realized callbacks.
-    assert_eq!(build(Mutex::default(), &with_candidate), shared);
-    with_candidate.chain.upsampler = local.clone();
-    assert_eq!(build(Mutex::default(), &with_candidate), local);
+        cfg.chain.eq = Some(audivane_protocol::EqProfile {
+            preamp_db: -1.0,
+            ..Default::default()
+        });
+        let plan = Mutex::new(crate::api::RatePlan::default());
+        let build = || {
+            follower_chain(
+                &plan,
+                &cfg,
+                48_000,
+                RateRatio::ONE,
+                SampleFormat::S32,
+                256,
+                Some(&worker),
+                None,
+            )
+            .unwrap()
+        };
 
-    let plan = Mutex::new(crate::api::RatePlan {
-        made_for: Some((cfg.chain.upsampler.clone(), cfg.chain.output)),
-        rates: vec![(graph, shared)],
-    });
-    assert_eq!(build(plan, &cfg), local);
-}
+        let before = build();
+        assert!(!pool.is_started());
+        assert!(matches!(&before.chain, ActiveChain::Single(chain) if chain.uses_workers()));
 
-#[cfg(test)]
-#[test]
-fn cold_follower_inline_uses_the_floor_for_integer_landings() {
-    use crate::control::cpu_budget as cpu;
-    use audivane_dsp_core::upsampling::cpu_bench::KernelRates;
-    use audivane_dsp_core::upsampling::resample::ManualConfig;
-    use audivane_protocol::RateTarget;
-
-    let mut cfg = EngineConfig {
-        dsp_enabled: true,
-        ..Default::default()
-    };
-    cfg.chain.upsampler = ManualConfig {
-        target: RateTarget::Ratio(64),
-        taps: 8 << 20,
-        ..Default::default()
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_one();
+        assert!(pool.wait_started(Duration::from_secs(2)));
+        let after = build();
+        assert!(matches!(&after.chain, ActiveChain::Single(chain) if chain.uses_workers()));
     }
-    .into_upsampler_config()
-    .unwrap();
-    let floor = KernelRates::floor();
-    let ratio = RateRatio::integer(64);
-    let requested = cpu::follower_landing_cost(&floor, &cfg, 44_100, ratio, None, None).unwrap();
-    assert!(requested.load > cpu::RT_BUDGET);
-    let plan = Mutex::new(crate::api::RatePlan::default());
-    let built = follower_chain(
-        &plan,
-        &cfg,
-        44_100,
-        ratio,
-        SampleFormat::S32,
-        ratio.scale_to_output(256),
-        None,
-        None,
-    )
-    .expect("an admissible lighter filter");
-    let ActiveChain::Single(chain) = &built.chain else {
-        panic!("expected DSP chain");
-    };
-    assert_ne!(chain.config().upsampler, cfg.chain.upsampler);
-    assert!(chain.swap_load() <= cpu::RT_BUDGET);
 
-    let pool = audivane_dsp_core::chain::workers::LanePool::spawn(1, |_| ()).unwrap();
-    assert!(pool.wait_started(std::time::Duration::from_secs(2)));
-    let worker = workers::FollowerWorker::with_test_pool(pool);
-    for ready in [true, false, true] {
-        worker.set_test_realtime(ready);
+    #[test]
+    fn a_measured_follower_prefers_its_local_substitute_over_the_shared_plan() {
+        use crate::control::{config, cpu_budget as cpu};
+        use audivane_dsp_core::upsampling::cpu_bench::KernelRates;
+        use audivane_protocol::RateTarget;
+
+        let mut cfg = EngineConfig {
+            dsp_enabled: true,
+            ..Default::default()
+        };
+        let graph = 44_100;
+        let ratio = RateRatio::from_rates(graph, 48_000);
+        cfg.chain.upsampler = config::tests::equiripple_1279(RateTarget::Rate(48_000));
+        assert!(config::chain_a_builds_at(&cfg, graph, ratio).is_err());
+
+        let rates = KernelRates::floor();
+        let local = config::recommended_upsampler(&cfg.chain.upsampler);
+        let shared = cpu::fallback_upsamplers(&cfg.chain.upsampler)
+            .pop()
+            .unwrap()
+            .1;
+        let mut with_candidate = cfg.clone();
+        let price = |cfg: &EngineConfig| {
+            cpu::follower_landing_cost(&rates, cfg, graph, ratio, None, None)
+                .unwrap()
+                .load
+        };
+        with_candidate.chain.upsampler = local.clone();
+        let local_load = price(&with_candidate);
+        with_candidate.chain.upsampler = shared.clone();
+        assert!(price(&with_candidate) < local_load && local_load <= cpu::RT_BUDGET);
+
+        let build = |plan, cfg: &EngineConfig| {
+            let built = follower_chain(
+                &plan,
+                cfg,
+                graph,
+                ratio,
+                SampleFormat::S32,
+                ratio.scale_to_output(256),
+                None,
+                Some(&rates),
+            )
+            .expect("an admissible one-lane follower");
+            let ActiveChain::Single(chain) = built.chain else {
+                panic!("expected DSP chain");
+            };
+            assert!(chain.swap_load() <= cpu::RT_BUDGET);
+            chain.config().upsampler.clone()
+        };
+        // Both candidates also fit when priced using their realized callbacks.
+        assert_eq!(build(Mutex::default(), &with_candidate), shared);
+        with_candidate.chain.upsampler = local.clone();
+        assert_eq!(build(Mutex::default(), &with_candidate), local);
+
+        let plan = Mutex::new(crate::api::RatePlan {
+            made_for: Some((cfg.chain.upsampler.clone(), cfg.chain.output)),
+            rates: vec![(graph, shared)],
+        });
+        assert_eq!(build(plan, &cfg), local);
+    }
+
+    #[test]
+    fn cold_follower_inline_uses_the_floor_for_integer_landings() {
+        use crate::control::cpu_budget as cpu;
+        use audivane_dsp_core::upsampling::cpu_bench::KernelRates;
+        use audivane_dsp_core::upsampling::resample::ManualConfig;
+        use audivane_protocol::RateTarget;
+
+        let mut cfg = EngineConfig {
+            dsp_enabled: true,
+            ..Default::default()
+        };
+        cfg.chain.upsampler = ManualConfig {
+            target: RateTarget::Ratio(64),
+            taps: 8 << 20,
+            ..Default::default()
+        }
+        .into_upsampler_config()
+        .unwrap();
+        let floor = KernelRates::floor();
+        let ratio = RateRatio::integer(64);
+        let requested =
+            cpu::follower_landing_cost(&floor, &cfg, 44_100, ratio, None, None).unwrap();
+        assert!(requested.load > cpu::RT_BUDGET);
+        let plan = Mutex::new(crate::api::RatePlan::default());
         let built = follower_chain(
             &plan,
             &cfg,
@@ -650,14 +672,37 @@ fn cold_follower_inline_uses_the_floor_for_integer_landings() {
             ratio,
             SampleFormat::S32,
             ratio.scale_to_output(256),
-            Some(&worker),
+            None,
             None,
         )
-        .expect("the same inline-priced landing with a worker");
-        let ActiveChain::Single(with_worker) = &built.chain else {
+        .expect("an admissible lighter filter");
+        let ActiveChain::Single(chain) = &built.chain else {
             panic!("expected DSP chain");
         };
-        assert_eq!(with_worker.config(), chain.config());
-        assert_eq!(with_worker.swap_load(), chain.swap_load());
+        assert_ne!(chain.config().upsampler, cfg.chain.upsampler);
+        assert!(chain.swap_load() <= cpu::RT_BUDGET);
+
+        let pool = audivane_dsp_core::chain::workers::LanePool::spawn(1, |_| ()).unwrap();
+        assert!(pool.wait_started(std::time::Duration::from_secs(2)));
+        let worker = workers::FollowerWorker::with_test_pool(pool);
+        for ready in [true, false, true] {
+            worker.set_test_realtime(ready);
+            let built = follower_chain(
+                &plan,
+                &cfg,
+                44_100,
+                ratio,
+                SampleFormat::S32,
+                ratio.scale_to_output(256),
+                Some(&worker),
+                None,
+            )
+            .expect("the same inline-priced landing with a worker");
+            let ActiveChain::Single(with_worker) = &built.chain else {
+                panic!("expected DSP chain");
+            };
+            assert_eq!(with_worker.config(), chain.config());
+            assert_eq!(with_worker.swap_load(), chain.swap_load());
+        }
     }
 }

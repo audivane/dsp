@@ -15,7 +15,6 @@ pub fn normalize_config(cfg: &mut EngineConfig) -> Option<String> {
         f.output_channels = OutputChannels::normalized(f.output_channels);
     }
     let notes: Vec<String> = [
-        normalize_limiter(cfg),
         normalize_rates(&mut cfg.rate),
         normalize_ab(cfg),
         normalize_volume(&mut cfg.volume),
@@ -25,36 +24,6 @@ pub fn normalize_config(cfg: &mut EngineConfig) -> Option<String> {
     .collect();
     normalize_followers(cfg);
     (!notes.is_empty()).then(|| notes.join("; "))
-}
-
-/// The output limiter always runs while processing does (nothing plays
-/// above full scale): a chain, side B or a follower patch that turns it off
-/// is stored with it limiting (`limit`).
-pub fn normalize_limiter(cfg: &mut EngineConfig) -> Option<String> {
-    use audivane_protocol::LimiterMode;
-    let mut changed = false;
-    let mut on = |l: &mut audivane_protocol::LimiterConfig| {
-        if l.mode == LimiterMode::Off {
-            l.mode = LimiterMode::Limit;
-            changed = true;
-        }
-    };
-    on(&mut cfg.chain.limiter);
-    if let Some(ab) = &mut cfg.ab {
-        on(&mut ab.chain_b.limiter);
-    }
-    for f in &mut cfg.outputs.followers {
-        if let Some(mode) = f
-            .chain_patch
-            .as_mut()
-            .and_then(|p| p.pointer_mut("/limiter/mode"))
-            .filter(|m| m.as_str() == Some("off"))
-        {
-            *mode = serde_json::Value::String("limit".into());
-            changed = true;
-        }
-    }
-    changed.then(|| "the output limiter always runs: `off` is stored as `limit`".to_string())
 }
 
 /// The stored volume never sits above the ceiling: a config (or an edit)

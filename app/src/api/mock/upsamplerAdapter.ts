@@ -4,6 +4,11 @@
 // the mock engine's approximate model of a standard-path design (its
 // plots, latency and CPU price) and the tests that build such designs.
 
+import { DEFAULT_BAND } from "../../lib/upsampling/filterDesign";
+import { RECOMMENDED_PRESET } from "../../lib/upsampling/upsamplerRecommended";
+
+export { DEFAULT_BAND, RECOMMENDED_PRESET };
+
 import type {
   BandSpec,
   Cutoff,
@@ -19,8 +24,6 @@ import type {
   Window,
   WindowKind,
 } from "../types";
-
-export const RECOMMENDED_PRESET = "recommended";
 
 export interface LegacyCustomFields {
   taps: number;
@@ -41,12 +44,6 @@ export interface LegacyUpsampler extends LegacyCustomFields {
   target: RateTarget;
   preset: string | null;
 }
-
-export const DEFAULT_BAND: BandSpec = {
-  passband_end: 0.9,
-  stopband_start: 1.0,
-  attenuation_db: 150,
-};
 
 export const DEFAULT_CUSTOM_FIELDS: LegacyCustomFields = {
   taps: 65536,
@@ -222,22 +219,6 @@ export function legacyToDesign(u: LegacyCustomFields): FilterDesign {
     preserve_samples: u.preserve_samples,
     rates: { accept: "any", fallback_window: null },
     numerics: { path: "standard", grid_cutoff: "design_ratio" },
-  };
-}
-
-/** Convert legacy UI state back to the wire `UpsamplerConfig`. */
-export function toUpsamplerConfig(u: LegacyUpsampler): UpsamplerConfig {
-  if (u.preset !== null) {
-    return {
-      target: u.target,
-      preset: u.preset,
-      design: null,
-    };
-  }
-  return {
-    target: u.target,
-    preset: null,
-    design: legacyToDesign(u),
   };
 }
 

@@ -1,8 +1,6 @@
 use super::ORDERS;
 use super::projection::{cheb_at_zero, dct};
 
-// ------------------------------------------------- past the edge: clip fits
-
 /// Grid current past `vg0` (about 0 V): `i_g = (v_g − vg0)^1.5 / k` (the
 /// grid-cathode diode's Child-law conduction, `vg0` its contact potential),
 /// fed from a driver of source impedance `rs` (`v_s = v_g + i_g rs`). Inside the stated swings the grid never reaches

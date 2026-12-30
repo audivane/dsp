@@ -1,5 +1,6 @@
 // A/B compare: sources, custom Bs, stage/filter/output compares, headroom, level match and measurement.
 
+import { liveRouteIssue } from "../../lib/ab/liveStages";
 import type { AppStore } from "../store";
 import type { AbB, AbConfig, AbSide, ChainConfig, DitherKind, EqProfile, FilterDesign, LevelMatch, Preset, PresetPart, Status } from "../../api/types";
 import { type BPatch, type CompareMemory, type CompareStage, comparing, filterDesignPatch, filterPatch, outputPatch, stagePatch } from "../../lib/ab/abCompare";
@@ -20,8 +21,9 @@ export const abMethods = {
       try {
         const epoch = this.state.connEpoch;
         await this.call("ab_select", { side, crossfade_ms: 10 });
+        const statusOrder = this.beginStatusRead();
         const status = await this.call<Status>("status");
-        this.applyStatus(status, epoch);
+        this.applyStatus(status, epoch, statusOrder);
       } catch (e) {
         this.toast(errorText(e), "error");
       }
@@ -54,6 +56,8 @@ export const abMethods = {
         if (this.state.caps.convChain === false) (chain as { convolution: unknown }).convolution = convList(chain)[0] ?? null;
         ab = { b: { chain }, label: source.preset, level, headroom };
       }
+      const issue = liveRouteIssue({ ...cfg, ab }, this.state.transport);
+      if (issue) throw new Error(issue);
       await this.call("set_ab", ab);
     });
   },
@@ -98,6 +102,8 @@ export const abMethods = {
           level: cfg.ab?.level ?? { mode: "analytic", weighting: "k" },
           headroom: cfg.ab?.headroom ?? { mode: "auto" },
         };
+        const issue = liveRouteIssue({ ...cfg, ab }, this.state.transport);
+        if (issue) throw new Error(issue);
         await this.call("set_ab", ab);
       },
       undefined,
@@ -163,6 +169,8 @@ export const abMethods = {
         level: cfg.ab?.level ?? { mode: "analytic", weighting: "k" },
         headroom: cfg.ab?.headroom ?? { mode: "auto" },
       };
+      const issue = liveRouteIssue({ ...cfg, ab }, this.state.transport);
+      if (issue) throw new Error(issue);
       await this.call("set_ab", ab);
     }, undefined, () => {
       this.set({ abCustomSel: null });
@@ -190,8 +198,9 @@ export const abMethods = {
 
   async refreshStatusNow() {
     const epoch = this.state.connEpoch;
+    const statusOrder = this.beginStatusRead();
     const status = await this.call<Status>("status").catch(() => null);
-    if (status) this.applyStatus(status, epoch);
+    if (status) this.applyStatus(status, epoch, statusOrder);
   },
 
   /**
@@ -224,8 +233,9 @@ export const abMethods = {
       if (!ab) return;
       const epoch = this.state.connEpoch;
       await this.call("set_ab", { ...ab, level });
+      const statusOrder = this.beginStatusRead();
       const status = await this.call<Status>("status").catch(() => null);
-      if (status) this.applyStatus(status, epoch);
+      if (status) this.applyStatus(status, epoch, statusOrder);
     });
   }
 } satisfies ThisType<AppStore>;

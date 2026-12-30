@@ -1,0 +1,49 @@
+/* The app's own demo bar when the page has no website bar (the plain Vite build). */
+.banner-stack { grid-area: banner; display: flex; flex-direction: column; min-width: 0; }
+.music-demo-bar {
+  display: flex; align-items: center; gap: 10px; min-width: 0;
+  padding: 6px 12px 6px 16px; border-bottom: 1px solid var(--line); background: var(--panel-2); color: var(--fg); font-size: 12.5px;
+}
+.music-demo-bar .text { flex: 1; min-width: 0; }
+.music-entry { flex: none; }
+
+/* What is heard: one fixed line on every page in the mode. */
+.music-heard {
+  position: sticky; top: -16px; z-index: 5; margin: -16px -16px 12px; padding: 8px 16px;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px;
+  background: var(--panel); border-bottom: 1px solid var(--line); font-size: 12.5px;
+}
+.music-heard .text { flex: 1 1 320px; min-width: 0; color: var(--muted); }
+.music-transport { display: inline-flex; align-items: center; gap: 10px; flex: none; }
+.music-clock { color: var(--muted); font-size: 12px; min-width: 88px; }
+.music-loop { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); }
+
+.music-layout { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 12px; align-items: start; }
+.music-col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+@media (max-width: 1100px) { .music-layout { grid-template-columns: minmax(0, 1fr); } }
+.music-file-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); }
+.music-page .panel > .hint, .music-page .panel .hint { color: var(--faint); font-size: 12px; margin: 0; }
+
+.music-overview { display: block; width: 100%; height: 88px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); cursor: pointer; }
+.music-overview.disabled { cursor: default; }
+.music-overview-wave { stroke: var(--muted); stroke-width: 1px; fill: none; }
+.music-overview-sel { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1px; vector-effect: non-scaling-stroke; }
+.music-start { display: inline-flex; align-items: center; gap: 12px; flex: 1 1 260px; min-width: 0; }
+.music-start .k { width: auto; color: var(--muted); }
+.music-start input[type="range"] { flex: 1; min-width: 120px; }
+
+.music-systems { display: flex; flex-direction: column; gap: 6px; }
+.music-system-card {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 3px; width: 100%; text-align: left;
+  padding: 9px 11px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel-2); color: var(--fg);
+}
+.music-system-card:hover:not(:disabled) { border-color: var(--line-strong); }
+.music-system-card.on { border-color: var(--accent); background: var(--accent-soft); }
+.music-system-card:disabled { opacity: .7; }
+.music-system-text { color: var(--muted); font-size: 12px; }
+.music-progress { display: flex; flex-direction: column; gap: 8px; }
+.music-progress .ab-match-bar { height: 8px; border-radius: 4px; }
+.music-refusal { max-width: 640px; }
+
+.music-status .stat-rendered { color: var(--muted); }
+.ab-validated { margin: 0; color: var(--muted); font-size: 12.5px; }

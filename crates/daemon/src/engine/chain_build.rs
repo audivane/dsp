@@ -112,7 +112,7 @@ fn chain_error(error: audivane_dsp_core::chain::ChainError, context: &str) -> Ac
 
 #[cfg(test)]
 thread_local! {
-    static TEST_KERNEL_RATES: std::cell::RefCell<Option<audivane_dsp_core::upsampling::cpu_bench::KernelRates>> =
+    pub(super) static TEST_KERNEL_RATES: std::cell::RefCell<Option<audivane_dsp_core::upsampling::cpu_bench::KernelRates>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -163,7 +163,7 @@ fn price_built_chain_with_rates(
         period_out,
     )
     .map_err(upsampler_refused)?;
-    if worst.load > cpu::RT_BUDGET {
+    if worst.binding_load() > cpu::RT_BUDGET {
         return Err(upsampler_refused(cpu::refusal(rates, &worst)));
     }
     set_callback_estimate(chain, cfg, rate, ratio, period_out, &worst, false);
@@ -215,6 +215,82 @@ pub(super) fn set_callback_estimate(
     }
 }
 
+/// Price the engine bypass resampler's chain as it will play: its upsampler
+/// at the negotiated period, on one thread (channel workers never attach to
+/// a resample-only chain), with nothing else of the DSP chain. A spare built
+/// ahead of time carries no period, so this runs at every publication.
+/// Stores its callback share as for the DSP chain. `Err`: over the
+/// real-time budget at this period, or not priceable there, with why.
+pub(super) fn price_resample_chain(
+    chain: &mut ActiveChain,
+    cfg: &EngineConfig,
+    rate: u32,
+    ratio: RateRatio,
+    period_out: Option<u32>,
+) -> Result<(), String> {
+    use crate::control::cpu_budget as cpu;
+    #[cfg(test)]
+    if let Some(result) = TEST_KERNEL_RATES.with_borrow(|rates| {
+        rates.as_ref().map(|rates| {
+            price_resample_chain_with_rates(chain, cfg, rate, ratio, period_out, rates)
+        })
+    }) {
+        return result;
+    }
+    let floor;
+    let rates = match cpu::measured() {
+        Some(rates) => rates,
+        None => {
+            floor = audivane_dsp_core::upsampling::cpu_bench::KernelRates::floor();
+            &floor
+        }
+    };
+    price_resample_chain_with_rates(chain, cfg, rate, ratio, period_out, rates)
+}
+
+fn price_resample_chain_with_rates(
+    chain: &mut ActiveChain,
+    cfg: &EngineConfig,
+    rate: u32,
+    ratio: RateRatio,
+    period_out: Option<u32>,
+    rates: &audivane_dsp_core::upsampling::cpu_bench::KernelRates,
+) -> Result<(), String> {
+    use crate::control::cpu_budget as cpu;
+    let ActiveChain::Resample(resample) = &*chain else {
+        return Ok(());
+    };
+    // The chain as built, alone and on one lane: the DSP config's other
+    // stages, A/B and channel workers do not run with it.
+    let mut priced = cfg.clone();
+    priced.chain = resample.config().clone();
+    priced.ab = None;
+    priced.channel_workers = false;
+    priced.dsp_enabled = true;
+    let at = period_out.map_or_else(
+        || "at the requested period".to_string(),
+        |p| format!("at the {p}-frame device period"),
+    );
+    let worst = cpu::realized_landing_cost(
+        rates,
+        &priced,
+        rate,
+        ratio,
+        &chain.upsampler_callbacks(),
+        period_out,
+    )
+    .map_err(|e| format!("cannot be priced {at} ({e})"))?;
+    if worst.binding_load() > cpu::RT_BUDGET {
+        return Err(format!(
+            "needs about {:.0}% of one core {at}, over the {:.0}% real-time budget",
+            worst.load * 100.0,
+            cpu::RT_BUDGET * 100.0
+        ));
+    }
+    set_callback_estimate(chain, &priced, rate, ratio, period_out, &worst, false);
+    Ok(())
+}
+
 /// Build a follower before its channel layout is known. Its caller prices
 /// the finished inline layout before attaching a worker.
 pub(super) fn build_unpriced_follower_chain(
@@ -223,6 +299,20 @@ pub(super) fn build_unpriced_follower_chain(
     graph_rate: u32,
     ratio: RateRatio,
 ) -> Result<ActiveChain, ActiveChainError> {
+    if codec::any_active(cfg) {
+        return Err(EngineError::new(
+            RpcError::INVALID_PARAMS,
+            "Live codec cannot run on a follower",
+        )
+        .into());
+    }
+    if speaker::any_active(cfg) {
+        return Err(EngineError::new(
+            RpcError::INVALID_PARAMS,
+            "Speaker Lab cannot run on a follower",
+        )
+        .into());
+    }
     build_chain(cfg, ir_cache, graph_rate, ratio, AbSide::A, false, None).map(|(chain, _, _)| chain)
 }
 
@@ -250,12 +340,36 @@ fn build_chain(
         return Ok((ActiveChain::Bypass, None, false));
     }
 
+    codec::validate_route(cfg).map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e))?;
+    speaker::validate_route(cfg).map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e))?;
+    if codec::any_active(cfg) && graph_rate != 48_000 {
+        return Err(EngineError::new(
+            RpcError::INVALID_PARAMS,
+            "Live codec requires a 48 kHz stereo input",
+        )
+        .into());
+    }
+    if speaker::any_active(cfg) && graph_rate != 48_000 {
+        return Err(EngineError::new(
+            RpcError::INVALID_PARAMS,
+            "Speaker Lab requires a 48 kHz stereo main chain",
+        )
+        .into());
+    }
+    speaker::validate_chain(&cfg.chain)
+        .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e))?;
+    if let Some(ab) = &cfg.ab {
+        speaker::validate_chain(&ab.chain_b)
+            .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e))?;
+    }
     rational_upsamplers_fit(cfg, graph_rate, actual_ratio)
         .map_err(|e| upsampler_refused(format!("invalid chain: {e}")))?;
     let max_block = audivane_protocol::chain_max_block(cfg.quantum, graph_rate);
+    #[cfg(not(target_family = "wasm"))]
+    let input_period = period_out.map(|period| codec::input_period(actual_ratio, period));
     let a_cfg = at_master_volume(
         with_actual_ratio(
-            limiting(cfg.chain.clone()),
+            cfg.chain.clone(),
             graph_rate,
             actual_ratio,
             cfg.auto_solver_landing,
@@ -288,7 +402,7 @@ fn build_chain(
 
     if let Some(ab) = &cfg.ab {
         let b_cfg = at_master_volume(
-            with_actual_ratio(limiting(ab.chain_b.clone()), graph_rate, actual_ratio, None),
+            with_actual_ratio(ab.chain_b.clone(), graph_rate, actual_ratio, None),
             cfg,
         );
         let irs_b = load_and_combine_irs(&b_cfg.convolution, ir_cache, graph_rate)?;
@@ -337,9 +451,23 @@ fn build_chain(
             max_block,
             irs: irs_b,
         };
-        let mut ab_chain =
-            AbChain::new_with_binaural(spec_a, spec_b, level, brir_a.as_ref(), brir_b.as_ref())
-                .map_err(|e| chain_error(e, "A/B chain"))?;
+        #[cfg(not(target_family = "wasm"))]
+        let pair = {
+            let fit_a = ir_cache.take_speaker(AbSide::A, &spec_a.config)?;
+            let fit_b = ir_cache.take_speaker(AbSide::B, &spec_b.config)?;
+            AbChain::new_for_period(
+                spec_a,
+                spec_b,
+                level,
+                [brir_a.as_ref(), brir_b.as_ref()],
+                [fit_a, fit_b],
+                input_period,
+            )
+        };
+        #[cfg(target_family = "wasm")]
+        let pair =
+            AbChain::new_with_binaural(spec_a, spec_b, level, brir_a.as_ref(), brir_b.as_ref());
+        let mut ab_chain = pair.map_err(|e| chain_error(e, "A/B chain"))?;
         if current_ab_side == AbSide::B {
             ab_chain.select(Side::B, 0);
         }
@@ -358,22 +486,19 @@ fn build_chain(
         max_block,
         irs: irs_a,
     };
-    let chain = Chain::try_new_with_binaural(spec, brir_a).map_err(|e| chain_error(e, "chain"))?;
+    #[cfg(not(target_family = "wasm"))]
+    let chain = {
+        let fit = ir_cache.take_speaker(AbSide::A, &spec.config)?;
+        Chain::try_new_for_period(spec, brir_a, fit, input_period)
+    };
+    #[cfg(target_family = "wasm")]
+    let chain = Chain::try_new_with_binaural(spec, brir_a);
+    let chain = chain.map_err(|e| chain_error(e, "chain"))?;
     let mut chain = ActiveChain::Single(Box::new(chain));
     if price {
         price_built_chain(&mut chain, cfg, graph_rate, actual_ratio, period_out)?;
     }
     Ok((chain, None, has_effect))
-}
-
-/// `chain` with its output limiter on: processing never runs without it
-/// (the config's normalization stores `off` as `limit`; this holds for any
-/// config that reaches a build).
-pub(crate) fn limiting(mut chain: ChainConfig) -> ChainConfig {
-    if chain.limiter.mode == audivane_protocol::LimiterMode::Off {
-        chain.limiter.mode = audivane_protocol::LimiterMode::Limit;
-    }
-    chain
 }
 
 /// `chain` with its Harmonics stage built at `cfg`'s master volume: the
@@ -465,8 +590,10 @@ fn build_reduced_chain(
 #[cfg(test)]
 mod callback_tests {
     use super::*;
+    use crate::engine::builder::tests::harness::test_cfg;
     use audivane_dsp_core::convolution::conv::ROOM_CONVOLUTION_BLOCK;
     use audivane_dsp_core::upsampling::{cpu_bench::KernelRates, design::budget::CallbackPeriod};
+    use audivane_protocol::ipc::{AbConfig, AbHeadroom, LevelMatch};
 
     fn borderline_convolution(tag: &str) -> (std::path::PathBuf, EngineConfig, KernelRates) {
         let path =
@@ -533,42 +660,136 @@ mod callback_tests {
         (path, cfg, rates)
     }
 
-    #[test]
-    fn reduced_fallback_reports_a_only_until_the_selected_pair_returns() {
-        use crate::engine::builder::tests::harness::{BuilderProcHarness, test_cfg};
-        use audivane_protocol::ipc::{AbConfig, AbHeadroom, LevelMatch};
+    fn band_filter(taps: usize) -> audivane_protocol::UpsamplerConfig {
+        audivane_dsp_core::upsampling::resample::ManualConfig {
+            target: RateTarget::MaxRate(96_000),
+            taps,
+            ..Default::default()
+        }
+        .into_upsampler_config()
+        .unwrap()
+    }
 
+    fn heavy_b_pair(
+        a_preamp_db: f64,
+        level: LevelMatch,
+        headroom: AbHeadroom,
+        b_crossfeed: bool,
+    ) -> EngineConfig {
         let mut cfg = test_cfg();
         cfg.channel_workers = false;
-        let filter = |taps| {
-            audivane_dsp_core::upsampling::resample::ManualConfig {
-                target: RateTarget::MaxRate(96_000),
-                taps,
-                ..Default::default()
-            }
-            .into_upsampler_config()
-            .unwrap()
-        };
-        cfg.chain.upsampler = filter(1024);
+        cfg.chain.upsampler = band_filter(1024);
         let mut b = cfg.chain.clone();
-        b.upsampler = filter(16_384);
+        b.upsampler = band_filter(16_384);
+        if b_crossfeed {
+            b.crossfeed = Some(audivane_protocol::CrossfeedConfig {
+                enabled: true,
+                mode: audivane_protocol::CrossfeedMode::Binaural,
+                binaural_path: std::env::temp_dir().join(format!(
+                    "audivane-missing-binaural-{}.sofa",
+                    std::process::id()
+                )),
+                ..Default::default()
+            });
+        }
         cfg.chain.eq = Some(audivane_protocol::EqProfile {
-            preamp_db: 12.0,
+            preamp_db: a_preamp_db,
             ..Default::default()
         });
         cfg.ab = Some(AbConfig {
-            level: LevelMatch::Manual { offset_db: 12.0 },
-            headroom: AbHeadroom::Fixed { db: 3.0 },
+            level,
+            headroom,
             ..AbConfig::chain(b)
         });
-        let mut h = BuilderProcHarness::new(cfg);
-        h.state.ab_side = AbSide::B;
-        // At x2 B's upsampler alone exceeds the budget.
+        cfg
+    }
+
+    fn slow_spectral_rates() -> KernelRates {
         let mut rates = KernelRates::floor();
         for (_, rate) in &mut rates.spectral {
             *rate = 1.0e6;
         }
-        TEST_KERNEL_RATES.set(Some(rates));
+        rates
+    }
+
+    #[test]
+    fn over_budget_ab_pair_lightens_side_b_and_keeps_full_a() {
+        use crate::engine::builder::tests::harness::BuilderProcHarness;
+
+        let mut cfg = heavy_b_pair(-12.0, LevelMatch::Off, AbHeadroom::Fixed { db: 3.0 }, false);
+        // At this synthetic CPU speed the lighter B fits a 1024-frame
+        // deadline. A shorter deadline can require dropping B altogether.
+        cfg.quantum = 1024;
+        let mut h = BuilderProcHarness::new(cfg);
+        TEST_KERNEL_RATES.set(Some(slow_spectral_rates()));
+        let open = h.negotiate(
+            48_000,
+            RateRatio::integer(2),
+            SinkChoice::Dsp,
+            SampleFormat::S32,
+        );
+        TEST_KERNEL_RATES.set(None);
+        let msg = open.error.clone().unwrap_or_default();
+        assert!(msg.contains("side B upsampler replaced by"), "{open:?}");
+        assert!(!open.fatal, "{open:?}");
+        // The pair stays live with its fixed headroom and full chain A (the
+        // -12 dB EQ): -6 dBFS input - 12 dB EQ - 3 dB fixed headroom.
+        let status = h.mirror.ab_status().unwrap();
+        assert!(status.enabled);
+        assert_eq!(status.current, Some(AbSide::A));
+        assert_eq!(status.offset_db, 0.0);
+        assert_eq!(status.gain_a_db, 0.0);
+        assert_eq!(status.headroom_db, 3.0);
+        let peak = h.measure_1khz_peak_db(2);
+        assert!((peak + 21.0).abs() < 0.3, "{peak}");
+    }
+
+    #[test]
+    fn over_budget_ab_pair_at_256_frames_falls_back_to_reduced_a() {
+        use crate::engine::builder::tests::harness::BuilderProcHarness;
+
+        let mut cfg = heavy_b_pair(-12.0, LevelMatch::Off, AbHeadroom::Fixed { db: 3.0 }, false);
+        cfg.quantum = 256;
+        let mut h = BuilderProcHarness::new(cfg);
+        h.state.ab_side = AbSide::B;
+        TEST_KERNEL_RATES.set(Some(slow_spectral_rates()));
+        let open = h.negotiate(
+            48_000,
+            RateRatio::integer(2),
+            SinkChoice::Dsp,
+            SampleFormat::S32,
+        );
+        TEST_KERNEL_RATES.set(None);
+        let msg = open.error.clone().unwrap_or_default();
+        assert!(msg.contains("A/B off (chain A only)"), "{open:?}");
+        assert!(!open.fatal, "{open:?}");
+        let status = h.mirror.ab_status().unwrap();
+        assert!(!status.enabled);
+        assert_eq!(status.current, Some(AbSide::A));
+        assert!(h.state.ab_gains.is_none());
+        // Even the lighter B misses this deadline. With fixed headroom,
+        // reduced A drops both the pair cut and the EQ, leaving the input level.
+        let peak = h.measure_1khz_peak_db(2);
+        assert!((peak + 6.0).abs() < 0.2, "{peak}");
+    }
+
+    #[test]
+    fn reduced_fallback_reports_a_only_until_the_selected_pair_returns() {
+        use crate::engine::builder::tests::harness::BuilderProcHarness;
+
+        // B's binaural crossfeed file is unavailable, so no pair candidate
+        // builds: A's nonzero pair cut must fall back to the reduced chain A,
+        // never a full A without the pair's cuts.
+        let cfg = heavy_b_pair(
+            12.0,
+            LevelMatch::Manual { offset_db: 12.0 },
+            AbHeadroom::Fixed { db: 3.0 },
+            true,
+        );
+        let mut h = BuilderProcHarness::new(cfg);
+        h.state.ab_side = AbSide::B;
+        // At x2 B's upsampler alone exceeds the budget.
+        TEST_KERNEL_RATES.set(Some(slow_spectral_rates()));
         let open = h.negotiate(
             48_000,
             RateRatio::integer(2),
@@ -584,7 +805,10 @@ mod callback_tests {
         let peak = h.measure_1khz_peak_db(2);
         assert!((peak + 6.0).abs() < 0.2, "{peak}");
 
-        // At 96 kHz neither side upsamples, so the same machine fits both.
+        // At 96 kHz neither side upsamples; with B's crossfeed cleared, the
+        // same machine fits both.
+        h.state.cfg.ab.as_mut().unwrap().chain_b.crossfeed = None;
+        TEST_KERNEL_RATES.set(Some(KernelRates::floor()));
         let next = h.negotiate(96_000, RateRatio::ONE, SinkChoice::Dsp, SampleFormat::S32);
         TEST_KERNEL_RATES.set(None);
         assert!(next.error.is_none(), "{next:?}");
@@ -592,6 +816,33 @@ mod callback_tests {
         assert!(status.enabled);
         assert_eq!(status.current, Some(AbSide::B));
         assert_eq!(status.offset_db, 12.0);
+    }
+
+    #[test]
+    fn over_budget_ab_pair_keeps_full_a_when_its_pair_cut_is_zero() {
+        use crate::engine::builder::tests::harness::BuilderProcHarness;
+
+        // Same unfixable pair (B's binaural crossfeed file unavailable), but
+        // A's pair cut is zero: dropping A/B keeps full A with its -12 dB EQ.
+        let cfg = heavy_b_pair(-12.0, LevelMatch::Off, AbHeadroom::Auto, true);
+        let mut h = BuilderProcHarness::new(cfg);
+        TEST_KERNEL_RATES.set(Some(slow_spectral_rates()));
+        let open = h.negotiate(
+            48_000,
+            RateRatio::integer(2),
+            SinkChoice::Dsp,
+            SampleFormat::S32,
+        );
+        TEST_KERNEL_RATES.set(None);
+        let msg = open.error.clone().unwrap_or_default();
+        assert!(msg.contains("A/B off (chain A only)"), "{open:?}");
+        assert!(!open.fatal, "{open:?}");
+        let status = h.mirror.ab_status().unwrap();
+        assert!(!status.enabled);
+        assert_eq!(status.current, Some(AbSide::A));
+        let peak = h.measure_1khz_peak_db(2);
+        // Full chain A: -6 dBFS input - 12 dB EQ.
+        assert!((peak + 18.0).abs() < 0.3, "{peak}");
     }
 
     #[test]
@@ -608,6 +859,7 @@ mod callback_tests {
         let key = NegotiatedKey {
             graph_rate: 48_000,
             period_out: Some(288),
+            buffer_out: None,
             rates: None,
             refused: Rungs::EMPTY,
             transient: Rungs::EMPTY,
@@ -720,6 +972,7 @@ mod callback_tests {
             let key = NegotiatedKey {
                 graph_rate: RATE,
                 period_out: Some(period),
+                buffer_out: None,
                 rates: None,
                 refused: Rungs::EMPTY,
                 transient: Rungs::EMPTY,
@@ -822,3 +1075,6 @@ mod callback_tests {
         std::fs::remove_file(path).unwrap();
     }
 }
+
+#[cfg(test)]
+mod bypass_price_tests;

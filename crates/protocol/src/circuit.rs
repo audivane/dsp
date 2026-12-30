@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+mod custom;
 mod line_stage;
 mod mosfet_follower;
 mod pp_pentode;
@@ -16,6 +17,15 @@ mod ss_feedback;
 mod tube;
 mod tube_points;
 
+pub use custom::{
+    CUSTOM_CIRCUIT_EXPERT_MAX_NODES, CUSTOM_CIRCUIT_EXPERT_VERSION, CUSTOM_CIRCUIT_MAX_NODES,
+    CUSTOM_CIRCUIT_MAX_PARTS, CUSTOM_CIRCUIT_VERSION, CustomBjtModel, CustomBjtPins, CustomCircuit,
+    CustomCircuitExpert, CustomCurrentPins, CustomDiodeModel, CustomDiodePins, CustomJfetModel,
+    CustomJfetPins, CustomMosfetModel, CustomMosfetPins, CustomOverrides, CustomPart,
+    CustomPentodeModel, CustomPentodePins, CustomPort, CustomPorts, CustomPotPins,
+    CustomTransformerModel, CustomTransformerPins, CustomTriodeModel, CustomTriodePins,
+    CustomTwoPins, CustomVersionError, CustomVoltagePins,
+};
 pub use line_stage::{
     CathodeFollower, LINE_STAGE_REFERENCE, LineLoad, LineStageCircuit, OTL_REFERENCE,
 };
@@ -27,14 +37,17 @@ pub use pp_pentode::{
     PP_OUTPUT_TRANSFORMER, PP_SILICON_SUPPLY, PP_TUBE_SUPPLY, PpPentodeCircuit, PpPentodeRectifier,
     PpSupply, PpTransformer,
 };
-pub use pp_triode::{PP_TRIODE_REFERENCE, PpTriodeCircuit};
+pub use pp_triode::{PP_TRIODE_REFERENCE, PpPhaseSplitter, PpTriodeCircuit};
 pub use presets::{CircuitPreset, circuit_preset, circuit_presets};
 pub use se_input::{SeInputNetwork, TriodeCapacitance};
 pub use se_triode::{
     CircuitBias, Coupling, DriverLoad, GridNetwork, SE_TRIODE_CANCEL, SE_TRIODE_REFERENCE,
     SET_PRIMARY_H, SeCathodeNetwork, SeTransformer, SeTriodeCircuit, TriodeStage,
 };
-pub use ss_feedback::{FeedbackAmpCircuit, FeedbackAmpSupply, SS_FEEDBACK_REFERENCE};
+pub use ss_feedback::{
+    FeedbackAmpCircuit, FeedbackAmpSupply, FeedbackFrontEnd, SS_FEEDBACK_REFERENCE,
+    SS_FEEDBACK_VINTAGE,
+};
 pub use tube::{CircuitSupply, SupplyFilter, SupplyKind, TriodeType};
 pub use tube_points::{
     LineTubePoint, SeTubePoint, line_tube_point, se_tube_point, tube_max_plate_v, tube_max_plate_w,
@@ -125,6 +138,9 @@ pub enum CircuitModel {
     /// its plate and cathode resistors, an output coupling capacitor, and
     /// the load it drives.
     LineStage(LineStageCircuit),
+    /// A file-defined amplifier on the nodal solver: an imported deck's
+    /// parts, nodes and port bindings. Its jack data is the device's jacks.
+    Custom(Box<CustomCircuit>),
 }
 
 impl CircuitModel {
@@ -135,7 +151,7 @@ impl CircuitModel {
     /// Raise a circuit's floor to High here if it needs more solver work.
     pub fn min_solver_rate(&self) -> CircuitSolverRate {
         match self {
-            Self::SsFeedback(_) => CircuitSolverRate::Standard,
+            Self::SsFeedback(_) | Self::Custom(_) => CircuitSolverRate::Standard,
             _ => CircuitSolverRate::Low,
         }
     }
@@ -149,6 +165,7 @@ impl CircuitModel {
             Self::MosfetFollower(_) => "MOSFET follower amp",
             Self::SsFeedback(_) => "class AB feedback amp",
             Self::LineStage(_) => "tube line stage",
+            Self::Custom(_) => "custom circuit",
         }
     }
 
@@ -164,6 +181,7 @@ impl CircuitModel {
             Self::MosfetFollower(c) => c.validate(),
             Self::SsFeedback(c) => c.validate(),
             Self::LineStage(c) => c.validate(),
+            Self::Custom(c) => c.validate(),
         }
     }
 
@@ -176,6 +194,7 @@ impl CircuitModel {
             Self::MosfetFollower(_) => "mosfet_follower",
             Self::SsFeedback(_) => "ss_feedback",
             Self::LineStage(_) => "line_stage",
+            Self::Custom(_) => "custom",
         }
     }
 }
@@ -187,6 +206,3 @@ fn check(name: &str, v: f64, lo: f64, hi: f64) -> Result<(), String> {
         Err(format!("{name} must be between {lo} and {hi} (got {v})"))
     }
 }
-
-#[cfg(test)]
-mod tests;

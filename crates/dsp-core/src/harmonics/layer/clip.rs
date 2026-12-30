@@ -187,8 +187,11 @@
 mod bound;
 mod build;
 mod crossover;
+#[cfg(target_arch = "x86_64")]
+mod lanes;
 pub(in crate::harmonics) mod oversampler;
 pub(in crate::harmonics) mod past;
+pub(in crate::harmonics) mod wired;
 
 use self::crossover::Crossover;
 use self::oversampler::Oversampler;
@@ -227,7 +230,7 @@ const GIBBS: f64 = 1.2;
 /// The hold's margin over a smooth curve's range (inside its edge).
 const SMOOTH_HOLD: f64 = 0.02;
 /// State below this flushes to 0 (2^-100, as the stage's blockers).
-const FLUSH: f64 = 7.888_609_052_210_118e-31;
+const FLUSH: f64 = crate::FLUSH_BELOW_2_POW_MINUS_100;
 
 /// `S(z; p) = z / (1 + z^p)^(1/p)` for `z >= 0`.
 #[inline(always)]
@@ -398,6 +401,10 @@ pub(crate) struct ClipCore {
     /// oversampled rate (module docs, "Tilt"): one filter per set of
     /// orders that share one, at most one per order.
     tilt: Vec<ClipTilt>,
+    /// `tilt` packed four groups at a time, where the CPU runs AVX2
+    /// (`None`: the scalar loop).
+    #[cfg(target_arch = "x86_64")]
+    tilt_lanes: Option<Box<lanes::TiltLanes>>,
     /// A blocked stage's curves around its shifted rest points
     /// ([`BlockingCurves`]; `None`: the shift reads the curve at rest).
     family: Option<Box<Family>>,
@@ -991,6 +998,11 @@ impl ClipCore {
     fn tilted(&self, st: &mut ClipState, u: f64, makeup: f64) -> f64 {
         if self.tilt.is_empty() {
             return 0.0 + self.block_even(&mut st.hp_tilt, 0.0);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(lanes) = &self.tilt_lanes {
+            // SAFETY: `tilt_lanes` is built only after detecting AVX2.
+            return unsafe { self.tilted_avx2(lanes, st, u, makeup) };
         }
         let s = st.rail.0;
         let a = (u / s).clamp(-1.0, 1.0);

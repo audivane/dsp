@@ -3,10 +3,12 @@
 // an optional log scale, and a readout you can double-click to type a value.
 // While it moves it reports "drag" (the store throttles and shows a draft);
 // the release, key-up, wheel pause or a typed value reports "commit", which
-// always goes out.
+// always goes out. Touch in the compact and medium layouts moves it only by
+// a drag that starts on the thumb (`lib/touch/sliderPointer.ts`).
 
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { parseNumber } from "../lib/format";
+import { RangeTouch } from "../lib/touch/sliderPointer";
 import {
   WHEEL_HINT,
   WHEEL_IDLE_MS,
@@ -16,6 +18,7 @@ import {
   wheelDirection,
 } from "./sliderWheel";
 import { keyStepValue, stepValue } from "./valueSliderKeys";
+import "../styles/touch.css";
 
 const STEPS = 1000;
 
@@ -56,6 +59,7 @@ export function ValueSlider(p: ValueSliderProps) {
   const prevProp = useRef<number>(p.value);
   const wheelTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wheelAcc = useRef(new WheelAccumulator());
+  const touch = useRef(new RangeTouch());
   const now = useRef(p);
   now.current = p;
 
@@ -87,6 +91,17 @@ export function ValueSlider(p: ValueSliderProps) {
       last.current = null;
     }
   }
+
+  /** A value from the slider itself (native or touch): a drag step. */
+  const slide = (v: number) => {
+    clearWheelTimer();
+    if (v === p.value && last.current === null) return;
+    last.current = v;
+    p.onChange(v, "drag");
+  };
+
+  const posMin = log ? 0 : min;
+  const posMax = log ? STEPS : max;
 
   const endGesture = () => {
     clearWheelTimer();
@@ -165,8 +180,8 @@ export function ValueSlider(p: ValueSliderProps) {
           ref={inputRef}
           id={p.id}
           type="range"
-          min={log ? 0 : min}
-          max={log ? STEPS : max}
+          min={posMin}
+          max={posMax}
           step={log ? 1 : step}
           value={toPos(p.value)}
           disabled={p.disabled}
@@ -174,16 +189,36 @@ export function ValueSlider(p: ValueSliderProps) {
           aria-valuetext={p.format(p.value)}
           title={p.disabled ? p.title : p.title ? `${p.title} ${WHEEL_HINT}` : WHEEL_HINT}
           onPointerDown={(e) => {
-            if (!p.disabled) e.currentTarget.focus();
+            if (p.disabled) return;
+            const span = posMax - posMin;
+            const at = span > 0 ? (toPos(p.value) - posMin) / span : 0;
+            const kind = touch.current.down(e, e.currentTarget.getBoundingClientRect(), at);
+            if (kind === "miss") return;
+            if (kind === "grab") {
+              // No compatibility mouse events: the browser's own slider
+              // would jump to the press.
+              e.preventDefault();
+              e.currentTarget.setPointerCapture(e.pointerId);
+            }
+            e.currentTarget.focus();
+          }}
+          onPointerMove={(e) => {
+            const at = touch.current.move(e);
+            if (at !== null) slide(snapTo(fromPos(posMin + at * (posMax - posMin))));
+          }}
+          onPointerCancel={(e) => {
+            if (touch.current.end(e)) endGesture();
+          }}
+          onLostPointerCapture={(e) => {
+            if (touch.current.end(e)) endGesture();
           }}
           onChange={(e) => {
-            clearWheelTimer();
-            const v = snapTo(fromPos(Number(e.target.value)));
-            if (v === p.value && last.current === null) return;
-            last.current = v;
-            p.onChange(v, "drag");
+            // A touch moves the slider through `onPointerMove` only.
+            if (touch.current.owns()) return;
+            slide(snapTo(fromPos(Number(e.target.value))));
           }}
           onKeyDown={(e) => {
+            touch.current.release();
             // Arrows move one displayed step, also on a log scale (the native
             // step there is a fraction of a step and would snap back). Page
             // Up/Down and Home/End keep the native jumps.
@@ -196,7 +231,10 @@ export function ValueSlider(p: ValueSliderProps) {
             last.current = v;
             p.onChange(v, "drag");
           }}
-          onPointerUp={endGesture}
+          onPointerUp={(e) => {
+            touch.current.end(e);
+            endGesture();
+          }}
           onKeyUp={endGesture}
           onBlur={endGesture}
         />

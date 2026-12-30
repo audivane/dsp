@@ -246,7 +246,7 @@ AUDIVANE_SIGN_PKCS11_MODULE=<module.so> AUDIVANE_SIGN_KEY='pkcs11:...' AUDIVANE_
 New signed builds can still show a SmartScreen warning until the publisher
 builds reputation.
 
-## Owner checklist
+## Release signing checklist
 
 - [ ] An organization that can hold an EV code signing certificate, on a
   hardware token or cloud HSM. The Windows Hardware Developer Program and

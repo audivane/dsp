@@ -29,22 +29,15 @@ export function viewSourceRate({ state, graphRate, effectiveDefaultRate, held, r
   return rates[0] ?? 44100;
 }
 
-/**
- * The rate the user picked to preview, while it is still offered and not
- * just the playing rate; otherwise null (follow the playing rate).
- */
 export function chosenPreviewRate(chosen: number | null, rates: readonly number[]): number | null {
   return chosen !== null && rates.includes(chosen) ? chosen : null;
 }
-
-// ------------------------------------------------------------ rate targets
 
 function gcd(a: number, b: number): number {
   while (b) [a, b] = [b, a % b];
   return a;
 }
 
-/** `output / input`, reduced. */
 export function rateRatioOf(input: number, output: number): RateRatio {
   const i = Math.max(1, Math.round(input));
   const o = Math.max(1, Math.round(output));
@@ -67,7 +60,6 @@ export function resolveRateRatio(target: RateTarget, sourceRate: number): RateRa
   return { up: r, down: 1 };
 }
 
-/** The four kinds of rate target the view offers. */
 export type RateKind = "off" | "ratio" | "max" | "rate";
 
 export function rateKind(t: RateTarget): RateKind {
@@ -77,16 +69,12 @@ export function rateKind(t: RateTarget): RateKind {
   return "max";
 }
 
-/** Engine output rates an explicit `{rate}` target may name. */
 export const TARGET_RATES = [44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000, 705600, 768000] as const;
 
-/** DAC rates above 768 kHz the engine opens: ×32 and ×64 of 44.1 and 48 kHz. */
 export const HIGH_OUTPUT_RATES = [1411200, 1536000, 2822400, 3072000] as const;
 
-/** Highest output rate the engine opens (`MAX_OUTPUT_RATE`). */
 export const MAX_OUTPUT_RATE = 3072000;
 
-/** Largest integer ratio the engine runs (`MAX_INTEGER_RATIO`). */
 export const MAX_INTEGER_RATIO = 64;
 
 /**
@@ -117,7 +105,6 @@ export interface DacRates {
   formats: SampleFormat[];
 }
 
-/** [`DacRates`] for a probe and the configured `formats`; null without a probe. */
 export function dacRates(caps: DeviceCapabilities | null | undefined, formats: readonly SampleFormat[]): DacRates | null {
   if (!caps || caps.rates.length === 0) return null;
   const tried = formats.length > 0 ? formats : DRIVER_FORMATS;
@@ -145,40 +132,25 @@ export function dacRateBlock(rates: readonly number[], dac: DacRates | null): st
   return `Your DAC does not report ${rates.map(kHz).join(" or ")}`;
 }
 
-/** The highest rate the device plays in the configured formats, or null without a probe. */
 export function dacMaxRate(dac: DacRates | null): number | null {
   return dac && dac.playable.length > 0 ? Math.max(...dac.playable) : null;
 }
 
-/**
- * Why a rate above what the device plays is unavailable: "This device plays
- * up to 48 kHz", or null (it plays `rate`, or the device is not known).
- */
 export function aboveDeviceBlock(rate: number, dac: DacRates | null): string | null {
   const max = dacMaxRate(dac);
   return max !== null && rate > max ? `This device plays up to ${kHz(max)}` : null;
 }
 
-/** [`dacRateBlock`] for the high rates (above 768 kHz) a cap or multiple reaches. */
 export function dacHighRateBlock(target: RateTarget, dac: DacRates | null): string | null {
   return dacRateBlock(highRatesFor(target), dac);
 }
 
-/**
- * Why the DAC cannot be opened at the rate `target` itself asks for (with
- * the configured formats), or null: a fixed rate it does not take, or the
- * high rates (above 768 kHz) a cap or multiple reaches.
- */
 export function targetDacBlock(target: RateTarget, dac: DacRates | null): string | null {
   if (target === "off") return null;
   if ("rate" in target) return dacRateBlock([target.rate], dac);
   return dacHighRateBlock(target, dac);
 }
 
-/**
- * A short note for a selected target the DAC cannot take: the engine lands
- * lower. `outputRate` is what it runs now (null when not playing).
- */
 export function landsLowerNote(target: RateTarget, dac: DacRates | null, outputRate: number | null): string | null {
   const why = targetDacBlock(target, dac);
   if (!why) return null;
@@ -230,24 +202,15 @@ export function unreachableNote(target: RateTarget, allowedRates: readonly numbe
   return `${kHz(target.rate)} cannot be reached from ${from}: that takes a fractional ratio (${r.up}/${r.down}), that the engine cannot build. Use ${kHz(twin)}, the same family, or turn ${off} off on the Device page.`;
 }
 
-/** Whether an engine refusal is the rational term limit ("… has a term above 4096"). */
 export function isTermLimitMessage(message: string): boolean {
   return /has (a term above \d+|no supported playback geometry)/.test(message);
 }
 
-/**
- * Whether a response refusal says the engine does not measure this ratio
- * (a ratio limit, not a broken design): shown as plain text under the plot.
- */
+/** True when a response refusal is a ratio measurement limit rather than an invalid design. */
 export function isUnmeasuredRatio(message: string): boolean {
   return /unsupported ratio|not measured above|target ratio must be between/i.test(message);
 }
 
-/**
- * The target a click on a kind gives: the last one used of that kind when
- * known, else a sensible default (×4, up to 768 kHz, or the playing output
- * rate / 96 kHz for an explicit rate).
- */
 export function targetForKind(kind: RateKind, last: Partial<Record<RateKind, RateTarget>>, outputRate: number | null): RateTarget {
   const remembered = last[kind];
   if (remembered) return remembered;

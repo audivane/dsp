@@ -57,6 +57,12 @@ pub trait Nonlinear {
     );
     /// The sample is accepted at port voltages `v`.
     fn commit(&mut self, ctx: StepCtx, v: &[f64], currents: &[f64]);
+    /// Newton calls [`Self::limit`] after each correction.
+    const LIMITS: bool = false;
+    /// Pull a Newton correction from `old` to `new` back into the laws'
+    /// trust region (SPICE junction limiting). The next evaluation is at
+    /// the limited point and convergence is still judged by its residual.
+    fn limit(&self, _old: &[f64], _new: &mut [f64]) {}
 }
 
 /// Koren triode constants and its grid current.

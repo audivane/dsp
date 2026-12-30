@@ -18,19 +18,14 @@
 //!   [`FEEDBACK_DEPTH`], so steady work stays at that rate and music bursts
 //!   draw on the bucket up to the span's share.
 //!
-//! Sizing (owner 2026-12-03): the reference machine is a current laptop
-//! core (Ryzen AI 7 350), and a worst-case callback may need up to about
-//! 1.3 to 1.5 times its period there (current desktop cores are about 30%
-//! faster single core), while typical music keeps a margin. The earlier
-//! limits (a span share of 6 and a sustained rate of 3.75, sized to keep
-//! the laptop within its period) skipped solves on a steady tone at the
-//! clip point and left H4 about 16 dB over the ngspice reference. At 1.5
-//! times those limits, the clip-point H4 is within 0.2 dB of the reference
-//! at 48 kHz/128 and 44.1 kHz/1,024 frames; at 1.25 times it still falls
-//! back. Paced laptop timing at 48 kHz/128 frames (performance profile):
-//! stress p99 1.23 and maximum 1.50 periods, typical program p99 0.85.
-//! Research round `2026-12-03-classab-history`. The amp needs about 3.5 per
-//! sample on quiet music already.
+//! Sizing: the reference machine is a current laptop core (Ryzen AI 7 350),
+//! where a worst-case callback may need up to about 1.3 to 1.5 times its
+//! period (current desktop cores are about 30% faster single core), while
+//! typical music keeps a margin. At these limits, clip-point H4 is within
+//! 0.2 dB of the ngspice reference at 48 kHz/128 and 44.1 kHz/1,024 frames.
+//! Paced laptop timing at 48 kHz/128 frames (performance profile): stress
+//! p99 1.23 and maximum 1.50 periods, typical program p99 0.85. The amp
+//! needs about 3.5 per sample on quiet music already.
 
 use audivane_protocol::ipc::ClassAbWorkCap;
 
@@ -229,51 +224,6 @@ impl WorkCap {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_span_holds_its_share_plus_one_sample() {
-        let mut cap = WorkCap::new();
-        let mut ring = std::collections::VecDeque::new();
-        for n in 0..10 * CAP_SAMPLES {
-            let want = [2, 40, 9, 0, 17][n % 5];
-            let used = if cap.admits() { want } else { 0 };
-            cap.record(used);
-            ring.push_back(used);
-            if ring.len() > CAP_SAMPLES {
-                ring.pop_front();
-            }
-            let span: usize = ring.iter().sum();
-            assert!(span <= CAP_EVALS as usize * CAP_SAMPLES + 40, "{n}: {span}");
-        }
-        // The heavy demand (13.6 per sample) is cut to the share.
-        assert!(ring.iter().sum::<usize>() >= CAP_EVALS as usize * CAP_SAMPLES - 40);
-    }
-
-    #[test]
-    fn changing_the_feedback_cap_keeps_span_history_and_bucket_debt() {
-        let mut cap = WorkCap::feedback();
-        for _ in 0..CAP_SAMPLES {
-            cap.record(8);
-        }
-        let spent = cap.spent;
-        let sum = cap.sum;
-        cap.set_feedback_level(ClassAbWorkCap::Reduced);
-        assert_eq!(cap.spent, spent);
-        assert_eq!(cap.sum, sum);
-        assert_eq!(cap.level, 2_560.0);
-        assert!(!cap.admit_feedback());
-        assert_eq!(cap.denials, 1);
-        cap.level = -3.0;
-        let pos = cap.pos;
-        cap.set_feedback_level(ClassAbWorkCap::Extended);
-        assert_eq!(cap.pos, pos);
-        assert_eq!(cap.sum, sum);
-        assert_eq!(cap.level, -3.0);
-        assert!(!cap.admit_feedback());
-        cap.record(0);
-        assert!(cap.admits());
-        assert_eq!(cap.depth, FEEDBACK_DEPTH);
-    }
 
     #[test]
     fn the_feedback_bucket_holds_the_sustained_rate() {

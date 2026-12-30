@@ -26,6 +26,14 @@ if [ ! -x "$nfpm" ]; then
 fi
 
 [ -d "$stage/root/usr/bin" ] || { echo "error: $stage/root has no staged binaries" >&2; exit 1; }
+# Keep private media tools in the package. Unbundled developer builds
+# can still use locally installed tools.
+if [[ -n ${AUDIVANE_CODEC_BIN:-} ]]; then
+  install -Dm644 "$AUDIVANE_CODEC_BIN/libaudivane-codecs.so" "$stage/root/usr/lib/audivane-dsp/codecs/libaudivane-codecs.so"
+  for exe in ffmpeg ffprobe ldac_helper; do
+    install -Dm755 "$AUDIVANE_CODEC_BIN/$exe" "$stage/root/usr/lib/audivane-dsp/codecs/$exe"
+  done
+fi
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 
@@ -33,7 +41,7 @@ out=$(cd "$out" && pwd)
 # dpkg-shlibdeps (build.sh); the tray library is loaded at runtime, so it is
 # listed explicitly everywhere, like the PipeWire session itself.
 deb_libs=$(cat "$stage/deb-depends.txt" 2>/dev/null || true)
-[ -n "$deb_libs" ] || { echo "error: $stage/deb-depends.txt is missing or empty" >&2; exit 1; }
+[ "${ARCH_ONLY:-0}" = 1 ] || [ "${ARCH_DEV:-0}" = 1 ] || [ -n "$deb_libs" ] || { echo "error: $stage/deb-depends.txt is missing or empty" >&2; exit 1; }
 yaml_list() { tr ',' '\n' | sed 's/^ *//; s/ *$//; /^$/d; s/.*/      - "&"/'; }
 
 # Scriptlets: the shared postinstall.sh plus one dispatch line per format
@@ -51,9 +59,20 @@ done
 mtime=$(date -u -d "@${SOURCE_DATE_EPOCH:-$(git -C "$here" log -1 --format=%ct 2>/dev/null || date +%s)}" +%Y-%m-%dT%H:%M:%SZ)
 # Files are listed one by one (no `type: tree`): nfpm's tree entries give
 # Arch's .MTREE directory modes that pacman reports as permission mismatches.
+pkg=audivane-dsp
+variant= deb_provides= arch_provides=
+if [[ ${AUDIVANE_MINIMAL:-0} == 1 ]]; then
+  [[ ! -d $stage/root/usr/share/audivane-dsp/stems ]] || { echo "minimal package contains weights" >&2; exit 1; }
+  pkg=audivane-dsp-minimal
+  variant="provides: ['audivane-dsp = $version']
+conflicts: [audivane-dsp]"
+  deb_provides="provides: ['audivane-dsp (= $version)']"
+  arch_provides="provides: ['audivane-dsp=$version']"
+fi
 config=$stage/nfpm.yaml
 cat > "$config" <<EOF
-name: audivane-dsp
+name: $pkg
+$variant
 arch: amd64
 platform: linux
 version: "$version"
@@ -65,7 +84,7 @@ vendor: Audivane
 homepage: https://audivane.app/dsp/
 license: AGPL-3.0-only
 description: |-
-  System-wide upsampling, harmonics, equalizer and convolution for PipeWire,
+  System-wide EQ, upsampling and circuit modeling for PipeWire,
   bit-perfect when processing is off.
   A background engine that owns the DAC and drives PipeWire from its clock,
   plus a desktop app to control it.
@@ -79,6 +98,7 @@ scripts:
   preremove: $scripts/prerm-deb.sh
 overrides:
   deb:
+    $deb_provides
     scripts:
       postinstall: $scripts/deb.sh
       preremove: $scripts/prerm-deb.sh
@@ -89,6 +109,8 @@ $(printf '%s' "$deb_libs" | yaml_list)
       - "dbus"
     recommends:
       - "rtkit"
+      # pkexec runs the web gateway's firewall helper for the desktop app.
+      - "pkexec"
   rpm:
     scripts:
       postinstall: $scripts/rpm.sh
@@ -104,7 +126,9 @@ $(printf '%s' "$deb_libs" | yaml_list)
       - "glibc >= 2.39"
     recommends:
       - "rtkit"
+      - "polkit"
   archlinux:
+    $arch_provides
     scripts:
       postinstall: $scripts/arch-install.sh
       preremove: $scripts/prerm-arch-remove.sh
@@ -119,7 +143,9 @@ $(printf '%s' "$deb_libs" | yaml_list)
       - "glibc"
     suggests:
       - "rtkit"
+      - "polkit"
 rpm:
+  buildhost: audivane
   group: Applications/Multimedia
   summary: System-wide bit-perfect DSP for PipeWire
 archlinux:
@@ -128,6 +154,10 @@ archlinux:
     postupgrade: $scripts/arch-upgrade.sh
 EOF
 
+if [ "${ARCH_ONLY:-0}" = 1 ] || [ "${ARCH_DEV:-0}" = 1 ]; then
+  "$nfpm" package --config "$config" --packager archlinux --target "$out/"
+  exit 0
+fi
 rm -f "$out"/*.deb "$out"/*.rpm "$out"/*.pkg.tar.zst "$out/SHA256SUMS"
 for packager in deb rpm archlinux; do
   "$nfpm" package --config "$config" --packager "$packager" --target "$out/" | sed 's/^/  /'

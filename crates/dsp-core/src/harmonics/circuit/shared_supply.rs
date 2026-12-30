@@ -112,7 +112,7 @@ impl SolverLane {
             skipped: self.skipped,
             failed: self.failed,
             denials: self.work_cap.denials,
-            stats: amp.stats,
+            stats: amp.stats(),
             #[cfg(any(test, feature = "classab-research"))]
             work: self.work_cap.total,
         }
@@ -125,7 +125,7 @@ impl SolverLane {
         self.skipped = counters.skipped;
         self.failed = counters.failed;
         self.work_cap.denials = counters.denials;
-        amp.stats = counters.stats;
+        amp.set_stats(counters.stats);
         #[cfg(any(test, feature = "classab-research"))]
         {
             self.work_cap.total = counters.work;
@@ -159,6 +159,7 @@ impl SolverLane {
                 return;
             }
             (Amp::SeTriode(to), Amp::SeTriode(from)) => to.copy_signal_state(from),
+            (Amp::PpPentode(to), Amp::PpPentode(from)) => to.copy_signal_state(from),
             (Amp::PpTriode(to), Amp::PpTriode(from)) => to.copy_signal_state(from),
             _ => unreachable!("lanes of one split chassis"),
         }
@@ -248,10 +249,6 @@ impl CircuitStage {
             panic!("feedback circuit required");
         };
         (amp.mains_phase(), amp.rail())
-    }
-
-    pub(crate) fn is_feedback_chassis(&self) -> bool {
-        self.shares_channel_state() && matches!(self.built.amp, Amp::SsFeedback(_))
     }
 
     pub(crate) fn attach_independent_line_worker(
@@ -394,12 +391,85 @@ mod tests {
     }
 
     #[test]
+    fn dual_mono_matches_one_loaded_supply_per_lane() {
+        use super::super::se_triode;
+        use audivane_protocol::{CircuitModel, CircuitSolverRate, circuit_preset};
+        let load = LoadRef::Resistor { ohm: 8.0 };
+        let physical = Load::from_ref(&load).unwrap();
+        for id in [
+            "pp_pentode_silicon",
+            "se_triode_tube_clc",
+            "se_triode_cathode_bias_resistor",
+        ] {
+            let mut model = circuit_preset(id).unwrap().circuit.model.clone();
+            match &mut model {
+                CircuitModel::PpPentode(c) => c.dual_mono = true,
+                CircuitModel::SeTriode(c) => c.dual_mono = true,
+                _ => unreachable!(),
+            }
+            let circuit = HarmonicsCircuit {
+                model,
+                solver_rate: CircuitSolverRate::Standard,
+                line_input: None,
+                input_network: None,
+            };
+            let build =
+                |n| CircuitStage::new_wired(&circuit, &load, None, None, 48_000.0, n, n).unwrap();
+            let mut stereo = build(2);
+            assert!(!stereo.shares_channel_state());
+            let rate = stereo.built.circuit_rate;
+            let idle = match &circuit.model {
+                CircuitModel::PpPentode(c) => {
+                    pp_pentode::Amp::new_for_chassis(c, &physical, rate, 1)
+                        .unwrap()
+                        .supply_voltage()
+                }
+                CircuitModel::SeTriode(c) => se_triode::Amp::new_for_chassis(c, &physical, rate, 1)
+                    .unwrap()
+                    .supply_voltage()
+                    .unwrap(),
+                _ => unreachable!(),
+            };
+            assert_eq!(stereo.built.amp.rail_voltage().unwrap()[0], idle);
+            // Construction primes the resampler at rest, advancing the mains.
+            let idle = stereo.fit_rail_voltage().unwrap();
+            let mut left = build(1);
+            let mut right = build(1);
+            for block in 0..12 {
+                let mut a: Vec<_> = (0..193)
+                    .map(|i| 0.7 * ((block * 193 + i) as f64 * 0.13).sin())
+                    .collect();
+                let mut b = if block < 6 {
+                    vec![0.0; 193]
+                } else {
+                    a.iter().map(|x| -0.2 * x).collect()
+                };
+                let (mut x, mut y) = (a.clone(), b.clone());
+                stereo.process(&mut [&mut a, &mut b]);
+                left.process(&mut [&mut x]);
+                right.process(&mut [&mut y]);
+                assert_eq!(a, x, "{id} left");
+                assert_eq!(b, y, "{id} right");
+                assert_ne!(
+                    stereo.chans[0].solver.amp.rail_voltage(),
+                    stereo.chans[1].solver.amp.rail_voltage()
+                );
+            }
+            stereo.reset();
+            for channel in &stereo.chans {
+                assert_eq!(channel.solver.amp.rail_voltage().unwrap()[0], idle);
+            }
+        }
+    }
+
+    #[test]
     fn idle_rail_uses_total_chassis_current() {
         let load = Load::from_ref(&LoadRef::Resistor { ohm: 8.0 }).unwrap();
         let hz = 48_000.0;
         let pentode = |supply, channels| {
             pp_pentode::Amp::new_for_chassis(
                 &PpPentodeCircuit {
+                    dual_mono: false,
                     supply,
                     transformer: PP_OUTPUT_TRANSFORMER,
                     screen_feed_ohm: 2200.0,

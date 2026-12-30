@@ -145,8 +145,6 @@ export function validateOutputStage(s: OutputStage, loads: readonly LoadPreset[]
   return null;
 }
 
-// ---------------------------------------------------------------- circuit
-
 type C = [number, number];
 const add = (a: C, b: C): C => [a[0] + b[0], a[1] + b[1]];
 const mul = (a: C, b: C): C => [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]];

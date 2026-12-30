@@ -3,8 +3,9 @@
 import type { AppStore } from "../store";
 import { DaemonError, ErrorCode } from "../../api/transport";
 import type { AbSide, ConvolutionConfig, ConvResponse } from "../../api/types";
+import { fixedSpeakerRate } from "../../lib/speaker";
 import { convList, irKey } from "../../lib/chain";
-import { stash } from "../shared";
+import { errorText, stash } from "../shared";
 
 export const convolutionMethods = {
   async sendConvolution(list: ConvolutionConfig[]) {
@@ -36,14 +37,44 @@ export const convolutionMethods = {
     }, okText);
   },
 
-  /** Pick a room-calibration bundle manifest and load it (replacing the loaded one). */
-  async loadCalibration() {
-    const path = await this.transport.pickCalibrationBundle();
-    if (!path) return;
-    await this.mutate(async () => {
+  async loadSpeaker(libraryPath?: string) {
+    let path;
+    try {
+      path = libraryPath ?? await this.transport.pickSpeaker?.();
+    } catch (e) {
+      this.toast(errorText(e), "error");
+      return false;
+    }
+    if (!path) return false;
+    return this.mutate(async () => {
+      const cfg = await this.freshConfig();
+      // Selecting a file must not renegotiate the system audio graph.
+      const enabled = fixedSpeakerRate(cfg.rate);
+      await this.call("set_speaker", { enabled, path, drive_db: -6, trim_db: -24, compensated: false });
+    });
+  },
+
+  editSpeaker(path: string, patch: { enabled?: boolean; drive_db?: number; trim_db?: number; woofer_db?: number; tweeter_db?: number } | null) {
+    return this.mutate(async () => {
+      const speaker = (await this.freshConfig()).chain.speaker;
+      if (speaker?.path !== path) throw new Error("The Speaker Lab file changed. Try again.");
+      await this.call("set_speaker", patch ? { ...speaker, ...patch } : null);
+    });
+  },
+
+  /** Load a room-calibration bundle manifest (replacing the loaded one). The files stay on the box if the load fails. */
+  async loadCalibrationPath(path: string): Promise<boolean> {
+    return this.mutate(async () => {
       const reply = await this.call<{ label?: string; warnings?: string[] } | null>("bundle_load", { path });
       for (const w of reply?.warnings ?? []) this.toast(w, "info");
     }, "Room calibration loaded");
+  },
+
+  /** Pick a room-calibration bundle manifest (or upload a bundle folder on the web) and load it. */
+  async loadCalibration(): Promise<boolean | undefined> {
+    const path = await this.transport.pickCalibrationBundle();
+    if (!path) return;
+    return this.loadCalibrationPath(path);
   },
 
   unloadCalibration() {
@@ -82,11 +113,11 @@ export const convolutionMethods = {
     });
   },
 
-  async addImpulseResponse() {
-    const path = await this.transport.pickImpulseResponse();
-    if (!path) return;
+  async addImpulseResponse(libraryPath?: string) {
+    const path = libraryPath ?? await this.transport.pickImpulseResponse();
+    if (!path) return false;
     // A new IR follows the stage's power: on only when convolution is on.
-    void this.editConvolution((list) => [...list, { enabled: list.length === 0 || list.some((c) => c.enabled), ir_path: path, gain_db: 0, name: null }], "Added an impulse response");
+    return this.editConvolution((list) => [...list, { enabled: list.length === 0 || list.some((c) => c.enabled), ir_path: path, gain_db: 0, name: null }], "Added an impulse response");
   },
 
   setIr(i: number, patch: Partial<ConvolutionConfig>) {

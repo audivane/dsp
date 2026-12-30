@@ -2,8 +2,6 @@
 
 use super::*;
 
-// ---------------------------------------------------------------- devices
-
 /// Which physical device an output is, so it is found again when ALSA
 /// names the cards in another order (identical DACs get `USB` and `USB_1`
 /// in probe order). USB cards only; the daemon records it next to the ALSA
@@ -69,7 +67,6 @@ pub struct DeviceAssignment {
 pub struct UnresolvedDevice {
     /// `master`, or the follower's device as configured.
     pub output: String,
-    /// Its configured device.
     pub device: String,
     /// What it was: the USB port it was on.
     pub identity: DeviceIdentity,

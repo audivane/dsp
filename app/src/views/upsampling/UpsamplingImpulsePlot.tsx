@@ -1,11 +1,11 @@
 import type { UpsamplerResponse } from "../../api/types";
-import { ResizeHandle } from "../../components/ResizeHandle";
 import { fmtInt } from "../../lib/format";
 import { fmtAmplitude, fmtSampleOffset, rangeMinMax, type Envelope } from "../../lib/plot/impulsePlot";
 import type { PersistentHeightState } from "../../lib/plot/plotHeight";
 import type { ViewLimits, ViewRange } from "../../lib/plot/plotView";
 import { cssVar } from "../../theme";
 import { ZoomPlot, type BoxAxis, type DragMode, type PlotGeom } from "../plot/ZoomPlot";
+import { PlotGrip } from "./UpsamplingTransitionPlot";
 
 /** The impulse, one min/max per pixel column once samples are closer than a pixel. */
 function drawImpulseTrace(ctx: CanvasRenderingContext2D, g: PlotGeom, imp: readonly number[], peak: number, env: Envelope) {
@@ -72,62 +72,71 @@ function drawPeakMarker(ctx: CanvasRenderingContext2D, g: PlotGeom) {
   ctx.restore();
 }
 
-interface ImpulseProps {
+/** The impulse plot's subtitle: the phase and length. */
+export function ImpulseSub({ r }: { r: UpsamplerResponse }) {
+  return (
+    <span className="ups-plot-sub">
+      {r.phase === "linear" ? "symmetric linear phase" : r.phase === "intermediate" ? "intermediate phase" : "causal minimum phase"} / {fmtInt(r.impulse.length)} samples
+    </span>
+  );
+}
+
+export interface ImpulseCanvasProps {
   r: UpsamplerResponse;
   envelope: Envelope | null;
   frame: { home: ViewRange; limits: ViewLimits };
   view: ViewRange;
-  height: PersistentHeightState;
+  height: number | null;
   mode: DragMode;
   boxAxis: BoxAxis;
   onView: (v: ViewRange) => void;
 }
 
-export function UpsamplingImpulsePlot({ r, envelope, frame, view: impView, height: impHeight, mode, boxAxis, onView }: ImpulseProps) {
+/** The impulse plot itself. */
+export function ImpulseCanvas({ r, envelope, frame, view: impView, height, mode, boxAxis, onView }: ImpulseCanvasProps) {
+  return (
+    <ZoomPlot
+      ariaLabel={`Measured upsampler impulse response, ${fmtSampleOffset(Math.round(impView.x0))} to ${fmtSampleOffset(Math.round(impView.x1))} samples from the peak`}
+      style={height !== null ? { height } : undefined}
+      scale="lin"
+      view={impView}
+      home={frame.home}
+      limits={frame.limits}
+      onView={onView}
+      freqs={[]}
+      mags={[]}
+      mode={mode}
+      boxAxis={boxAxis}
+      lineWidth={1.75}
+      xMinStep={1}
+      xTick={(v, step) => fmtSampleOffset(v, step)}
+      decorate={drawPeakMarker}
+      drawCurve={(ctx, g) => envelope && drawImpulseTrace(ctx, g, r.impulse, r.impulse_peak, envelope)}
+      readout={(x, g) => {
+        const n = r.impulse.length;
+        const i = Math.max(0, Math.min(n - 1, Math.round(x + r.impulse_peak)));
+        const off = i - r.impulse_peak;
+        const a = n > 0 ? r.impulse[i] : null;
+        return { x: off, y: a, text: `${fmtSampleOffset(off)} samples   ${a === null ? "-" : fmtAmplitude(a, g.view.y1 - g.view.y0)}` };
+      }}
+    />
+  );
+}
+
+interface ImpulseProps extends Omit<ImpulseCanvasProps, "height"> {
+  height: PersistentHeightState;
+}
+
+/** The impulse plot card of the wide layout. */
+export function UpsamplingImpulsePlot({ height, ...canvas }: ImpulseProps) {
   return (
     <div className="ups-plot-card resizable">
       <div className="ups-plot-head">
         <span className="ups-plot-title">Impulse response</span>
-        <span className="ups-plot-sub">
-          {r.phase === "linear" ? "symmetric linear phase" : r.phase === "intermediate" ? "intermediate phase" : "causal minimum phase"} · {fmtInt(r.impulse.length)} samples
-        </span>
+        <ImpulseSub r={canvas.r} />
       </div>
-      <ZoomPlot
-        ariaLabel={`Measured upsampler impulse response, ${fmtSampleOffset(Math.round(impView.x0))} to ${fmtSampleOffset(Math.round(impView.x1))} samples from the peak`}
-        style={impHeight.height !== null ? { height: impHeight.height } : undefined}
-        scale="lin"
-        view={impView}
-        home={frame.home}
-        limits={frame.limits}
-        onView={onView}
-        freqs={[]}
-        mags={[]}
-        mode={mode}
-        boxAxis={boxAxis}
-        lineWidth={1.75}
-        xMinStep={1}
-        xTick={(v, step) => fmtSampleOffset(v, step)}
-        decorate={drawPeakMarker}
-        drawCurve={(ctx, g) => envelope && drawImpulseTrace(ctx, g, r.impulse, r.impulse_peak, envelope)}
-        readout={(x, g) => {
-          const n = r.impulse.length;
-          const i = Math.max(0, Math.min(n - 1, Math.round(x + r.impulse_peak)));
-          const off = i - r.impulse_peak;
-          const a = n > 0 ? r.impulse[i] : null;
-          return { x: off, y: a, text: `${fmtSampleOffset(off)} samples   ${a === null ? "-" : fmtAmplitude(a, g.view.y1 - g.view.y0)}` };
-        }}
-      />
-      <ResizeHandle
-        className="ups-card-handle"
-        label="Resize Impulse response plot height"
-        value={impHeight.height}
-        min={impHeight.minHeight}
-        max={impHeight.maxHeight}
-        onChange={impHeight.setHeight}
-        onCommit={impHeight.commitHeight}
-        onStep={impHeight.stepHeight}
-        onReset={impHeight.resetHeight}
-      />
+      <ImpulseCanvas {...canvas} height={height.height} />
+      <PlotGrip label="Resize Impulse response plot height" height={height} />
     </div>
   );
 }

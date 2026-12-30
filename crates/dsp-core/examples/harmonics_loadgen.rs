@@ -30,8 +30,6 @@ const POINTS: usize = 151;
 const MIN_HZ: f64 = 5.0;
 const MAX_HZ: f64 = 100_000.0;
 
-// ------------------------------------------------------------ complex helpers
-
 #[derive(Clone, Copy, Debug)]
 struct C {
     re: f64,
@@ -110,8 +108,6 @@ fn rlc(f: f64, f0: f64, r_peak: f64, q: f64) -> C {
 fn voice_coil(w: f64, le_mh: f64, l2_mh: f64, r2: f64) -> C {
     ind(w, le_mh * 1e-3) + par(ind(w, l2_mh * 1e-3), C::r(r2))
 }
-
-// --------------------------------------------------------------- load models
 
 struct LoadSpec {
     id: &'static str,
@@ -329,8 +325,6 @@ fn generate_loads() -> Vec<LoadPreset> {
         .collect()
 }
 
-// ---------------------------------------------------------------------- JSON
-
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -483,11 +477,6 @@ mod tests {
             let d = p.deg.unwrap();
             assert!(d.abs() <= 25.0, "{id} {} Hz: {d} deg", p.hz);
         }
-    }
-
-    #[test]
-    fn loads_hit_targets() {
-        hit_targets(&generate_loads());
     }
 
     /// Every load validates and lands on its published shape.

@@ -36,6 +36,9 @@ pub(crate) struct TrayModel {
     pub rules: Value,
     /// Relaunching after an upgrade failed: offer a restart.
     pub update_pending: bool,
+    /// Phone control is available (a package install with the gateway):
+    /// offer "Pair a phone…".
+    pub pair_phone: bool,
 }
 
 /// No tray item on other systems: `spawn` always fails, so no handle

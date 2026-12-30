@@ -123,3 +123,27 @@ fn reset_to_puts_a_new_chain_on_a_running_chain_grid() {
         assert_eq!(fresh.output_frames(n), running.output_frames(n), "n {n}");
     }
 }
+
+#[test]
+fn missed_required_worker_rephases_the_rational_grid() {
+    use crate::chain::workers::LanePool;
+    use std::time::Duration;
+    let pool = LanePool::spawn(1, |_| {}).unwrap();
+    assert!(pool.wait_started(Duration::from_secs(1)));
+    pool.set_min_wait(Duration::from_secs(1));
+    let mut spec = rational_spec(RateTarget::Rate(48_000), 44_100, 16, 128);
+    spec.config.eq = Some(audivane_protocol::EqProfile::default());
+    let mut chain = Chain::new(spec);
+    assert!(chain.attach_workers(&pool));
+    // A split without Harmonics exercises the required-worker skip.
+    chain.require_custom_worker();
+    assert_eq!(chain.output_frames(128), 140);
+    let mut out = [1; 280];
+    chain.process_f32(&[0.1; 256], &mut out);
+    assert_eq!(out, [0; 280]);
+    assert!(chain.pipeline.split.as_ref().unwrap().stalled);
+    chain.require_custom_worker = false;
+    assert_eq!(chain.output_frames(128), 139);
+    chain.process_f32(&[0.1; 256], &mut out);
+    assert!(!chain.pipeline.split.as_ref().unwrap().stalled);
+}

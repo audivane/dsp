@@ -6,10 +6,39 @@ use crate::engine::ir::ConvolutionSources;
 
 mod staged;
 pub(in crate::engine) use staged::ChainBuild;
-#[cfg(test)]
-pub(in crate::engine) use staged::build_pause;
 
 impl BuilderState {
+    /// Apply a stems config: the stage builds, swaps, updates or retires
+    /// off this lock's caller (`engine::stems`). `retry`: load again a
+    /// model that failed, that the runtime guard turned off or that the
+    /// crash marker held back.
+    pub(crate) fn set_stems_cfg(
+        &mut self,
+        stems: audivane_protocol::ipc::StemsConfig,
+        retry: bool,
+        waker: Option<&DriverWaker>,
+    ) {
+        self.apply_stems(Some(&stems), retry, waker);
+        self.cfg.stems = stems;
+    }
+
+    /// Refresh the budget on every edit, even if the stage needs no update.
+    fn apply_stems(
+        &mut self,
+        update: Option<&audivane_protocol::ipc::StemsConfig>,
+        retry: bool,
+        waker: Option<&DriverWaker>,
+    ) {
+        let budget = self.stems_thread_budget();
+        self.stems.set_thread_budget(budget);
+        if let Some(stems) = update
+            && self.stems.apply(stems, self.cfg.quantum, retry)
+            && let Some(w) = waker
+        {
+            w.wake_rt();
+        }
+    }
+
     fn next_ab_side(&self, cfg: &EngineConfig) -> AbSide {
         if self.cfg.ab.is_some() && cfg.ab.is_some() {
             self.ab_side
@@ -22,8 +51,13 @@ impl BuilderState {
         let mut old = self.cfg.clone();
         old.volume = cfg.volume;
         old.varispeed = cfg.varispeed;
+        // The stem stage is ahead of the chains: its edits never rebuild
+        // them.
+        old.stems = cfg.stems.clone();
         // The followers are their own threads: the master is untouched.
         old.outputs = cfg.outputs.clone();
+        // Routing only reaches the graph watcher: no chain depends on it.
+        old.routing = cfg.routing.clone();
         old
     }
 
@@ -46,7 +80,42 @@ impl BuilderState {
         self.cfg.volume.balance_db = cfg.volume.balance_db;
         self.cfg.volume.muted = cfg.volume.muted;
         self.advance_unchanged_config(mirror);
-        self.sync_volume(mirror, waker);
+        self.publish_volume(mirror, waker);
+    }
+
+    /// Take `cfg` whose chain A harmonics differ from the applied ones only
+    /// in custom circuit values, which the playing lanes swap live: the
+    /// built chains stand as they are (no rebuild). False, with nothing
+    /// taken, when anything else differs, when a chain built from the
+    /// older values may still land (a pending resample, a deferred swap,
+    /// a build behind the config, followers, which keep their own copy of
+    /// the chain), or when a playing stage of an edited device was not
+    /// posted the new values: the caller rebuilds.
+    pub(crate) fn apply_live_custom(&mut self, cfg: &EngineConfig, mirror: &SharedMirror) -> bool {
+        use audivane_dsp_core::harmonics::circuit::custom::play::live;
+        let mut baseline = self.cfg.clone();
+        baseline.chain.harmonics.clone_from(&cfg.chain.harmonics);
+        let edits = match (&self.cfg.chain.harmonics, &cfg.chain.harmonics) {
+            (Some(old), Some(new)) => audivane_dsp_core::harmonics::custom_live_edits(old, new),
+            _ => None,
+        };
+        let Some(edits) = edits else {
+            return false;
+        };
+        let building = self.pending_resample.is_some()
+            || self.publication.build_is_stale()
+            || !self.followers.is_empty();
+        if building
+            || baseline != *cfg
+            || edits
+                .iter()
+                .any(|(device, deck)| live::lagging(device, deck))
+        {
+            return false;
+        }
+        self.cfg.chain.harmonics.clone_from(&cfg.chain.harmonics);
+        self.advance_unchanged_config(mirror);
+        true
     }
 
     /// Changing unused capacity cannot affect a running or pending chain.
@@ -287,6 +356,10 @@ impl BuilderState {
         }
         .max(8_000);
         let reload_calibration = kind == ApplyKind::CalibrationReload;
+        #[cfg(not(target_family = "wasm"))]
+        if kind == ApplyKind::SpeakerReload {
+            self.ir_cache.speakers = Default::default();
+        }
         if reload_calibration {
             self.ir_cache.refresh_convolution();
         }
@@ -319,7 +392,15 @@ impl BuilderState {
                     && drv_state == EngineState::Ready
                     && cfg.rate.allowed_rates.contains(&current_rate),
             );
-        let defer_build = force_reopen || self.awaiting_output;
+        // Direct can stay at a native x1 rate where no 48 kHz stage
+        // may be kept warm. Build it on the next DSP negotiation instead.
+        let defer_build = force_reopen
+            || self.awaiting_output
+            || (drv_sink == Some(SinkChoice::Direct)
+                && running.is_unity()
+                && current_rate != 48_000
+                && cfg.dsp_enabled
+                && (speaker::any_active(cfg) || codec::any_active(cfg)));
         let next_side = self.next_ab_side(cfg);
         let prev_gen = self.publication.config_generation();
         let next_gen = prev_gen.saturating_add(1);
@@ -400,7 +481,8 @@ impl BuilderState {
                 .built_convolution
                 .as_ref()
                 .is_none_or(|built| !built.matches(&mut self.ir_cache));
-        let volume_only = !master_ir_changed
+        let volume_only = kind != ApplyKind::SpeakerReload
+            && !master_ir_changed
             && !force_reopen
             && !plan_moved
             && (old_without_volume == *cfg || resample_kept);
@@ -409,7 +491,10 @@ impl BuilderState {
         // heard. The audio thread applies it to every pair it holds; a chain not
         // handed to it yet (still queued or deferred) would miss it, so that case
         // rebuilds.
-        let level_offset = (!master_ir_changed && !defer_build && !volume_only)
+        let level_offset = (kind != ApplyKind::SpeakerReload
+            && !master_ir_changed
+            && !defer_build
+            && !volume_only)
             .then(|| self.ramp_offset(&old_without_volume, cfg))
             .flatten();
         let volume_only = volume_only || level_offset.is_some();
@@ -524,7 +609,7 @@ impl BuilderState {
                 validate(&ab.chain_b, "B")?;
             }
         }
-        plan.built = self.apply_build(cfg, &plan, substitute)?;
+        plan.built = self.apply_build(cfg, &mut plan, substitute)?;
         Ok(plan)
     }
 
@@ -565,13 +650,26 @@ impl BuilderState {
     fn apply_build(
         &mut self,
         cfg: &EngineConfig,
-        plan: &ApplyPlan,
+        plan: &mut ApplyPlan,
         substitute: Option<UpsamplerConfig>,
     ) -> Result<Option<BuiltEdit>, EngineError> {
         let built = if let Some(key) = &plan.resample_key {
             let chain = match &plan.resample_design {
                 Some(bypass_design::Design::Ready) => self.designer.take(key),
                 _ => None,
+            };
+            // A ready spare is priced at the open's period like the one a
+            // negotiation takes. One that cannot play there is handled as a
+            // failed design: no hold, and the driver holds the pair back.
+            let chain = match chain {
+                Some(c) => match super::design::priced_bypass(cfg, key, c, plan.period_out) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        plan.resample_design = Some(bypass_design::Design::Failed(e));
+                        None
+                    }
+                },
+                None => None,
             };
             chain.map(|chain| BuiltEdit {
                 chain,
@@ -684,6 +782,10 @@ impl BuilderState {
         mirror
             .output_bits
             .store(cfg.chain.output.bits, Ordering::Release);
+        mirror.output_bits_b.store(
+            cfg.ab.as_ref().map_or(0, |ab| ab.chain_b.output.bits),
+            Ordering::Release,
+        );
         mirror.set_bypass_config(cfg);
         // Both full and staged edits have passed all refusal points. Publish
         // the side before any swap can reach prepare_incoming, even when
@@ -696,7 +798,9 @@ impl BuilderState {
             .store(side_to_u8(plan.next_side), Ordering::Release);
 
         let waker = driver.map(PlatformDriver::waker);
-        self.sync_volume(mirror, waker.as_ref());
+        self.publish_volume(mirror, waker.as_ref());
+        let stems_changed = plan.old_cfg.stems != cfg.stems || plan.old_cfg.quantum != cfg.quantum;
+        self.apply_stems(stems_changed.then_some(&cfg.stems), false, waker.as_ref());
         if plan.varispeed_changed {
             // Budget was already checked before committing when enabling.
             if let Err(e) = self.apply_varispeed_host(
@@ -840,6 +944,7 @@ impl BuilderState {
                     .is_err();
             self.publication
                 .record_in_flight(plan.next_gen, plan.old_cfg.clone());
+            self.master_panic_retry.reset();
             mirror.clear_chain_error();
             let has_effect = chain_effect || dsp_has_effect(cfg, self.software_db);
             let _ = self.publish_built_gated(

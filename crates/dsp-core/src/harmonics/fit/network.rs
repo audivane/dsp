@@ -128,7 +128,13 @@ struct Point {
 }
 
 #[derive(Default)]
-#[cfg_attr(not(feature = "qualification"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "qualification"),
+    allow(
+        dead_code,
+        reason = "comparison metrics are read by the qualification report"
+    )
+)]
 pub(super) struct Comparison {
     pub(super) baseline_rms: Option<f64>,
     pub(super) complex_rms: Option<f64>,

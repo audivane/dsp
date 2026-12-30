@@ -29,10 +29,8 @@ export const RAISE_WARN_DB = 0.5;
 /** A control sum: fixed dB, plus the Main volume when `master`. */
 export type ControlSum = { fixed: number; master: boolean };
 
-/** How a device's drive relates to the volume. */
 export type Drive = "recording" | "holds" | "volume" | "follows";
 
-/** A device's stored trim and whether it plays. */
 export type TrimState =
   | { kind: "active"; db: number }
   | { kind: "skipped"; db: number; by: "pot" | "device" }
@@ -48,28 +46,23 @@ export type OffsetRow = {
 };
 
 export type Offsets = {
-  /** At the Source (virtual DAC), after the recording devices. */
+  /** At the Source (virtual DAC), after recording devices. */
   source: ControlSum;
   rows: OffsetRow[];
-  /** At the load's input. */
   load: ControlSum;
-  /** Main turns down after the path (`after_harmonics`). */
   after: boolean;
-  /** Where Main and the gain enter: the Source, a device row, the load, after the path, or nowhere (a pot on a missing device). */
+  /** Where Main and amp gain enter ("missing" when targeting a removed device pot). */
   knob: "source" | "load" | "after" | "missing" | number;
-  /** Row index of the last playback amplifier (the final amplifier), if any. */
   finalAmp: number | undefined;
 };
 
 const ZERO: ControlSum = { fixed: 0, master: false };
 const add = (sum: ControlSum, db: number, master = false): ControlSum => ({ fixed: sum.fixed + db, master: sum.master || master });
 
-/** A playback amplifier: one whose own pot can be the volume. */
 export function isPlaybackAmp(device: PathDevice): device is Amplifier {
   return device.kind === "amplifier" && !isRecording(device);
 }
 
-/** The control offsets of `path` with the volume at `position` and the gain switch at `gain`. */
 export function controlOffsets(path: HarmonicsPath, position: HarmonicsVolumePosition, gain: AmpGain = "unity"): Offsets {
   const gainDb = AMP_GAIN_DB[gain];
   const { devices } = path;
@@ -118,13 +111,11 @@ function rowDrive(knob: Offsets["knob"], index: number): Drive {
   return "holds";
 }
 
-/** A sum in dB with Main at `master`; null when it counts Main and Main is unknown. */
 export function sumDb(sum: ControlSum, master: number | null): number | null {
   if (!sum.master) return sum.fixed;
   return master === null ? null : sum.fixed + master;
 }
 
-/** Why the volume cannot sit at `position` in this device list: a missing or unplayable pot, or wiring it would break. */
 export function placementProblem(devices: readonly PathDevice[], position: HarmonicsVolumePosition): string | undefined {
   if (position.kind === "device") {
     const device = devices.find((d) => d.id === position.device);
@@ -218,7 +209,6 @@ export function coverageWith(chain: ChainConfig | null | undefined, ab: AbConfig
   return headroomCovered([a, chainB(ab, a)]);
 }
 
-/** Whether a placement change has anything to tell: a warning, a trim change or a headroom change. */
 export function placementNoteworthy(change: PlacementChange): boolean {
   return change.warn || change.trims.length > 0 || change.headroom !== null;
 }
@@ -250,7 +240,7 @@ export function deviceOwner(config: HarmonicsConfig, path: HarmonicsPath | undef
   return JSON.stringify([pinKey(config, path), id, device.preset ?? null, device.circuit?.model.kind ?? null, !!device.approximation]);
 }
 
-/** A short stable hash of `text` (FNV-1a), for keys. */
+/** FNV-1a hash for React keys. */
 export function shortHash(text: string): string {
   let h = 0x811c9dc5;
   for (let i = 0; i < text.length; i++) {
@@ -275,7 +265,6 @@ export type ListenPin = {
   devices: Record<string, PinDevice>;
 };
 
-/** Why the controls cannot be pinned now, if they cannot. */
 export function pinBlocked(s: { master: number | null; settled: boolean; draft: boolean; path: boolean }): string | undefined {
   if (!s.path) return "This path cannot be shown here.";
   if (s.master === null) return "Main volume is not known yet.";
@@ -299,13 +288,11 @@ export function capturePin(config: HarmonicsConfig, path: HarmonicsPath, master:
   };
 }
 
-/** The pin, if it still compares with this system, topology, loads and connection. */
 export function livePin(pin: ListenPin | null, config: HarmonicsConfig, path: HarmonicsPath | undefined, epoch: number): ListenPin | null {
   if (!pin || !path || pin.epoch !== epoch || pin.key !== pinKey(config, path)) return null;
   return pin;
 }
 
-/** Whether the current controls equal the pinned ones (nothing to compare). */
 export function pinMatches(pin: ListenPin, config: HarmonicsConfig, path: HarmonicsPath, master: number | null): boolean {
   if (master === null || Math.abs(master - pin.master) > 0.005) return false;
   if (!deepEqual(volumePosition(config), pin.position) || (config.amp_gain ?? "unity") !== pin.gain) return false;
@@ -334,7 +321,6 @@ export function offsetScale(values: readonly (number | null)[]): { min: number; 
   return { min, max, ticks };
 }
 
-/** Where `db` lands on `scale`, 0 to 100. */
 export function scalePct(scale: { min: number; max: number }, db: number): number {
   const span = scale.max - scale.min || 1;
   return Math.max(0, Math.min(100, ((db - scale.min) / span) * 100));

@@ -1,6 +1,9 @@
 // The UI talks to the daemon through a Transport: the Tauri process (real
-// daemon over the Unix socket) or an in-memory mock for the plain browser.
+// daemon over the Unix socket), the web gateway (a browser on the network,
+// api/web.ts) or an in-memory mock for the plain browser.
 
+import type { EnginePlayer } from "./engine/player";
+import type { PhoneControl } from "./phone";
 import type { ShellTransport } from "./shell";
 import type { DaemonEvent, EngineConfig, ImpedanceCurve, ResponseWindowRequest, UpsamplerConfig, UpsamplerResponse } from "./types";
 
@@ -34,6 +37,15 @@ export const ErrorCode = {
   SUPERSEDED: -3,
 } as const;
 
+/** A wire error ({code, message}) as DaemonError; anything else is INTERNAL with `fallback`. */
+export function toError(e: unknown, fallback = "Unexpected error from the app process"): DaemonError {
+  if (e && typeof e === "object" && "code" in e && "message" in e) {
+    const o = e as { code: number; message: string };
+    return new DaemonError(o.code, o.message);
+  }
+  return new DaemonError(ErrorCode.INTERNAL, typeof e === "string" ? e : fallback);
+}
+
 export type ConnState = "connecting" | "up" | "down";
 
 /** See `Transport.appImageSetup`. */
@@ -47,9 +59,16 @@ export interface AppImageSetup {
 /** See `Transport.appUpdatePending`. */
 export type AppUpdateState = "ready" | "failed";
 
+export interface ConnectionInfo {
+  /** Automatic restarts stopped after repeated crashes (in-page engine). */
+  crashLoop?: boolean;
+  /** The transport is restarting after a crash. */
+  restarting?: boolean;
+}
+
 export interface TransportHandlers {
   onEvent(e: DaemonEvent): void;
-  onConnection(state: ConnState, detail?: string): void;
+  onConnection(state: ConnState, detail?: string, info?: ConnectionInfo): void;
 }
 
 /** An impedance curve parsed from text (`audivane_protocol::parse_impedance_text`). */
@@ -63,14 +82,36 @@ export interface ParsedImpedance {
   thinned: boolean;
 }
 
+export type Companion = "roomcal" | "speakerLab";
+
+export interface DesktopLibrary {
+  roomcal: boolean;
+  speakerLab: boolean;
+  speaker: string[];
+  physical?: string[];
+  brir: string[];
+  hrtf: string[];
+  headphone: string[];
+}
+
 export interface IrInfo {
   channels: number;
   frames: number;
   rate: number;
 }
 
+export interface SpeakerResponse {
+  hz: number[];
+  db: [number[], number[]];
+  phase: [(number | null)[], (number | null)[]];
+  room_taps: [number, number];
+  two_way: boolean;
+  compensated: boolean;
+  frames: number;
+}
+
 export interface Transport extends ShellTransport {
-  readonly kind: "tauri" | "mock";
+  readonly kind: "tauri" | "web" | "engine" | "mock";
   /** One request. `params === undefined` omits the field; `null` sends null. */
   call<T = unknown>(method: string, params?: unknown): Promise<T>;
   /** Start the event subscription (reconnects on its own). Returns a stop function. */
@@ -81,8 +122,8 @@ export interface Transport extends ShellTransport {
    *  far (a `get_config` behind them on their connection): how a change
    *  whose call timed out turned out, without sending it again. */
   afterUpsamplerBuild(): Promise<EngineConfig>;
-  /** Measure the engine's own upsampler filter response (optionally with a zoom window evaluated from the cached measurement). */
-  upsamplerResponse(config: UpsamplerConfig | null, sourceRate: number | null, window?: ResponseWindowRequest): Promise<UpsamplerResponse>;
+  /** Measure the engine's own upsampler filter response (optionally with a zoom window evaluated from the cached measurement), or one stage of a tunable cascade alone (`stage`). */
+  upsamplerResponse(config: UpsamplerConfig | null, sourceRate: number | null, window?: ResponseWindowRequest, stage?: number | null): Promise<UpsamplerResponse>;
   /** Start the engine's service: the systemd user unit `audivane-dsp.service`, or on Windows its scheduled task. */
   startEngine(): Promise<void>;
   /** Whether the engine starts at login (`null` if systemd or Task Scheduler cannot say). */
@@ -111,8 +152,16 @@ export interface Transport extends ShellTransport {
   pickImpulseResponse(): Promise<string | null>;
   /** Native file picker for a binaural response; null when cancelled. */
   pickBinauralResponse(): Promise<string | null>;
+  /** Desktop Speaker Lab coefficient export. */
+  speakerResponse?(path: string, level: number, gains: [number, number]): Promise<SpeakerResponse>;
+  pickSpeaker?(): Promise<string | null>;
   /** Native file picker for a room-calibration bundle manifest; null when cancelled. */
   pickCalibrationBundle(): Promise<string | null>;
+  /** Desktop only. Discovery never modifies the engine configuration. */
+  desktopLibrary?(): Promise<DesktopLibrary>;
+  openCompanion?(app: Companion): Promise<void>;
+  /** Native folder picker for a stem model to import; null when cancelled. */
+  pickStemsModel(): Promise<string | null>;
   /** WAV header facts of an impulse response, if readable by the UI process. */
   irInfo(path: string): Promise<IrInfo | null>;
   /** Open and parse an impedance export with the native dialog. Null on cancel. */
@@ -125,6 +174,11 @@ export interface Transport extends ShellTransport {
   listOverlays(): Promise<unknown[]>;
   saveOverlay(name: string, data: unknown): Promise<void>;
   deleteOverlay(name: string): Promise<void>;
+  /** Phone control (the web gateway, from the desktop app; the mock's fake
+   *  with `?phone=`). Absent in the browser the gateway serves. */
+  readonly phoneControl?: PhoneControl;
+  /** Local file player of the in-page engine (only the "engine" transport). */
+  readonly player?: EnginePlayer;
 }
 
 /** True when the daemon does not know the method (an older engine). */

@@ -2,6 +2,7 @@
 //! global feedback from the loaded secondary into the same DK solve.
 
 mod devices;
+pub(super) mod law;
 pub(super) mod supply;
 
 use self::devices::{COUPLED_COUNT, Devices, OFF_COUNT, SENSE_RATIO};
@@ -17,6 +18,7 @@ use audivane_protocol::circuit::{
     PP_OUTPUT_TRANSFORMER, PpPentodeCircuit, PpSupply, PpTransformer,
 };
 use std::f64::consts::{PI, TAU};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Newton iterations per attempt, with the total limit supplied by the channel.
 pub const ITER: usize = 12;
@@ -244,6 +246,42 @@ fn idle_supply(
     (supply, rail, draw)
 }
 
+/// One tube of the stock pair at its nominal idle (unit scale, no
+/// mismatch): the custom circuit `U` part's DC reference.
+#[cfg(any(test, feature = "custom-circuit-research"))]
+#[derive(Clone, Copy, Debug)]
+pub struct NominalIdle {
+    /// The settled B+ for one channel, V.
+    pub rail_v: f64,
+    /// Plate DC resistance, the mean half-primary winding, ohm.
+    pub plate_ohm: f64,
+    /// Screen feed per tube: twice the shared feed (both tubes draw the
+    /// same current through it) plus the stopper, ohm.
+    pub screen_ohm: f64,
+    /// Fixed grid bias, V.
+    pub grid_v: f64,
+    /// Idle plate current, A.
+    pub plate_a: f64,
+    /// Idle screen current, A.
+    pub screen_a: f64,
+}
+
+#[cfg(any(test, feature = "custom-circuit-research"))]
+pub fn nominal_idle(c: &PpPentodeCircuit) -> NominalIdle {
+    let t = c.transformer;
+    let (_, rail, _) = idle_supply(c.supply, c.screen_feed_ohm, t, 1);
+    let plate_ohm = 0.5 * (t.left_winding_ohm + t.right_winding_ohm);
+    let (grid_v, screen_a) = devices::idle(rail, c.screen_feed_ohm, plate_ohm);
+    NominalIdle {
+        rail_v: rail,
+        plate_ohm,
+        screen_ohm: 2.0 * c.screen_feed_ohm + SCREEN_STOPPER,
+        grid_v,
+        plate_a: BIAS_CURRENT,
+        screen_a,
+    }
+}
+
 /// Reduce the physical CLC load step to the fitted curve's sag envelope.
 /// The class-AB reference is a fixed-bias 35 mA pair on a 4.3 k primary:
 /// stays at its standing current while both tubes conduct, then follows
@@ -375,6 +413,32 @@ pub struct Amp {
 }
 
 impl Amp {
+    #[cfg(feature = "offline-coupled-load")]
+    pub(super) fn coupled_trial(
+        &mut self,
+        prev: &Self,
+        input_v: f64,
+        j: f64,
+        shared: bool,
+    ) -> Option<f64> {
+        self.copy_signal_state(prev);
+        let n = self.primary_ref_v / SECONDARY_REF_V;
+        self.full.load.external_j = Some(j / n);
+        let rail = shared.then(|| self.supply_voltage());
+        let (y, _) = self.tick_with_rail(input_v / self.jack_calibration().0, 1, 64, 64, rail);
+        // A substep would require a different external load discretization.
+        if self.stats.full != prev.stats.full + 1 {
+            return None;
+        }
+        y.map(|v| v * SECONDARY_REF_V)
+    }
+
+    #[cfg(feature = "offline-coupled-load")]
+    pub(super) fn coupled_g(&self) -> f64 {
+        let n = self.primary_ref_v / SECONDARY_REF_V;
+        n * n * self.full.load.g0
+    }
+
     pub(in crate::harmonics::circuit) fn require_full_residual(&mut self, required: bool) {
         self.full.dk.require_full_residual(required);
     }
@@ -393,6 +457,16 @@ impl Amp {
         load: &Load,
         rate: f64,
         chassis_channels: usize,
+    ) -> Result<Self, String> {
+        Self::new_for_chassis_cancellable(c, load, rate, chassis_channels, &AtomicBool::new(false))
+    }
+
+    pub(super) fn new_for_chassis_cancellable(
+        c: &PpPentodeCircuit,
+        load: &Load,
+        rate: f64,
+        chassis_channels: usize,
+        cancel: &AtomicBool,
     ) -> Result<Self, String> {
         c.validate()?;
         if !rate.is_finite() || rate <= 2000.0 {
@@ -450,7 +524,10 @@ impl Amp {
         if c.supply.mains_hz.is_some() {
             // Settle the screen feed and audio path to their periodic
             // idle orbit before the playback path measures the resting hum.
-            for _ in 0..(0.6 * rate) as usize {
+            for i in 0..(0.6 * rate) as usize {
+                if i.is_multiple_of(256) && cancel.load(Ordering::Relaxed) {
+                    return Err("Render cancelled.".into());
+                }
                 if amp.tick(0.0, 1, ITER, 3 * ITER).0.is_none() {
                     return Err("PP pentode failed to settle with mains power".into());
                 }
@@ -602,6 +679,28 @@ impl Amp {
         self.last_supply_draw
     }
 
+    pub(super) fn chassis_supply(&self) -> (Supply, f64) {
+        (self.supply, self.full.dk.ctx.h)
+    }
+
+    pub(super) fn set_chassis_supply(&mut self, supply: &Supply) {
+        self.supply = *supply;
+    }
+
+    /// Hand a lane between threads without allocating. Retry solvers and
+    /// work_load take their initial state from the full solve on each attempt.
+    pub(super) fn copy_signal_state(&mut self, other: &Self) {
+        self.full.dk.inherit_lane(&other.full.dk);
+        self.dev = other.dev;
+        self.supply = other.supply;
+        self.last_supply_draw = other.last_supply_draw;
+        self.load.clone_from(&other.load);
+        self.input = other.input;
+        self.v_prev = other.v_prev;
+        self.y = other.y;
+        self.stats = other.stats;
+    }
+
     /// Advance once after all channels have used the same B+ voltage.
     pub(crate) fn advance_shared_supply(&mut self, total_draw: f64) {
         let h = self.full.dk.ctx.h;
@@ -681,6 +780,7 @@ mod tests {
 
         let fit = [PP_SILICON_SUPPLY, PP_TUBE_SUPPLY].map(|supply| {
             let circuit = PpPentodeCircuit {
+                dual_mono: false,
                 supply: PpSupply {
                     mains_hz: Some(60.0),
                     ..supply
@@ -720,6 +820,7 @@ mod tests {
     #[test]
     fn eliminating_the_grids_keeps_the_dense_newton_step() {
         let c = PpPentodeCircuit {
+            dual_mono: false,
             supply: audivane_protocol::circuit::PP_SILICON_SUPPLY,
             transformer: PP_OUTPUT_TRANSFORMER,
             screen_feed_ohm: 2_200.0,

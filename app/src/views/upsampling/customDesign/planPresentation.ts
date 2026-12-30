@@ -58,7 +58,7 @@ export function planRows(plans: readonly RatePlan[], cpuShare?: number, notes: r
             : `${fmtInt(plan.grid_taps)} taps on the ${plan.grid_up}× grid${plan.grid_taps_exact ? "" : " (an upper bound: the engine sizes it when it designs the kernel)"}`,
         memoryText: fmtBytes(plan.resident_bytes),
         memoryTip: `${fmtBytes(plan.resident_bytes)} while it runs (both channels), up to ${fmtBytes(plan.workspace_bytes)} while it is built`,
-        cpuText: fmtCpu(plan.cpu_load) + (over ? " · falls back" : ""),
+        cpuText: fmtCpu(plan.cpu_load) + (over ? " / falls back" : ""),
         over,
         cpuTip: over
           ? `Over the CPU budget (${fmtCpu(cpuShare)} of a core): a ${fmtRate(source_rate)} source falls back to a lighter filter at the same output rate (the last setting that ran, else the engine's light filter). The rates within it run this design.`

@@ -24,6 +24,7 @@ pub(crate) fn update_tray_from(state: &Shared, msg: &SubMsg) -> bool {
         SubMsg::Down(_) | SubMsg::Connecting => {
             *m = TrayModel {
                 update_pending: m.update_pending,
+                pair_phone: m.pair_phone,
                 ..TrayModel::default()
             };
         }
@@ -96,6 +97,7 @@ pub(crate) fn tray_action(app: &AppHandle, id: String, token: Option<String>) {
     match id.as_str() {
         "show" => present_main(app, token),
         "popup" => open_popup(app, None, token),
+        "pair" => super::phone::open_section(app, token),
         "quit" => app.exit(0),
         "restart" => {
             let a = app.clone();

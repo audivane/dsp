@@ -11,7 +11,6 @@ use crate::convolution::conv::Convolver;
 use crate::convolution::fade_bound::FadeBound;
 use crate::convolution::matrix::{ConvIrs, MatrixConvolver};
 use crate::eq::biquad::Eq;
-use crate::eq::dc_block::DcBlock;
 use crate::harmonics::Harmonics;
 use crate::harmonics::circuit::FeedbackWork;
 use crate::harmonics::circuit::policy::CircuitPolicy;
@@ -35,14 +34,17 @@ impl Pipeline {
         irs: Option<ConvIrs>,
         ratio: RateRatio,
         binaural: Option<&BinauralSet>,
+        speaker: Option<super::super::Speaker>,
         upsampler_pipelines: usize,
+        prepared: super::super::codec::PreparedCodec,
     ) -> Result<Self, ChainError> {
+        // Shared by legacy constructors, A/B and feature-disabled builds:
+        // an enabled speaker must never fall back to an unprocessed path.
+        if config.speaker.as_ref().is_some_and(|s| s.enabled) && speaker.is_none() {
+            return Err(ChainError::Speaker("requires a loaded speaker fit".into()));
+        }
+        let codec = prepared.stage;
         let sr = f64::from(sample_rate);
-
-        let dc_block = match config.dc_block.as_ref().filter(|d| d.is_active()) {
-            Some(cfg) => Some(DcBlock::try_new(cfg, sr, channels).map_err(ChainError::DcBlock)?),
-            None => None,
-        };
 
         let pitch = if config.pitch.is_active() {
             Some(
@@ -52,6 +54,7 @@ impl Pipeline {
                     max_block,
                     config.pitch.effective_cents(),
                     config.pitch.quality,
+                    config.pitch.preserve_formants,
                 )
                 .map_err(|e| ChainError::Pitch(e.to_string()))?,
             )
@@ -193,7 +196,7 @@ impl Pipeline {
             .map_err(|e| ChainError::Upsampler(e.to_string()))?
         };
 
-        // Pitch, crossfeed and convolution run at the input rate: their
+        // Pitch, speaker, crossfeed and convolution run at the input rate: their
         // delays in output frames are scaled by the ratio. Harmonics run at
         // the output rate. The sum is rounded once, to the nearest frame.
         let output_rate = f64::from(ratio.output_rate(sample_rate).ok_or_else(|| {
@@ -215,8 +218,22 @@ impl Pipeline {
             let counts = std::sync::Arc::default();
             h.share_circuit_counts(&counts).then_some(counts)
         });
-        let input_rate_latency = dc_block.as_ref().map_or(0, Stage::latency_frames)
+        #[cfg(all(
+            feature = "coupled-fit",
+            any(not(target_family = "wasm"), target_os = "wasi")
+        ))]
+        let (speaker_delay, speaker_tail) = speaker.as_ref().map_or((0, 0), |s| {
+            (s.model.latency_frames(), s.model.ir_tail_frames())
+        });
+        #[cfg(not(all(
+            feature = "coupled-fit",
+            any(not(target_family = "wasm"), target_os = "wasi")
+        )))]
+        let (speaker_delay, speaker_tail) = (0, 0);
+        let input_rate_latency = prepared.pad
+            + codec.as_ref().map_or(0, |c| c.latency_frames())
             + pitch.as_ref().map_or(0, Stage::latency_frames)
+            + speaker_delay
             + crossfeed.as_ref().map_or(0, Stage::latency_frames)
             + conv.as_ref().map_or(0, Stage::latency_frames)
             + matrix.as_ref().map_or(0, Stage::latency_frames);
@@ -231,7 +248,8 @@ impl Pipeline {
         let harmonics_latency = harmonics.as_ref().map_or(0, Stage::latency_frames);
         let latency_exact =
             input_rate_latency as f64 * ratio.as_f64() + up_latency + harmonics_latency as f64;
-        let ir_tail = conv.as_ref().map_or(0, Convolver::ir_tail_frames)
+        let ir_tail = speaker_tail
+            + conv.as_ref().map_or(0, Convolver::ir_tail_frames)
             + matrix.as_ref().map_or(0, MatrixConvolver::ir_tail_frames)
             + crossfeed.as_ref().map_or(0, Crossfeed::ir_tail_frames);
         // The ordered path's resampling FIRs extend as far past their
@@ -249,10 +267,16 @@ impl Pipeline {
         };
 
         let has_conv = conv.is_some() || matrix.is_some();
-        let fresh_decay = eq
-            .as_ref()
-            .map_or(0.0, Eq::decay_frames)
-            .max(dc_block.as_ref().map_or(0.0, DcBlock::decay_frames));
+        let fresh_decay = eq.as_ref().map_or(0.0, Eq::decay_frames);
+        // The stream-end tail already includes the upsampler's delay,
+        // which can be much shorter than its impulse in minimum phase.
+        // Cache the full filtering history here, before fresh_decay starts
+        // tracking only the sections replaced on a handover.
+        let ring = up.as_ref().map_or(0, |u| {
+            u.impulse_span_out_frames()
+                .saturating_sub(up_latency.floor() as usize)
+        });
+        let settle = (crate::chain::SETTLE_TIME_CONSTANTS * fresh_decay * ratio.as_f64()).ceil();
         let conv_bytes = conv.as_ref().map_or(0, Convolver::state_bytes)
             + matrix.as_ref().map_or(0, MatrixConvolver::state_bytes)
             + crossfeed.as_ref().map_or(0, Crossfeed::state_bytes);
@@ -261,8 +285,11 @@ impl Pipeline {
             sample_rate,
             ratio,
             pos: 0,
-            dc_block,
             pitch,
+            codec,
+            codec_pad: super::super::ab::DelayLine::new(channels, prepared.pad),
+            codec_fault: false,
+            speaker,
             crossfeed,
             eq,
             conv,
@@ -309,6 +336,7 @@ impl Pipeline {
                 .unwrap_or(0.0),
             match_trim: Default::default(),
             stage_volume: f64::NAN,
+            missed_volume: false,
             source: harmonics
                 .as_ref()
                 .filter(|h| h.has_source_point())
@@ -346,6 +374,7 @@ impl Pipeline {
             latency_out: (latency_exact + 0.5).floor() as usize,
             conv_latency,
             tail_out: tail_exact.ceil() as usize,
+            pre_mute_extra: ring.saturating_add(settle as usize),
             split: None,
             has_conv,
             conv_bytes,
@@ -374,9 +403,16 @@ impl Pipeline {
     /// by the pool and the audio thread ([`crate::chain::Chain::attach_workers`]).
     /// A filter matrix keeps the EQ and convolution whole before the
     /// lanes. Harmonics with shared state and its headroom stay whole
-    /// after the lanes. Returns false when there is no lane work or when
-    /// the upsampler cannot split.
-    pub(in crate::chain) fn split(&mut self, pool: &Arc<LanePool>, feedback_workers: bool) -> bool {
+    /// after the lanes. With `fitted_supply_worker` (and the feedback
+    /// workers) a fitted chassis long enough per callback renders its
+    /// right channel on the worker. Returns false when there is no lane
+    /// work or when the upsampler cannot split.
+    pub(in crate::chain) fn split(
+        &mut self,
+        pool: &Arc<LanePool>,
+        feedback_workers: bool,
+        fitted_supply_worker: bool,
+    ) -> bool {
         let channels = self.channels;
         let lanes = channels.min(pool.workers() + 1).min(64);
         // A filter matrix couples the channels: it and the EQ before it
@@ -390,14 +426,27 @@ impl Pipeline {
             || self.conv.is_some()
             || self.up.is_some()
             || (!joint_harmonics && self.harmonics.is_some());
-        // A joint stage with a split stereo chassis uses the worker even
-        // without per-channel stages.
-        let chassis_worker = feedback_workers
+        // A joint stage can hand off a chassis lane or an independent
+        // line stage even without a per-channel tail.
+        let frames = self
+            .upsampled
+            .first()
+            .or(self.planar.first())
+            .map_or(0, Vec::len);
+        let fitted_supply_worker = feedback_workers
+            && fitted_supply_worker
             && joint_harmonics
             && self
                 .harmonics
                 .as_ref()
-                .is_some_and(Harmonics::has_split_chassis);
+                .is_some_and(|h| h.has_fitted_supply_worker_stage(frames));
+        let chassis_worker = fitted_supply_worker
+            || (feedback_workers
+                && joint_harmonics
+                && self
+                    .harmonics
+                    .as_ref()
+                    .is_some_and(Harmonics::has_circuit_worker));
         if self.split.is_some() || lanes < 2 || !(has_tail || chassis_worker) {
             return false;
         }
@@ -463,12 +512,10 @@ impl Pipeline {
         }
         let input_hp = tails
             .iter()
-            .enumerate()
-            .map(|(c, tail)| {
+            .map(|tail| {
                 tail.harm
                     .harmonics
                     .as_ref()
-                    .filter(|_| c >= channels / lanes)
                     .map_or_else(InputHighPassSnapshot::default, InputHighPassSnapshot::new)
             })
             .collect();
@@ -489,8 +536,10 @@ impl Pipeline {
             && joint_harmonics
             && let Some(harmonics) = &mut self.harmonics
         {
-            let frames = self.upsampled.first().unwrap_or(&self.planar[0]).len();
             harmonics.attach_feedback_workers(pool, frames);
+            if fitted_supply_worker {
+                harmonics.attach_fitted_supply_workers(pool, frames);
+            }
         }
         self.split = Some(SplitTail {
             pool: Arc::clone(pool),
@@ -552,6 +601,10 @@ impl Pipeline {
             })
         });
         split.overlap = Some(StageOverlap::new(pool, block_frames, delay, tails, timed));
+        // Overlapped Harmonics keeps its fitted chassis inline.
+        if let Some(harmonics) = &mut self.harmonics {
+            harmonics.detach_fitted_supply_workers();
+        }
         self.latency_out += delay;
         self.tail_out += delay;
         true

@@ -4,8 +4,21 @@ import { profileChannelResponseDb } from "../../lib/eq/eqmath";
 import type { Meters, Spectrum } from "../types";
 import type { MockDaemon } from "./daemon";
 
+/** An equal-power stereo pair with a slowly varying mid/side spread. */
+function mockStereo(t: number) {
+  const correlation = 0.6 + 0.25 * Math.sin(t);
+  const side_fraction = (1 - correlation) / 2;
+  const density = Array.from({ length: 32 * 32 }, (_, i) => {
+    const side = i % 32 - 15.5;
+    const mid = Math.floor(i / 32) - 15.5;
+    return Math.round(255 * Math.exp(-(side ** 2 / side_fraction + mid ** 2 / (1 - side_fraction)) / 96));
+  });
+  return { correlation, side_fraction, density, epoch: 0 };
+}
+
 export const metersMethods = {
   meters(): Meters {
+    if (this.music) return this.music.meters(this.abBlind);
     this.phase += 0.033;
     const playing = this.feeding().length > 0 && !this.released;
     const muted = this.volume.muted;
@@ -117,7 +130,7 @@ export const metersMethods = {
     } else {
       post = outDb.map((v) => Math.round(v * 10) / 10);
     }
-    return { f_min_hz: fMin, bins_per_octave: bpo, pre, post, rate };
+    return { f_min_hz: fMin, bins_per_octave: bpo, pre, post, rate, stereo: mockStereo(t) };
   },
 } satisfies ThisType<MockDaemon>;
 

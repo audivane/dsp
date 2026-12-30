@@ -8,7 +8,7 @@ import { store, useApp } from "../../store/store";
  * the rates and whether DSP is on (off, it prices clock correction only).
  * Levels, mutes, trims and parked devices leave it alone.
  */
-export function followerAdviceKey(cfg: EngineConfig): string {
+function followerAdviceKey(cfg: EngineConfig): string {
   const { outputs, chain, ab, rate, varispeed, quantum, calibration, dsp_enabled } = cfg;
   const live = liveFollowers(outputs).map((f) => [f.output_id ?? null, f.device, f.chain_patch ?? null, f.output_channels ?? null]);
   return JSON.stringify([outputs.max_followers, live, chain, ab ?? null, rate.allowed_rates, varispeed.enabled, quantum ?? null, calibration ?? null, dsp_enabled]);

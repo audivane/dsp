@@ -86,22 +86,36 @@ impl ConfigStore {
                     if let Some(note) = parsed.dropped_ab {
                         warnings.push(format!("{}: {note}", self.path.display()));
                     }
+                    // A room calibration whose files are gone is dropped on
+                    // its own (the followers' settings from before it put
+                    // back), not the whole config with it. This runs before
+                    // normalization so `normalize_config` rematerializes
+                    // chain B from what remains: `ab.chain_b` never keeps a
+                    // stale copy of a dropped calibration's IR.
+                    for w in crate::control::calibration::drop_if_unreadable(&mut cfg) {
+                        warnings.push(format!("{}: {w}", self.path.display()));
+                    }
                     // Chain B follows chain A; an older file may still carry a
                     // chain B from before the upsampler/output changed, which
                     // would otherwise look "invalid" and be moved aside.
                     if let Some(note) = normalize_config(&mut cfg) {
                         warnings.push(format!("{}: {note}", self.path.display()));
                     }
-                    // A room calibration whose files are gone is dropped on
-                    // its own (the followers' settings from before it put
-                    // back), not the whole config with it.
-                    for w in crate::control::calibration::drop_if_unreadable(&mut cfg) {
-                        warnings.push(format!("{}: {w}", self.path.display()));
-                    }
                     migrated |= disable_split_room(&mut cfg, &mut warnings);
                     if crate::control::calibration::prepare_legacy(&mut cfg, &mut warnings) {
                         migrated = true;
                         normalize_config(&mut cfg);
+                    }
+                    // Keep the editable deck and unrelated settings when
+                    // the saved route cannot activate on this machine.
+                    if let Err(reason) = super::expert::validate(&cfg) {
+                        if let Some(h) = cfg.chain.harmonics.as_mut()
+                            && super::expert::active(h)
+                        {
+                            h.enabled = false;
+                        }
+                        cfg.ab = None;
+                        warnings.push(format!("Expert playback disabled: {reason}"));
                     }
                     // A file can parse and still be unusable (e.g. an empty
                     // device copied from another machine). Repair what we can,
@@ -357,9 +371,34 @@ pub(super) fn migrate_follow_volume(cfg: &mut serde_json::Value) -> bool {
     changed
 }
 
+/// Migrate a stored config or preset in place so the saved JSON is
+/// updated once. Only chain roots can contain the retired standalone stage.
+pub(crate) fn migrate_chain_fields(value: &mut serde_json::Value, at: &str) -> bool {
+    fn drop_stage(chain: &mut serde_json::Value) -> bool {
+        chain
+            .as_object_mut()
+            .and_then(|fields| fields.remove("dc_block"))
+            .is_some()
+    }
+
+    let mut changed = drop_crossfeed_level(value, at);
+    for path in ["/chain", "/ab/b/chain", "/ab/chain_b", "/ab/b/patch"] {
+        changed |= value.pointer_mut(path).is_some_and(drop_stage);
+    }
+    if let Some(followers) = value
+        .pointer_mut("/outputs/followers")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for follower in followers {
+            changed |= follower.get_mut("chain_patch").is_some_and(drop_stage);
+        }
+    }
+    changed
+}
+
 /// Drop the old crossfeed level mode across chains, patches and presets.
 /// Crossfeed always plays at its matched level now.
-pub(crate) fn drop_crossfeed_level(value: &mut serde_json::Value, at: &str) -> bool {
+fn drop_crossfeed_level(value: &mut serde_json::Value, at: &str) -> bool {
     let mut changed = false;
     match value {
         serde_json::Value::Object(o) => {

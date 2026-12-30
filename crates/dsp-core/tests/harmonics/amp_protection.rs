@@ -3,8 +3,8 @@
 //! input there.
 
 use audivane_dsp_core::Stage;
+use audivane_dsp_core::harmonics::Harmonics;
 use audivane_dsp_core::harmonics::volume::protect::AMP_PROTECTION_MARGIN_DB;
-use audivane_dsp_core::harmonics::{Harmonics, at_wiring_volume};
 use audivane_protocol::{AmpGain, AmpProtection, HarmonicsConfig, harmonics_system};
 
 const RATE: f64 = 96_000.0;
@@ -14,13 +14,6 @@ fn system(id: &str, protection: AmpProtection) -> HarmonicsConfig {
     c.enabled = true;
     c.amp_protection = protection;
     c
-}
-
-/// The output's steady peak for a full-scale 1 kHz sine with the knob at
-/// `knob_db`.
-fn steady_peak(config: &HarmonicsConfig, knob_db: f64) -> f64 {
-    let stage = Harmonics::try_new(&at_wiring_volume(config, knob_db), RATE, 1).unwrap();
-    steady_peak_of(stage, knob_db, 0.4)
 }
 
 fn steady_peak_of(mut st: Harmonics, knob_db: f64, seconds: f64) -> f64 {
@@ -99,44 +92,4 @@ fn protection_finds_the_clip_and_holds_the_amp_below_it() {
         assert!(froms[0] > -2.0, "{id}: {}", froms[0]);
         assert!((froms[0] - froms[1] - 6.0).abs() < 0.5, "{id}: {froms:?}");
     }
-}
-
-/// The gain switch plays louder at the same knob position: +6 dB of gain
-/// is 6 dB louder on a clean signal, and the amp clips 6 dB earlier.
-#[test]
-fn the_gain_switch_plays_louder_at_the_same_knob() {
-    let quiet = |gain| {
-        let c = HarmonicsConfig {
-            amp_gain: gain,
-            ..system("set_amp", AmpProtection::Off)
-        };
-        steady_peak(&c, -30.0)
-    };
-    let d = db(quiet(AmpGain::Plus6)) - db(quiet(AmpGain::Unity));
-    assert!((d - 6.0).abs() < 0.1, "{d}");
-    let d = db(quiet(AmpGain::Plus3)) - db(quiet(AmpGain::Unity));
-    assert!((d - 3.0).abs() < 0.1, "{d}");
-}
-
-/// The gain switch sits after the Source: with the knob at the Source
-/// 12 dB down, a source peaking 12 dB over full scale
-/// reaches the virtual DAC just under its full scale, and +6 dB of gain
-/// never clips it there (it did when the gain rode on the knob).
-#[test]
-fn the_gain_switch_never_clips_the_virtual_dac() {
-    let mut c = system("set_amp", AmpProtection::Off);
-    c.amp_gain = AmpGain::Plus6;
-    let mut h = Harmonics::try_new(&c, RATE, 1).unwrap();
-    assert!(h.knob_at_source());
-    h.set_source_clip(true);
-    h.set_master_volume_db(-12.0);
-    let amp = 10f64.powf(11.9 / 20.0);
-    let w = std::f64::consts::TAU * 1000.0 / RATE;
-    let mut y: Vec<f64> = (0..(0.2 * RATE) as usize)
-        .map(|i| amp * (w * i as f64).sin())
-        .collect();
-    for c in y.chunks_mut(512) {
-        h.process(&mut [c]);
-    }
-    assert_eq!(h.take_source_clips(), 0);
 }

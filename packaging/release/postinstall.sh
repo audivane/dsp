@@ -9,14 +9,16 @@
 #
 # First install: print how to start the engine (it is a per-user service; the
 # package never starts it). Upgrade: for every running user manager, reload it
-# and restart audivane-dsp.service where it was running (try-restart), so the
-# new engine runs right away. Every step is best effort: this never fails the
+# and restart audivane-dsp.service and audivane-web.service where each was
+# running (try-restart), so the new versions run right away. A unit that was
+# not running stays stopped. Every step is best effort: this never fails the
 # transaction, and without systemd as init (containers, build roots) it only
 # prints the note. packaging/arch/audivane-dsp.install (the makepkg build) has
 # the same logic; keep both in step.
 
 audivane_restart_user_engines() {
-  # Prints the users whose engine was restarted.
+  # Prints the users whose engine was restarted. The web gateway restarts
+  # after the engine, where it was running; its pages reload by themselves.
   [ -d /run/systemd/system ] || return 0
   command -v systemctl >/dev/null 2>&1 || return 0
   _t=
@@ -34,6 +36,9 @@ audivane_restart_user_engines() {
         printf ' %s' "$_user"
       fi
     fi
+    if $_t systemctl --no-ask-password --user -M "$_user@" is-active --quiet audivane-web.service >/dev/null 2>&1; then
+      $_t systemctl --no-ask-password --user -M "$_user@" try-restart audivane-web.service >/dev/null 2>&1 || true
+    fi
   done
   return 0
 }
@@ -47,6 +52,9 @@ While it runs it takes your output DAC exclusively and registers itself as the
 PipeWire sink; stop the service to hand the device back. Check it with
     avdsp ctl status
 and open "Audivane DSP" from your app menu.
+For a computer without a screen, controlled from a phone, run
+    avdsp web setup
+as the user who plays the music (see /usr/share/doc/audivane-dsp/web-gateway.md).
 EOF
 }
 
@@ -82,17 +90,9 @@ audivane_postinst() {
   return 0
 }
 
-# Removal (not an upgrade) leaves nothing behind, for every user:
-# - the engine is stopped and disabled in every running user manager, and
-#   the app and engine processes are closed (the DAC is handed back);
-# - each user's Audivane DSP files are deleted: settings, presets and
-#   overlays (~/.config/audivane-dsp), the app's window and view state, its
-#   cache, the engine's state, the start-at-login entry and the service's
-#   enable links;
-# - KDE forgets the app's global shortcuts. Other programs' settings are
-#   not touched.
-# Best effort: it never fails the transaction.
-audivane_remove_everything() {
+# Switching between full and minimal packages runs the outgoing removal hook.
+# Stop the binaries but leave user files, imported models and backups alone.
+audivane_stop_services() {
   _t=
   command -v timeout >/dev/null 2>&1 && _t="timeout 30"
   if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
@@ -100,30 +100,14 @@ audivane_remove_everything() {
       [ -S "$_dir/systemd/private" ] || continue
       _user=$(getent passwd "${_dir##*/}" 2>/dev/null | cut -d: -f1)
       [ -n "$_user" ] || continue
+      $_t systemctl --no-ask-password --user -M "$_user@" disable --now audivane-web.service >/dev/null 2>&1 || true
       $_t systemctl --no-ask-password --user -M "$_user@" disable --now audivane-dsp.service >/dev/null 2>&1 || true
     done
   fi
   pkill -x audivane-dsp-ui >/dev/null 2>&1 || true
+  pkill -x audivane-web >/dev/null 2>&1 || true
   pkill -x audivane-dsp >/dev/null 2>&1 || true
-  getent passwd | while IFS=: read -r _user _x _uid _gid _gecos _home _shell; do
-    [ "$_uid" -ge 1000 ] 2>/dev/null || continue
-    [ -d "$_home" ] || continue
-    rm -rf "$_home/.config/audivane-dsp" "$_home/.config/com.audivane.dsp" \
-      "$_home/.local/share/com.audivane.dsp" "$_home/.cache/audivane-dsp" \
-      "$_home/.local/state/audivane-dsp" "/run/user/$_uid/audivane-dsp" \
-      "$_home/.config/autostart/audivane-dsp-ui.desktop"
-    for _p in "$_home"/.config/audivane-dsp.backup-* "$_home"/.config/systemd/user/*.wants/audivane-dsp.service; do
-      [ -e "$_p" ] || [ -L "$_p" ] || continue
-      rm -rf "$_p"
-    done
-    # KDE: drop the app's (now inactive) global shortcuts.
-    if [ -S "/run/user/$_uid/bus" ] && command -v gdbus >/dev/null 2>&1 && command -v runuser >/dev/null 2>&1; then
-      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$_uid/bus" $_t runuser -u "$_user" -- \
-        gdbus call --session --dest org.kde.kglobalaccel --object-path /component/audivane_dsp_ui \
-        --method org.kde.kglobalaccel.Component.cleanUp >/dev/null 2>&1 || true
-    fi
-  done
-  echo "==> Audivane DSP removed: the engine and the app are stopped, and their settings deleted."
+  echo "==> Audivane DSP removed. User settings and presets kept."
   return 0
 }
 
@@ -136,5 +120,5 @@ audivane_prerm() {
     arch-remove) ;;
     *) return 0 ;;
   esac
-  audivane_remove_everything
+  audivane_stop_services
 }

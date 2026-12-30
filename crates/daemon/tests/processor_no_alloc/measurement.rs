@@ -78,6 +78,7 @@ fn rt_measurement_playback_never_allocates() {
     .with_measure(Arc::clone(&slot), 2);
     host.add_follower("hw:CARD=A,DEV=0", &EngineConfig::default())
         .unwrap();
+    host.set_alignment_ms(60.0).unwrap();
     let reader = host
         .slots_mut()
         .get_mut("hw:CARD=A,DEV=0")
@@ -135,6 +136,18 @@ fn rt_measurement_playback_never_allocates() {
         master_block(&mut proc, pcm.t_ns);
     }
     prime_device(&mut pcm, &mut rt).unwrap();
+    // Match the daemon's readiness gate. An unlocked follower would
+    // fault before the over-level file reaches the output guard.
+    for i in 0..1000 {
+        if i % 2 == 0 {
+            if status.snapshot().audible {
+                break;
+            }
+            master_block(&mut proc, pcm.t_ns);
+        }
+        assert!(step_device(&mut pcm, &mut rt, &controls).is_none());
+    }
+    assert!(status.snapshot().audible);
     let job = |chain, ceiling| {
         let job = MeasureJob::new(
             chain,
@@ -188,8 +201,10 @@ fn rt_measurement_playback_never_allocates() {
         slot.post(None);
         controls.measure_slot().post(None);
         assert_no_alloc("taking a measurement back", || {
-            for _ in 0..4u64 {
-                master_block(&mut proc, pcm.t_ns);
+            for i in 0..4u64 {
+                if i % 2 == 0 {
+                    master_block(&mut proc, pcm.t_ns);
+                }
                 assert!(step_device(&mut pcm, &mut rt, &controls).is_none());
             }
         });

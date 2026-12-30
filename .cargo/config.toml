@@ -1,0 +1,10 @@
+# The browser engine builds for wasm32-wasip1-threads. Enable WASM SIMD128
+# on that target only; native builds and the scalar wasm32-wasip1 target keep
+# their existing target features.
+[target.wasm32-wasip1-threads]
+# Allow the host's 4 GiB shared memory maximum (the default import maximum
+# is 1 GiB, which refuses the host's larger WebAssembly.Memory).
+rustflags = [
+    "-C", "target-feature=+simd128",
+    "-C", "link-arg=--max-memory=4294967296",
+]

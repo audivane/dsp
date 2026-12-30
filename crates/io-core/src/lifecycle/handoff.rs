@@ -32,6 +32,14 @@ pub trait DeviceBackend {
     ) -> std::result::Result<OpenedDevice<Self::Output>, String>;
     fn close_output(&mut self, out: Self::Output);
 
+    /// Whether the last `resolve_graph_rate`/`open_and_prepare` failure
+    /// was transient (a later attempt may get past it), as opposed to a
+    /// capability or permanent refusal. The default is permanent, so a
+    /// present device that fails this way is not retried blindly.
+    fn last_open_transient(&self) -> bool {
+        false
+    }
+
     /// The ratios `open_and_prepare` should try for `(sink, graph_rate)`
     /// ([`DesiredDspConfig::ratio_ladder_for`]); a backend with a device
     /// probe passes it in.

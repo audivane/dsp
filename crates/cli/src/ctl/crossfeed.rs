@@ -18,12 +18,12 @@ pub enum CrossfeedCommand {
     Linkwitz,
     /// No crossfeed: the stage runs for its stereo width alone.
     None,
-    /// Measured binaural responses from a SOFA file or a HeSuVi/Impulcifer
+    /// Measured binaural responses from a SOFA file or a four-path or HeSuVi/Impulcifer
     /// WAV: stereo through four measured responses instead of the filter
     /// model.
     Binaural {
         /// A SOFA file (SimpleFreeFieldHRIR, SingleRoomSRIR or
-        /// MultiSpeakerBRIR) or a 14/16-channel HeSuVi/Impulcifer WAV.
+        /// MultiSpeakerBRIR), a four-channel WAV (LL LR RL RR), or a 14/16-channel HeSuVi/Impulcifer WAV.
         #[arg(long)]
         file: std::path::PathBuf,
         /// The speaker azimuth, each side of the centre (5..=90).
@@ -61,6 +61,13 @@ pub enum CrossfeedCommand {
         /// Corner of the `above-bass` shape in Hz (200..=2000).
         #[arg(long)]
         corner_hz: Option<f64>,
+    },
+    /// Mono bass: remove the side (L - R) below a corner (12 dB/oct), the
+    /// centre untouched. Works with every mode and width; presets keep it.
+    MonoBass {
+        /// Corner in Hz (40..=300), `on` (the current corner) or `off`.
+        #[arg(value_name = "HZ|on|off")]
+        value: String,
     },
 }
 
@@ -206,13 +213,23 @@ pub(crate) fn summarize_crossfeed(
     } else {
         String::new()
     };
-    let level = if width.is_empty() {
+    let mono_bass = if cf.mono_bass {
+        format!("mono bass below {:.0} Hz", cf.mono_bass_hz)
+    } else {
+        String::new()
+    };
+    let image = [width, mono_bass]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let level = if image.is_empty() {
         level
     } else {
-        format!(", {width}{level}")
+        format!(", {image}{level}")
     };
     if cf.mode == CrossfeedMode::None {
-        return if cf.width_active() {
+        return if cf.width_active() || cf.mono_bass {
             format!("no crossfeed ({}", &level[2..]) + ")"
         } else {
             "off (no crossfeed, width 1)".to_string()
@@ -315,6 +332,38 @@ pub(crate) fn crossfeed_dispatch(
                 summarize_crossfeed(Some(&cfg), rate, None)
             );
         }
+        CrossfeedCommand::MonoBass { value } => {
+            let current: EngineConfig = serde_json::from_value(client.call(Call::GetConfig)?)?;
+            // With the stage off, mono bass alone (no crossfeed).
+            let mut cfg =
+                current
+                    .chain
+                    .crossfeed
+                    .filter(|c| c.enabled)
+                    .unwrap_or(CrossfeedConfig {
+                        mode: CrossfeedMode::None,
+                        ..CrossfeedConfig::default()
+                    });
+            match value.trim() {
+                v if v.eq_ignore_ascii_case("off") => cfg.mono_bass = false,
+                v if v.eq_ignore_ascii_case("on") => cfg.mono_bass = true,
+                v => match v.parse::<f64>() {
+                    Ok(hz) if hz.is_finite() => {
+                        cfg.mono_bass = true;
+                        cfg.mono_bass_hz = hz;
+                    }
+                    _ => bail!(
+                        "invalid mono bass value {v:?}: expected a corner in Hz (40..=300), `on`, or `off`"
+                    ),
+                },
+            }
+            client.call(Call::SetCrossfeed(Some(cfg.clone())))?;
+            let rate = XfRate::query(client, current.rate.default_rate);
+            println!(
+                "crossfeed set: {}",
+                summarize_crossfeed(Some(&cfg), rate, None)
+            );
+        }
         CrossfeedCommand::Binaural {
             file,
             azimuth_deg,
@@ -350,7 +399,7 @@ pub(crate) fn crossfeed_dispatch(
             }
         }
         preset => {
-            // Presets keep the width already chosen.
+            // Presets keep the width and mono bass already chosen.
             let current: EngineConfig = serde_json::from_value(client.call(Call::GetConfig)?)?;
             let kept = current.chain.crossfeed.unwrap_or_default();
             let (mode, cutoff_hz, feed_db) = match preset {
@@ -365,6 +414,7 @@ pub(crate) fn crossfeed_dispatch(
                 CrossfeedCommand::Show
                 | CrossfeedCommand::Off
                 | CrossfeedCommand::Width { .. }
+                | CrossfeedCommand::MonoBass { .. }
                 | CrossfeedCommand::Binaural { .. } => unreachable!(),
             };
             let defaults = CrossfeedConfig::default();
@@ -376,6 +426,8 @@ pub(crate) fn crossfeed_dispatch(
                 width: kept.width,
                 width_shape: kept.width_shape,
                 width_corner_hz: kept.width_corner_hz,
+                mono_bass: kept.mono_bass,
+                mono_bass_hz: kept.mono_bass_hz,
                 ..CrossfeedConfig::default()
             };
             client.call(Call::SetCrossfeed(Some(cfg.clone())))?;

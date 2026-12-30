@@ -41,12 +41,15 @@ impl Service {
             volume_db,
             output_channels,
             follow_volume,
-            chain_patch,
+            mut chain_patch,
             period_ms,
         } = edit;
         let _mutation = self.lock_mutation();
         let current = self.config();
         let followers = &current.outputs.followers;
+        // Windows: the saved slot's endpoint id, whatever spelling the
+        // client sent (a new name resolves to the id it is stored as).
+        let device = self.follower_selector(followers, device);
         let at = followers.iter().position(|f| f.device == device);
         // A queued edit must never become an add or follow a recycled
         // device name. Check before consulting the device's channel limits.
@@ -81,6 +84,17 @@ impl Service {
             if let Some(e) = max.and_then(|m| pair.fit_error(&device, m)) {
                 return Err(invalid_params(e));
             }
+        }
+        // Snapshot the patch's files into the uploads folder before the
+        // edit; the mutation lock is held throughout, so rollback keeps
+        // anything the current config references.
+        let mut tracker = self.snapshot_tracker();
+        if !remove
+            && let Some(patch) = chain_patch.as_mut()
+            && let Err(e) = crate::control::uploads::snapshot_patch(&mut tracker, patch)
+        {
+            self.rollback_snapshot_locked(tracker);
+            return Err(e);
         }
         let master_db = self.master_level_db(&current);
         let mut outputs = current.outputs;
@@ -127,7 +141,7 @@ impl Service {
                 Some(i)
             }
         };
-        let cfg = self.edit_locked_kind(
+        let cfg = match self.edit_locked_kind(
             |cfg| cfg.outputs = outputs,
             None,
             ApplyKind::Edit,
@@ -154,7 +168,13 @@ impl Service {
                     (true, false) => Some(master_db),
                 };
             },
-        )?;
+        ) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                self.rollback_snapshot_locked(tracker);
+                return Err(e);
+            }
+        };
         to_value(&self.outputs_status(&cfg))
     }
 

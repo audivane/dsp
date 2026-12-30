@@ -20,7 +20,7 @@ export interface ScopeContext {
  * or null. Mirrors the engine's rule: a part that is not removed, on this
  * exact device.
  */
-export function calibrationOffLabel(calibration: EngineConfig["calibration"], device: string): string | null {
+function calibrationOffLabel(calibration: EngineConfig["calibration"], device: string): string | null {
   if (!calibration || calibration.enabled !== false) return null;
   return calibration.followers.some((p) => !p.removed && p.device === device) ? calibration.label || calibration.path : null;
 }

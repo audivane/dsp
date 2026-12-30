@@ -175,7 +175,10 @@ impl<S: DacSystem> Driver<S> {
                 .map(|g| g.clone())
                 .unwrap_or_default()
         }));
-        let sink_volume = SinkVolumePort::default();
+        let sink_volume = SinkVolumePort {
+            inputs: Arc::clone(&shared.inputs),
+            ..SinkVolumePort::default()
+        };
         eps.set_volume_port(sink_volume.clone());
 
         // Built on its thread: the DAC and the timer it holds stay there.
@@ -322,6 +325,15 @@ impl<S: DacSystem> DriverHandle for Driver<S> {
                 heard,
             })
             .collect();
+        // This engine runs followers in both installation modes, whatever
+        // the probe says.
+        status.followers_supported = Some(true);
+        status.rates = self
+            .shared
+            .endpoint_rates
+            .lock()
+            .ok()
+            .and_then(|g| g.status());
         Some(status)
     }
 

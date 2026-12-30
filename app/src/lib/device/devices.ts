@@ -6,21 +6,25 @@ import type { DeviceAssignment, DeviceInfo, UnresolvedDevice } from "../../api/t
 
 type Named = Pick<DeviceInfo, "name" | "id" | "suffix">;
 
-/** "USB Audio (USB port 3)": the name, with what tells it apart from another card of its model. */
 export function deviceName(d: Named): string {
   return d.suffix ? `${d.name} (${d.suffix})` : d.name;
 }
 
-/** "USB Audio (USB port 3) · hw:USB,0". */
-export function deviceLabel(d: Named): string {
-  return `${deviceName(d)} · ${d.id.replace(/^hw:CARD=([^,]+),DEV=(\d+)$/, "hw:$1,$2")}`;
+/**
+ * "USB Audio (USB port 3) · hw:USB,0". A Windows endpoint shows its
+ * friendly name, plus the end of its endpoint ID when another entry of
+ * `list` has the same name ("Speakers · ID …3f9a2c").
+ */
+export function deviceLabel(d: Named, list?: readonly Named[]): string {
+  if (isEndpointId(d.id)) {
+    const twin = list?.some((x) => x.id !== d.id && deviceName(x) === deviceName(d));
+    return twin ? `${deviceName(d)} / ID …${shortEndpointId(d.id)}` : deviceName(d);
+  }
+  return `${deviceName(d)} / ${d.id.replace(/^hw:CARD=([^,]+),DEV=(\d+)$/, "hw:$1,$2")}`;
 }
 
-/** A device string's card and PCM device, as the engine reads it (`card_token`). */
 interface AlsaDevice {
-  /** The card id as written, or its index (`hw:2,0`). */
   card: string;
-  /** The PCM device; 0 when the string names none. */
   dev: number;
 }
 
@@ -47,41 +51,94 @@ function alsaDevice(device: string): AlsaDevice | null {
 }
 
 /**
- * Whether two device strings name the same playback device: the same card
- * id in any spelling (`hw:CARD=USB,DEV=0`, `hw:USB,0`, `hw:USB`) and the
- * same PCM device. A card named by its index (`hw:2,0`) only matches by
- * number, which needs the list's `index` ([`isSameDevice`]).
+ * `{0.0.0.XXXXXXXX}.{8-4-4-4-12}`: a Windows render endpoint ID, as the
+ * engine stores a Windows output. Capture endpoints (`{0.0.1.*}`) and
+ * friendly names are not.
+ */
+const ENDPOINT_ID = /^\{0\.0\.0\.[0-9a-f]{8}\}\.\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}$/i;
+
+function shortEndpointId(id: string): string {
+  return id.trim().slice(-7, -1).toLowerCase();
+}
+
+export function isEndpointId(device: string): boolean {
+  return ENDPOINT_ID.test(device.trim());
+}
+
+/**
+ * Whether two device strings name the same playback device without a
+ * device list. ALSA: the same card id in any spelling (`hw:CARD=USB,DEV=0`,
+ * `hw:USB,0`, `hw:USB`) and the same PCM device; a card named by its index
+ * (`hw:2,0`) only matches by number, which needs the list's `index`
+ * ([`isSameDevice`]). Windows endpoint IDs match in any case of their hex.
+ * Any other string (a Windows friendly name) matches only itself exactly,
+ * never an ALSA spelling or an endpoint ID: which endpoint a friendly
+ * name means needs the list ([`isSameDevice`]).
  */
 export function sameDeviceId(a: string, b: string): boolean {
   const x = alsaDevice(a);
   const y = alsaDevice(b);
-  return !!x && !!y && x.dev === y.dev && x.card.toLowerCase() === y.card.toLowerCase();
+  if (x || y) return !!x && !!y && x.dev === y.dev && x.card.toLowerCase() === y.card.toLowerCase();
+  const p = a.trim();
+  const q = b.trim();
+  if (!p || !q) return false;
+  if (isEndpointId(p) || isEndpointId(q)) return isEndpointId(p) && isEndpointId(q) && p.toLowerCase() === q.toLowerCase();
+  return p === q;
 }
 
 /**
  * Whether `id` names the device `d`: by card id in any spelling, or by the
- * card's index (`hw:2,0`) when the daemon reports it.
+ * card's index (`hw:2,0`) when the daemon reports it. On Windows `d.id` is
+ * an endpoint ID: `id` names it by that ID in any case, or by its exact
+ * friendly name when no other entry of `list` has that name (as the engine
+ * resolves one). Without `list` a friendly name matches nothing.
  */
-export function isSameDevice(d: DeviceInfo, id: string): boolean {
-  const a = alsaDevice(id);
-  if (!a) return false;
+export function isSameDevice(d: DeviceInfo, id: string, list?: readonly DeviceInfo[]): boolean {
   if (sameDeviceId(d.id, id)) return true;
-  const own = alsaDevice(d.id);
-  return !!own && a.dev === own.dev && /^\d+$/.test(a.card) && d.index !== undefined && d.index === Number(a.card);
+  const a = alsaDevice(id);
+  if (a) {
+    const own = alsaDevice(d.id);
+    return !!own && a.dev === own.dev && /^\d+$/.test(a.card) && d.index !== undefined && d.index === Number(a.card);
+  }
+  const name = id.trim();
+  if (!list || !name || !isEndpointId(d.id) || isEndpointId(name) || d.name !== name) return false;
+  return list.filter((x) => x.name === name).length === 1;
 }
 
-/** A device id's name from the list (any spelling of it), else the id. */
+/**
+ * The entry of `devices` that `id` names, in any spelling the engine
+ * resolves: an exact or equivalent ID first, then a unique friendly name.
+ */
+export function findDevice(devices: readonly DeviceInfo[], id: string): DeviceInfo | undefined {
+  return devices.find((x) => sameDeviceId(x.id, id)) ?? devices.find((x) => isSameDevice(x, id, devices));
+}
+
+/**
+ * Whether two device strings name the same device: the same ID in any
+ * spelling, or the same entry of `devices` (a Windows output saved by its
+ * unique friendly name and the same output by ID).
+ */
+export function sameListedDevice(devices: readonly DeviceInfo[], a: string, b: string): boolean {
+  if (sameDeviceId(a, b)) return true;
+  const x = findDevice(devices, a);
+  return !!x && x === findDevice(devices, b);
+}
+
+/**
+ * A device id's name from the list (any spelling of it), else the id. Two
+ * Windows outputs with one friendly name get the end of their IDs.
+ */
 export function nameOf(devices: readonly DeviceInfo[], id: string): string {
-  const d = devices.find((x) => isSameDevice(x, id));
-  return d ? deviceName(d) : id;
+  const d = findDevice(devices, id);
+  if (d) return isEndpointId(d.id) ? deviceLabel(d, devices) : deviceName(d);
+  // A saved Windows output that is not listed now (unplugged or disabled).
+  return isEndpointId(id) ? `Output ID …${shortEndpointId(id)}` : id;
 }
 
-/** "Main output" or the follower's name. */
 export function heldOutputName(u: UnresolvedDevice, devices: readonly DeviceInfo[]): string {
   return u.output === "master" ? "Main output" : `“Also play on” ${nameOf(devices, u.device)}`;
 }
 
-/** Where it was: "USB port 1.4.3". */
 export function heldWas(u: UnresolvedDevice): string {
   const port = u.identity.port;
   if (!port) return u.identity.card;
@@ -99,7 +156,6 @@ export function initialPicks(held: readonly UnresolvedDevice[]): string[] {
   return picks;
 }
 
-/** The `assign_devices` request, or why it cannot be sent yet. */
 export function assignments(held: readonly UnresolvedDevice[], picks: readonly string[]): DeviceAssignment[] | string {
   if (picks.some((p) => !p)) return "Pick a device for each output.";
   if (new Set(picks).size !== picks.length) return "Each output needs its own DAC.";

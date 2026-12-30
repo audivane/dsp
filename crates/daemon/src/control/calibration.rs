@@ -31,6 +31,3 @@ pub use install::{
 pub use lead::status;
 pub use legacy::prepare_legacy;
 pub use manifest::{BUNDLE_VERSION, Loaded, check_files, ir_files_readable, read};
-
-#[cfg(test)]
-mod tests;

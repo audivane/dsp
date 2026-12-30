@@ -7,9 +7,6 @@ use std::time::{Duration, Instant};
 use super::check::DeviceRoutes;
 use super::run::Plan;
 
-// ---------------------------------------------------------------------------
-// Readiness: what the run waits for before it arms.
-
 /// One look at the engine before a run arms.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Readiness {

@@ -4,13 +4,17 @@
 //! The control plane only talks to the engine through [`Engine`]; tests use a
 //! mock. The engine never calls back into the control plane.
 
+/// Reserved supervisor target while a custom hold is pending or active.
+pub(crate) const CUSTOM_HELD: u64 = 1;
+
 use audivane_io_core::driver::DriverGapCounters;
 use audivane_io_core::sink_volume::SinkVolumeRequest;
 pub use audivane_io_core::varispeed::rt::VarispeedHold;
 use audivane_protocol::SampleFormat;
 use audivane_protocol::ipc::{
-    AbSide, AbStatus, BypassResamplerStatus, DeviceCapabilities, EngineConfig, EngineState, Meters,
-    OutputsStatus, SelfTestResult, SinkChoice, Spectrum, VarispeedStatus, VolumeStatus,
+    AbSide, AbStatus, BypassResamplerStatus, DeviceCapabilities, EngineConfig, EngineState,
+    LeadMode, Meters, OutputsStatus, SelfTestResult, SinkChoice, Spectrum, VarispeedStatus,
+    VolumeStatus,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -50,6 +54,7 @@ pub struct EngineSnapshot {
     /// DAC rate / graph rate.
     pub ratio: audivane_protocol::RateRatio,
     pub quantum: u32,
+    pub alsa_buffer: Option<audivane_protocol::ipc::AlsaBuffer>,
     pub latency_ms: f64,
     /// Filter delay part of `latency_ms`.
     pub filter_latency_ms: f64,
@@ -93,6 +98,9 @@ pub struct EngineSnapshot {
     pub effective_default_rate: Option<u32>,
     /// `chain.output.bits` capped at the negotiated format's width.
     pub dither_bits: Option<u32>,
+    /// `ab.chain_b.output.bits` capped at the negotiated format's width, when
+    /// A/B is configured.
+    pub dither_bits_b: Option<u32>,
     /// The engine bypass resampler: converting now, or why not.
     pub bypass_resampler: Option<BypassResamplerStatus>,
     /// Peak RT processing load per period over the last one to two seconds.
@@ -102,6 +110,26 @@ pub struct EngineSnapshot {
     /// The configured device is not there; the sinks run on the engine's
     /// own clock until it is back.
     pub waiting_for_device: bool,
+}
+
+/// The browser output lead mode as io-web defines it.
+#[cfg(target_os = "wasi")]
+pub(crate) fn io_web_lead(mode: LeadMode) -> audivane_io_web::LeadMode {
+    match mode {
+        LeadMode::Live => audivane_io_web::LeadMode::Live,
+        LeadMode::Safe => audivane_io_web::LeadMode::Safe,
+        LeadMode::RenderAhead { ms } => audivane_io_web::LeadMode::RenderAhead { ms },
+    }
+}
+
+/// The protocol form of the browser output's current lead mode.
+#[cfg(target_os = "wasi")]
+pub fn protocol_lead(mode: audivane_io_web::LeadMode) -> LeadMode {
+    match mode {
+        audivane_io_web::LeadMode::Live => LeadMode::Live,
+        audivane_io_web::LeadMode::Safe => LeadMode::Safe,
+        audivane_io_web::LeadMode::RenderAhead { ms } => LeadMode::RenderAhead { ms },
+    }
 }
 
 /// Measured wall time of each stage as a fraction of a playback period.
@@ -153,6 +181,8 @@ pub enum ApplyKind {
     Edit,
     /// A bundle load creates a new calibration identity even at the same path.
     CalibrationReload,
+    /// Explicit reselection can replace a profile at the same path or reset a fault.
+    SpeakerReload,
     /// The service rebuilding what it already plays or falls back to (an
     /// overload step, its end, a rate plan, a device rename): never refused
     /// for that timing; a slow circuit keeps or raises the status warning.
@@ -187,6 +217,15 @@ pub trait Engine: Send + Sync + 'static {
         true
     }
 
+    /// Set the browser output ring's lead mode and reopen the ring at the
+    /// new depth (wasm output only). Default: unsupported.
+    fn set_lead_mode(&self, _mode: LeadMode) -> Result<(), EngineError> {
+        Err(EngineError::new(
+            audivane_protocol::ipc::RpcError::BAD_STATE,
+            "output lead modes need the browser audio output",
+        ))
+    }
+
     /// Capture a filter edit for a live DSP landing, if one is available.
     fn stage_chain_edit(
         &self,
@@ -197,6 +236,20 @@ pub trait Engine: Send + Sync + 'static {
 
     /// Update only the master volume, balance and mute.
     fn apply_levels(&self, cfg: &EngineConfig) -> Result<(), EngineError> {
+        self.apply(cfg)
+    }
+
+    /// Take `cfg`, whose chain A differs from the applied one only in
+    /// custom circuit values the playing lanes already swap live
+    /// (`custom_live`): no rebuild. `Ok(false)`, with nothing taken, when
+    /// a chain built from older values may still land (a resample or
+    /// follower build, a deferred swap, followers) or a playing stage
+    /// missed the swap: the caller rebuilds. By default an ordinary apply.
+    fn apply_live_custom(&self, cfg: &EngineConfig) -> Result<bool, EngineError> {
+        self.apply(cfg).map(|()| true)
+    }
+
+    fn apply_speaker_reload(&self, cfg: &EngineConfig) -> Result<(), EngineError> {
         self.apply(cfg)
     }
 
@@ -258,6 +311,12 @@ pub trait Engine: Send + Sync + 'static {
     fn take_stage_load(&self, _chain_swap_seq: u64) -> Option<StageLoad> {
         None
     }
+    /// Current main custom circuit's hold target. Zero outside eligible playback.
+    fn custom_hold_token(&self) -> u64 {
+        0
+    }
+    /// Request a hold only if this exact target is still playing.
+    fn hold_custom_overload(&self, _token: u64) {}
     fn class_ab_cap_feedback(
         &self,
         _landing: crate::control::overload::class_ab::CapLanding,
@@ -319,6 +378,14 @@ pub trait Engine: Send + Sync + 'static {
     fn limiter_held_db(&self) -> f64 {
         0.0
     }
+    /// Latched fault from the codec stage on the audible DSP route.
+    fn codec_fault(&self) -> Option<String> {
+        None
+    }
+    /// Latched fault from the speaker stage on the audible DSP route.
+    fn speaker_fault(&self) -> Option<String> {
+        None
+    }
     /// Extra delay applied by stage overlap on the running main route,
     /// in output frames. 0 when that route uses the ordinary path.
     fn stage_overlap_delay_out_frames(&self) -> u32 {
@@ -345,6 +412,18 @@ pub trait Engine: Send + Sync + 'static {
     /// Stop the live view and forget what it holds (a blind test starts
     /// or ends): the next poll starts afresh.
     fn harmonics_live_suspend(&self) {}
+    /// Start a tuning scan of the playing source, superseding any; its
+    /// id. Default: no engine to listen with.
+    fn detect_tuning(&self) -> Result<u64, EngineError> {
+        Err(EngineError::new(
+            audivane_protocol::ipc::RpcError::BAD_STATE,
+            "tuning detection needs the audio engine",
+        ))
+    }
+    /// The latest tuning scan ([`audivane_protocol::ipc::Status::tuning`]).
+    fn tuning_status(&self) -> Option<audivane_protocol::ipc::TuningStatus> {
+        None
+    }
     /// Start/stop copying samples into the spectrum rings. The event pump
     /// calls this from its subscriber set.
     fn set_spectrum_enabled(&self, _enabled: bool) {}
@@ -470,6 +549,30 @@ pub trait Engine: Send + Sync + 'static {
         _cfg: audivane_protocol::ipc::VarispeedConfig,
     ) -> Result<(), EngineError> {
         Ok(())
+    }
+
+    /// Stem playback: load, swap, edit or retire the shared stage for
+    /// `cfg` without rebuilding the DSP chain (loads run in the
+    /// background; status reports them). `retry`: load again a model
+    /// that failed, that the runtime guard turned off or that the crash
+    /// marker held back. No-op by default.
+    fn set_stems(
+        &self,
+        _cfg: audivane_protocol::ipc::StemsConfig,
+        _retry: bool,
+    ) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    /// The stem stage's status (`None`: the engine has no stems).
+    fn stems_status(&self) -> Option<audivane_protocol::ipc::StemsStatus> {
+        None
+    }
+
+    /// Where stem models are found (`None`: no stems here).
+    #[cfg(feature = "stems")]
+    fn stems_models(&self) -> Option<audivane_stems::catalog::Models> {
+        None
     }
 }
 

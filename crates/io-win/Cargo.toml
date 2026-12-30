@@ -12,11 +12,15 @@ publish.workspace = true
 # their tests run on Linux with fakes. The WASAPI system is Windows only.
 [dependencies]
 audivane-io-core.workspace = true
-audivane-platform.workspace = true
 audivane-protocol.workspace = true
 log.workspace = true
 rtrb = "0.4"
 audivane-win-player-out-contract = { path = "../win-player-out-contract" }
+
+# The feed server binds a local socket through the platform transport; the
+# browser build has no feed (and no platform transport).
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+audivane-platform.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 audivane-win-driver-contract = { path = "../win-driver-contract" }
@@ -35,6 +39,5 @@ windows-sys = { version = "0.61", features = ["Win32_System_Pipes"] }
 
 [dev-dependencies]
 anyhow.workspace = true
-env_logger.workspace = true
 hound.workspace = true
 sha2 = "0.10"

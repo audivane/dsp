@@ -25,6 +25,11 @@ amp_protection?: AmpProtection,
  */
 amp_gain?: AmpGain, 
 /**
+ * Output compensation after the loaded path, in dB (±24, default 0).
+ * Leaves device drive, jack voltages and automatic load calibration alone.
+ */
+post_gain_db?: number, 
+/**
  * The system preset this config was loaded from (its id; the app sets
  * it when it loads a system, and part edits keep it). The engine
  * measures the output calibration for the load in use when this, the

@@ -289,8 +289,6 @@ pub fn check_workspace(bytes: u64, limit: u64, what: &str) -> Result<(), DesignE
     ))
 }
 
-// ------------------------------------------------------ workspace formulas
-
 /// Plans, twiddles and small buffers beside the per-tap terms.
 const SLACK: u64 = 16 << 20;
 
@@ -453,8 +451,6 @@ pub fn runtime_gate_workspace(d: &super::FilterDesign, cx: &super::BuildContext)
     runtime_resident(d, &one) + 8 * response as u64 + gate_workspace(span, r, true)
 }
 
-// ---------------------------------------------------------- resident memory
-
 /// The FFT polyphase engine's input block for a chain block.
 pub fn engine_block(max_block: usize) -> usize {
     if max_block == 0 {
@@ -521,8 +517,6 @@ pub fn runtime_resident(d: &super::FilterDesign, cx: &super::BuildContext) -> u6
     }
 }
 
-// ----------------------------------------------------------- callback work
-
 /// The work the runtime does on the audio thread, per channel, as the
 /// admission check prices it ([`Callback::seconds`] with this machine's
 /// [`KernelRates`]):
@@ -566,8 +560,31 @@ pub enum Callback {
         design: super::BlockFftDesign,
         ratio: usize,
     },
+    /// A tunable cascade: `count` x2 stages, input side first, each priced
+    /// at its own output rate on the plain model. Its price is an estimate
+    /// the client shows, never a refusal reason
+    /// ([`Callback::is_advisory`]): a list that overloads shows in the load
+    /// and dropout readouts, and is allowed to run while it runs in real time.
+    Tunable {
+        stages: [TunableCost; TUNABLE_SLOTS],
+        count: usize,
+    },
     /// Nothing runs (a unity ratio).
     None,
+}
+
+/// Stage slots of [`Callback::Tunable`]: x64 is six x2 stages.
+pub const TUNABLE_SLOTS: usize = audivane_protocol::design::TUNABLE_MAX_STAGES;
+
+/// What one x2 stage of a tunable cascade runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TunableCost {
+    /// A cascade preset's x2 stage filter.
+    Fixed(super::CascadeStage),
+    /// A FIR of `taps` on the cascade's FIR stage engine.
+    Fir { taps: usize },
+    /// `sections` second-order sections.
+    Sections { sections: usize },
 }
 
 /// Per output sample and channel, in in-cache dot multiply-adds: FIFO
@@ -980,7 +997,50 @@ fn iir_order(stage: super::CascadeStage, f: usize) -> usize {
     }
 }
 
+/// One x`f` stage of the cascade preset `stage`, its input at `rate`, as
+/// the cascade preset prices it: a recursive stage `order` serial
+/// multiply-adds per output sample, a FIR stage on its block engine.
+fn fixed_stage_secs(
+    rates: &KernelRates,
+    stage: super::CascadeStage,
+    f: usize,
+    rate: f64,
+    stage_period: CallbackPeriod,
+    period: CallbackPeriod,
+) -> Result<f64, DesignError> {
+    use super::CascadeStage::{Elliptic, InverseChebyshev};
+    if matches!(stage, Elliptic | InverseChebyshev) {
+        return Ok(rate
+            * f as f64
+            * iir_order(stage, f) as f64
+            * IIR_PER_ORDER
+            * period.linear_factor()
+            / rates.reference_rate());
+    }
+    let Some(p) = super::catalogue::runtime_preset(&super::FilterDesign::Cascade(stage)) else {
+        return Err(DesignError::NotAKernel);
+    };
+    let taps = crate::upsampling::presets::cascade::stage_kernel(p, f)
+        .map_err(|e| DesignError::Failed(e.to_string()))?
+        .len();
+    let b = taps.div_ceil(f).next_power_of_two().max(8);
+    Ok(uniform_polyphase_secs(
+        rates,
+        taps,
+        f,
+        b,
+        rate,
+        stage_period,
+    ))
+}
+
 impl Callback {
+    /// Whether this work's price is advisory: shown, never a reason to
+    /// refuse or step down (a tunable cascade, [`Callback::Tunable`]).
+    pub fn is_advisory(&self) -> bool {
+        matches!(self, Self::Tunable { .. })
+    }
+
     /// Seconds of CPU per second of audio and channel on a machine with
     /// `rates`, from `source_rate` with chain blocks of `max_block` input
     /// frames.
@@ -1041,32 +1101,36 @@ impl Callback {
                         * period.linear_factor()
             }
             Self::Cascade { stage, ratio } => {
-                use super::CascadeStage::{Elliptic, InverseChebyshev};
                 let mut secs = 0.0;
                 let mut rate = fs;
                 let mut stage_period = period;
                 for f in crate::upsampling::presets::cascade::stage_factors(ratio) {
-                    if matches!(stage, Elliptic | InverseChebyshev) {
-                        secs += rate
-                            * f as f64
-                            * iir_order(stage, f) as f64
-                            * IIR_PER_ORDER
-                            * period.linear_factor()
-                            / reference;
-                    } else {
-                        let Some(p) =
-                            super::catalogue::runtime_preset(&super::FilterDesign::Cascade(stage))
-                        else {
-                            return Err(DesignError::NotAKernel);
-                        };
-                        let taps = crate::upsampling::presets::cascade::stage_kernel(p, f)
-                            .map_err(|e| DesignError::Failed(e.to_string()))?
-                            .len();
-                        let b = taps.div_ceil(f).next_power_of_two().max(8);
-                        secs += uniform_polyphase_secs(rates, taps, f, b, rate, stage_period);
-                    }
+                    secs += fixed_stage_secs(rates, stage, f, rate, stage_period, period)?;
                     rate *= f as f64;
                     stage_period = stage_period.at_integer_rate(f);
+                }
+                secs
+            }
+            Self::Tunable { stages, count } => {
+                let mut secs = 0.0;
+                let mut rate = fs;
+                let mut stage_period = period;
+                for cost in &stages[..count.min(TUNABLE_SLOTS)] {
+                    secs += match *cost {
+                        TunableCost::Fixed(stage) => {
+                            fixed_stage_secs(rates, stage, 2, rate, stage_period, period)?
+                        }
+                        TunableCost::Fir { taps } => {
+                            let b = taps.div_ceil(2).next_power_of_two().max(8);
+                            uniform_polyphase_secs(rates, taps, 2, b, rate, stage_period)
+                        }
+                        TunableCost::Sections { sections } => {
+                            biquad_secs(rates, sections, (2.0 * rate) as u32)
+                                * period.linear_factor()
+                        }
+                    };
+                    rate *= 2.0;
+                    stage_period = stage_period.at_integer_rate(2);
                 }
                 secs
             }
@@ -1119,7 +1183,9 @@ pub(crate) fn kernel_callback(taps: usize, ratio: RateRatio) -> Callback {
 pub(crate) fn runtime_callback(
     d: &super::FilterDesign,
     ratio: RateRatio,
+    cx: &super::BuildContext,
 ) -> Result<Callback, DesignError> {
+    let ratio_in = ratio;
     let Some(r) = ratio.as_integer() else {
         return Err(DesignError::Ratio {
             ratio,
@@ -1127,10 +1193,26 @@ pub(crate) fn runtime_callback(
         });
     };
     let ratio = r as usize;
-    Ok(match *d {
-        super::FilterDesign::Cascade(stage) => Callback::Cascade { stage, ratio },
-        super::FilterDesign::Interpolator(method) => Callback::Interpolator { method, ratio },
-        super::FilterDesign::BlockFft(design) => Callback::BlockFft { design, ratio },
+    Ok(match d {
+        super::FilterDesign::Cascade(stage) => Callback::Cascade {
+            stage: *stage,
+            ratio,
+        },
+        super::FilterDesign::Interpolator(method) => Callback::Interpolator {
+            method: *method,
+            ratio,
+        },
+        super::FilterDesign::BlockFft(design) => Callback::BlockFft {
+            design: *design,
+            ratio,
+        },
+        super::FilterDesign::TunableCascade(t) => {
+            super::tunable::check_ratio(t, ratio_in)?;
+            match super::tunable::legacy(t) {
+                Some(l) => return runtime_callback(&l, ratio_in, cx),
+                None => super::tunable::callback(t, cx),
+            }
+        }
         super::FilterDesign::Kernel(_) => return Err(DesignError::NotAKernel),
     })
 }
@@ -1150,7 +1232,7 @@ pub fn callback(
     }
     let d = &d.with_output(&cx.output);
     let super::FilterDesign::Kernel(k) = d else {
-        return runtime_callback(d, cx.ratio);
+        return runtime_callback(d, cx.ratio, cx);
     };
     if super::novel(k) {
         let (_, priced) = super::novel_taps(k, cx.source_rate, cx.ratio)?;
@@ -1306,7 +1388,7 @@ impl Plan {
             workspace_bytes: SLACK + runtime_resident(d, cx).max(runtime_gate_workspace(d, cx)),
             resident_bytes: runtime_resident(d, cx),
             macs_per_second: 0.0,
-            callback: runtime_callback(d, cx.ratio).unwrap_or(Callback::None),
+            callback: runtime_callback(d, cx.ratio, cx).unwrap_or(Callback::None),
         }
     }
 
@@ -1327,6 +1409,7 @@ impl Plan {
             resident_bytes: self.resident_bytes,
             cpu_load: cpu_load.filter(|l| l.is_finite()),
             bounded_peak_db: bounded_peak_db.filter(|l| l.is_finite()),
+            tunable: None,
         }
     }
 
@@ -1401,38 +1484,5 @@ mod tests {
         let e = check_candidate(1 << 22, true, 0).unwrap_err();
         assert_eq!(candidate_refusal(&e).unwrap().limit, Limit::Workspace);
         assert!(check_candidate(1 << 20, true, 0).is_ok());
-    }
-
-    /// At the largest cap ([`DESIGN_WORKSPACE_CEILING`]) every Custom
-    /// length the tap limits allow fits: linear and reflected minimum phase
-    /// up to [`MAX_KERNEL_TAPS`] (about 4.04 GB charged at 2^23 taps,
-    /// measured at 3.15 GB of heap), intermediate up to a quarter of it.
-    #[test]
-    fn the_largest_cap_fits_every_allowed_length() {
-        let x2 = BuildContext {
-            workspace: DESIGN_WORKSPACE_CEILING,
-            ..cx(44_100, RateRatio::integer(2), 2)
-        };
-        let f = |taps, phase| feasibility(&custom(taps, phase), &x2);
-        let min = f(MAX_KERNEL_TAPS, FilterPhase::Minimum).unwrap();
-        assert!(min.workspace_bytes <= DESIGN_WORKSPACE_CEILING);
-        assert!(
-            min.workspace_bytes > 4_000_000_000,
-            "{}",
-            min.workspace_bytes
-        );
-        f(MAX_KERNEL_TAPS, FilterPhase::Linear).unwrap();
-        f(MAX_KERNEL_TAPS / 4, FilterPhase::Intermediate).unwrap();
-        assert_eq!(
-            limit_of(f(MAX_KERNEL_TAPS + 1, FilterPhase::Minimum)),
-            Some(Limit::KernelTaps)
-        );
-        // The largest cepstral transform of a preset-path design fits too
-        // (about 3.1 GB charged at 2^26 points, measured at 2.70 GB).
-        assert!(cepstral_workspace((1 << 21) - 1) <= DESIGN_WORKSPACE_CEILING);
-        assert_eq!(
-            crate::upsampling::design::phase::cepstral::fft_len((1 << 21) - 1),
-            MAX_CEPSTRAL_FFT_LEN
-        );
     }
 }

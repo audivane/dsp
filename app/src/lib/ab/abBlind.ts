@@ -6,6 +6,7 @@
 // side from other clients (`ab_blind`).
 
 import type { AbSide } from "../../api/types";
+import type { MusicOrigin } from "../../api/musicMode";
 import { binomialCi, minCorrectForSignificance, oneTailedPValue } from "./abx/statistics";
 import { verifyReveal, type DisplayAnswer } from "./abx/commitment";
 
@@ -189,6 +190,8 @@ export interface BlindExport {
   /** "truth" of trial i is X's side (ABX) or button 1's side (blind A/B): low bit of SHA-256(secret || uint64BE(i)), 0 → A. */
   trials: TrialRecord[];
   result: BlindResult | null;
+  /** Your music in the browser demo: what was rendered and what the run does not prove. */
+  origin?: MusicOrigin;
 }
 
 /** True when the export's hidden sides match its commitment and secret. */

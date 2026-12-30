@@ -1,7 +1,6 @@
 //! A follower's state, the status it publishes, and the protocol's view of
 //! it.
 
-use super::num::unbits;
 use super::swaps::PlaybackIdentity;
 use crate::api::StageLoad;
 use crate::engine::processor::VolumeTarget;
@@ -16,9 +15,6 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 /// stops it there, and its offset holds again on the way down).
 pub(super) const FOLLOW_SPAN_DB: f64 = -ipc::VOLUME_MIN_DB;
 pub(super) const FOLLOW_FLOOR_DB: f64 = -2.0 * FOLLOW_SPAN_DB;
-
-// ---------------------------------------------------------------------------
-// Status and controls.
 
 /// A follower's state, as the status reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,9 +107,11 @@ pub struct FollowerStatus {
     /// The engine rates its device plays with its chain, from its probe
     /// (empty before one).
     pub(super) playable_rates: Mutex<Vec<u32>>,
-    /// The probe its thread made of its device (two channels, as the
-    /// master), kept across reopens and chain edits: what it plays with
-    /// its chain now is computed from it ([`super::device::publish_playable`]).
+    /// The probe its thread made of its device (from the output pair's
+    /// probe width, [`crate::control::follower_chain::probe_width`]), kept
+    /// across reopens and chain edits while it still describes the pair:
+    /// what it plays with its chain now is computed from it
+    /// ([`super::device::publish_playable`]).
     pub(super) caps: Mutex<Option<Arc<DeviceCapabilities>>>,
     /// Its chain's latency as installed, without the pad: graph frames
     /// (`NaN` while closed) and device frames; the pad, device frames.
@@ -312,6 +310,9 @@ impl FollowerStatus {
     }
 
     pub(super) fn set_state(&self, s: FollowerState) {
+        if cfg!(windows) && matches!(s, FollowerState::Off | FollowerState::Lost) {
+            self.mark_closed();
+        }
         self.state.store(s.code(), Ordering::Relaxed);
     }
 
@@ -319,10 +320,37 @@ impl FollowerStatus {
         FollowerState::from_code(self.state.load(Ordering::Relaxed))
     }
 
+    /// Clear what described the device as opened once nothing plays it
+    /// (a failed open, a loss, a yield): its rate, period and opened
+    /// channels, and the latency of the chain it played. The probe, the
+    /// playable rates and the most channels it takes stay. The next open
+    /// publishes its own. Off the audio path only, with no stream running.
+    pub(super) fn mark_closed(&self) {
+        let r = Ordering::Relaxed;
+        self.device_rate.store(0, r);
+        self.period.store(0, r);
+        self.device_channels.store(0, r);
+        self.latency_ms.store(f64::to_bits(0.0), r);
+        self.comp_late_ms.store(f64::to_bits(0.0), r);
+        self.chain_graph.set(f64::NAN);
+        self.chain_frames.store(0, r);
+        self.pad_frames.store(0, r);
+    }
+
     /// Off the audio path only.
     pub(super) fn set_error(&self, e: Option<String>) {
         if let Ok(mut g) = self.error.lock() {
             *g = e;
+        }
+    }
+
+    /// Clear an earlier automatic worker-panic rebuild error once a fresh
+    /// chain is built from an edit or reopen.
+    pub(super) fn clear_worker_panic_stopped(&self, marker: &str) {
+        if let Ok(mut g) = self.error.lock()
+            && g.as_deref().is_some_and(|e| e.contains(marker))
+        {
+            *g = None;
         }
     }
 
@@ -342,6 +370,26 @@ impl FollowerStatus {
 
     pub(super) fn caps(&self) -> Option<Arc<DeviceCapabilities>> {
         self.caps.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Drop a probe that no longer describes output `pair` (taken at
+    /// another width, [`crate::control::follower_chain::probe_fits`]) and
+    /// the playable rates computed from it: rates stay unknown, greying
+    /// none of the master's, until a probe for the pair. Off the audio
+    /// path only. Returns whether it dropped one.
+    pub(super) fn forget_caps_unless_for(&self, pair: Option<ipc::OutputChannels>) -> bool {
+        let Ok(mut g) = self.caps.lock() else {
+            return false;
+        };
+        if g.as_deref()
+            .is_none_or(|c| crate::control::follower_chain::probe_fits(c, pair))
+        {
+            return false;
+        }
+        *g = None;
+        drop(g);
+        self.set_playable_rates(Vec::new());
+        true
     }
 
     pub(super) fn clear_auto_solver_rate(&self) {
@@ -364,10 +412,10 @@ impl FollowerStatus {
             state: self.state(),
             audible: self.audible.load(r),
             cpu_projection: self.cpu_projection.read(self.playing().bits()),
-            ppm: unbits(self.ppm.load(r)),
-            phase_error_frames: unbits(self.phase_error.load(r)),
-            bandwidth_hz: unbits(self.bandwidth.load(r)),
-            eps: unbits(self.eps.load(r)),
+            ppm: f64::from_bits(self.ppm.load(r)),
+            phase_error_frames: f64::from_bits(self.phase_error.load(r)),
+            bandwidth_hz: f64::from_bits(self.bandwidth.load(r)),
+            eps: f64::from_bits(self.eps.load(r)),
             skips: self.skips.load(r),
             known_steps: self.known_steps.load(r),
             xruns: self.xruns.load(r),
@@ -375,14 +423,14 @@ impl FollowerStatus {
             underfeeds: self.underfeeds.load(r),
             late_commands: self.late_commands.load(r),
             refused_plans: self.refused_plans.load(r),
-            latency_ms: unbits(self.latency_ms.load(r)),
-            slack_ms: unbits(self.slack_ms.load(r)),
-            slack_low_ms: unbits(self.slack_low_ms.load(r)),
+            latency_ms: f64::from_bits(self.latency_ms.load(r)),
+            slack_ms: f64::from_bits(self.slack_ms.load(r)),
+            slack_low_ms: f64::from_bits(self.slack_low_ms.load(r)),
             slack_speed: {
-                let v = unbits(self.slack_speed.load(r));
+                let v = f64::from_bits(self.slack_speed.load(r));
                 if v.is_finite() && v > 0.0 { v } else { 1.0 }
             },
-            lead_ms: unbits(self.lead_ms.load(r)),
+            lead_ms: f64::from_bits(self.lead_ms.load(r)),
             device_rate: self.device_rate.load(r) as u32,
             period: self.period.load(r) as u32,
             class_ab_work_cap: self.class_ab_cap.applied(
@@ -401,7 +449,7 @@ impl FollowerStatus {
             chain_graph: self.chain_graph.get(),
             chain_frames: self.chain_frames.load(r),
             pad_frames: self.pad_frames.load(r),
-            comp_late_ms: unbits(self.comp_late_ms.load(r)),
+            comp_late_ms: f64::from_bits(self.comp_late_ms.load(r)),
             level_db: self.level_db.get(),
             error: self.error.lock().ok().and_then(|g| g.clone()),
         }
@@ -541,5 +589,83 @@ pub(crate) fn heard_level(
             (db, balance, m.muted)
         }
         _ => (own_db, 0.0, false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use audivane_protocol::ipc::{ChannelMode, OutputChannels};
+
+    /// A probe for the default pair (modes at 2 and 8 channels) does not
+    /// describe channels 3/4 where probes test one width (Windows): it is
+    /// dropped with its playable rates. Elsewhere (ALSA) it stays.
+    #[test]
+    fn a_probe_for_another_width_is_forgotten_only_where_probes_are_per_width() {
+        let mode = |channels| ChannelMode {
+            channels,
+            rates: Vec::new(),
+        };
+        let stale = DeviceCapabilities {
+            modes: vec![mode(2), mode(8)],
+            ..DeviceCapabilities::default()
+        };
+        let status = FollowerStatus::default();
+        status.set_caps(Arc::new(stale));
+        status.set_playable_rates(vec![48_000]);
+        assert!(!status.forget_caps_unless_for(None));
+        let pair = Some(OutputChannels([2, 3]));
+        assert_eq!(status.forget_caps_unless_for(pair), cfg!(windows));
+        assert_eq!(status.caps().is_none(), cfg!(windows));
+        let playable = status.playable_rates.lock().unwrap().clone();
+        assert_eq!(playable.is_empty(), cfg!(windows));
+        // Nothing left to drop, or the probe still fits.
+        assert!(!status.forget_caps_unless_for(pair));
+    }
+
+    /// A follower that closes without reopening (its ladder exhausted at a
+    /// new graph rate) reports no device rate, period, opened channels or
+    /// latency, while its probe, playable rates and widest mode stay.
+    #[test]
+    fn a_closed_follower_drops_its_opened_device_and_keeps_its_probe() {
+        let status = FollowerStatus::default();
+        status.set_caps(Arc::new(DeviceCapabilities::default()));
+        status.set_playable_rates(vec![48_000]);
+        status.device_rate.store(48_000, Ordering::Relaxed);
+        status.period.store(480, Ordering::Relaxed);
+        status.device_channels.store(2, Ordering::Relaxed);
+        status.device_channels_max.store(8, Ordering::Relaxed);
+        status
+            .latency_ms
+            .store(f64::to_bits(12.0), Ordering::Relaxed);
+        status
+            .comp_late_ms
+            .store(f64::to_bits(1.5), Ordering::Relaxed);
+        status.chain_graph.set(64.0);
+        status.chain_frames.store(64, Ordering::Relaxed);
+        status.pad_frames.store(32, Ordering::Relaxed);
+        // Exercise the Windows close path on non-Windows test hosts too.
+        if !cfg!(windows) {
+            status.mark_closed();
+        }
+        status.set_error(Some("refused".into()));
+        status.set_state(FollowerState::Off);
+        let snap = status.snapshot();
+        assert_eq!(
+            (snap.device_rate, snap.period, snap.device_channels),
+            (0, 0, 0)
+        );
+        assert_eq!(snap.device_channels_max, 8);
+        assert_eq!(snap.playable_rates, vec![48_000]);
+        assert!(status.caps().is_some());
+        let f = FollowerConfig::new("hw:CARD=USB,DEV=0");
+        let v = view(&f, Some(&snap), 0.0, None, None, false);
+        assert_eq!(v.state, ipc::FollowerState::Off);
+        assert_eq!((v.device_rate, v.period, v.device_channels), (0, 0, 0));
+        assert_eq!(v.device_channels_max, 8);
+        assert_eq!(v.latency_ms, 0.0);
+        assert_eq!(v.offset_ms, 0.0);
+        assert_eq!(v.latency, ipc::PathLatency::default());
+        assert_eq!(v.playable_rates, vec![48_000]);
     }
 }

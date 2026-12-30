@@ -1290,6 +1290,28 @@ fn a_follower_step_stays_under_the_ceiling() {
 }
 
 #[test]
+fn follower_measurement_drains_loud_music_before_capped_lead_in() {
+    use crate::engine::measure::MeasureFault;
+
+    let mut rig = Rig::new(DeviceModel::usb(0.0), follower_usb(60.0, 512, 3), 42.0);
+    rig.pcm.keep = true;
+    rig.start();
+    rig.run_until(35.0);
+    assert!(rig.status.snapshot().audible);
+    let rate = rig.pcm.master.rate as usize;
+    let job = follower_job(&rig, vec![0.005; rate], Some(-40.0));
+    rig.run_until(39.0);
+    let d = &job.devices[0];
+    assert_eq!(job.any_fault(), MeasureFault::None);
+    assert!(d.done.load(Ordering::Acquire));
+    assert!(
+        d.peak_dbfs()
+            .is_some_and(|peak| peak > -60.0 && peak <= -40.0)
+    );
+    assert_eq!(d.clamped.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn follower_bypass_resampling_can_fault_an_explicit_ceiling() {
     use crate::engine::measure::MeasureFault;
 

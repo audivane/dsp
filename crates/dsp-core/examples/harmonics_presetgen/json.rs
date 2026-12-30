@@ -4,8 +4,6 @@ use super::presets::Preset;
 use super::projection::signed_db;
 use std::fmt::Write as _;
 
-// ---------------------------------------------------------------------- JSON
-
 pub(super) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {

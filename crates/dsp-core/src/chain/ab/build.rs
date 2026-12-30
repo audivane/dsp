@@ -4,7 +4,6 @@ use super::super::pipeline::Pipeline;
 use super::super::{Chain, ChainError, ChainSpec, DEFAULT_SEED, build_limiter};
 use super::{AbChain, DelayLine, Fade, MatchDelay, MusicCut, Side, SideEnd, VolumeSides};
 use crate::eq::biquad::Eq;
-use crate::eq::dc_block::DcBlock;
 use crate::harmonics::Harmonics;
 use crate::harmonics::volume::load_gain::{CalibrationRamp, LoadCalibration};
 use crate::level::ab_level::{AbGains, AbLevel, AbOffset, ConvTerm, SideTerms};
@@ -17,6 +16,41 @@ use crate::stereo::crossfeed::Crossfeed;
 use crate::{Stage, math::db::db_to_lin};
 use audivane_protocol::{ChainConfig, resolve_rate_ratio};
 use std::sync::Arc;
+
+// Include known small-signal drive and trim in both estimates. Model
+// coloration, compression and the linked ceiling still need measured matching.
+fn single_driver(pipeline: &Pipeline) -> bool {
+    #[cfg(all(
+        feature = "coupled-fit",
+        any(not(target_family = "wasm"), target_os = "wasi")
+    ))]
+    {
+        pipeline.speaker.as_ref().is_some_and(|s| s.single_driver)
+    }
+    #[cfg(not(all(
+        feature = "coupled-fit",
+        any(not(target_family = "wasm"), target_os = "wasi")
+    )))]
+    {
+        let _ = pipeline;
+        false
+    }
+}
+
+fn speaker_gain(chain: &ChainConfig, single_driver: bool) -> f64 {
+    chain
+        .speaker
+        .as_ref()
+        .filter(|s| s.enabled)
+        .map_or(1., |s| {
+            let uniform = if single_driver || s.woofer_db == s.tweeter_db {
+                s.woofer_db
+            } else {
+                0.
+            };
+            db_to_lin(s.drive_db + s.trim_db + uniform)
+        })
+}
 
 impl AbChain {
     /// Build both sides. The two specs must agree on sample rate, channels,
@@ -36,6 +70,57 @@ impl AbChain {
         level: AbLevel,
         binaural_a: Option<&BinauralSet>,
         binaural_b: Option<&BinauralSet>,
+    ) -> Result<Self, ChainError> {
+        Self::build(a, b, level, [binaural_a, binaural_b], [None, None], None)
+    }
+
+    /// Build with independent prepared speaker fits and binaural responses.
+    /// Each fit belongs to its corresponding enabled speaker stage.
+    #[cfg(all(
+        feature = "coupled-fit",
+        any(not(target_family = "wasm"), target_os = "wasi")
+    ))]
+    pub fn new_with_speakers(
+        a: ChainSpec,
+        b: ChainSpec,
+        level: AbLevel,
+        brir_a: Option<&BinauralSet>,
+        brir_b: Option<&BinauralSet>,
+        fit_a: Option<crate::coupled_fit::CoupledFit>,
+        fit_b: Option<crate::coupled_fit::CoupledFit>,
+    ) -> Result<Self, ChainError> {
+        Self::new_for_period(a, b, level, [brir_a, brir_b], [fit_a, fit_b], None)
+    }
+
+    /// Both live paths must allow for the entire device callback, even
+    /// if the chain processes its input in several smaller chunks.
+    #[cfg(all(
+        feature = "coupled-fit",
+        any(not(target_family = "wasm"), target_os = "wasi")
+    ))]
+    pub fn new_for_period(
+        a: ChainSpec,
+        b: ChainSpec,
+        level: AbLevel,
+        [brir_a, brir_b]: [Option<&BinauralSet>; 2],
+        [fit_a, fit_b]: [Option<crate::coupled_fit::CoupledFit>; 2],
+        input_period: Option<usize>,
+    ) -> Result<Self, ChainError> {
+        use super::super::Speaker;
+        let speakers = [
+            Speaker::prepare(&a, brir_a, fit_a)?,
+            Speaker::prepare(&b, brir_b, fit_b)?,
+        ];
+        Self::build(a, b, level, [brir_a, brir_b], speakers, input_period)
+    }
+
+    fn build(
+        a: ChainSpec,
+        b: ChainSpec,
+        level: AbLevel,
+        [binaural_a, binaural_b]: [Option<&BinauralSet>; 2],
+        [speaker_a, speaker_b]: [Option<super::super::Speaker>; 2],
+        input_period: Option<usize>,
     ) -> Result<Self, ChainError> {
         Chain::validate(&a)?;
         Chain::validate(&b)?;
@@ -83,6 +168,13 @@ impl AbChain {
         };
         let conv_a = conv_term(&a);
         let conv_b = conv_term(&b);
+        let mut codec_a = crate::chain::codec::PreparedCodec::new(&a, input_period)?;
+        let mut codec_b = crate::chain::codec::PreparedCodec::new(&b, input_period)?;
+        // A whole-frame difference at 48 kHz can be a fractional frame at
+        // the DAC. Pad before rate conversion to preserve resampling phase.
+        if !ratio_a.is_integer() {
+            crate::chain::codec::PreparedCodec::align(&mut codec_a, &mut codec_b);
+        }
         let mut pipeline_a = Pipeline::new(
             &a.config,
             a.sample_rate,
@@ -91,7 +183,9 @@ impl AbChain {
             a.irs,
             ratio_a,
             binaural_a,
+            speaker_a,
             2 * crate::upsampling::design::budget::RATIONAL_SWAP_PIPELINES,
+            codec_a,
         )?;
         // B's stages are built with A's bits and dither: an automatic
         // (`match_output`) filter budget then resolves the same on both
@@ -111,7 +205,9 @@ impl AbChain {
             b.irs,
             ratio_b,
             binaural_b,
+            speaker_b,
             2 * crate::upsampling::design::budget::RATIONAL_SWAP_PIPELINES,
+            codec_b,
         )?;
 
         let bundle_lead = |c: &ChainConfig| {
@@ -223,8 +319,10 @@ impl AbChain {
         let (offset_db, peak_db) = if wants_terms {
             let analytic = matches!(level.offset, AbOffset::Analytic(_));
             let rate = f64::from(output_rate);
-            let ta = pipeline_a.level_terms(&a.config, rate, conv_a, up_a, analytic)?;
-            let tb = pipeline_b.level_terms(&b.config, rate, conv_b, up_b, analytic)?;
+            let mut ta = pipeline_a.level_terms(&a.config, rate, conv_a, up_a, analytic)?;
+            let mut tb = pipeline_b.level_terms(&b.config, rate, conv_b, up_b, analytic)?;
+            ta.harmonics_gain *= speaker_gain(&a.config, single_driver(&pipeline_a));
+            tb.harmonics_gain *= speaker_gain(&b.config, single_driver(&pipeline_b));
             let offset_db = match level.offset {
                 AbOffset::Analytic(w) => crate::level::ab_level::analytic_offset_db(&ta, &tb, w),
                 AbOffset::Fixed(db) => db,
@@ -274,13 +372,15 @@ impl AbChain {
             Vec::new()
         };
 
-        Ok(Self {
+        let ab = Self {
             channels,
             max_block,
             ratio: ratio_a,
             sample_rate: a.sample_rate,
             a: pipeline_a,
             b: pipeline_b,
+            parallel: None,
+            faults: Default::default(),
             live_configs: [Arc::new(a.config.clone()), Arc::new(b_design)],
             delay_a,
             delay_b,
@@ -310,7 +410,7 @@ impl AbChain {
             current: Side::A,
             tap_on: false,
             latency_out,
-            tail_out,
+            tail_out: tail_out + limiter_delay,
             knob_db: built_knob_db,
             vol_in,
             dac_src,
@@ -323,11 +423,13 @@ impl AbChain {
             trim_in_flight: false,
             queued_levels: None,
             level_rate,
-        })
+        };
+        ab.mark_heard();
+        Ok(ab)
     }
 
     /// Analytic offset (dB to apply to B) from two configs alone, via
-    /// [`crate::level::ab_level::analytic_offset_db`]: DC block, EQ, crossfeed at
+    /// [`crate::level::ab_level::analytic_offset_db`]: EQ, crossfeed at
     /// [`crate::stereo::crossfeed::MATCHED_CORRELATION`], the harmonics stage's
     /// simulated loudness change, and each enabled convolution's `gain_db` only (the IR samples are not known here). The
     /// built pair ([`Self::new`]) uses the IRs' and upsamplers' magnitudes
@@ -367,15 +469,29 @@ impl AbChain {
         binaural_a: Option<&BinauralSet>,
         binaural_b: Option<&BinauralSet>,
     ) -> Result<AbGains, String> {
+        Self::estimate_gains_with_profiles(
+            a,
+            b,
+            sample_rate,
+            level,
+            binaural_a,
+            binaural_b,
+            [false; 2],
+        )
+    }
+
+    /// Include the driver layout of prepared Speaker Lab profiles. With one
+    /// driver its gain applies to the entire signal even if tweeter trim is zero.
+    pub fn estimate_gains_with_profiles(
+        a: &ChainConfig,
+        b: &ChainConfig,
+        sample_rate: u32,
+        level: AbLevel,
+        binaural_a: Option<&BinauralSet>,
+        binaural_b: Option<&BinauralSet>,
+        single_drivers: [bool; 2],
+    ) -> Result<AbGains, String> {
         let sr = f64::from(sample_rate);
-        let dc = |c: &ChainConfig| {
-            c.dc_block
-                .as_ref()
-                .filter(|d| d.is_active())
-                .map(|d| DcBlock::try_new(d, sr, 2))
-                .transpose()
-                .map_err(|e| e.to_string())
-        };
         let crossfeed = |c: &ChainConfig, binaural: Option<&BinauralSet>| {
             c.crossfeed
                 .as_ref()
@@ -412,32 +528,29 @@ impl AbChain {
             };
             Ok((gain, stage.peak_bounds(), stage.output_l1()))
         };
-        let (dc_a, dc_b) = (dc(a)?, dc(b)?);
         let (xf_a, xf_b) = (crossfeed(a, binaural_a)?, crossfeed(b, binaural_b)?);
         let (eq_a, eq_b) = (eq(a)?, eq(b)?);
         let (gain_a, peaks_a, l1_a) = harmonics_terms(a)?;
         let (gain_b, peaks_b, l1_b) = harmonics_terms(b)?;
         let ta = SideTerms {
             sample_rate: sr,
-            dc: dc_a.as_ref(),
             crossfeed: xf_a.as_ref(),
             eq: eq_a.as_ref(),
             eq_profile: a.eq.as_ref(),
             conv: ConvTerm::Gain(conv_gain(a)),
             upsampler: None,
-            harmonics_gain: gain_a,
+            harmonics_gain: gain_a * speaker_gain(a, single_drivers[0]),
             harmonics_peaks: &peaks_a,
             harmonics_l1: l1_a,
         };
         let tb = SideTerms {
             sample_rate: sr,
-            dc: dc_b.as_ref(),
             crossfeed: xf_b.as_ref(),
             eq: eq_b.as_ref(),
             eq_profile: b.eq.as_ref(),
             conv: ConvTerm::Gain(conv_gain(b)),
             upsampler: None,
-            harmonics_gain: gain_b,
+            harmonics_gain: gain_b * speaker_gain(b, single_drivers[1]),
             harmonics_peaks: &peaks_b,
             harmonics_l1: l1_b,
         };

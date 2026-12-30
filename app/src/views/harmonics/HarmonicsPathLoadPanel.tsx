@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import type { LoadRef } from "../../api/generated";
 import { NumberInput } from "../../components/NumberInput";
 import { InlineError } from "../../components/StageParts";
@@ -8,7 +8,8 @@ import { HarmonicsNumber } from "./HarmonicsNumber";
 import { fmtOhm as fmtNominal, useImportCurve } from "./HarmonicsOutputStage";
 import { loadTitle, PanelHead } from "./HarmonicsPathPanelParts";
 
-export function LoadPanel({ termination: t, terminalPeak, disabled, setTermination, setPeak }: {
+export function LoadPanel({ outputControl, termination: t, terminalPeak, disabled, setTermination, setPeak }: {
+  outputControl: ReactNode;
   termination: HarmonicsPath["termination"];
   terminalPeak: number;
   disabled: boolean;
@@ -32,6 +33,7 @@ export function LoadPanel({ termination: t, terminalPeak, disabled, setTerminati
       </div>
     )}
     <div className="pn-wide">
+      {outputControl}
       <details className="harm-advanced">
         <summary>Load jack calibration</summary>
         <HarmonicsNumber label="Load nominal peak (V)" value={terminalPeak} min={0.01} max={1000} disabled={disabled}

@@ -4,7 +4,7 @@ use super::{CALL_TIMEOUT, CallError, PathFn, Reply, connect_error, outcome};
 use audivane_platform::transport::Stream as UnixStream;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -72,11 +72,12 @@ impl BuildLane {
             | "set_ab"
             | "set_output_eq"
             | "set_upsampler"
-            | "set_dc_block"
+            | "set_codec"
             | "set_crossfeed"
             | "set_eq"
             | "set_convolution"
             | "set_convolution_safety"
+            | "set_speaker"
             | "set_pitch"
             | "set_harmonics"
             | "set_limiter"
@@ -255,9 +256,9 @@ impl DaemonClient {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(id, tx);
-            let written = {
+            let (sent, written) = {
                 let mut w = conn.writer.lock().unwrap_or_else(|e| e.into_inner());
-                w.write_all(&line).and_then(|()| w.flush())
+                write_line(&mut w, &line)
             };
             if let Err(e) = written {
                 conn.pending
@@ -265,7 +266,7 @@ impl DaemonClient {
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&id);
                 conn.kill();
-                if attempt == 0 {
+                if retry_after_write_error(attempt, sent) {
                     continue;
                 }
                 return Err(CallError::disconnected(format!(
@@ -342,9 +343,9 @@ impl DaemonClient {
             obj.insert("id".into(), json!(id));
             let mut line = serde_json::to_vec(&obj).expect("JSON values always serialize");
             line.push(b'\n');
-            let written = {
+            let (sent, written) = {
                 let mut w = conn.writer.lock().unwrap_or_else(|e| e.into_inner());
-                w.write_all(&line).and_then(|()| w.flush())
+                write_line(&mut w, &line)
             };
             if let Err(e) = written {
                 conn.pending
@@ -360,7 +361,7 @@ impl DaemonClient {
                 if self.analysis_seq.load(Ordering::SeqCst) != seq {
                     return Err(CallError::superseded());
                 }
-                if attempt == 0 {
+                if retry_after_write_error(attempt, sent) {
                     continue;
                 }
                 return Err(CallError::disconnected(format!(
@@ -395,6 +396,28 @@ impl DaemonClient {
         }
         unreachable!("the loop always returns")
     }
+}
+
+/// Whether a call whose write failed may be sent again: only on the first
+/// attempt, and only when none of its line was written. Once any byte went
+/// out the engine may run the line (it runs a final line without a newline
+/// when the stream closes), so a resend could apply an edit twice.
+pub(super) fn retry_after_write_error(attempt: u32, sent: usize) -> bool {
+    attempt == 0 && sent == 0
+}
+
+/// `write_all` and `flush`, also reporting how many bytes went out.
+fn write_line(w: &mut UnixStream, line: &[u8]) -> (usize, io::Result<()>) {
+    let mut sent = 0;
+    while sent < line.len() {
+        match w.write(&line[sent..]) {
+            Ok(0) => return (sent, Err(io::ErrorKind::WriteZero.into())),
+            Ok(n) => sent += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return (sent, Err(e)),
+        }
+    }
+    (sent, w.flush())
 }
 
 fn read_replies(reader: UnixStream, pending: Pending, alive: Arc<AtomicBool>) {

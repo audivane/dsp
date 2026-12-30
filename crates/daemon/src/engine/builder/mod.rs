@@ -10,13 +10,12 @@ mod load_levels;
 mod master_volume;
 mod negotiate;
 mod publish;
+mod recovery;
 #[cfg(test)]
 pub(super) mod tests;
 mod varispeed_control;
 
 pub(super) use apply::ChainBuild;
-#[cfg(test)]
-pub(super) use apply::build_pause;
 pub(super) use followers::follower_chain;
 pub(crate) use followers::{follower_host, follower_paths_differ};
 
@@ -45,7 +44,7 @@ pub(crate) struct BuilderState {
     pub(crate) varispeed_applied: Arc<varispeed::VarispeedApplied>,
     pub(crate) shared_volume: Arc<SharedVolume>,
     /// Reads (never writes) a DAC's playback switch: `Some(false)` off.
-    pub(crate) hardware_switch: HardwareSwitchFn,
+    pub(crate) hardware_switch: fn(&str) -> Option<bool>,
     /// The master DAC's playback switch was off at the last open.
     pub(crate) hardware_muted: bool,
     /// Measures where the playing amps clip on the volume (the slider's
@@ -64,7 +63,7 @@ pub(crate) struct BuilderState {
     /// The DAC format's bit depth, for the processor's Direct / bypass
     /// dither.
     pub(crate) dac_bits: Arc<AtomicU32>,
-    pub(crate) clock: Clock,
+    pub(crate) clock: Arc<dyn Fn() -> Instant + Send + Sync>,
     /// Shows the effective volume on our sinks (`sink_volume: follow`); set
     /// once the driver runs.
     pub(crate) sink_port: Option<SinkVolumePort>,
@@ -106,6 +105,8 @@ pub(crate) struct BuilderState {
     /// driver gave it.
     pub(crate) varispeed_hold: audivane_io_core::varispeed::rt::VarispeedHold,
     pub(crate) varispeed_hold_seq: u64,
+    /// The stem stage's control side (`engine::stems`).
+    pub(crate) stems: crate::engine::stems::StemsHost,
     /// Multi-device: the followers' per-device slots (chain config, tee
     /// ring) and the processor's tee slot they drive.
     pub(crate) tee: tee::TeeHost,
@@ -123,6 +124,10 @@ pub(crate) struct BuilderState {
     /// followers' chain builder so followers respect the same plan.
     pub(crate) rate_plan: Arc<Mutex<crate::api::RatePlan>>,
     pub(crate) built_substitute: Option<UpsamplerConfig>,
+    /// Master worker panics already handled, and the bounded automatic
+    /// rebuilds after them ([`recovery`]).
+    pub(crate) master_worker_panics_seen: u64,
+    pub(crate) master_panic_retry: workers::PanicRetry,
 }
 
 /// [`BuilderState::bypass_notify`].

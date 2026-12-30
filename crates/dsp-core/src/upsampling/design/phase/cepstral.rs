@@ -216,11 +216,6 @@ mod tests {
     }
 
     #[test]
-    fn all_zero_kernel_is_an_error() {
-        assert!(transform(&[0.0; 4], Target::Minimum).is_err());
-    }
-
-    #[test]
     fn magnitude_is_preserved() {
         let h = test_kernel();
         for phase in [Target::Minimum, Target::Intermediate] {

@@ -1,4 +1,3 @@
-/* ---------- status bar ---------- */
 .status {
   grid-area: status;
   display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px;
@@ -74,7 +73,6 @@
 .toast.error { border-color: var(--bad); }
 .toast .icon-btn { width: 24px; height: 24px; }
 
-/* ---------- engine not running ---------- */
 .down {
   height: 100%; display: grid; place-items: center; padding: 24px;
 }
@@ -129,12 +127,9 @@
   .preset-btn .name { max-width: 130px; }
   .chip select { max-width: 160px; }
 }
+/* The narrow layouts' shell (one top row, the drawer, the status row) is in
+   narrow.css, under `.app.compact` and `.app.medium`. */
 @media (max-width: 900px) {
-  .app { height: auto; min-height: 100%; grid-template-columns: minmax(0, 1fr); grid-template-areas: "top" "banner" "side" "main" "status"; }
-  .side { flex-direction: row; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--line); }
-  .side-label, .slots, .bypass-note { display: none; }
-  .nav-item { flex: none; }
-  .nav-sub { max-width: 150px; }
   .graph-wrap:not(.custom-h) { min-height: 360px; }
   .meters { margin-left: 0; width: 100%; }
   .meters canvas { flex: 1; width: auto; }

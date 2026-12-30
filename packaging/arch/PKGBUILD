@@ -1,10 +1,10 @@
 # Maintainer: Triet <https://github.com/Triet1402>
 # Audivane DSP: bit-perfect system-wide DSP engine (daemon + avdsp CLI +
-# Tauri desktop UI). The source is a local tarball of the git tree; build it
+# Tauri desktop UI + web gateway). The source is a local tarball of the git tree; build it
 # first with ./make-source.sh, then `makepkg -si` (see README.md).
 
 pkgname=audivane-dsp
-pkgver=0.14.0
+pkgver=0.15.0
 pkgrel=1
 pkgdesc="Bit-perfect system-wide DSP engine for PipeWire, with CLI and desktop UI"
 arch=(x86_64)
@@ -21,7 +21,8 @@ depends=(
   glibc
 )
 makedepends=(rust cargo nodejs npm clang)
-optdepends=('rtkit: real-time scheduling for the audio thread')
+optdepends=('rtkit: real-time scheduling for the audio thread'
+            'polkit: the desktop app opens the web gateway port in the firewall')
 # makepkg's default LTO compiles C helper objects (libspa shims) as GCC LTO
 # bitcode that the Rust link step cannot resolve; Cargo's own LTO still applies.
 options=('!lto')
@@ -60,7 +61,9 @@ build() {
   # Cargo package names differ from the installed binaries:
   #   audivane-dsp-daemon -> /usr/bin/audivane-dsp
   #   audivane-dsp-cli    -> /usr/bin/avdsp
-  cargo build --release --locked -p audivane-dsp-daemon -p audivane-dsp-cli
+  #   audivane-web-firewall -> /usr/lib/audivane-dsp/audivane-web-firewall
+  cargo build --release --locked -p audivane-dsp-daemon -p audivane-dsp-cli \
+    -p audivane-web-firewall
 
   # Tauri UI: app/src-tauri is a workspace member producing audivane-dsp-ui.
   # Build the frontend first (tauri embeds app/dist at compile time), then
@@ -70,6 +73,10 @@ build() {
     # `custom-protocol` = the `gui` binary serving the embedded app/dist (not devUrl).
     # Own profile (thin LTO, parallel codegen); see [profile.release-ui].
     cargo build --profile release-ui --locked -p audivane-dsp-ui --features custom-protocol
+    # The web gateway serves the same app/dist. Its own invocation: built
+    # with the app, Cargo would unify features and link the gateway with
+    # the app library's Tauri half.
+    cargo build --profile release-ui --locked -p audivane-web
   fi
 }
 
@@ -97,6 +104,26 @@ package() {
       "$pkgdir/usr/share/applications/audivane-dsp-ui.desktop"
   else
     echo "==> audivane-dsp-ui was not built; packaging the engine and CLI." >&2
+  fi
+  # The web gateway, its user unit and the UI files it serves.
+  if [[ -x "$ws/target/release-ui/audivane-web" && -f "$ws/app/dist/index.html" ]]; then
+    install -Dm755 "$ws/target/release-ui/audivane-web" "$pkgdir/usr/bin/audivane-web"
+    install -Dm644 "$ws/packaging/audivane-web.service" \
+      "$pkgdir/usr/lib/systemd/user/audivane-web.service"
+    sed -i 's#^ExecStart=.*#ExecStart=/usr/bin/audivane-web#' \
+      "$pkgdir/usr/lib/systemd/user/audivane-web.service"
+    local f
+    while IFS= read -r -d '' f; do
+      install -Dm644 "$ws/app/dist/$f" "$pkgdir/usr/share/audivane-dsp/web/$f"
+    done < <(cd "$ws/app/dist" && find . -type f -printf '%P\0')
+    install -Dm644 "$ws/docs/web-gateway.md" "$pkgdir/usr/share/doc/$pkgname/web-gateway.md"
+    # Its firewall helper, the package's one program run as root (pkexec or
+    # sudo), and the helper's polkit action.
+    install -Dm755 "$bin/audivane-web-firewall" "$pkgdir/usr/lib/audivane-dsp/audivane-web-firewall"
+    install -Dm644 "$ws/packaging/org.audivane.dsp.web-firewall.policy" \
+      "$pkgdir/usr/share/polkit-1/actions/org.audivane.dsp.web-firewall.policy"
+  else
+    echo "==> audivane-web was not built; packaging without the web gateway." >&2
   fi
 
   # --- systemd user unit ---------------------------------------------------

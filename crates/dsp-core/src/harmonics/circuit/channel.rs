@@ -1,3 +1,4 @@
+use super::custom::play::{HoldState, Latch, Played};
 use super::resample::Resampler;
 use super::solver::recovery::Recovery;
 use super::solver::work_cap::{self, WorkCap};
@@ -55,12 +56,61 @@ pub(super) struct SolverLane {
 /// relaxed atomics on the audio thread after each block.
 #[derive(Debug, Default)]
 pub struct CircuitCounts {
+    custom: std::sync::OnceLock<(std::sync::Weak<Latch>, std::sync::Arc<HoldState>)>,
+    multiple: std::sync::atomic::AtomicBool,
     clipped: std::sync::atomic::AtomicU64,
     fallback: std::sync::atomic::AtomicU64,
     cap_denials: std::sync::atomic::AtomicU64,
+    /// The chain renders unheard (A/B's unselected side, a CPU probe):
+    /// its custom circuits stay out of status.
+    quiet: std::sync::atomic::AtomicBool,
 }
 
 impl CircuitCounts {
+    pub(super) fn register_custom(&self, latch: &std::sync::Arc<Latch>) {
+        let first = self
+            .custom
+            .get_or_init(|| (std::sync::Arc::downgrade(latch), latch.state.clone()));
+        if first.0.as_ptr() != std::sync::Arc::as_ptr(latch) {
+            self.multiple
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn unique_custom(&self) -> Option<&HoldState> {
+        if !self.heard() || self.multiple.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        self.custom
+            .get()
+            .filter(|(l, _)| l.strong_count() > 0)
+            .map(|(_, state)| state.as_ref())
+    }
+
+    pub(crate) fn custom_hold_token(&self) -> u64 {
+        self.unique_custom().map_or(0, HoldState::hold_token)
+    }
+
+    pub(crate) fn custom_overload_held(&self) -> bool {
+        self.custom
+            .get()
+            .is_some_and(|(l, state)| l.strong_count() > 0 && state.overloaded())
+    }
+
+    pub(crate) fn hold_custom_overload(&self, token: u64) -> bool {
+        self.unique_custom().is_some_and(|l| l.hold_overload(token))
+    }
+
+    /// Whether the chain these counts belong to is heard. Real-time safe.
+    pub fn set_heard(&self, heard: bool) {
+        self.quiet
+            .store(!heard, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn heard(&self) -> bool {
+        !self.quiet.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn totals(&self) -> CircuitTotals {
         use std::sync::atomic::Ordering::Relaxed;
         CircuitTotals {
@@ -382,6 +432,19 @@ impl SolverLane {
 
     #[inline]
     pub(super) fn sample_at_rail(&mut self, input: f64, rail: Option<[f64; 2]>) -> f64 {
+        // A custom deck has its own caps, fault policy and latch
+        // ([`super::custom::play`]): the stock credit, work cap and
+        // recovery do not apply.
+        if let Amp::Custom(amp) = &mut self.amp {
+            let (y, played) = amp.sample(input);
+            match played {
+                Played::Failed => self.failed += 1,
+                Played::Skipped => self.skipped += 1,
+                Played::Fault => self.resets += 1,
+                Played::Solved | Played::Muted => {}
+            }
+            return y;
+        }
         self.credit = (self.credit + self.refill).min(self.reserve);
         if let Amp::SsFeedback(amp) = &mut self.amp {
             let limited = self.overload_refill != 0.0
@@ -489,10 +552,22 @@ impl SolverLane {
 
 impl SolverLane {
     fn inherit_line(&mut self, old: &Self) -> bool {
-        let (Amp::LineStage(a), Amp::LineStage(b)) = (&mut self.amp, &old.amp) else {
-            return false;
-        };
-        a.inherit_state(b);
+        match (&mut self.amp, &old.amp) {
+            (Amp::LineStage(a), Amp::LineStage(b)) => a.inherit_state(b),
+            // The same revision, no live swap in progress: the player
+            // carries its own recovery, credit and output, and a rebuild
+            // keeps a latched lane latched for the same reason.
+            (Amp::Custom(a), Amp::Custom(b)) => {
+                if !a.inherit_from(b) {
+                    return false;
+                }
+                self.failed = old.failed;
+                self.skipped = old.skipped;
+                self.resets = old.resets;
+                return true;
+            }
+            _ => return false,
+        }
         self.set_recovery(old.recovery);
         self.rendered = old.rendered;
         self.credit = old.credit;

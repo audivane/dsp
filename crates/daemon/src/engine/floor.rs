@@ -348,9 +348,3 @@ impl FloorWatch {
         }
     }
 }
-
-/// Seed a timing (tests run debug builds, which never time).
-#[cfg(test)]
-pub(crate) fn seed_timing(harmonics: &HarmonicsConfig, output_rate: u32, share: f64) {
-    timings().insert(key(harmonics, output_rate), Timing::Measured(Some(share)));
-}

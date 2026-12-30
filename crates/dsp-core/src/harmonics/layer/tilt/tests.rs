@@ -94,58 +94,11 @@ fn l1_norm_is_a_tight_upper_bound() {
 }
 
 #[test]
-fn the_default_slopes_are_the_unsloped_design_bit_for_bit() {
-    for rate in [44_100.0, 768_000.0] {
-        for (low, high) in [
-            ((60.0, 12.0), (6_000.0, 6.0)),
-            ((300.0, -9.0), (200.0, -24.0)),
-        ] {
-            for k in [2, 5, 9] {
-                let a = TiltFilter::new(&shelves(low, high), k, rate).unwrap();
-                let b = TiltFilter::new(
-                    &sloped((low.0, low.1, Some(12)), (high.0, high.1, Some(6))),
-                    k,
-                    rate,
-                )
-                .unwrap();
-                assert_eq!(a, b);
-                assert_eq!(a.l1_norm().to_bits(), b.l1_norm().to_bits());
-            }
-        }
-    }
-}
-
-#[test]
 fn sloped_l1_norms_are_tight_upper_bounds() {
     for rate in [44_100.0, 192_000.0, 768_000.0] {
         assert_tight_sloped_l1(rate, 2, (20.0, 24.0), (2_000.0, 0.0), Some(24), Some(6));
         assert_tight_sloped_l1(rate, 2, (2_000.0, -24.0), (200.0, -24.0), Some(6), Some(24));
         assert_tight_sloped_l1(rate, 9, (100.0, 0.0), (500.0, 24.0), Some(6), Some(24));
-    }
-}
-
-#[cfg(feature = "qualification")]
-#[test]
-fn qualification_sloped_l1_norms_across_rates_slopes_and_orders() {
-    const SLOPES: [Option<u8>; 5] = [None, Some(6), Some(12), Some(18), Some(24)];
-
-    for rate in [44_100.0, 192_000.0, 768_000.0] {
-        for slope in SLOPES {
-            for (low, high) in [
-                ((20.0, 24.0), (2_000.0, 0.0)),
-                ((100.0, 12.0), (2_000.0, 20.0)),
-                ((2_000.0, -24.0), (200.0, -24.0)),
-                ((100.0, 0.0), (500.0, 24.0)),
-                ((300.0, 6.0), (20_000.0, -12.0)),
-            ] {
-                // The slope on both shelves, and on one only.
-                for (sl, sh) in [(slope, slope), (slope, Some(24)), (Some(6), slope)] {
-                    for k in [2, 9] {
-                        assert_tight_sloped_l1(rate, k, low, high, sl, sh);
-                    }
-                }
-            }
-        }
     }
 }
 

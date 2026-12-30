@@ -85,28 +85,6 @@ impl BuilderState {
     /// checked before the host or RT stage is touched, so a rejected request
     /// never retires an accepted stage. RT queue backpressure is deferred to the
     /// reaper (`reconcile_varispeed`), as in `apply_config`.
-    #[cfg(test)]
-    pub(crate) fn set_varispeed(
-        &mut self,
-        enabled: bool,
-        speed: f64,
-        ramp_ms: f64,
-        mirror: &SharedMirror,
-        waker: Option<&DriverWaker>,
-    ) -> Result<(), EngineError> {
-        let keep_pitch = self.varispeed.keep_pitch();
-        self.set_varispeed_cfg(
-            audivane_protocol::ipc::VarispeedConfig {
-                enabled,
-                speed,
-                ramp_ms,
-                keep_pitch,
-            },
-            mirror,
-            waker,
-        )
-    }
-
     /// `Self::set_varispeed` with Keep pitch: the stage kind
     /// `vs_cfg.keep_pitch` asks for must fit the static budget at the
     /// running rate while varispeed is on (the stretch does not at 176.4

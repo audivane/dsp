@@ -1,7 +1,7 @@
 //! Parsing the versioned config envelope and older bare configs.
 
-use super::{ParseWarnings, drop_crossfeed_level, migrate_follow_volume, migrate_volume_modes};
-use crate::control::config::{CONFIG_VERSION, validate_harmonics};
+use super::{ParseWarnings, migrate_chain_fields, migrate_follow_volume, migrate_volume_modes};
+use crate::control::config::{CONFIG_VERSION, validate_live_harmonics};
 use crate::control::{ab_side, follower_chain};
 use audivane_protocol::HarmonicsConfig;
 use audivane_protocol::ipc::{EngineConfig, FollowerConfig, OutputsConfig};
@@ -36,7 +36,7 @@ pub(in crate::control::config) fn parse_migrating(
         .unwrap_or_else(|| value.clone());
     let migrated = migrate_volume_modes(&mut cfg_value);
     let migrated = migrate_follow_volume(&mut cfg_value) || migrated;
-    let migrated = drop_crossfeed_level(&mut cfg_value, "config") || migrated;
+    let migrated = migrate_chain_fields(&mut cfg_value, "config") || migrated;
     let mut migrated = drop_invalid_harmonics(&mut cfg_value) || migrated;
     // Recover this field locally on disk only. Invalid RPC values still fail to decode.
     let mut warnings = ParseWarnings::default();
@@ -111,21 +111,75 @@ pub(in crate::control::config) fn parse_migrating(
 /// Keep the readable settings in a saved config when a Harmonics path
 /// cannot be loaded. Check patches against the graph they really inherit.
 fn drop_invalid_harmonics(config: &mut Value) -> bool {
+    // Admit every restored custom circuit at once, in parallel, so the
+    // checks below read kept verdicts instead of admitting one by one.
+    let mut jobs = Vec::new();
+    for_each_graph(config, |_, chain, inherited| {
+        if let Some(Ok(Some(graph))) = graph_of(chain, inherited) {
+            jobs.extend(audivane_dsp_core::harmonics::custom_admissions(&graph));
+        }
+    });
+    if !jobs.is_empty() {
+        crate::control::config::preflight_custom(&jobs);
+    }
     let mut dropped = false;
+    for_each_graph_mut(config, |at, chain, inherited| {
+        dropped |= check_harmonics(chain, at, inherited);
+    });
+    dropped
+}
+
+/// The base graph an A/B side B patch inherits: chain A's, normalised.
+fn patch_base(config: &Value) -> Value {
+    config
+        .pointer("/chain/harmonics")
+        .cloned()
+        .and_then(|graph| serde_json::from_value::<HarmonicsConfig>(graph).ok())
+        .and_then(|graph| serde_json::to_value(graph).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// Every chain or patch holding a Harmonics path, with where it is and
+/// the graph it inherits.
+fn for_each_graph(config: &Value, mut f: impl FnMut(&str, &Value, Option<&Value>)) {
     for at in ["/chain", "/ab/b/chain", "/ab/chain_b"] {
-        if let Some(chain) = config.pointer_mut(at) {
-            dropped |= check_harmonics(chain, at, None);
+        if let Some(chain) = config.pointer(at) {
+            f(at, chain, None);
         }
     }
     if config.pointer("/ab/b/patch/harmonics").is_some() {
-        let base = config
-            .pointer("/chain/harmonics")
-            .cloned()
-            .and_then(|graph| serde_json::from_value::<HarmonicsConfig>(graph).ok())
-            .and_then(|graph| serde_json::to_value(graph).ok())
-            .unwrap_or(Value::Null);
+        let base = patch_base(config);
+        if let Some(patch) = config.pointer("/ab/b/patch") {
+            f("ab.b.patch", patch, Some(&base));
+        }
+    }
+    if let Some(followers) = config
+        .pointer("/outputs/followers")
+        .and_then(Value::as_array)
+    {
+        for (index, follower) in followers.iter().enumerate() {
+            if let Some(patch) = follower.get("chain_patch") {
+                f(
+                    &follower_chain::patch_path(index),
+                    patch,
+                    Some(&Value::Null),
+                );
+            }
+        }
+    }
+}
+
+/// [`for_each_graph`], mutably.
+fn for_each_graph_mut(config: &mut Value, mut f: impl FnMut(&str, &mut Value, Option<&Value>)) {
+    for at in ["/chain", "/ab/b/chain", "/ab/chain_b"] {
+        if let Some(chain) = config.pointer_mut(at) {
+            f(at, chain, None);
+        }
+    }
+    if config.pointer("/ab/b/patch/harmonics").is_some() {
+        let base = patch_base(config);
         if let Some(patch) = config.pointer_mut("/ab/b/patch") {
-            dropped |= check_harmonics(patch, "ab.b.patch", Some(&base));
+            f("ab.b.patch", patch, Some(&base));
         }
     }
     if let Some(followers) = config
@@ -134,24 +188,23 @@ fn drop_invalid_harmonics(config: &mut Value) -> bool {
     {
         for (index, follower) in followers.iter_mut().enumerate() {
             if let Some(patch) = follower.get_mut("chain_patch") {
-                dropped |= check_harmonics(
-                    patch,
+                f(
                     &follower_chain::patch_path(index),
+                    patch,
                     Some(&Value::Null),
                 );
             }
         }
     }
-    dropped
 }
 
-fn check_harmonics(chain: &mut Value, at: &str, inherited: Option<&Value>) -> bool {
-    let Some(chain) = chain.as_object_mut() else {
-        return false;
-    };
-    let Some(harmonics) = chain.get("harmonics") else {
-        return false;
-    };
+/// The Harmonics graph `chain` plays (`None`: it has none), merged onto
+/// `inherited` for a patch.
+fn graph_of(
+    chain: &Value,
+    inherited: Option<&Value>,
+) -> Option<Result<Option<HarmonicsConfig>, String>> {
+    let harmonics = chain.as_object()?.get("harmonics")?;
     let graph = match inherited {
         Some(base) => {
             let mut merged = base.clone();
@@ -160,12 +213,22 @@ fn check_harmonics(chain: &mut Value, at: &str, inherited: Option<&Value>) -> bo
         }
         None => harmonics.clone(),
     };
-    let result = serde_json::from_value::<Option<HarmonicsConfig>>(graph)
-        .map_err(|err| err.to_string())
-        .and_then(|config| match config {
-            Some(config) => validate_harmonics("harmonics", &config),
-            None => Ok(()),
-        });
+    Some(serde_json::from_value::<Option<HarmonicsConfig>>(graph).map_err(|err| err.to_string()))
+}
+
+fn check_harmonics(chain: &mut Value, at: &str, inherited: Option<&Value>) -> bool {
+    let Some(graph) = graph_of(chain, inherited) else {
+        return false;
+    };
+    let Some(chain) = chain.as_object_mut() else {
+        return false;
+    };
+    let result = graph.and_then(|config| match config {
+        // The saved live config plays it: an invalid graph, or a
+        // custom circuit admission refuses, fails closed, logged.
+        Some(config) => validate_live_harmonics("harmonics", &config),
+        None => Ok(()),
+    });
     if let Err(err) = result {
         log::warn!("{at}: skipping Harmonics ({err})");
         chain.remove("harmonics");

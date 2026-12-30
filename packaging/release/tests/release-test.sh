@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
 #
-# Regression tests for packaging/release/release.sh: argument conflicts,
+# Regression tests for packaging/release/release.sh: Arch and full builds,
 # input checks, the Windows build from the exported snapshot, SHA256SUMS and
 # stale outputs across reruns. Runs release.sh in a throwaway Git repository
 # where every builder (baseline.sh, package.sh, appimage.sh, archroot.sh,
 # build-installer.sh) is a stub that writes small fake files. Needs git,
-# node and python3; builds nothing real.
+# rsync, node and python3; builds nothing real.
 #
 # Usage: packaging/release/tests/release-test.sh
 set -euo pipefail
@@ -18,6 +18,7 @@ repo=$tmp/repo
 log=$tmp/calls.log
 out=$repo/dist/release/1.2.3
 export STUB_OUT=$out STUB_LOG=$log AUDIVANE_UBUNTU_ROOT=$tmp/ubuntu-root
+unset AUDIVANE_CODEC_BIN ARCH_ONLY ARCH_DEV SKIP_TESTS AUDIVANE_STEMS_BUNDLE AUDIVANE_WITH_STEMS
 unset CARGO_TARGET_DIR AUDIVANE_WINDOWS_HELPER AUDIVANE_SIGNER
 
 failures=0 current=
@@ -75,6 +76,7 @@ stub "$repo/packaging/release/baseline.sh" <<'EOF'
 set -eu
 echo "baseline $*" >> "$STUB_LOG"
 if [ "$1" = build ]; then
+  echo "build arch=${ARCH_ONLY:-0} dev=${ARCH_DEV:-0} skip=${SKIP_TESTS:-0} stems=${AUDIVANE_WITH_STEMS:-0}" >> "$STUB_LOG"
   mkdir -p "$3"; echo "1s  stub" > "$3/timings.txt"
   cp "$2/REVISION" "$3/REVISION"
 fi
@@ -83,8 +85,18 @@ stub "$repo/packaging/release/package.sh" <<'EOF'
 #!/usr/bin/env bash
 set -eu
 echo "package $*" >> "$STUB_LOG"
+if [ -n "${AUDIVANE_CODEC_BIN:-}" ]; then
+  mkdir -p "$1/root/usr/lib/audivane-dsp"
+  cp -rT "$AUDIVANE_CODEC_BIN" "$1/root/usr/lib/audivane-dsp/codecs"
+fi
 mkdir -p "$2"
-for f in "audivane-dsp_$3-1_amd64.deb" "audivane-dsp-$3-1.x86_64.rpm" "audivane-dsp-$3-1-x86_64.pkg.tar.zst"; do
+if [ "${ARCH_ONLY:-0}" = 1 ]; then
+  cp "$1/REVISION" "$2/audivane-dsp-$3-1-x86_64.pkg.tar.zst"
+  exit 0
+fi
+pkg=audivane-dsp
+if [[ ${AUDIVANE_MINIMAL:-0} == 1 ]]; then pkg=audivane-dsp-minimal; fi
+for f in "${pkg}_$3-1_amd64.deb" "$pkg-$3-1.x86_64.rpm" "$pkg-$3-1-x86_64.pkg.tar.zst"; do
   cp "$1/REVISION" "$2/$f"
 done
 (cd "$2" && sha256sum -- *.deb *.rpm *.pkg.tar.zst > SHA256SUMS)
@@ -98,6 +110,18 @@ printf '#!/bin/sh\n# %s\necho "stub $*"\n' "$(cat "$1/REVISION")" > "$f"
 chmod +x "$f"
 [ "${STUB_APPIMAGE_FAIL:-0}" = 0 ] || exit 1
 (cd "$2" && sha256sum -- *.deb *.rpm *.pkg.tar.zst *.AppImage > SHA256SUMS)
+EOF
+stub "$repo/packaging/stems-bundle.sh" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+echo "bundle $*" >> "$STUB_LOG"
+[ "$#" = 2 ] && [ "$1" = --verify ] && [ "$2" = "$AUDIVANE_STEMS_BUNDLE" ] || exit 1
+[ -s "$2" ] || exit 1
+sha256sum "$2" | cut -d' ' -f1
+EOF
+stub "$repo/packaging/release/stems.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "stems $*" >> "$STUB_LOG"
 EOF
 stub "$repo/packaging/arch/archroot.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -137,114 +161,156 @@ printf 'not an exe' > "$tmp/not-an-exe"
 linux_files=(audivane-dsp_1.2.3-1_amd64.deb audivane-dsp-1.2.3-1.x86_64.rpm audivane-dsp-1.2.3-1-x86_64.pkg.tar.zst Audivane-DSP-1.2.3-x86_64.AppImage)
 setup=Audivane-DSP-1.2.3-x64-setup.exe
 
-begin "conflicting and unknown arguments fail before any build"
-for args in "--windows --windows-only" "--windows-only --windows" "--windows --fast" "--windows-only --fast" "--bogus"; do
-  # shellcheck disable=SC2086
-  AUDIVANE_WINDOWS_HELPER=$helper run $args
+begin "obsolete and unknown arguments fail before any build"
+for args in --windows --windows-only --bogus; do
+  AUDIVANE_WINDOWS_HELPER=$helper run "$args"
   [ "$status" = 2 ] || fail "$args: status $status, want 2"
   [ ! -s "$log" ] || fail "$args: a builder ran"
 done
 check "no output directory" absent "$repo/dist"
 
 begin "Windows without a usable helper fails before any build"
-run --windows
+run --release
 check "status" [ "$status" = 1 ]
 check "message" contains "$tmp/out.log" AUDIVANE_WINDOWS_HELPER
-AUDIVANE_WINDOWS_HELPER=$tmp/missing.exe run --windows-only
+AUDIVANE_WINDOWS_HELPER=$tmp/missing.exe run --release
 check "missing helper status" [ "$status" = 1 ]
-AUDIVANE_WINDOWS_HELPER=$tmp/not-an-exe run --windows-only
+AUDIVANE_WINDOWS_HELPER=$tmp/not-an-exe run --release
 check "non-PE helper status" [ "$status" = 1 ]
 check "no builder ran" [ ! -s "$log" ]
 check "no output directory" absent "$repo/dist"
 
-begin "default: Linux only, unchanged"
+arch=$repo/dist/arch
+begin "default: optimized Arch only"
 run
 check "status $status" [ "$status" = 0 ]
-check "baseline build" called "baseline build"
-check "smoke" called "baseline deb-smoke"
+check "optimized baseline" called "^build arch=1 dev=0 skip=1 stems=0$"
+check "Arch package" contains "$arch/${linux_files[2]}" rev1
+check "no deb" absent "$arch/${linux_files[0]}"
+check "no rpm" absent "$arch/${linux_files[1]}"
+check "no AppImage" not_called appimage
 check "no Windows build" not_called build-installer
-check "SHA256SUMS" sums_are "${linux_files[@]}"
-check "marker" contains "$out/.release-snapshot" "built linux"
+check "no release" absent "$out"
 
-begin "--windows: both from one snapshot, one SHA256SUMS"
-AUDIVANE_WINDOWS_HELPER=$helper run --windows
+begin "--fast: development Arch only"
+run --fast
+check "status $status" [ "$status" = 0 ]
+check "development baseline" called "^build arch=0 dev=1 skip=1 stems=0$"
+check "no release" absent "$out"
+
+begin "--release: both platforms from one snapshot, one SHA256SUMS"
+AUDIVANE_WINDOWS_HELPER=$helper run --release
 check "status $status" [ "$status" = 0 ]
 check "installer built from the exported snapshot with the Cargo version" \
   called "build-installer src=$repo/target/release-build/src target=$repo/target/release-build/windows-target $helper 1.2.3"
-check "Linux built" called "baseline build"
+check "full baseline without stems" called "^build arch=0 dev=0 skip=0 stems=0$"
+check "no bundle verification" not_called "^bundle "
+check "Arch smoke" called "archroot smoke"
+check "deb smoke" called "baseline deb-smoke"
+check "Linux marker" contains "$out/.release-snapshot" "built linux"
+check "Windows marker" contains "$out/.release-snapshot" "built windows"
 check "installer" exists "$out/$setup"
 check "installer from rev1" contains "$out/$setup" rev1
 check "SHA256SUMS" sums_are "${linux_files[@]}" "$setup"
 check "helper recorded" contains "$out/.release-snapshot" "windows-helper $(sha256sum "$helper" | cut -d' ' -f1)"
-cp "$out/${linux_files[0]}" "$tmp/deb-before"
-touch -d @1000 "$out/${linux_files[0]}"
-
-begin "--windows-only, same snapshot: no Ubuntu baseline, Linux files kept"
-AUDIVANE_WINDOWS_HELPER=$helper run --windows-only --skip-smoke
-check "status $status" [ "$status" = 0 ]
+snapshot() { awk '$1 == "snapshot" {print $2}' "$out/.release-snapshot"; }
+plain=$(snapshot)
+begin "codec payload is complete and part of the release identity"
+mkdir "$tmp/tools"
+touch "$tmp/tools"/{ffmpeg,ffprobe,ldac_helper}
+AUDIVANE_WINDOWS_HELPER=$helper AUDIVANE_CODEC_BIN="$tmp/tools" run --release --skip-smoke
+check "incomplete tools refused" [ "$status" = 1 ]
 check "no baseline" not_called baseline
-check "no Linux packaging" not_called "package "
-check "Linux file untouched" [ "$(stat -c %Y "$out/${linux_files[0]}")" = 1000 ]
-check "SHA256SUMS" sums_are "${linux_files[@]}" "$setup"
-check "both kinds recorded" contains "$out/.release-snapshot" "built linux"
+echo codec > "$tmp/tools/libaudivane-codecs.so"
+AUDIVANE_WINDOWS_HELPER=$helper AUDIVANE_CODEC_BIN="$tmp/tools" run --release --skip-smoke
+check "status $status" [ "$status" = 0 ]
+check "codec tools change snapshot" [ "$plain" != "$(snapshot)" ]
+bundle="$tmp/dual stems.zip"
 
-begin "default rerun, same snapshot: Windows installer kept"
-run --skip-smoke
+begin "invalid stem bundle fails before the baseline"
+touch "$bundle"
+AUDIVANE_WINDOWS_HELPER=$helper AUDIVANE_STEMS_BUNDLE=$bundle run --release
+check "status $status" [ "$status" = 1 ]
+check "verification" called "^bundle --verify $bundle$"
+check "no baseline" not_called baseline
+check "previous release intact" sums_are "${linux_files[@]}" "$setup"
+
+begin "verified dual stem bundle enables baseline support and changes snapshot identity"
+echo 'four + six' > "$bundle"
+AUDIVANE_WINDOWS_HELPER=$helper AUDIVANE_STEMS_BUNDLE=$bundle run --release --skip-smoke
+check "status $status" [ "$status" = 0 ]
+check "verification" called "^bundle --verify $bundle$"
+check "baseline with stems" called "^build arch=0 dev=0 skip=0 stems=1$"
+check "staging" called "^stems "
+check "no smoke" not_called smoke
+bundled=$(snapshot)
+check "bundle changes snapshot" [ "$plain" != "$bundled" ]
+check "SHA256SUMS" sums_are "${linux_files[@]}" "$setup"
+
+begin "Linux-only release: both editions share one updater manifest"
+full_out=$out
+out=$repo/dist/release-linux/1.2.3
+AUDIVANE_STEMS_BUNDLE=$bundle run --linux-only
 check "status $status" [ "$status" = 0 ]
 check "no Windows build" not_called build-installer
+check "both editions" sums_are "${linux_files[@]}" audivane-dsp-minimal_1.2.3-1_amd64.deb \
+  audivane-dsp-minimal-1.2.3-1.x86_64.rpm audivane-dsp-minimal-1.2.3-1-x86_64.pkg.tar.zst
+run --linux-only --skip-smoke
+check "no bundle" sums_are "${linux_files[@]}"
+check "no stale minimal" absent "$out/audivane-dsp-minimal_1.2.3-1_amd64.deb"
+out=$full_out
+check "existing release untouched" sums_are "${linux_files[@]}" "$setup"
+
+begin "different verified identity at the same path changes snapshot"
+echo 'updated four + six' > "$bundle"
+AUDIVANE_WINDOWS_HELPER=$helper AUDIVANE_STEMS_BUNDLE=$bundle run --release --skip-smoke
+check "status $status" [ "$status" = 0 ]
+check "new identity" [ "$(snapshot)" != "$bundled" ]
+
+begin "quick Arch build stages stems and leaves the release intact"
+commit rev2
+AUDIVANE_STEMS_BUNDLE=$bundle run
+check "status $status" [ "$status" = 0 ]
+check "baseline with stems" called "^build arch=1 dev=0 skip=1 stems=1$"
+check "staging" called "^stems "
+check "quick bundle verification" called "^bundle --verify $bundle$"
+check "new Arch package" contains "$arch/${linux_files[2]}" rev2
+check "old installer" contains "$out/$setup" rev1
 check "SHA256SUMS" sums_are "${linux_files[@]}" "$setup"
 
-begin "--windows-only, new commit: earlier Linux files removed"
-commit rev2
-AUDIVANE_WINDOWS_HELPER=$helper run --windows-only
-check "status $status" [ "$status" = 0 ]
-for f in "${linux_files[@]}"; do check "$f removed" absent "$out/$f"; done
-check "installer from rev2" contains "$out/$setup" rev2
-check "SHA256SUMS" sums_are "$setup"
-check "no Linux recorded" eval '! grep -q "built linux" "$out/.release-snapshot"'
-
-begin "default, new commit: earlier installer removed"
-commit rev3
-run --skip-smoke
-check "status $status" [ "$status" = 0 ]
-check "installer removed" absent "$out/$setup"
-check "SHA256SUMS" sums_are "${linux_files[@]}"
-
 begin "--worktree: uncommitted changes form a new snapshot"
-echo rev3-dirty > "$repo/REVISION"
-AUDIVANE_WINDOWS_HELPER=$helper run --windows-only --worktree
+echo rev2-dirty > "$repo/REVISION"
+AUDIVANE_WINDOWS_HELPER=$helper run --release --worktree
 check "status $status" [ "$status" = 0 ]
-check "installer from the working tree" contains "$out/$setup" rev3-dirty
-check "Linux files from the committed tree removed" absent "$out/${linux_files[0]}"
-check "SHA256SUMS" sums_are "$setup"
+for f in "${linux_files[@]}" "$setup"; do
+  check "$f from the working tree" contains "$out/$f" rev2-dirty
+done
+check "SHA256SUMS" sums_are "${linux_files[@]}" "$setup"
 git -C "$repo" checkout -q -- REVISION
 
 begin "Windows build failure: nonzero, no SHA256SUMS, no installer"
-AUDIVANE_WINDOWS_HELPER=$helper STUB_WIN_FAIL=1 run --windows --skip-smoke
+AUDIVANE_WINDOWS_HELPER=$helper STUB_WIN_FAIL=1 run --release --skip-smoke
 check "status $status" [ "$status" != 0 ]
 check "no SHA256SUMS" absent "$out/SHA256SUMS"
 check "no installer" absent "$out/$setup"
 check "Linux not recorded as built" eval '! grep -q "built" "$out/.release-snapshot"'
-AUDIVANE_WINDOWS_HELPER=$helper run --windows-only
-check "a later --windows-only does not pick up the unrecorded Linux files" sums_are "$setup"
 
-begin "Linux rebuild failure after a Windows request: nothing published"
-run --skip-smoke
-check "good Linux build" [ "$status" = 0 ]
-AUDIVANE_WINDOWS_HELPER=$helper STUB_APPIMAGE_FAIL=1 run --windows --skip-smoke
+begin "Linux rebuild failure after a successful release: nothing published"
+AUDIVANE_WINDOWS_HELPER=$helper run --release --skip-smoke
+check "good release" [ "$status" = 0 ]
+AUDIVANE_WINDOWS_HELPER=$helper STUB_APPIMAGE_FAIL=1 run --release --skip-smoke
 check "status $status" [ "$status" != 0 ]
 check "no SHA256SUMS" absent "$out/SHA256SUMS"
 check "no Windows build" not_called build-installer
 check "Linux no longer recorded as built" eval '! grep -q "built linux" "$out/.release-snapshot"'
-AUDIVANE_WINDOWS_HELPER=$helper run --windows-only
-check "a later --windows-only drops the partial Linux files" sums_are "$setup"
+check "no stale installer" absent "$out/$setup"
 
 begin "installer with another version or no NSIS data is rejected"
-AUDIVANE_WINDOWS_HELPER=$helper STUB_WIN_VERSION=9.9.9 run --windows-only
+AUDIVANE_WINDOWS_HELPER=$helper STUB_WIN_VERSION=9.9.9 run --release
 check "wrong version status $status" [ "$status" = 1 ]
 check "no installer" absent "$out/$setup"
 check "no SHA256SUMS" absent "$out/SHA256SUMS"
-AUDIVANE_WINDOWS_HELPER=$helper STUB_WIN_BAD=1 run --windows-only
+AUDIVANE_WINDOWS_HELPER=$helper STUB_WIN_BAD=1 run --release
 check "no NSIS data status $status" [ "$status" = 1 ]
 check "no installer" absent "$out/$setup"
 check "no SHA256SUMS" absent "$out/SHA256SUMS"
@@ -254,7 +320,7 @@ write "$repo/app/src-tauri/tauri.conf.json" <<'EOF'
 { "productName": "Audivane DSP", "version": "1.2.4" }
 EOF
 commit rev4
-AUDIVANE_WINDOWS_HELPER=$helper run --windows-only
+AUDIVANE_WINDOWS_HELPER=$helper run --release
 check "status $status" [ "$status" = 1 ]
 check "message" contains "$tmp/out.log" "version mismatch"
 check "no Windows build" not_called build-installer

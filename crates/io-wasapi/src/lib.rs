@@ -17,10 +17,12 @@
 //!   used by the examples and as the model for the engine's loop.
 //! - `time`: QPC in nanoseconds, the clock DAC readings use.
 //!
-//! The wire formats, period arithmetic, ladder walk, DAC tracking and
-//! error classes ([`wire`], [`tracker`], [`error`]) are pure and build on
-//! every platform; the rest is Windows only.
+//! The wire formats, period arithmetic, ladder walk, DAC tracking, the
+//! clock's coherent fit and error classes ([`wire`], [`tracker`],
+//! [`clock_fit`], [`error`]) are pure and build on every platform; the
+//! rest is Windows only.
 
+pub mod clock_fit;
 pub mod error;
 pub mod tracker;
 pub mod wire;
@@ -40,6 +42,7 @@ pub mod thread;
 #[cfg(windows)]
 pub mod time;
 
+pub use clock_fit::ClockFit;
 pub use error::{Result, WasapiError};
 pub use tracker::DacTracker;
 pub use wire::{FORMAT_PREFERENCE, RatioOpen, WaveFormat, WireFormat, ratio_ladder, wire_format};
@@ -49,14 +52,14 @@ pub use com::ComApartment;
 #[cfg(windows)]
 pub use endpoint::{
     Endpoint, EndpointIdentity, audivane_endpoint, audivane_sink, default_endpoint,
-    endpoint_volume, list_endpoints, resolve, resolve_identity, resolve_output,
+    endpoint_volume, list_endpoints, physical_output, resolve, resolve_identity, resolve_output,
 };
 #[cfg(windows)]
 pub use output::{
     DacReading, EVENT_DROUGHT_MS, Event, NegotiatedParams, Wake, WasapiConfig, WasapiOutput,
 };
 #[cfg(windows)]
-pub use probe::probe;
+pub use probe::{probe, probe_free};
 #[cfg(windows)]
 pub use thread::{Mmcss, TimerResolution};
 #[cfg(windows)]

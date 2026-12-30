@@ -1,6 +1,7 @@
 // Generate packaging/THIRD_PARTY_LICENSES.txt: the license notices of every
 // Rust crate linked into the shipped binaries (audivane-dsp, avdsp,
-// audivane-dsp-ui) and every production npm package bundled into the app UI.
+// audivane-dsp-ui, audivane-web) and every production npm
+// package bundled into the app UI.
 //
 //   node tools/third-party-notices.mjs           # write the file
 //   node tools/third-party-notices.mjs --check   # fail if it is out of date
@@ -30,7 +31,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const WINDOWS = process.argv.includes("--windows");
 const TARGET = WINDOWS ? "x86_64-pc-windows-msvc" : "x86_64-unknown-linux-gnu";
 const OUT = path.join(ROOT, WINDOWS ? "packaging/windows/THIRD_PARTY_LICENSES.txt" : "packaging/THIRD_PARTY_LICENSES.txt");
-const SHIPPED = ["audivane-dsp-daemon", "audivane-dsp-cli", "audivane-dsp-ui", ...(WINDOWS ? ["audivane-player-out"] : [])];
+const RELEASE_FEATURES = "audivane-dsp-ui/custom-protocol,audivane-dsp-daemon/stems,audivane-web/stems,audivane-dsp-cli/stems";
+const SHIPPED = ["audivane-dsp-daemon", "audivane-dsp-cli", "audivane-dsp-ui", "audivane-web", ...(WINDOWS ? ["audivane-player-out"] : [])];
 const LICENSE_FILE = /^(licen[cs]e|copying|notice|copyright|unlicense)([-._].*)?$/i;
 
 function licenseFiles(dir) {
@@ -103,7 +105,7 @@ function builtCrates() {
   const out = execFileSync("cargo", [
     "tree", "--locked", "-e", "normal", "--target", TARGET,
     ...SHIPPED.flatMap((p) => ["-p", p]),
-    "--features", "audivane-dsp-ui/custom-protocol",
+    "--features", RELEASE_FEATURES,
     "--prefix", "none", "-f", "{p}",
   ], { cwd: ROOT, maxBuffer: 64 * 1024 * 1024, encoding: "utf8" });
   const set = new Set();
@@ -120,7 +122,7 @@ function rustPackages() {
   const meta = JSON.parse(execFileSync("cargo", [
     "metadata", "--format-version", "1", "--locked",
     "--filter-platform", TARGET,
-    "--features", "audivane-dsp-ui/custom-protocol",
+    "--features", RELEASE_FEATURES,
   ], { cwd: ROOT, maxBuffer: 256 * 1024 * 1024, encoding: "utf8" }));
   const byId = new Map(meta.packages.map((p) => [p.id, p]));
   const nodes = new Map(meta.resolve.nodes.map((n) => [n.id, n]));
@@ -225,8 +227,8 @@ let doc = `Audivane DSP: third-party software notices
 
 Audivane DSP is licensed under the GNU Affero General Public License v3.0 only.
 ${WINDOWS ? `Its Windows binaries (audivane-dsp, audivane-dsp-supervisor, avdsp,
-audivane-dsp-ui, audivane-driver-setup with its player output DLL) include the third-party software
-listed below, each under its own license.` : `Its binaries (audivane-dsp, avdsp, audivane-dsp-ui) include the third-party
+audivane-dsp-ui, audivane-web, audivane-driver-setup with its player output DLL) include the third-party software
+listed below, each under its own license.` : `Its binaries (audivane-dsp, avdsp, audivane-dsp-ui, audivane-web) include the
 software listed below, each under its own license.`} The fonts and target-curve
 data bundled in the app have their own notices: OFL-Geist.txt,
 OFL-IBM-Plex.txt, font-licensing.md and the targets SOURCES.md files installed

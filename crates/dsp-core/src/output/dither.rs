@@ -400,6 +400,14 @@ impl Quantizer {
         let min_q = -(1i64 << (self.bits - 1));
         let dither = self.kind != DitherKind::None;
 
+        #[cfg(all(target_family = "wasm", target_feature = "simd128"))]
+        if self.shaper.is_none()
+            && matches!(self.kind, DitherKind::None | DitherKind::Tpdf)
+            && channels >= 2
+        {
+            return self.process_wasm_simd(input, out, channels, frames, &mut on_clip);
+        }
+
         let mut stats = ClipStats {
             measured: frames > 0 && channels > 0,
             ..ClipStats::default()
@@ -504,225 +512,110 @@ impl Quantizer {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use audivane_protocol::{DitherKind, OutputConfig};
+#[cfg(all(target_family = "wasm", target_feature = "simd128"))]
+impl Quantizer {
+    /// Explicit wasm SIMD128 form of the plain (no shaper) None/Tpdf loop:
+    /// two channels at a time through `f64x2`, with the dither draws in the
+    /// scalar order and every value rounded to nearest ties-to-even in
+    /// `f64x2`. The samples, RNG sequence, statistics and callback order are
+    /// bit for bit the scalar path's.
+    fn process_wasm_simd<F: FnMut(usize)>(
+        &mut self,
+        input: &[&[f64]],
+        out: &mut [i32],
+        channels: usize,
+        frames: usize,
+        on_clip: &mut F,
+    ) -> ClipStats {
+        use core::arch::wasm32::*;
 
-    fn cfg(bits: u32, dither: DitherKind) -> OutputConfig {
-        OutputConfig { bits, dither }
-    }
-
-    #[test]
-    fn tpdf_quantization_noise_has_no_dc_and_var_quarter_lsb() {
-        // Quantizing silence with TPDF: q is -1, 0 or +1 with probabilities
-        // 1/8, 3/4, 1/8, hence mean 0 and variance 1/4 LSB².
-        let n = 1usize << 20;
-        let zeros = vec![0.0f64; n];
-        let mut q = Quantizer::new(&cfg(16, DitherKind::Tpdf), 1, 1234);
-        let mut out = vec![0i32; n];
-        let stats = q.process(&[&zeros], &mut out);
-        assert_eq!(stats.clipped, 0);
-        assert_eq!(stats.peak, 0.0);
-
-        let lsb = 65_536.0; // 16-bit LSB in left-justified units
-        let mut sum = 0.0;
-        let mut sum_sq = 0.0;
-        for &s in &out {
-            let v = s as f64 / lsb;
-            assert!(v == 0.0 || v == 1.0 || v == -1.0, "{v}");
-            sum += v;
-            sum_sq += v * v;
-        }
-        let mean = sum / n as f64;
-        let var = sum_sq / n as f64 - mean * mean;
-        assert!(mean.abs() < 2e-3, "dc {mean}");
-        assert!((var - 0.25).abs() < 5e-3, "variance {var}");
-    }
-
-    #[test]
-    fn none_is_exact_on_grid() {
-        for bits in [16u32, 24, 32] {
-            let scale = 2f64.powi(bits as i32 - 1);
-            let shift = 32 - bits;
-            let max = (1i64 << (bits - 1)) - 1;
-            let samples: Vec<i64> = vec![-max - 1, -max, -1, 0, 1, 12345.min(max), max];
-            let xs: Vec<f64> = samples.iter().map(|&n| n as f64 / scale).collect();
-            let mut q = Quantizer::new(&cfg(bits, DitherKind::None), 1, 0);
-            let mut out = vec![0i32; xs.len()];
-            let stats = q.process(&[&xs], &mut out);
-            assert_eq!(stats.clipped, 0);
-            for (i, &n) in samples.iter().enumerate() {
-                let expected = (n * (1i64 << shift)) as i32;
-                assert_eq!(out[i], expected, "bits {bits} n {n}");
+        let scale = 2f64.powi(self.bits as i32 - 1);
+        let shift = 32 - self.bits;
+        let max_q = (1i64 << (self.bits - 1)) - 1;
+        let min_q = -(1i64 << (self.bits - 1));
+        let dither = self.kind != DitherKind::None;
+        let scale2 = f64x2_splat(scale);
+        let mut stats = ClipStats {
+            measured: frames > 0 && channels > 0,
+            ..ClipStats::default()
+        };
+        for frame in 0..frames {
+            let base = frame * self.channels;
+            let mut ch = 0usize;
+            while ch + 1 < channels {
+                let xs = [input[ch][frame], input[ch + 1][frame]];
+                let v = f64x2_mul(f64x2(xs[0], xs[1]), scale2);
+                let u = if dither {
+                    let d0 = self.rng.uniform() + self.rng.uniform() - 1.0;
+                    let d1 = self.rng.uniform() + self.rng.uniform() - 1.0;
+                    f64x2_add(v, f64x2(d0, d1))
+                } else {
+                    v
+                };
+                let us = [f64x2_extract_lane::<0>(u), f64x2_extract_lane::<1>(u)];
+                let r = f64x2_nearest(u);
+                let rs = [f64x2_extract_lane::<0>(r), f64x2_extract_lane::<1>(r)];
+                for lane in 0..2 {
+                    let c = ch + lane;
+                    let x = xs[lane];
+                    if x.is_finite() {
+                        let a = x.abs();
+                        stats.peak = stats.peak.max(a);
+                        let slot = &mut stats.peak_ch[c.min(MAX_CLIP_CHANNELS - 1)];
+                        *slot = slot.max(a);
+                    }
+                    if us[lane].is_nan() {
+                        self.error[c] = [0.0; SHAPER_ORDER];
+                        out[base + c] = 0;
+                        continue;
+                    }
+                    let q = rs[lane] as i64;
+                    let clipped = q > max_q || q < min_q;
+                    let saturated = q.clamp(min_q, max_q);
+                    if clipped {
+                        stats.clipped += 1;
+                        stats.clipped_ch[c.min(MAX_CLIP_CHANNELS - 1)] += 1;
+                        on_clip(frame);
+                    }
+                    out[base + c] = (saturated * (1i64 << shift)) as i32;
+                }
+                ch += 2;
+            }
+            while ch < channels {
+                let c = ch;
+                let x = input[c][frame];
+                if x.is_finite() {
+                    let a = x.abs();
+                    stats.peak = stats.peak.max(a);
+                    let slot = &mut stats.peak_ch[c.min(MAX_CLIP_CHANNELS - 1)];
+                    *slot = slot.max(a);
+                }
+                let v = x * scale;
+                let u = if dither {
+                    v + (self.rng.uniform() + self.rng.uniform() - 1.0)
+                } else {
+                    v
+                };
+                if u.is_nan() {
+                    self.error[c] = [0.0; SHAPER_ORDER];
+                    out[base + c] = 0;
+                } else {
+                    let q = u.round_ties_even() as i64;
+                    let clipped = q > max_q || q < min_q;
+                    let saturated = q.clamp(min_q, max_q);
+                    if clipped {
+                        stats.clipped += 1;
+                        stats.clipped_ch[c.min(MAX_CLIP_CHANNELS - 1)] += 1;
+                        on_clip(frame);
+                    }
+                    out[base + c] = (saturated * (1i64 << shift)) as i32;
+                }
+                ch += 1;
             }
         }
-    }
-
-    #[test]
-    fn silence_with_none_is_exact_zero() {
-        let zeros = vec![0.0; 1000];
-        let mut q = Quantizer::new(&cfg(16, DitherKind::None), 1, 0);
-        let mut out = vec![7i32; 1000];
-        q.process(&[&zeros], &mut out);
-        assert!(out.iter().all(|&v| v == 0));
-    }
-
-    #[test]
-    fn feedback5_positive_rail_never_packs_as_negative() {
-        let input = vec![1.0; 65_536];
-        for bits in [16, 24, 32] {
-            for seed in [42, crate::chain::DEFAULT_SEED] {
-                let mut q = Quantizer::new(&cfg(bits, DitherKind::Feedback5), 1, seed);
-                let mut out = vec![0; input.len()];
-                q.process(&[&input], &mut out);
-                for (i, &packed) in out.iter().enumerate() {
-                    assert!(
-                        packed >= 0,
-                        "bits {bits}, seed {seed}, sample {i}: {packed}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn saturates_and_counts_clips() {
-        for kind in [DitherKind::None, DitherKind::Tpdf, DitherKind::Shaped] {
-            let input = [1.5f64, -1.5, 0.5];
-            let mut q = Quantizer::new(&cfg(16, kind), 1, 3);
-            let mut out = [0i32; 3];
-            let stats = q.process(&[&input], &mut out);
-            assert_eq!(out[0], 32_767i32 << 16, "positive full scale, {kind:?}");
-            assert_eq!(out[1], i32::MIN, "negative full scale, {kind:?}");
-            // 0.5 full scale; after two clips the shaper feeds back their
-            // (limited) errors, at most 1.5·Σ|h| LSB.
-            let tolerance = if kind == DitherKind::Shaped {
-                34 << 16
-            } else {
-                0
-            };
-            assert!(
-                (out[2] - (1 << 30)).abs() <= tolerance,
-                "0.5 full scale in 16-bit S16, {kind:?}: {}",
-                out[2]
-            );
-            assert_eq!(stats.clipped, 2, "{kind:?}");
-            assert_eq!(stats.peak, 1.5);
-        }
-
-        // Without dither, exactly +1.0 is one LSB past the largest 16-bit
-        // sample and must saturate (with dither it may round either way).
-        let mut q = Quantizer::new(&cfg(16, DitherKind::None), 1, 3);
-        let mut out = [0i32; 1];
-        let stats = q.process(&[&[1.0][..]], &mut out);
-        assert_eq!(out[0], 32_767i32 << 16);
-        assert_eq!(stats.clipped, 1);
-    }
-
-    /// Quantization error `y - x` in LSB for `x` (full scale) at 16 bits.
-    fn quantization_error(kind: DitherKind, fs: u32, x: &[f64], seed: u64) -> Vec<f64> {
-        let mut q = Quantizer::with_sample_rate(&cfg(16, kind), 1, seed, fs);
-        let mut out = vec![0i32; x.len()];
-        q.process(&[x], &mut out);
-        out.iter()
-            .zip(x)
-            .map(|(&y, &x)| y as f64 / 65_536.0 - x * 32_768.0)
-            .collect()
-    }
-
-    #[test]
-    fn shaped_is_stable_through_ten_seconds_of_full_scale_square() {
-        for fs in [44_100u32, 48_000, 96_000, 192_000] {
-            for amp in [1.0, 0.9995] {
-                let n = 10 * fs as usize;
-                let period = fs as usize / 1000;
-                let mut x: Vec<f64> = (0..n)
-                    .map(|i| {
-                        if (i / (period / 2)).is_multiple_of(2) {
-                            amp
-                        } else {
-                            -amp
-                        }
-                    })
-                    .collect();
-                // Then two seconds of silence: the shaper must settle back.
-                x.extend(std::iter::repeat_n(0.0, 2 * fs as usize));
-                let mut q = Quantizer::with_sample_rate(&cfg(16, DitherKind::Shaped), 1, 21, fs);
-                let h = q.shaper().unwrap().to_vec();
-                let bound = MAX_ERROR_LSB * (1.0 + h.iter().map(|v| v.abs()).sum::<f64>());
-                let mut out = vec![0i32; x.len()];
-                let stats = q.process(&[&x], &mut out);
-                if amp == 1.0 {
-                    // +1.0 is one LSB past the largest code: every positive
-                    // half-cycle saturates.
-                    assert!(
-                        stats.clipped as usize >= n / 2,
-                        "{fs} Hz: {} clips",
-                        stats.clipped
-                    );
-                }
-                for (i, (&y, &xi)) in out.iter().zip(&x).enumerate() {
-                    let y = y as f64 / 65_536.0;
-                    let ideal = (xi * 32_768.0).clamp(-32_768.0, 32_767.0);
-                    assert!(
-                        (y - ideal).abs() <= bound + 1.0,
-                        "{fs} Hz amp {amp}: sample {i}: {y} vs {ideal}"
-                    );
-                }
-                assert!(
-                    q.error[0]
-                        .iter()
-                        .all(|e| e.is_finite() && e.abs() <= MAX_ERROR_LSB)
-                );
-
-                // The last second of silence has the steady-state shaped
-                // noise of a fresh quantizer.
-                let tail: Vec<f64> = out[x.len() - fs as usize..]
-                    .iter()
-                    .map(|&y| y as f64 / 65_536.0)
-                    .collect();
-                let fresh = quantization_error(DitherKind::Shaped, fs, &vec![0.0; fs as usize], 5);
-                let var = |e: &[f64]| e.iter().map(|v| v * v).sum::<f64>() / e.len() as f64;
-                let ratio = var(&tail) / var(&fresh);
-                assert!(
-                    (0.9..1.1).contains(&ratio),
-                    "{fs} Hz amp {amp}: tail/fresh {ratio}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn nan_input_is_silent_and_does_not_poison_shaping() {
-        for kind in [DitherKind::None, DitherKind::Tpdf, DitherKind::Shaped] {
-            let input = [f64::NAN, 0.25, f64::INFINITY, 0.25];
-            let mut q = Quantizer::new(&cfg(24, kind), 1, 5);
-            let mut out = [7i32; 4];
-            let stats = q.process(&[&input], &mut out);
-            assert_eq!(out[0], 0, "{kind:?}");
-            // 0.25 full scale is on the 24-bit grid; dither may move it by an
-            // LSB and the shaper's feedback by up to 1.5·Σ|h| (~32) more.
-            let expected = (0.25 * 8_388_608.0) as i32 * 256;
-            let tolerance = match kind {
-                DitherKind::None => 0,
-                DitherKind::Tpdf => 256,
-                DitherKind::Shaped => 34 * 256,
-                _ => unreachable!("only original modes in this test"),
-            };
-            assert!(
-                (out[1] - expected).abs() <= tolerance,
-                "{kind:?}: {}",
-                out[1]
-            );
-            assert_eq!(out[2], i32::MAX & !0xff, "{kind:?}"); // +inf clamps
-            assert!(
-                (out[3] - expected).abs() <= tolerance,
-                "{kind:?}: {}",
-                out[3]
-            );
-            assert_eq!(stats.clipped, 1, "{kind:?}");
-            assert_eq!(stats.peak, 0.25);
-        }
+        stats
     }
 }
+
+#[cfg(test)]
+mod tests;

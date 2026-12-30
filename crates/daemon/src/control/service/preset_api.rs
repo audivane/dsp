@@ -24,9 +24,22 @@ impl PresetChange {
     }
 }
 
-impl Service {
-    // ------------------------------------------------------------ presets
+fn snapshot_preset(
+    tracker: &mut crate::control::uploads::SnapshotTracker,
+    preset: &mut Preset,
+) -> Result<(), RpcError> {
+    use crate::control::uploads::{snapshot_convolutions, snapshot_crossfeed};
+    let covered = preset.covers();
+    if covered.contains(&PresetPart::Convolution) {
+        snapshot_convolutions(tracker, &mut preset.chain.convolution)?;
+    }
+    if covered.contains(&PresetPart::Stereo) {
+        snapshot_crossfeed(tracker, &mut preset.chain.crossfeed)?;
+    }
+    Ok(())
+}
 
+impl Service {
     /// Presets live next to `config.json`; without a store (tests, `--config`
     /// in memory only) the calls answer `BAD_STATE`.
     pub(super) fn preset_store(&self) -> Result<PresetStore, RpcError> {
@@ -113,7 +126,7 @@ impl Service {
                 ),
             });
         }
-        let preset = match part {
+        let mut preset = match part {
             Some(part) => Preset::for_part(name.clone(), part, chain),
             None => {
                 let mut preset = Preset::new(name.clone(), chain);
@@ -124,7 +137,10 @@ impl Service {
             }
         };
         presets::validate(&preset).map_err(invalid_params)?;
-        let info = store.save(&preset).map_err(preset_error)?;
+        let mut tracker = self.snapshot_tracker();
+        let info = snapshot_preset(&mut tracker, &mut preset)
+            .and_then(|()| store.save(&preset).map_err(preset_error))
+            .inspect_err(|_| self.rollback_snapshot_locked(tracker))?;
         self.set_active_preset(part, Some(name), Some(preset))?;
         self.presets_gen.fetch_add(1, Ordering::Relaxed);
         Ok(info)
@@ -135,11 +151,21 @@ impl Service {
         name: &str,
         part: Option<PresetPart>,
     ) -> Result<Vec<ConvWarning>, RpcError> {
-        self.edit_chain_with_presets(|cfg| {
+        let mut tracker = self.snapshot_tracker();
+        let result = self.edit_chain_with_presets(|cfg| {
             let store = self.preset_store()?.scoped(part);
             let name = presets::normalize_name(name).map_err(invalid_params)?;
-            let preset = store.load(&name).map_err(preset_error)?;
+            let mut preset = store.load(&name).map_err(preset_error)?;
             presets::validate(&preset).map_err(invalid_params)?;
+            let before = preset.chain.clone();
+            snapshot_preset(&mut tracker, &mut preset)?;
+            if before != preset.chain {
+                store.save(&preset).map_err(preset_error)?;
+                if active_name(cfg, part) == Some(&name) {
+                    self.lock_presets().set(part, Some(preset.clone()));
+                }
+                self.presets_gen.fetch_add(1, Ordering::Relaxed);
+            }
             cfg.chain = preset.apply_to(&cfg.chain);
             set_active_name(cfg, part, Some(preset.name.clone()));
             // A global preset replaces only the pages it covers.
@@ -156,7 +182,8 @@ impl Service {
                 loaded: Some(Box::new(preset)),
                 cleared,
             }))
-        })
+        });
+        result.inspect_err(|_| self.rollback_snapshot(tracker))
     }
 
     /// [`Call::BlankPreset`]: `part` back to its defaults, unnamed.

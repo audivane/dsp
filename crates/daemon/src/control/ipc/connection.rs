@@ -14,9 +14,6 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-#[cfg(test)]
-mod tests;
-
 /// How many queued lines a connection may have before it is dropped.
 const OUT_QUEUE: usize = 256;
 

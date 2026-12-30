@@ -1,7 +1,10 @@
 //! Frozen fitted curves and circuit operating points used by the offline
 //! studies. The device catalog has since changed its models and references.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared frozen references; each study uses part of them"
+)]
 
 use audivane_dsp_core::harmonics::{HarmonicsAnalysisConfig, VolumePosition};
 use audivane_protocol::{CircuitModel, CircuitSolverRate, HarmonicsLayer};

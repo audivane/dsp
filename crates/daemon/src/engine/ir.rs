@@ -56,7 +56,9 @@ pub struct IrCache {
     build_sources: Option<ConvolutionSources>,
     /// Measured binaural sets, at the file's own rate (the stage resamples).
     brir: Vec<Arc<BrirEntry>>,
-    pub(super) failed_brir: Option<BrirFile>,
+    pub(super) failed_profile: Option<ProfileFile>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) speakers: [Option<Box<super::speaker::Prepared>>; 2],
     /// The convolution guards' row gains of recent combined convolutions
     /// (chain A's and B's): an edit elsewhere does not redo them.
     row_gains: Vec<Arc<RowGainsEntry>>,
@@ -75,12 +77,25 @@ struct BrirEntry {
 /// The file as it was just before a failed load. Watching the metadata lets
 /// startup retry after a restore or completed copy without polling the decoder.
 #[derive(Debug)]
-pub(super) struct BrirFile {
+pub(super) struct ProfileFile {
     path: PathBuf,
     stamp: Option<(u64, Option<SystemTime>)>,
 }
 
-impl BrirFile {
+impl ProfileFile {
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn at(path: &Path) -> Self {
+        Self {
+            path: path.to_owned(),
+            stamp: Self::stamp(path),
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn current(&self, path: &Path) -> bool {
+        self.path == path && self.stamp.is_some() && self.stamp == Self::stamp(path)
+    }
+
     fn stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
         let metadata = std::fs::metadata(path).ok()?;
         metadata
@@ -127,6 +142,10 @@ impl IrCache {
 
     /// Clear all cached IRs (e.g. if path or gain/convolution settings are reset).
     pub fn clear(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.speakers = Default::default();
+        }
         self.refresh_convolution();
         self.brir.clear();
         self.row_gains.clear();
@@ -202,7 +221,7 @@ impl IrCache {
                 "the binaural crossfeed mode needs a file (binaural_path)",
             ));
         }
-        let stamp = BrirFile::stamp(&cfg.binaural_path);
+        let stamp = ProfileFile::stamp(&cfg.binaural_path);
         let mtime = stamp.and_then(|(_, modified)| modified);
         let (az, el) = (
             cfg.speaker_azimuth_deg.to_bits(),
@@ -224,7 +243,7 @@ impl IrCache {
             },
         )
         .map_err(|e| {
-            self.failed_brir = Some(BrirFile {
+            self.failed_profile = Some(ProfileFile {
                 path: cfg.binaural_path.clone(),
                 stamp,
             });

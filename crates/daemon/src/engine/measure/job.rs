@@ -218,6 +218,9 @@ pub struct MeasureDevice {
     /// The old PCM stream was dropped, so its queued samples cannot play.
     pub(crate) output_gone: AtomicBool,
     pub(super) chain_ready: AtomicBool,
+    /// A follower's next output no longer contains source before this
+    /// index, including the drift stage, chain tail and alignment pad.
+    pub(crate) drained_source: AtomicU64,
     pub(super) output_pair_state: AtomicU8,
     /// Its output frame carrying file frame 0 (`f64` bits; NaN unset).
     pub start_frame: AtomicU64,
@@ -268,6 +271,7 @@ impl MeasureDevice {
             done: AtomicBool::new(false),
             output_gone: AtomicBool::new(false),
             chain_ready: AtomicBool::new(false),
+            drained_source: AtomicU64::new(0),
             output_pair_state: AtomicU8::new(super::OutputPairState::Waiting as u8),
             start_frame: AtomicU64::new(f64::NAN.to_bits()),
             start_time_ns: AtomicU64::new(0),
@@ -398,6 +402,9 @@ pub struct MeasureJob {
     pub lead_graph: u64,
     /// The graph rate the run was prepared for, Hz.
     pub graph_rate: u32,
+    /// Longest reported pre-arm history in graph frames. The control
+    /// side adds this once to its fixed deadline from posting.
+    pub(crate) pre_mute_frames: AtomicU64,
     /// The main device the run was prepared for (`None`: not checked).
     pub master_device: Option<String>,
     /// Every file sample is an `f32` value: the planar input of `active`
@@ -447,6 +454,7 @@ impl MeasureJob {
             keepalive,
             lead_graph,
             graph_rate,
+            pre_mute_frames: AtomicU64::new(0),
             master_device: None,
             f32_exact,
             ceiling: None,
@@ -468,6 +476,12 @@ impl MeasureJob {
     pub fn with_ceiling_dbfs(mut self, db: f64) -> Self {
         self.ceiling = Some((10.0_f64.powf(db / 20.0) * 2_147_483_648.0).floor() as i32);
         self
+    }
+
+    pub(crate) fn note_pre_mute_frames(&self, frames: u64) {
+        if frames > self.pre_mute_frames.load(Ordering::Relaxed) {
+            self.pre_mute_frames.fetch_max(frames, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn try_arm(&self) -> bool {

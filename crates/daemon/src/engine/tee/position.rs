@@ -11,9 +11,6 @@ pub(super) fn fixed(x: f64) -> i128 {
     (x * FRAME as f64).round() as i128
 }
 
-// ---------------------------------------------------------------------------
-// The master's position at the DAC.
-
 /// The master's position at its DAC, as published.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MasterPoint {

@@ -82,6 +82,23 @@ pub(crate) fn spectrum_point(
     let mut h = *h;
     fold_orders(&mut h, freq, rate);
     let h1 = h[1].norm();
+    let failed = |reason: &str| HarmonicsReadoutPoint {
+        failure: Some(reason.into()),
+        input_dbfs: level_db,
+        freq_hz: freq,
+        thd_db: READOUT_FLOOR_DB,
+        gedlee_gm: 0.0,
+        harmonics_db: [READOUT_FLOOR_DB; audivane_protocol::HARMONICS_READOUT_ORDERS],
+        gain_db: READOUT_FLOOR_DB,
+        aliased: vec![],
+    };
+    if !h1.is_finite() || !amp.is_finite() || amp <= 0.0 || h.iter().any(|v| !v.norm().is_finite())
+    {
+        return failed("Non-finite measurement");
+    }
+    if h1 == 0.0 {
+        return failed("No measurable fundamental");
+    }
     let floor = |v: f64| {
         let db = lin_to_db(v / h1);
         if db.is_finite() {
@@ -120,11 +137,16 @@ pub(crate) fn spectrum_point(
         .filter(|a| a.level_db > READOUT_FLOOR_DB)
         .collect();
     aliased.sort_by_key(|a| a.order);
+    let gedlee_gm = gedlee_gm(&signed);
+    if !gedlee_gm.is_finite() || !power.is_finite() {
+        return failed("Non-finite distortion measurement");
+    }
     HarmonicsReadoutPoint {
+        failure: None,
         input_dbfs: level_db,
         freq_hz: freq,
         thd_db: floor(power.sqrt()),
-        gedlee_gm: gedlee_gm(&signed),
+        gedlee_gm,
         harmonics_db: std::array::from_fn(|i| {
             if below_nyquist[i + 2] {
                 floor(h[i + 2].norm())
@@ -257,4 +279,20 @@ fn gedlee_gm(h: &[f64; READOUT_LEN]) -> f64 {
         sum += if i % 2 == 1 { 4.0 } else { 2.0 } * f(x);
     }
     (sum * dx / 3.0).sqrt()
+}
+
+#[test]
+fn a_missing_fundamental_is_not_zero_distortion() {
+    let mut h = [crate::Complex64::default(); READOUT_LEN];
+    for value in [0.0, f64::NAN, f64::INFINITY] {
+        h[1].re = value;
+        let p = spectrum_point(0., 1000., 1., &h, &[], 48_000.);
+        assert!(p.failure.is_some());
+        assert!(p.gedlee_gm.is_finite());
+        assert!(p.gain_db.is_finite());
+    }
+    h[1].re = 1.;
+    let p = spectrum_point(0., 1000., 1., &h, &[], 48_000.);
+    assert_eq!(p.failure, None);
+    assert_eq!(p.gedlee_gm, 0.);
 }

@@ -95,7 +95,7 @@ it("puts a passive pot before the load when only tape plays", () => {
   expect(placementProblem(pathOf(tape).devices, at("tape"))).toMatch(/preamp or power amp/);
 });
 
-it("ignores the playing model: mixed Circuit and Approximation sum alike", () => {
+it("ignores the playing model: mixed Physical and Parametric models sum alike", () => {
   const mixed: HarmonicsConfig = {
     ...twoPre,
     devices: twoPre.devices.map((d) => d.id === "first_preamp" && d.kind === "amplifier" ? { ...d, active_model: "approximation" } : d),
@@ -219,7 +219,7 @@ it("covers every placement of every built-in system without double counting", ()
 });
 
 it("rejects moves the wiring cannot play, and re-checks inside a queued edit", () => {
-  // A line stage coupled to a regulated triode amp shares its solver: different rates only work with the knob between them.
+  // At unity drive and trim this pair shares a solver unless the knob separates them.
   const pre = pathOf(cfg("tube_pre_ss_power")).devices[0] as Amplifier;
   const amp = pathOf(cfg("set_amp")).devices[0] as Amplifier;
   const model = amp.circuit!.model;
@@ -229,7 +229,7 @@ it("rejects moves the wiring cannot play, and re-checks inside a queued edit", (
     ...pathOf(cfg("set_amp")),
     devices: [
       { ...pre, circuit: { ...pre.circuit, model: { ...preModel, follower: undefined, supply: { kind: "regulated" } as never, load: { kind: "resistor", ohm: 100_000 } as never } } },
-      { ...amp, circuit: { ...amp.circuit!, model: { ...model, supply: { kind: "regulated" } as never }, solver_rate: "high" } },
+      { ...amp, input_gain_db: 0, trim_db: 0, circuit: { ...amp.circuit!, model: { ...model, supply: { kind: "regulated" } as never }, solver_rate: "high" } },
     ],
   };
   const there = configFromPath(coupled, withVolumePosition(cfg("set_amp"), at("power")));

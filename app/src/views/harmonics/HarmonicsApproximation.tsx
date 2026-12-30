@@ -10,9 +10,8 @@ import { CurveEditor } from "./HarmonicsCurveEditor";
 import { DynamicsEditor } from "./HarmonicsDynamicsEditor";
 import type { LayerEdit } from "./HarmonicsEdit";
 import { ExactValues, type ExactGroup } from "./HarmonicsExactSettings";
-import { LayerExplain } from "./HarmonicsExplain";
 import { FluxEditor } from "./HarmonicsFluxEditor";
-import { fmtCircuitResistor, OutputNetworkFields, OutputStageExplain } from "./HarmonicsOutputStage";
+import { fmtCircuitResistor, OutputNetworkFields } from "./HarmonicsOutputStage";
 import { HarmonicsPicker, pickerMatches } from "./HarmonicsPickers";
 import { HarmonicsPpSupply } from "./HarmonicsPpSupply";
 import { HysteresisEditor } from "./HarmonicsTapeEditor";
@@ -31,10 +30,11 @@ export const editedFromFit = (approximation: Approximation | undefined) =>
   !!approximation?.circuit_fit?.edited || !!approximation?.circuit_fit?.limitations.includes(EDITED_FROM_FIT);
 
 /** Hover text for the across-volume check the fitter runs at 1 kHz. */
-export const VOLUME_CHECK_HINT = "The fitter checks the approximation at 1 kHz across the volume: the level within 0.5 dB and H2 to H5 within 1 dB of the circuit.";
+export const VOLUME_CHECK_HINT = "The fitter checks the model at 1 kHz across the volume: the level within 0.5 dB and H2 to H5 within 1 dB of the circuit.";
 
 /** The fitter's across-volume result shown in the app: the clean range (up to nominal level or the clip). */
 export function volumeChecks(fit: NonNullable<Approximation["circuit_fit"]>): { label: string; ok: boolean; hint: string; detail?: string }[] {
+  if (fit.source_hash.startsWith("quick-v1-")) return [];
   const checks = [{ label: "Clean range", ok: !!fit.across_volume_clean, hint: "From 30 dB down up to nominal level, or the clip if it comes first." }];
   return checks.map((c) => (c.ok ? c : { ...c, detail: rangeNote(fit, c.label) }));
 }
@@ -50,7 +50,7 @@ export function ApproximationPicker({ presets, blocked, onPick, onCancel }: {
   onPick: (layer: HarmonicsLayer) => void;
   onCancel: () => void;
 }) {
-  return <HarmonicsPicker title="Start from a stock approximation" searchLabel="Search stock approximations" onCancel={onCancel}>
+  return <HarmonicsPicker title="Start from a stock parametric model" searchLabel="Search stock parametric models" onCancel={onCancel}>
     {(query) => {
       const matches = presets.filter((preset) => pickerMatches(query, preset.name));
       return matches.length ? matches.map((preset) => {
@@ -58,7 +58,7 @@ export function ApproximationPicker({ presets, blocked, onPick, onCancel }: {
         const reason = blocked?.(layer);
         return <button type="button" className="harm-system" key={preset.id} data-approximation-part={preset.id}
           disabled={!!reason} title={reason} onClick={() => onPick(layer)}>{preset.name}</button>;
-      }) : <p className="stage-note">No matching approximations.</p>;
+      }) : <p className="stage-note">No matching parametric models.</p>;
     }}
   </HarmonicsPicker>;
 }
@@ -89,32 +89,40 @@ export function ApproximationHeader({ device, approximation, hasCircuit, into, f
   presets: readonly HarmonicsPreset[];
 }) {
   const fit = approximation.circuit_fit;
+  const pending = !!device && controller.pendingDevice === device;
   const source = device ? controller.sources?.[device] : undefined;
   const stale = fitStale(controller, device, approximation);
   const edited = editedFromFit(approximation);
   const first = approximation.layers[0];
   const stock = first && layerPresetId(first) ? presets.find((p) => p.id === layerPresetId(first)) : undefined;
-  const origin = fit
-    ? stale ? staleOrigin(fit.load_name, fitLoad) : hasCircuit ? `Fitted from this device's circuit into ${into}` : "Fitted from a circuit"
-    : stock ? `Stock approximation: ${stock.name}` : first?.kind === "hysteresis" ? "Tape model" : "Built by hand";
+  const quick = fit?.source_hash.startsWith("quick-v1-");
+  const origin = quick
+    ? `Quick fit into ${fit?.load_name ?? "the measured load"}. Import again to fit a different load.`
+    : fit ? stale ? staleOrigin(fit.load_name, fitLoad) : hasCircuit ? `Fitted from this device's circuit into ${into}` : "Fitted from a circuit"
+    : stock ? `Stock parametric model: ${stock.name}` : first?.kind === "hysteresis" ? "Tape model" : "Built by hand";
   return (
     <div className="approx-head">
-      <div className="approx-source">
-        <h3>Approximation</h3>
-        <span className="approx-origin">{origin}</span>
-        {edited && <span className="tag mod" title="Hand edits replace the fitted values; Refit measures the circuit again.">Edited from the fit</span>}
+      {!pending && <div className="approx-source">
+        <h3 title={origin} className={stale ? "warn-t" : undefined}>
+          {stale ? "Refit needed" : quick ? "Quick fit" : fit ? "Circuit fit" : origin}
+        </h3>
+        {edited && <span className="tag mod" title="Hand edits replace the fitted values; Refit measures the circuit again.">Edited</span>}
         {!fit && stock && first && layerModified(first, presets) && <span className="tag mod">Modified</span>}
-      </div>
-      {fit && <dl className={"approx-facts" + (stale ? " stale" : "")}>
+      </div>}
+      {!pending && fit && !quick && <details className="harm-advanced">
+        <summary>Fit details</summary>
+        <p className="stage-note">{origin}</p>
+        <dl className={"approx-facts" + (stale ? " stale" : "")}>
         {fit.accuracy && <div><dt>Accuracy</dt><dd><CircuitFitAccuracy fit={fit} source={source} /></dd></div>}
         {volumeChecks(fit).map((c) => (
           <div key={c.label} title={fitRowTitle(`${VOLUME_CHECK_HINT} ${c.hint}`, stale)}>
             <dt>{c.label}</dt><dd>{c.detail ?? "Within target"}</dd>
           </div>
         ))}
-      </dl>}
+        </dl>
+      </details>}
       {hasCircuit && device && <CircuitFitControls device={device} approximation={approximation} controller={controller} disabled={disabled}
-        isolated={isolated} label={fit ? "Refit from circuit" : "Fit from circuit"} />}
+        isolated={isolated} label={fit ? "Refit" : "Fit from circuit"} />}
     </div>
   );
 }
@@ -132,7 +140,7 @@ function corePreset(presets: readonly HarmonicsPreset[], layers: readonly Harmon
  * The approximation as one model: its parts side by side in columns (the
  * curve, against frequency, under load, the clip, the output network, the
  * transformer core and the push-pull supply when present), their exact
- * values below in the same order, then what it does to a sine.
+ * values below in the same order.
  */
 export function HarmonicsApproximation({ approximation, os, setOs, dcBlock, presets, disabled, set, end, header }: {
   approximation: Approximation;
@@ -241,9 +249,8 @@ export function HarmonicsApproximation({ approximation, os, setOs, dcBlock, pres
         onClick={() => set((bank) => ({ ...bank, pp_supply: newPpSupply() }))}><Plus /> Push-pull supply</button>}
     </div>
   );
-  const explained = layers.flatMap((layer, index) => layer.kind === "flux" && curves.length ? [] : [{ layer, index }]);
   return (
-    <div role="group" aria-label="Approximation" className="approx">
+    <div role="group" aria-label="Parametric" className="approx">
       {header}
       <div className="approx-parts">
         {parts.map((part) => (
@@ -260,9 +267,6 @@ export function HarmonicsApproximation({ approximation, os, setOs, dcBlock, pres
       {adds}
       <div className="approx-foot">
         <ExactValues groups={groups} disabled={disabled} />
-        {explained.map(({ layer, index }) => <LayerExplain key={index} layer={layer} stage={stage}
-          summary={several ? `What curve ${curves.findIndex((c) => c.index === index) + 1} does to a sine` : undefined} />)}
-        {os && <OutputStageExplain />}
       </div>
     </div>
   );

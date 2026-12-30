@@ -180,7 +180,7 @@ impl StageOverlap {
     pub(super) fn start(
         &mut self,
         channels: &LanePool,
-        input_hp: &mut InputHighPassSnapshot,
+        input_hp: &mut [InputHighPassSnapshot],
         frames: usize,
         volume: f64,
         tap: bool,
@@ -190,25 +190,23 @@ impl StageOverlap {
             return;
         };
         let padding = frames.min(self.padding);
-        for (lane, ring) in jobs.iter_mut().zip(&self.ring) {
+        for (c, (lane, ring)) in jobs.iter_mut().zip(&self.ring).enumerate() {
             let job = lane.get_mut().expect("a ready pipeline holds every job");
             read_queued(ring, self.pos, padding, &mut job.signal[..frames]);
             job.frames = frames;
             job.padding = padding;
             job.volume = volume;
             job.tail.tap = tap;
-            if let (Some(harm), Some(level)) = (&mut job.tail.harmonics, cap) {
-                harm.set_class_ab_work_cap(level);
+            if let Some(harm) = &mut job.tail.harmonics {
+                input_hp[c].capture(harm);
+                if let Some(level) = cap {
+                    harm.set_class_ab_work_cap(level);
+                }
             }
             job.timing = None;
         }
-        self.right_submitted = padding < frames && channels.is_idle(0) && {
-            let right = jobs[1].get_mut().expect("a ready pipeline holds every job");
-            if let Some(harmonics) = &right.tail.harmonics {
-                input_hp.capture(harmonics);
-            }
-            channels.submit(0, &mut jobs[1])
-        };
+        self.right_submitted =
+            padding < frames && channels.is_idle(0) && channels.submit(0, &mut jobs[1]);
     }
 
     pub(super) fn run_local(&mut self, channels: &LanePool, frames: usize) {

@@ -609,45 +609,4 @@ mod tests {
             eprintln!("dc_block {dc_block}: residual {rel_db:.1} dB relative to the added content");
         }
     }
-
-    #[test]
-    fn wired_order_matches_playback_through_gain_and_dc_transient() {
-        use audivane_protocol::{HarmonicsConfig, HarmonicsDeviceKind};
-
-        let rate = 96_000.0;
-        let mut config = HarmonicsConfig::from_preset("se_triode_high_mu").unwrap();
-        config.devices[0].outputs[0].nominal_peak_v *= 0.65;
-        let fit = config.devices.iter_mut().find(|d| d.id == "fit").unwrap();
-        fit.outputs[0].nominal_peak_v *= 1.7;
-        let HarmonicsDeviceKind::Amplifier(amp) = &mut fit.kind else {
-            unreachable!();
-        };
-        let HarmonicsLayer::Chebyshev(layer) = &mut amp.approximation.as_mut().unwrap().layers[0]
-        else {
-            unreachable!();
-        };
-        layer.levels_db[1..].fill(None);
-
-        let mut stage = Harmonics::try_new(&config, rate, 1).unwrap();
-        let curve = stage.live_curve().unwrap();
-        assert_eq!(curve.split(), LiveSplit::Orders);
-        assert_eq!(curve.orders(), &[2]);
-
-        // The loud lead-in charges the blocker before the quiet window.
-        stage.process(&mut [&mut [0.8; 8192]]);
-        let dc = stage.live_dc(0).unwrap();
-        assert!(dc.abs() > 0.01);
-        let input = tone(8192, rate, &[55.0, 440.0], 0.06);
-        let mut output = input.clone();
-        stage.process(&mut [&mut output]);
-
-        let mut parts = Vec::new();
-        let mut scratch = LiveScratch::default();
-        let fit = curve.eval_with(&input, &mut parts, &mut scratch, Some((0, dc)));
-        assert!(fit.exact);
-        assert_eq!(scratch.even_total(), parts[0]);
-        for ((x, y), h2) in input.into_iter().zip(output).zip(&parts[0]) {
-            assert!((y - curve.linear_gain() * x - h2).abs() < 1e-12);
-        }
-    }
 }

@@ -127,8 +127,6 @@ pub enum KeyEvent {
     Released(KeyAction),
 }
 
-// ------------------------------------------------------------------ repeat
-
 /// First repeat after this long held, then every `REPEAT_EVERY`.
 pub const REPEAT_DELAY: Duration = Duration::from_millis(400);
 pub const REPEAT_EVERY: Duration = Duration::from_millis(90);
@@ -229,8 +227,6 @@ pub fn spawn_repeater(
         .expect("spawn the volume-keys thread");
     tx
 }
-
-// ------------------------------------------------------------------ elsewhere
 
 /// No GlobalShortcuts portal outside Linux: on Windows the keys are global
 /// hotkeys through Tauri's global-shortcut plugin (`app/keys.rs`).

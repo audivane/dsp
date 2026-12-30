@@ -1,6 +1,7 @@
 //! Pitch and varispeed playback commands.
 
 use super::*;
+use audivane_protocol::ipc::{TUNING_TONAL_SECONDS, TuningState, TuningStatus};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum PitchQualityArg {
@@ -20,7 +21,10 @@ impl From<PitchQualityArg> for PitchQuality {
 }
 
 #[derive(Args, Debug)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct PitchArgs {
+    #[command(subcommand)]
+    pub action: Option<PitchAction>,
     /// Pitch shift in cents (-1200..=1200).
     #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["semitones", "reference_hz", "target_hz", "off"])]
     pub cents: Option<f64>,
@@ -36,9 +40,28 @@ pub struct PitchArgs {
     /// Quality preset.
     #[arg(long, value_enum)]
     pub quality: Option<PitchQualityArg>,
+    /// Keep the formants (a voice's character) in place while the pitch
+    /// moves; costs some CPU. Kept until `--no-preserve-formants`.
+    #[arg(long, conflicts_with = "no_preserve_formants")]
+    pub preserve_formants: bool,
+    /// Let the formants move with the pitch again (the default).
+    #[arg(long)]
+    pub no_preserve_formants: bool,
     /// Turn pitch shifting off (reset to 0 cents).
     #[arg(long)]
     pub off: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PitchAction {
+    /// Scan the playing source's tuning against A = 440 Hz and print it
+    /// (about 8 to 20 seconds of music). Nothing is applied.
+    Detect {
+        /// Start the scan and return without waiting (read it later in
+        /// `ctl status --json`, `tuning`).
+        #[arg(long)]
+        no_wait: bool,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -167,6 +190,11 @@ pub(crate) fn describe_pitch(p: &PitchConfig) -> String {
         PitchQuality::High => "high",
         PitchQuality::Max => "max",
     };
+    let quality = if p.preserve_formants {
+        format!("{quality}, formants kept")
+    } else {
+        quality.to_string()
+    };
     let cents = p.effective_cents();
     if let (Some(r), Some(t)) = (p.reference_hz, p.target_hz) {
         format!("pitch {cents:+.2} cents ({r} -> {t} Hz, {quality})")
@@ -177,13 +205,79 @@ pub(crate) fn describe_pitch(p: &PitchConfig) -> String {
     }
 }
 
+pub(crate) fn format_tuning(t: &TuningStatus) -> String {
+    let progress = format!(
+        "{:.1} of {TUNING_TONAL_SECONDS:.0} tonal seconds in {:.1} s",
+        t.seconds, t.source_seconds
+    );
+    match (t.state, t.cents) {
+        (TuningState::Listening, _) => format!("listening ({progress})"),
+        (TuningState::Found, Some(cents)) => {
+            let a = 440.0 * 2f64.powf(cents / 1200.0);
+            format!(
+                "A = {a:.2} Hz ({cents:+.2} cents, confidence {:.2}); to play it at 440: \
+                 ctl pitch --reference-hz {a:.2} --target-hz 440",
+                t.confidence
+            )
+        }
+        (TuningState::Found | TuningState::Unclear, _) => format!(
+            "unclear (confidence {:.2}, {progress}): too little steady pitched music, \
+             competing tunings, or a tuning near a quarter tone",
+            t.confidence
+        ),
+        (TuningState::Stale, _) => {
+            "stale: the source reset, changed or went quiet since; run `ctl pitch detect` again"
+                .to_string()
+        }
+    }
+}
+
+fn detect_tuning(client: &mut Client, no_wait: bool, json: bool) -> CtlResult<i32> {
+    let scan: u64 = serde_json::from_value(client.call(Call::DetectTuning)?)?;
+    let started = std::time::Instant::now();
+    let mut last = String::new();
+    loop {
+        let st: Status = serde_json::from_value(client.call(Call::Status)?)?;
+        let tuning = st.tuning.filter(|t| t.scan == scan);
+        let done = no_wait
+            || tuning
+                .as_ref()
+                .is_some_and(|t| t.state != TuningState::Listening)
+            || started.elapsed() > Duration::from_secs(120);
+        if done {
+            if json {
+                print_json(&serde_json::to_value(&tuning)?)?;
+            } else {
+                match &tuning {
+                    Some(t) => println!("tuning: {}", format_tuning(t)),
+                    None => println!("tuning: scan {scan} started"),
+                }
+            }
+            let found = tuning.is_some_and(|t| t.state == TuningState::Found);
+            return Ok(if found || no_wait { 0 } else { 1 });
+        }
+        if !json && std::io::stderr().is_terminal() {
+            let line = tuning.as_ref().map(format_tuning).unwrap_or_default();
+            if line != last {
+                eprintln!("tuning: {line}");
+                last = line;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 pub(crate) fn pitch(client: &mut Client, args: PitchArgs, json: bool) -> CtlResult<i32> {
+    if let Some(PitchAction::Detect { no_wait }) = args.action {
+        return detect_tuning(client, no_wait, json);
+    }
     let cfg: EngineConfig = serde_json::from_value(client.call(Call::GetConfig)?)?;
     let mut pitch = cfg.chain.pitch;
     let mut changed = false;
     if args.off {
         pitch = PitchConfig {
             quality: pitch.quality,
+            preserve_formants: pitch.preserve_formants,
             ..Default::default()
         };
         changed = true;
@@ -211,6 +305,10 @@ pub(crate) fn pitch(client: &mut Client, args: PitchArgs, json: bool) -> CtlResu
     }
     if let Some(quality) = args.quality {
         pitch.quality = quality.into();
+        changed = true;
+    }
+    if args.preserve_formants || args.no_preserve_formants {
+        pitch.preserve_formants = args.preserve_formants;
         changed = true;
     }
     if changed {

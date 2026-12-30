@@ -70,7 +70,7 @@ impl HysteresisCore {
     /// Calibrate a hysteresis layer at `output_rate` (validated; off the audio
     /// thread). Always validates and solves the drive at `amount = 1`, even
     /// when `config.amount == 0`, so unreachable targets fail at build time.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn try_new(
         config: &HysteresisConfig,
         output_rate: f64,
@@ -78,7 +78,7 @@ impl HysteresisCore {
         Self::try_new_scaled(config, output_rate, 1.0).map(|(c, _)| c)
     }
 
-    /// [`Self::try_new`] with the solved drive times `scale`, capped where
+    /// `try_new` with the solved drive times `scale`, capped where
     /// the loop stops integrating stably; returns the scale used. Probed at
     /// that drive, so its bound holds for every input within full scale
     /// there (and, through a gain `r <= 1` in front and `1/r` after with
@@ -132,6 +132,7 @@ impl HysteresisCore {
             at.d_max = core.d_max;
             Ok(path_probe(&at, probe_rate))
         };
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let (probed, lin) = std::thread::scope(|s| {
             let lin = s.spawn(linear);
             let probed = probe();
@@ -141,6 +142,10 @@ impl HysteresisCore {
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
             )
         });
+        // The browser build has no threads: both on this one, the probe
+        // first as above.
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let (probed, lin) = (probe(), linear());
         let ((p_max, xp_max), (y_lin, q_lin)) = (probed?, lin?);
         // Or, where tighter, the path's certified bound from the residual's
         // clamp: the blocker's estimate is a convex mix of past residuals,

@@ -137,6 +137,10 @@ pub const PP_OUTPUT_TRANSFORMER: PpTransformer = PpTransformer {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct PpPentodeCircuit {
+    /// Each channel has its own supply loaded by that channel alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub dual_mono: bool,
     pub supply: PpSupply,
     pub transformer: PpTransformer,
     /// Shared resistor from B+ to the bypassed screen bus, before the

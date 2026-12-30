@@ -9,3 +9,5 @@
   color: var(--muted); font-size: 12px; white-space: nowrap;
 }
 .preview-playing:hover { color: var(--fg); border-color: var(--line-strong); }
+/* Compact: "Preview at" is a select. */
+.preview-select { height: 28px; font-size: 12.5px; max-width: 100%; }

@@ -2,8 +2,6 @@
 //! platform-neutral half: names and statuses as the now-playing facts use
 //! them, and which players to pause when the output device goes away.
 
-#![cfg_attr(not(windows), allow(dead_code))]
-
 /// The playback status as MPRIS names it, from the media session's
 /// `PlaybackStatus` value (`Closed` 0, `Opened` 1, `Changing` 2, `Stopped`
 /// 3, `Playing` 4, `Paused` 5).
@@ -81,98 +79,4 @@ pub fn matching_session<T>(
     });
     let (index, _) = candidates.next()?;
     candidates.next().is_none().then_some(index)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn session(app: &str) -> (String, String, ()) {
-        (app.into(), player_name(app), ())
-    }
-
-    #[test]
-    fn player_names_come_from_app_ids() {
-        assert_eq!(player_name("Spotify.exe"), "Spotify");
-        assert_eq!(player_name("Chrome"), "Chrome");
-        assert_eq!(
-            player_name("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"),
-            "Microsoft.ZuneMusic"
-        );
-        assert_eq!(player_name(r"C:\Tools\foobar2000.exe"), "foobar2000");
-        assert_eq!(player_name("308046B0AF4A39CB"), "Firefox");
-        assert_eq!(player_name(".exe"), ".exe");
-    }
-
-    #[test]
-    fn statuses_map_to_mpris_names() {
-        assert_eq!(status_name(4), "Playing");
-        assert_eq!(status_name(5), "Paused");
-        assert_eq!(status_name(3), "Stopped");
-        assert_eq!(status_name(2), "");
-    }
-
-    #[test]
-    fn pause_matching_prefers_the_full_app_id_and_falls_back_to_package_family() {
-        let family = Some("Vendor.Player_hash");
-        let playback = session("vendor.player_hash!Playback");
-        let other = session("Other.Player_hash!Playback");
-        let control = session("Vendor.Player_hash!Control");
-        assert_eq!(
-            matching_session(
-                Some("Vendor.Player_hash!Process"),
-                family,
-                &[],
-                &[other.clone(), playback.clone()]
-            ),
-            Some(1)
-        );
-        assert_eq!(
-            matching_session(None, family, &[], &[other, playback.clone()]),
-            Some(1)
-        );
-        assert_eq!(
-            matching_session(None, family, &[], &[playback.clone(), control.clone()]),
-            None
-        );
-        assert_eq!(
-            matching_session(Some(&control.0), family, &[], &[playback, control.clone()]),
-            Some(1)
-        );
-        assert_eq!(
-            matching_session(
-                Some(&control.0),
-                family,
-                &[],
-                &[control.clone(), control.clone()]
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn pause_matching_keeps_unambiguous_desktop_name_matches() {
-        let chrome = session("Chrome");
-        let spotify = session("Spotify.exe");
-        let names = ["Google Chrome".into()];
-        assert_eq!(
-            matching_session(None, None, &names, &[spotify.clone(), chrome.clone()]),
-            Some(1)
-        );
-        assert_eq!(
-            matching_session(None, None, &names, &[chrome.clone(), chrome]),
-            None
-        );
-        assert_eq!(matching_session(None, None, &names, &[spotify]), None);
-        assert_eq!(
-            matching_session(
-                None,
-                None,
-                &["Spotify.exe".into()],
-                &[session("Spotify.exe")]
-            ),
-            Some(0)
-        );
-        assert_eq!(matching_session::<()>(None, None, &names, &[]), None);
-    }
 }

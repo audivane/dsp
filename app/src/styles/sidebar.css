@@ -1,4 +1,3 @@
-/* ---------- sidebar ---------- */
 .side {
   grid-area: side;
   background: var(--panel);
@@ -14,7 +13,7 @@
 .nav-item.active { background: var(--accent-soft); }
 .nav-main {
   flex: 1; min-width: 0; text-align: left; border: 0; background: transparent; padding: 6px; border-radius: 6px;
-  display: flex; flex-direction: column;
+  display: flex; flex-direction: column; justify-content: center; min-height: 34px;
 }
 .nav-name { font-weight: 500; }
 .nav-item.active .nav-name { color: var(--accent); }

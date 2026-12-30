@@ -27,11 +27,8 @@ pub(crate) struct ClipState {
 
 pub(crate) type AmpClips = Arc<Mutex<ClipState>>;
 
-type Job = (u64, [Option<HarmonicsConfig>; 2]);
+type Job = (u64, u32, [Option<HarmonicsConfig>; 2]);
 
-/// The rate the clip is measured at: the point on the knob barely moves
-/// with the rate.
-const RATE: f64 = 48_000.0;
 /// Results remembered at most (then forgotten all at once).
 const KEEP: usize = 64;
 
@@ -40,7 +37,7 @@ const KEEP: usize = 64;
 pub(crate) struct AmpClipProber {
     tx: Option<mpsc::Sender<Job>>,
     clips: AmpClips,
-    last: [Option<HarmonicsConfig>; 2],
+    last: (u32, [Option<HarmonicsConfig>; 2]),
 }
 
 impl AmpClipProber {
@@ -56,22 +53,23 @@ impl AmpClipProber {
         Self {
             tx: spawned.ok().map(|_| tx),
             clips,
-            last: [None, None],
+            last: (0, [None, None]),
         }
     }
 
     /// Measure the clip of `cfg`'s playing sides (chain A, and chain B with
     /// A/B on) when they changed. Never blocks.
-    pub(crate) fn request(&mut self, cfg: &EngineConfig) {
+    pub(crate) fn request(&mut self, cfg: &EngineConfig, rate: u32) {
         // With the volume after the path the amp runs at a fixed drive: it
         // has no clip point on the volume.
         let side = |h: Option<&HarmonicsConfig>| {
-            h.filter(|h| cfg.dsp_enabled && h.is_active() && h.volume_inside())
+            h.filter(|h| rate > 0 && cfg.dsp_enabled && h.is_active() && h.volume_inside())
                 .map(|h| {
                     // The clip point on the knob does not depend on the level
                     // built at or on protection: one result for all of them.
                     let mut h = h.clone();
                     h.volume_db = None;
+                    h.post_gain_db = 0.0;
                     h.amp_protection = AmpProtection::Off;
                     h
                 })
@@ -92,10 +90,10 @@ impl AmpClipProber {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .gives_back = gives_back;
-        if sides == self.last {
+        if rate == self.last.0 && sides == self.last.1 {
             return;
         }
-        self.last = sides.clone();
+        self.last = (rate, sides.clone());
         // The old sides' points go at once; a result still being measured
         // for them is dropped when it lands.
         let wanted = {
@@ -105,7 +103,7 @@ impl AmpClipProber {
             state.wanted
         };
         if let Some(tx) = &self.tx {
-            let _ = tx.send((wanted, sides));
+            let _ = tx.send((wanted, rate, sides));
         }
     }
 }
@@ -136,17 +134,19 @@ fn publish(clips: &AmpClips, job: u64, out: [Option<f64>; 2]) -> bool {
 }
 
 fn run(rx: &mpsc::Receiver<Job>, clips: &AmpClips) {
-    let mut known: HashMap<String, Option<f64>> = HashMap::new();
-    while let Ok((mut job, mut sides)) = rx.recv() {
+    let mut known: HashMap<(u32, usize, String), Option<f64>> = HashMap::new();
+    while let Ok((mut job, mut rate, mut sides)) = rx.recv() {
         // Only the newest request counts.
         while let Ok(newer) = rx.try_recv() {
-            (job, sides) = newer;
+            (job, rate, sides) = newer;
         }
         // Until measured, a side shows no marker.
         let mut out = [None, None];
-        let keys = sides
-            .each_ref()
-            .map(|s| s.as_ref().and_then(|h| serde_json::to_string(h).ok()));
+        let keys = sides.each_ref().map(|s| {
+            let h = s.as_ref()?;
+            let channels = h.devices.first()?.channels.count.min(2) as usize;
+            Some((rate, channels, serde_json::to_string(h).ok()?))
+        });
         for k in 0..2 {
             out[k] = keys[k]
                 .as_ref()
@@ -162,14 +162,18 @@ fn run(rx: &mpsc::Receiver<Job>, clips: &AmpClips) {
             if known.contains_key(key) {
                 continue;
             }
-            let clip = Harmonics::try_new(h, RATE, 1)
+            let clip = Harmonics::try_new(h, f64::from(rate), key.1)
                 .ok()
                 .and_then(|stage| stage.measure_amp_clip_db());
             if known.len() >= KEEP {
                 known.clear();
             }
             known.insert(key.clone(), clip);
-            out[k] = clip;
+            for (side, result) in keys.iter().zip(&mut out) {
+                if side.as_ref() == Some(key) {
+                    *result = clip;
+                }
+            }
             if !publish(clips, job, out) {
                 break;
             }
@@ -199,7 +203,7 @@ mod tests {
         let mut prober = AmpClipProber {
             tx: None,
             clips: Arc::clone(&clips),
-            last: [None, None],
+            last: (0, [None, None]),
         };
         let mut cfg = EngineConfig::default();
         let mut h = audivane_protocol::harmonics_system("set_amp")
@@ -219,8 +223,42 @@ mod tests {
         ] {
             h.volume_position = position.clone();
             cfg.chain.harmonics = Some(h.clone());
-            prober.request(&cfg);
+            prober.request(&cfg, 48_000);
             assert_eq!(clips.lock().unwrap().gives_back, gives_back, "{position:?}");
         }
+    }
+
+    #[test]
+    fn rate_change_replaces_the_marker_but_compensation_keeps_it() {
+        let clips = AmpClips::default();
+        let (tx, rx) = mpsc::channel();
+        let mut prober = AmpClipProber {
+            tx: Some(tx),
+            clips: Arc::clone(&clips),
+            last: (0, [None, None]),
+        };
+        let mut cfg = EngineConfig {
+            dsp_enabled: true,
+            ..Default::default()
+        };
+        let mut h = audivane_protocol::harmonics_system("tube_pre_ss_power")
+            .unwrap()
+            .to_config();
+        h.enabled = true;
+        cfg.chain.harmonics = Some(h);
+        prober.request(&cfg, 44_100);
+        let (old, rate, _) = rx.try_recv().unwrap();
+        assert_eq!(rate, 44_100);
+        assert!(publish(&clips, old, [Some(-4.0), None]));
+        cfg.chain.harmonics.as_mut().unwrap().post_gain_db = -3.0;
+        prober.request(&cfg, 44_100);
+        assert!(rx.try_recv().is_err());
+        prober.request(&cfg, 48_000);
+        assert_eq!(clips.lock().unwrap().clips, [None, None]);
+        assert!(!publish(&clips, old, [Some(-4.0), None]));
+        drop(prober);
+        run(&rx, &clips);
+        let db = clips.lock().unwrap().clips[0].unwrap();
+        assert!((db - 0.015).abs() < 0.03, "stereo Class AB: {db}");
     }
 }

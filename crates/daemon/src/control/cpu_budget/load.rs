@@ -131,11 +131,48 @@ pub struct Worst {
     /// upsampler, in an output compare its own quantizer, and its filter
     /// matrix.
     pub load_b: Option<f64>,
-    /// The filter matrices' share of [`Self::load`] (both sides, with the
+    /// Inline packet reservation, already included in the busiest thread.
+    pub load_codec: f64,
+    /// The speaker's inline FIRs and model, included in `load_conv`.
+    pub load_speaker: f64,
+    /// The speaker and filter matrices' share of [`Self::load`] (both sides, with the
     /// EQ before them, [`room_convolution_load`]); 0 without one.
     pub load_conv: f64,
+    /// The tunable cascades' share of [`Self::load`] (both sides,
+    /// [`advisory_upsampler`]): shown, never a reason to refuse or step
+    /// down ([`Self::binding_load`]); 0 without one.
+    pub load_advisory: f64,
+    /// Side B's part of [`Self::load_advisory`] (0 without A/B or when
+    /// side B is not a tunable cascade).
+    pub load_b_advisory: f64,
     /// Largest contribution to the admission estimate, before Harmonics.
     pub(crate) dominant_stage: Option<(audivane_protocol::ipc::CpuStage, f64)>,
+}
+
+impl Worst {
+    /// What admission holds to [`super::RT_BUDGET`]: [`Self::load`]
+    /// without the tunable cascades' estimate. Owner rule (F5 design note,
+    /// "Owner decisions", Dec 14): a list that runs in real time runs; only
+    /// real overload (dropouts, the overload fallback) stops it.
+    pub fn binding_load(&self) -> f64 {
+        (self.load - self.load_advisory).max(0.0)
+    }
+
+    /// Side B's share of [`Self::binding_load`]: [`Self::load_b`] without
+    /// its tunable cascade's estimate.
+    pub fn binding_b(&self) -> Option<f64> {
+        self.load_b.map(|b| (b - self.load_b_advisory).max(0.0))
+    }
+}
+
+/// Whether `up`'s price is advisory ([`Worst::load_advisory`]): a tunable
+/// cascade that is not one of the cascade presets (those run, and are
+/// priced, as the preset).
+pub fn advisory_upsampler(up: &UpsamplerConfig) -> bool {
+    up.target != RateTarget::Off
+        && design::Named::of(up).is_ok_and(
+            |n| matches!(&n.design, FilterDesign::TunableCascade(t) if t.legacy().is_none()),
+        )
 }
 
 /// Taps of the WAV at `path` once resampled to `rate`, from its header
@@ -262,4 +299,43 @@ pub fn binaural_load(
         callback,
         design::budget::engine_block(max_block),
     )
+}
+
+/// Charge each pipeline for the maximum number of packet completions
+/// in one callback. A packet can be almost full at the start of the period.
+/// This is a scheduling allowance, not a CPU benchmark.
+pub(super) fn codec_load(callback: CallbackPeriod, kind: audivane_protocol::LiveCodec) -> f64 {
+    let Some(packet) = kind.packet_frames() else {
+        // The worker receives 256-frame blocks. Reserve time for queue
+        // copies inline, leaving encoding on its own thread.
+        let share = if kind.worker_id().is_some() {
+            0.025
+        } else {
+            0.005
+        };
+        return share * callback.linear_factor();
+    };
+    let reserve = 1.0 / 8.0;
+    reserve * packet as f64 * callback.partitions(packet) as f64 / callback.deadline_input_frames
+}
+
+/// The speaker runs both channels inline before the upsampler. Reserve the
+/// largest live export even before a profile is loaded, so admission, rate
+/// plans and the realized swap all use the same price without reading JSON
+/// in the pricing loop. Each FIR has a 64-tap direct head and a partitioned
+/// tail. The two modal passes and envelopes run once per input sample.
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn speaker_load(rates: &KernelRates, callback: CallbackPeriod) -> f64 {
+    use audivane_dsp_core::coupled_fit::MAX_LIVE_ROOM_TAPS;
+    const RATE: u32 = 48_000;
+    const HEAD: usize = 64;
+    let linear = f64::from(RATE) * callback.linear_factor();
+    let fir = |taps: usize| {
+        HEAD as f64 * linear / rates.dot_rate(HEAD * size_of::<f64>())
+            + design::budget::convolution_secs_for_period(rates, taps - HEAD, RATE, callback, HEAD)
+    };
+    // Three quiet FIRs, one crossover, two room paths. Approximate scalar
+    // work in dot-equivalent terms for five modes, two passes and features.
+    let modal = 512.0 * linear / rates.reference_rate();
+    CHANNELS as f64 * (3.0 * fir(16_512) + fir(16_384) + 2.0 * fir(MAX_LIVE_ROOM_TAPS) + modal)
 }

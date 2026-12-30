@@ -1,6 +1,7 @@
-//! One admission policy for the circuit's internal workers: the split
-//! chassis's exchange ([`super::chassis`]) and the line worker
-//! ([`super::line_worker`]). Both take worker 0 of the chain's
+//! One admission policy for the Harmonics stage's internal workers: the
+//! split chassis's exchange ([`super::chassis`]), the line worker
+//! ([`super::line_worker`]) and a fitted chassis's right channel
+//! (`crate::harmonics::chassis`). All take worker 0 of the chain's
 //! [`LanePool`], the slot an A/B pair's sides and the channel lanes
 //! contend for.
 //!
@@ -60,7 +61,7 @@ pub(super) struct Waits {
 
 /// One internal worker's admission state.
 #[derive(Clone, Debug)]
-pub(super) struct Admission {
+pub(in crate::harmonics) struct Admission {
     cooldown: usize,
     retry_blocks: usize,
     stable_blocks: usize,
@@ -85,7 +86,7 @@ impl Admission {
     /// Whether a callback of `frames` may hand `lane` to worker 0 of
     /// `pool` now. A refusal past the length check records an inline
     /// fallback.
-    pub(super) fn admit<W: LaneWork + 'static>(
+    pub(in crate::harmonics) fn admit<W: LaneWork + 'static>(
         &mut self,
         pool: &LanePool,
         lane: &Lane<W>,
@@ -124,17 +125,17 @@ impl Admission {
 
     /// The longest wait for a one-shot job, from its submission, in a
     /// callback lasting `period`.
-    pub(super) fn job_wait(period: Duration) -> Duration {
+    pub(in crate::harmonics) fn job_wait(period: Duration) -> Duration {
         period.mul_f64(JOB_SHARE)
     }
 
     /// Part or all of the job ran inline.
-    pub(super) fn fell_back(&mut self) {
+    pub(in crate::harmonics) fn fell_back(&mut self) {
         self.outcome = self.outcome.max(FeedbackWork::InlineFallback);
     }
 
     /// The worker stalled: back off.
-    pub(super) fn stalled(&mut self) {
+    pub(in crate::harmonics) fn stalled(&mut self) {
         self.outcome = FeedbackWork::TimedOut;
         self.cooldown = self.retry_blocks;
         self.retry_blocks = (2 * self.retry_blocks).min(MAX_RETRY_BLOCKS);
@@ -143,7 +144,7 @@ impl Admission {
 
     /// The job ended normally. `owed`: the worker still hands its lane
     /// back after the callback moves on.
-    pub(super) fn finished(&mut self, owed: bool) {
+    pub(in crate::harmonics) fn finished(&mut self, owed: bool) {
         self.owed = owed;
         self.stable_blocks = (self.stable_blocks + 1).min(STABLE_BLOCKS);
         if self.stable_blocks == STABLE_BLOCKS {
@@ -151,20 +152,20 @@ impl Admission {
         }
     }
 
-    pub(super) fn take_outcome(&mut self) -> FeedbackWork {
+    pub(in crate::harmonics) fn take_outcome(&mut self) -> FeedbackWork {
         std::mem::take(&mut self.outcome)
     }
 
     /// Run the next callback's job on the worker whatever the backoff
     /// (tests).
     #[cfg(test)]
-    pub(super) fn clear_cooldown(&mut self) {
+    pub(in crate::harmonics) fn clear_cooldown(&mut self) {
         self.cooldown = 0;
     }
 
     /// A stall's backoff is running (tests).
     #[cfg(test)]
-    pub(super) fn backing_off(&self) -> bool {
+    pub(in crate::harmonics) fn backing_off(&self) -> bool {
         self.cooldown > 0
     }
 }

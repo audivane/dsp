@@ -1,0 +1,40 @@
+.in in 100k 0.25
+.out out speaker 1
+Vplus pos 0 dc 16
+Vminus neg 0 dc -16
+Rfb out fb 3k
+Rg fb 0 1k
+Itop pos pt dc 2m
+Ibottom nt neg dc 2m
+J1 dn in nt jfet_n
+J2 dnr fb nt jfet_n
+J3 dp in pt jfet_p
+J4 dpr fb pt jfet_p
+R1 pos dn 1.6k
+R2 pos dnr 1.6k
+R3 neg dp 1.6k
+R4 neg dpr 1.6k
+Q1 bn dn ep small_p
+Q2 bp dp en small_n
+R5 pos ep 220
+R6 neg en 220
+Vbias bn bp dc 1.56
+R7 bn 0 1k
+R8 bp 0 1k
+Q3 pos bn e1 small_n
+Q4 pos bn e2 small_n
+Q5 pos bn e3 small_n
+Q6 pos bn e4 small_n
+Q7 neg bp e5 small_p
+Q8 neg bp e6 small_p
+Q9 neg bp e7 small_p
+Q10 neg bp e8 small_p
+Re1 e1 out 10
+Re2 e2 out 10
+Re3 e3 out 10
+Re4 e4 out 10
+Re5 e5 out 10
+Re6 e6 out 10
+Re7 e7 out 10
+Re8 e8 out 10
+.end

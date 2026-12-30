@@ -3,8 +3,6 @@ use super::CircuitModel;
 use super::check;
 use serde::{Deserialize, Serialize};
 
-// ------------------------------------------------------- class A follower
-
 /// The output devices of a class A follower stage.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]

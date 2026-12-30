@@ -2,51 +2,49 @@
 // custom Bs, custom) and one editor whose rows always show what B is: what
 // plays now, or the changes not applied yet. B as a custom is chain A plus a
 // set of changes (harmonics, the upsampling filter, EQ, tilt, crossfeed,
-// convolution, DC block, pitch, output bits and dither), sent as one merge
+// convolution, pitch, output bits and dither), sent as one merge
 // patch.
 
 import { useEffect, useState } from "react";
-import type { AbConfig, ChainConfig, DitherKind, FilterPreset } from "../../api/types";
-import { COMPARE_STAGE_NAME, comparing, describeB, filterName, stagePatch, type BKind, type CompareMemory, type CompareStage } from "../../lib/ab/abCompare";
-import { chainB } from "../../lib/ab/abPatch";
+import type { AbB, DitherKind, FilterPreset } from "../../api/types";
+import { COMPARE_STAGE_NAME, comparing, describeB, filterName, stagePatch, type BKind, type CompareStage } from "../../lib/ab/abCompare";
+import { LiveEditor } from "./LiveEditors";
+import { canEditSpeaker } from "../../lib/speaker";
+import { codecSummary } from "../../lib/liveCodec";
+import { deepEqual, fileName } from "../../lib/chain";
+import { liveRouteIssue } from "../../lib/ab/liveStages";
 import {
   buildCustom,
   CUSTOM_STAGES,
   EMPTY_SEL,
   everythingOffSel,
   NOS_PRESET,
-  selFromChain,
+  playingSel,
   selIsEmpty,
   stageState,
   type CustomSel,
   type StageTarget,
 } from "../../lib/ab/abCustom";
-import { deepEqual } from "../../lib/chain";
 import { stageSystem, DITHERS, ditherInfo } from "../../lib/effects";
 import { engineLimits } from "../../lib/engineLimits";
 import { FAMILIES, familyPresets, PHASE_LABEL, presetBlockReason, rationalPipelines } from "../../lib/upsampling/filterPresets";
 import { RECOMMENDED_PRESET } from "../../lib/upsampling/filterDesign";
-import type { HarmonicsSystem } from "../../api/types";
+
 import { store, useApp } from "../../store/store";
 import { Seg } from "../../components/Seg";
+import { Hint } from "../../components/Hint";
 
 const NOS_TIP =
   "NOS: no reconstruction filter (sample hold), at the same output rate as A. A real “upsampling off” would play at the source rate and leave the filtering to the DAC, but both sides share one output rate, so it needs the DAC reopened at a new rate, with a gap. NOS is the seamless stand-in.";
 
 const KIND_TAG: Record<BKind, string> = { flat: "Flat", preset: "Preset", stage: "Stage", filter: "Filter", output: "Output", custom: "Custom", patch: "Changed" };
 
-/** Side B as it plays now, as the editor's rows (label kept when it is the user's own). */
-function playingSel(a: ChainConfig, ab: AbConfig | null, systems: readonly HarmonicsSystem[], memory: CompareMemory): CustomSel {
-  if (!ab) return EMPTY_SEL;
-  const sel = selFromChain(a, chainB(ab, a), systems, memory);
-  const auto = buildCustom(a, sel, systems, memory).label;
-  return ab.label && ab.label !== auto ? { ...sel, label: ab.label } : sel;
-}
-
 export function AbCustomBuilder() {
   const st = store();
   const cfg = useApp((s) => s.config);
   const abCfg = useApp((s) => s.config?.ab ?? null);
+  const transport = useApp((s) => s.transport);
+  const desktop = canEditSpeaker(transport);
   const draft = useApp((s) => s.abCustomSel);
   const saved = useApp((s) => s.abCustomSaved);
   const systems = useApp((s) => s.harmonicsSystems);
@@ -56,7 +54,7 @@ export function AbCustomBuilder() {
   const eqPresets = allPresets.filter((p) => p.part === "eq");
   const presetsCap = useApp((s) => s.caps.presets);
   const blindRunning = useApp((s) => s.blindRun?.phase === "running");
-  const allowedRates = useApp((s) => s.config?.rate.allowed_rates ?? []);
+  const allowedRates = cfg?.rate.allowed_rates ?? [];
   const maxTaps = engineLimits(useApp((s) => s.status?.limits)).max_kernel_taps;
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -71,10 +69,15 @@ export function AbCustomBuilder() {
   const playing = playingSel(a, abCfg, sys, memory);
   const sel = draft ?? playing;
   const built = buildCustom(a, sel, sys, memory);
+  if (built.patch && draft) {
+    const issue = liveRouteIssue({ ...cfg, ab: { b: { patch: built.patch } as AbB, level: { mode: "off" }, headroom: { mode: "auto" } } }, transport);
+    if (issue) built.errors.push(issue);
+  }
   const autoLabel = buildCustom(a, { ...sel, label: undefined }, sys, memory).label;
   const applied = !!abCfg && !!built.patch && comparing(abCfg, built.patch) && abCfg.label === built.label;
   const pending = draft !== null && !applied && !deepEqual(draft, playing);
   const disabled = busy || blindRunning;
+  const stop = !!abCfg && selIsEmpty(sel);
 
   /** Edit the rows: the first edit starts from what B plays (a preset's or a stage compare's name dropped). */
   const edit = (fn: (s: CustomSel) => CustomSel) => {
@@ -88,7 +91,6 @@ export function AbCustomBuilder() {
     setBusy(false);
   };
 
-  // ------------------------------------------------------------ picker
   const presetB = abCfg && "chain" in abCfg.b && b && presets.some((p) => p.name === b.title) ? b.title : null;
   const eqPresetB = !presetB && abCfg && "chain" in abCfg.b && b && eqPresets.some((p) => p.name === b.title) ? b.title : null;
   const savedB = abCfg && "patch" in abCfg.b ? saved.find((s) => abCfg.label === s.name && comparing(abCfg, buildCustom(a, s.sel, sys, memory).patch)) : undefined;
@@ -108,7 +110,6 @@ export function AbCustomBuilder() {
     void st.setAbSource(v === "off" ? "off" : v === "flat" ? "flat" : v.startsWith("e:") ? { preset: v.slice(2), part: "eq" } : { preset: v.slice(2) });
   };
 
-  // ------------------------------------------------------------ rows
   const setStage = (stage: CompareStage, v: StageTarget, aOn: boolean) =>
     edit((s) => {
       const stages = { ...s.stages };
@@ -131,9 +132,11 @@ export function AbCustomBuilder() {
   return (
     <div className="panel ab-sideb">
       <div className="ab-panel-head">
-        <h2 title="What side B plays. B always runs at A's upsampling ratio, limiter and output headroom.">Side B</h2>
+        <Hint as="h2" text={b?.detail || "Choose a preset, edit the stages below or use Compare on any stage page."} name="About Side B">
+          Side B
+        </Hint>
         <select className="plain ab-pick" aria-label="Side B" value={pickValue} disabled={disabled} title="Flat, the stage compares and custom Bs follow A as you change it; a preset is fixed." onChange={(e) => pick(e.target.value)}>
-          <option value="off">Off (no A/B)</option>
+          <option value="off">Off</option>
           <option value="flat">Flat (no EQ, no convolution)</option>
           {pickValue === "cur" && b && (
             <option value="cur">
@@ -167,25 +170,16 @@ export function AbCustomBuilder() {
               ))}
             </optgroup>
           )}
-          <option value="custom">Custom (edit the rows)</option>
+          <option value="custom">Custom</option>
         </select>
         <span className="spacer" />
-        <button type="button" className="btn small" disabled={disabled} title="Every optional stage off, and upsampling NOS (no filter, same rate). The limiter and output stay as A's. Not applied until you press Apply." onClick={() => edit((s) => ({ ...everythingOffSel(), label: s.label }))}>
+        <button type="button" className="btn small" disabled={disabled} title="Every optional stage off, and upsampling NOS (no filter, same rate). The limiter and output stay as A's. Not applied until you press Apply." onClick={() => edit((s) => ({ ...everythingOffSel(), speaker: desktop ? null : undefined, label: s.label }))}>
           Everything off
         </button>
         <button type="button" className="btn small" disabled={disabled || selIsEmpty(sel)} title="Every row back to A's setting (B = A). Not applied until you press Apply." onClick={() => edit(() => ({ ...EMPTY_SEL }))}>
           Reset to A
         </button>
       </div>
-      {b ? (
-        <p className="ab-now">
-          <span className="tag">{KIND_TAG[b.kind]}</span>
-          <b>{b.title}</b>
-          <span className="hint">{b.detail}</span>
-        </p>
-      ) : (
-        <p className="ab-now hint">A/B is off. Pick a side B above, change a row and press Compare, or press Compare on a stage's page.</p>
-      )}
       <div className="ab-rows" role="table" aria-label="Side B against A">
         {[0, 1].map((i) => (
           <div key={i} className={"ab-row ab-row-head" + (i ? " second" : "")} role="row">
@@ -194,10 +188,10 @@ export function AbCustomBuilder() {
             <span role="columnheader">B</span>
           </div>
         ))}
-        <Row name="Harmonics" tip="Harmonics off, on with A's own layers, or on with one of the built-in systems (its layers replace A's in B)." a={aHarm ? (aSystem?.name ?? "On") : "Off"} diff={!!sel.harmonicsSystem || (sel.stages.harmonics !== undefined && (sel.stages.harmonics === "on") !== aHarm)}>
+        <Row name="Circuit Lab" tip="Circuit Lab off, on with A's own layers, or on with one of the built-in systems (its layers replace A's in B)." a={aHarm ? (aSystem?.name ?? "On") : "Off"} diff={!!sel.harmonicsSystem || (sel.stages.harmonics !== undefined && (sel.stages.harmonics === "on") !== aHarm)}>
           <select
             className="plain"
-            aria-label="Harmonics in B"
+            aria-label="Circuit Lab in B"
             disabled={disabled}
             value={harmValue}
             onChange={(e) => {
@@ -251,7 +245,7 @@ export function AbCustomBuilder() {
                     return (
                       <option key={p.name} value={"p:" + p.name} disabled={!!why} title={why ?? undefined}>
                         {p.label}
-                        {shared ? ` · ${PHASE_LABEL[p.phase].toLowerCase()}` : ""}
+                        {shared ? ` / ${PHASE_LABEL[p.phase].toLowerCase()}` : ""}
                       </option>
                     );
                   })}
@@ -281,6 +275,13 @@ export function AbCustomBuilder() {
             </Row>
           );
         })}
+        <Row name="Codec" a={codecSummary(a.codec)} diff={sel.codec !== undefined} wide>
+          <LiveEditor stage="codec" a={a} sel={sel} disabled={disabled} change={(patch) => edit((s) => ({ ...s, ...patch }))} />
+        </Row>
+        {desktop && <Row name="Virtual speaker" a={a.speaker?.enabled ? fileName(a.speaker.path) : "Off"}
+          aTip={a.speaker?.enabled ? `${a.speaker.path} · drive ${a.speaker.drive_db}, trim ${a.speaker.trim_db} dB` : undefined} diff={sel.speaker !== undefined} wide>
+          <LiveEditor stage="speaker" a={a} sel={sel} disabled={disabled} change={(patch) => edit((s) => ({ ...s, ...patch }))} />
+        </Row>}
         <Row name="Output" tip="B's own bit depth and dither: a second quantizer runs on the same mix. A switch between them is a hard cut." a={`${a.output.bits}-bit`} aTip={`${a.output.bits}-bit, ${aDither}`} diff={!!sel.output} wide>
           <span className="ab-out">
             <label className="chip">
@@ -335,11 +336,11 @@ export function AbCustomBuilder() {
           <button
             type="button"
             className="btn primary small"
-            disabled={disabled || !built.patch || built.errors.length > 0}
+            disabled={disabled || (!built.patch && !stop) || built.errors.length > 0}
             title="Make this side B and turn A/B on (a filter change builds the filter first). Blind tests use it as it is."
-            onClick={() => built.patch && void run(built.patch, built.label)}
+            onClick={() => stop ? void st.setAbSource("off") : built.patch && void run(built.patch, built.label)}
           >
-            {busy ? "Applying…" : abCfg ? "Apply" : "Compare"}
+            {busy ? "Applying…" : stop ? "Use A only" : abCfg ? "Apply" : "Compare"}
           </button>
         </div>
       )}
@@ -386,9 +387,15 @@ export function AbCustomBuilder() {
 function Row({ name, tip, a, aTip, diff, wide, children }: { name: string; tip?: string; a: string; aTip?: string; diff: boolean; wide?: boolean; children: React.ReactNode }) {
   return (
     <div className={"ab-row" + (diff ? " diff" : "") + (wide ? " wide" : "")} role="row">
-      <span className="ab-row-name" role="rowheader" title={tip}>
-        {name}
-      </span>
+      {tip ? (
+        <Hint className="ab-row-name" role="rowheader" text={tip} name={`About ${name}`}>
+          {name}
+        </Hint>
+      ) : (
+        <span className="ab-row-name" role="rowheader">
+          {name}
+        </span>
+      )}
       <span className="ab-row-a" role="cell" title={aTip ?? a}>
         {a}
       </span>

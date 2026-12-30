@@ -9,8 +9,6 @@ use std::f64::consts::PI;
 
 const KOREN_URL: &str = "https://www.normankoren.com/Audio/Tubemodspice_article.html";
 
-// ------------------------------------------------------------------- presets
-
 pub(super) struct LevelCheck {
     pub(super) input_dbfs: f64,
     pub(super) fundamental_db: f64,
@@ -512,7 +510,7 @@ const MOSFET_RAIL: f64 = 19.9 / 12.8;
 /// Complementary push-pull class-A MOSFET source-follower pair on a shared
 /// output node with explicit source resistors `rs`, `±rail` supplies,
 /// channel-length modulation `lambda`, and `mismatch_db` P-over-N `g_m`
-/// mismatch (matching the circuit reference `harm_circuit_mosfet`).
+/// mismatch.
 fn mosfet_pp_class_a_stage(name: &'static str) -> Preset {
     let (iq, rs, rail, source_ohm, lambda, mismatch_db, load_ohm, v_out_pk) =
         (1.0, 0.1, 20.0, 0.27, 0.002, 0.5, 8.0, 12.8);
@@ -575,7 +573,7 @@ fn mosfet_pp_class_a_stage(name: &'static str) -> Preset {
 }
 
 /// Degenerated N-JFET common-source front-end stage driving a class-A MOSFET
-/// follower gate (matching `harm_circuit_mosfet`: `I_DSS = 24 mA`,
+/// follower gate (`I_DSS = 24 mA`,
 /// `V_p = -1.2 V`, `12 mA` standing, `g_m R_s = 15`, `+36 / -20 V` rails,
 /// `13.23 V` peak drain swing = 0 dBFS rated output into 8 ohm).
 fn jfet_driver_stage(name: &'static str) -> Preset {

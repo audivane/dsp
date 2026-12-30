@@ -2,8 +2,6 @@
 
 use super::*;
 
-// ---------------------------------------------------------------- outputs
-
 /// A follower's trim range, ms (±).
 pub const FOLLOWER_MAX_TRIM_MS: f64 = 50.0;
 /// The master's speed cap while followers run: a follower plays
@@ -123,7 +121,11 @@ pub struct FollowerConfig {
     /// as A/B side B's `patch` is and re-applied on every edit of chain A,
     /// so it follows A everywhere the patch does not reach (`None`: chain A
     /// as is). A machine setting: presets leave it alone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_follower_patch"
+    )]
     #[cfg_attr(feature = "ts", ts(optional, type = "Record<string, unknown>"))]
     pub chain_patch: Option<serde_json::Value>,
     /// The EQ object in `chain_patch` is a complete profile. Omitted
@@ -327,7 +329,6 @@ impl PathLatency {
     }
 }
 
-/// A follower's state.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "snake_case")]
@@ -540,4 +541,13 @@ impl OutputsStatus {
             settling: None,
         }
     }
+}
+
+fn deserialize_follower_patch<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    let patch = deserialize_chain_patch(deserializer)?;
+    // A retired-only override must keep following the main chain. An
+    // edit request uses a different decoder so {} can still clear it.
+    Ok((!patch.is_null() && !patch.as_object().is_some_and(|o| o.is_empty())).then_some(patch))
 }

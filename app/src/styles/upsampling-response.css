@@ -1,4 +1,3 @@
-/* ---------- upsampling response view ---------- */
 .ups-plots { display: flex; flex-direction: column; gap: 10px; }
 .ups-plot-card {
   background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px;
@@ -54,3 +53,38 @@
 .ups-adv-readout { padding-left: 152px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 /* Five "β 14 · Standard" labels: compact so they stay beside the label down to the minimum window width. */
 .beta-seg button { padding: 0 8px; font-size: 12px; }
+/* The zoom plots let the page scroll; a touch shows the readout instead of
+   dragging (lib/touch/plotPointer.ts). Also the Convolution and Harmonics plots. */
+.app:is(.compact, .medium) .ups-canvas-wrap .zoom-canvas { touch-action: pan-y; }
+/* Zoom in, zoom out and reset for touch (ZoomPlot.tsx), under the plot or in the caller's tools. */
+.zoom-touch-tools { display: inline-flex; align-items: center; gap: 4px; }
+/* In the corner they get their own strip under the plot, so they never cover its labels. */
+.zoom-touch-tools.corner { position: absolute; bottom: 4px; right: 4px; z-index: 1; }
+.ups-canvas-wrap:has(> .zoom-touch-tools.corner) canvas { height: calc(100% - 48px); }
+.zoom-touch-tools .zoom-step { min-width: 40px; padding: 0 8px; font-size: 16px; line-height: 1; }
+.zoom-tools-slot { display: contents; }
+.zoom-tools-group { display: inline-flex; align-items: center; gap: 6px; }
+/* One plot slot: the Transition / Impulse switch leads the head. */
+.ups-plot-slot .ups-slot-seg button { padding: 0 10px; }
+/* Folds: crossings, statistics, unavailable compare filters (a count on the summary). */
+.ups-fold > summary { display: flex; align-items: center; gap: 8px; min-height: 32px; cursor: pointer; list-style: none; }
+.ups-fold > summary::-webkit-details-marker { display: none; }
+.ups-fold > summary::before { content: ""; width: 6px; height: 6px; margin: 0 2px; border-right: 1.5px solid var(--muted); border-bottom: 1.5px solid var(--muted); transform: rotate(-45deg); transition: transform .15s; flex: none; }
+.ups-fold[open] > summary::before { transform: rotate(45deg); }
+.ups-fold-title { font-size: 11px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); }
+.ups-fold-count { font-family: var(--mono); font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 0 6px; }
+.crossings-fold .crossings-title { line-height: inherit; }
+.crossings-fold .crossings-list { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 6px; }
+.ups-stats-fold { margin-top: 10px; }
+.ups-stats-fold .ups-stats-key { font-family: var(--mono); font-size: 12px; color: var(--fg); font-variant-numeric: tabular-nums; }
+.ups-stats-fold > .facts { margin-top: 6px; }
+.compare-why { flex: 1 1 100%; font-size: 12px; }
+.compare-why ul { margin: 4px 0 0; padding-left: 18px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
+.compare-why strong { color: var(--fg); font-weight: 500; }
+/* The head's compare and preset controls: in the head's own row wide, on one row of their own in compact. */
+.ups-head-actions { display: contents; }
+.app.compact .ups-head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; width: 100%; }
+.app.compact .ups-head-actions .compare-chip { flex: 1 1 150px; min-width: 0; }
+.app.compact .ups-head-actions .compare-chip select { min-width: 0; flex: 1 1 auto; }
+.app.compact .ups-head-actions .compare-btn:not(.on) { order: 1; }
+.app.compact .ups-head-actions .compare-why { order: 2; }

@@ -148,207 +148,201 @@ impl SolverGovernor {
 }
 
 #[cfg(test)]
-#[test]
-fn missed_pcm_accumulates_pressure_through_restart_gaps() {
+mod tests {
+    use super::*;
     use crate::api::StageLoad;
 
-    let mut governor = SolverGovernor::default();
-    let before_restart = PeriodTiming {
-        load: 0.92,
-        stages: StageLoad {
-            upsampler: 0.05,
-            circuit: 0.78,
-            class_ab: 0.0,
-        },
-        reduced: false,
-    };
-    // The rendered block fits nominally, but PCM misses its write.
-    assert!(!governor.pressured(Some(before_restart), true));
-    for count in 2..=LOADED {
-        // A period consumed while re-priming supplies no render sample.
-        // Those polls leave the evidence from successive restarts intact.
-        assert!(!governor.pressured(None, false));
-        assert_eq!(governor.pressured(None, true), count == LOADED);
-    }
-
-    // Loss of PCM alone is insufficient after a new open or config.
-    governor.state(PlaybackIdentity { open: 2, config: 1 });
-    for _ in 0..WINDOW {
-        assert!(!governor.pressured(None, true));
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn hot_follower_caps_its_own_open_and_recovers_after_quiet_periods() {
-    use crate::api::StageLoad;
-
-    let mut governor = SolverGovernor::default();
-    let status = FollowerStatus::default();
-    let other_output = FollowerStatus::default();
-    let identity = PlaybackIdentity { open: 1, config: 2 };
-    let landing = CapLanding::follower(identity.bits());
-    governor.state(identity);
-    let hot = PeriodTiming {
-        load: 1.05,
-        stages: StageLoad {
-            circuit: 0.9,
-            class_ab: 0.82,
-            upsampler: 0.05,
-        },
-        reduced: false,
-    };
-    let quiet = PeriodTiming { load: 0.6, ..hot };
-    for poll in 1..=LOADED {
-        status
-            .class_ab_cap
-            .rendered(landing, ClassAbWorkCap::Extended, true);
-        assert!(governor.class_ab_step(identity, &status, Some(hot), false));
-        let expected = if poll == LOADED {
-            ClassAbWorkCap::Reduced
-        } else {
-            ClassAbWorkCap::Extended
+    #[test]
+    fn missed_pcm_accumulates_pressure_through_restart_gaps() {
+        let mut governor = SolverGovernor::default();
+        let before_restart = PeriodTiming {
+            load: 0.92,
+            stages: StageLoad {
+                upsampler: 0.05,
+                circuit: 0.78,
+                class_ab: 0.0,
+            },
+            reduced: false,
         };
-        assert_eq!(status.class_ab_cap.desired(landing), expected);
+        // The rendered block fits nominally, but PCM misses its write.
+        assert!(!governor.pressured(Some(before_restart), true));
+        for count in 2..=LOADED {
+            // A period consumed while re-priming supplies no render sample.
+            // Those polls leave the evidence from successive restarts intact.
+            assert!(!governor.pressured(None, false));
+            assert_eq!(governor.pressured(None, true), count == LOADED);
+        }
+
+        // Loss of PCM alone is insufficient after a new open or config.
+        governor.state(PlaybackIdentity { open: 2, config: 1 });
+        for _ in 0..WINDOW {
+            assert!(!governor.pressured(None, true));
+        }
     }
-    assert_eq!(
-        other_output.class_ab_cap.desired(landing),
-        ClassAbWorkCap::Extended
-    );
-    let reopened = CapLanding::follower(PlaybackIdentity { open: 2, config: 2 }.bits());
-    assert_eq!(
-        status.class_ab_cap.desired(reopened),
-        ClassAbWorkCap::Extended
-    );
-    for _ in 0..60 {
-        status
-            .class_ab_cap
-            .rendered(landing, ClassAbWorkCap::Reduced, false);
-        governor.class_ab_step(identity, &status, Some(quiet), true);
+
+    #[test]
+    fn hot_follower_caps_its_own_open_and_recovers_after_quiet_periods() {
+        let mut governor = SolverGovernor::default();
+        let status = FollowerStatus::default();
+        let other_output = FollowerStatus::default();
+        let identity = PlaybackIdentity { open: 1, config: 2 };
+        let landing = CapLanding::follower(identity.bits());
+        governor.state(identity);
+        let hot = PeriodTiming {
+            load: 1.05,
+            stages: StageLoad {
+                circuit: 0.9,
+                class_ab: 0.82,
+                upsampler: 0.05,
+            },
+            reduced: false,
+        };
+        let quiet = PeriodTiming { load: 0.6, ..hot };
+        for poll in 1..=LOADED {
+            status
+                .class_ab_cap
+                .rendered(landing, ClassAbWorkCap::Extended, true);
+            assert!(governor.class_ab_step(identity, &status, Some(hot), false));
+            let expected = if poll == LOADED {
+                ClassAbWorkCap::Reduced
+            } else {
+                ClassAbWorkCap::Extended
+            };
+            assert_eq!(status.class_ab_cap.desired(landing), expected);
+        }
         assert_eq!(
-            status.class_ab_cap.desired(landing),
-            ClassAbWorkCap::Reduced
+            other_output.class_ab_cap.desired(landing),
+            ClassAbWorkCap::Extended
         );
-    }
-    for _ in 0..29 {
+        let reopened = CapLanding::follower(PlaybackIdentity { open: 2, config: 2 }.bits());
+        assert_eq!(
+            status.class_ab_cap.desired(reopened),
+            ClassAbWorkCap::Extended
+        );
+        for _ in 0..60 {
+            status
+                .class_ab_cap
+                .rendered(landing, ClassAbWorkCap::Reduced, false);
+            governor.class_ab_step(identity, &status, Some(quiet), true);
+            assert_eq!(
+                status.class_ab_cap.desired(landing),
+                ClassAbWorkCap::Reduced
+            );
+        }
+        for _ in 0..29 {
+            status
+                .class_ab_cap
+                .rendered(landing, ClassAbWorkCap::Reduced, false);
+            governor.class_ab_step(identity, &status, Some(quiet), false);
+            assert_eq!(
+                status.class_ab_cap.desired(landing),
+                ClassAbWorkCap::Reduced
+            );
+        }
         status
             .class_ab_cap
             .rendered(landing, ClassAbWorkCap::Reduced, false);
         governor.class_ab_step(identity, &status, Some(quiet), false);
         assert_eq!(
             status.class_ab_cap.desired(landing),
-            ClassAbWorkCap::Reduced
+            ClassAbWorkCap::Extended
         );
     }
-    status
-        .class_ab_cap
-        .rendered(landing, ClassAbWorkCap::Reduced, false);
-    governor.class_ab_step(identity, &status, Some(quiet), false);
-    assert_eq!(
-        status.class_ab_cap.desired(landing),
-        ClassAbWorkCap::Extended
-    );
-}
 
-#[cfg(test)]
-#[test]
-fn class_ab_regression_transport_misses_need_fresh_attribution() {
-    use crate::api::StageLoad;
-
-    let mut governor = SolverGovernor::default();
-    let status = FollowerStatus::default();
-    let identity = PlaybackIdentity { open: 1, config: 3 };
-    let landing = CapLanding::follower(identity.bits());
-    governor.state(identity);
-    status
-        .class_ab_cap
-        .rendered(landing, ClassAbWorkCap::Extended, false);
-    governor.class_ab_step(
-        identity,
-        &status,
-        Some(PeriodTiming {
-            load: 0.5,
-            stages: StageLoad {
-                upsampler: 0.02,
-                circuit: 0.2,
-                class_ab: 0.2,
-            },
-            reduced: false,
-        }),
-        false,
-    );
-    for _ in 0..LOADED {
-        governor.class_ab_step(identity, &status, None, true);
-    }
-    assert_eq!(
-        status.class_ab_cap.desired(landing),
-        ClassAbWorkCap::Extended
-    );
-
-    // Measured render pressure can still combine with PCM restart gaps.
-    status
-        .class_ab_cap
-        .rendered(landing, ClassAbWorkCap::Extended, true);
-    governor.class_ab_step(
-        identity,
-        &status,
-        Some(PeriodTiming {
-            load: 0.92,
-            stages: StageLoad {
-                upsampler: 0.05,
-                circuit: 0.8,
-                class_ab: 0.75,
-            },
-            reduced: false,
-        }),
-        true,
-    );
-    assert_eq!(
-        status.class_ab_cap.desired(landing),
-        ClassAbWorkCap::Reduced
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn class_ab_reprime_polls_do_not_displace_late_evidence() {
-    use crate::api::StageLoad;
-
-    let mut governor = SolverGovernor::default();
-    let status = FollowerStatus::default();
-    let identity = PlaybackIdentity { open: 1, config: 3 };
-    let landing = CapLanding::follower(identity.bits());
-    governor.state(identity);
-    let hot = PeriodTiming {
-        load: 1.1,
-        stages: StageLoad {
-            upsampler: 0.02,
-            circuit: 0.85,
-            class_ab: 0.8,
-        },
-        reduced: false,
-    };
-    for poll in 1..=LOADED {
+    #[test]
+    fn class_ab_regression_transport_misses_need_fresh_attribution() {
+        let mut governor = SolverGovernor::default();
+        let status = FollowerStatus::default();
+        let identity = PlaybackIdentity { open: 1, config: 3 };
+        let landing = CapLanding::follower(identity.bits());
+        governor.state(identity);
         status
             .class_ab_cap
             .rendered(landing, ClassAbWorkCap::Extended, false);
-        governor.class_ab_step(identity, &status, Some(hot), true);
-        if poll < LOADED {
-            assert_eq!(
-                status.class_ab_cap.desired(landing),
-                ClassAbWorkCap::Extended
-            );
-            if poll % 2 == 0 {
-                governor.class_ab_step(identity, &status, None, false);
+        governor.class_ab_step(
+            identity,
+            &status,
+            Some(PeriodTiming {
+                load: 0.5,
+                stages: StageLoad {
+                    upsampler: 0.02,
+                    circuit: 0.2,
+                    class_ab: 0.2,
+                },
+                reduced: false,
+            }),
+            false,
+        );
+        for _ in 0..LOADED {
+            governor.class_ab_step(identity, &status, None, true);
+        }
+        assert_eq!(
+            status.class_ab_cap.desired(landing),
+            ClassAbWorkCap::Extended
+        );
+
+        // Measured render pressure can still combine with PCM restart gaps.
+        status
+            .class_ab_cap
+            .rendered(landing, ClassAbWorkCap::Extended, true);
+        governor.class_ab_step(
+            identity,
+            &status,
+            Some(PeriodTiming {
+                load: 0.92,
+                stages: StageLoad {
+                    upsampler: 0.05,
+                    circuit: 0.8,
+                    class_ab: 0.75,
+                },
+                reduced: false,
+            }),
+            true,
+        );
+        assert_eq!(
+            status.class_ab_cap.desired(landing),
+            ClassAbWorkCap::Reduced
+        );
+    }
+
+    #[test]
+    fn class_ab_reprime_polls_do_not_displace_late_evidence() {
+        let mut governor = SolverGovernor::default();
+        let status = FollowerStatus::default();
+        let identity = PlaybackIdentity { open: 1, config: 3 };
+        let landing = CapLanding::follower(identity.bits());
+        governor.state(identity);
+        let hot = PeriodTiming {
+            load: 1.1,
+            stages: StageLoad {
+                upsampler: 0.02,
+                circuit: 0.85,
+                class_ab: 0.8,
+            },
+            reduced: false,
+        };
+        for poll in 1..=LOADED {
+            status
+                .class_ab_cap
+                .rendered(landing, ClassAbWorkCap::Extended, false);
+            governor.class_ab_step(identity, &status, Some(hot), true);
+            if poll < LOADED {
                 assert_eq!(
                     status.class_ab_cap.desired(landing),
                     ClassAbWorkCap::Extended
                 );
+                if poll % 2 == 0 {
+                    governor.class_ab_step(identity, &status, None, false);
+                    assert_eq!(
+                        status.class_ab_cap.desired(landing),
+                        ClassAbWorkCap::Extended
+                    );
+                }
             }
         }
+        assert_eq!(
+            status.class_ab_cap.desired(landing),
+            ClassAbWorkCap::Reduced
+        );
     }
-    assert_eq!(
-        status.class_ab_cap.desired(landing),
-        ClassAbWorkCap::Reduced
-    );
 }

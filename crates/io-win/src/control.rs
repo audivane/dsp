@@ -7,8 +7,13 @@
 //! thread play. The bypass fallback ([`open_and_keep`]), the ratio ladders
 //! and the rate policies are the platform-neutral ones; there is no graph
 //! to move on Windows, so a rate the device cannot play for the route is
-//! an error with the reason instead of a move.
+//! an error with the reason and what to do instead of a move.
+//!
+//! The rates each route plays ([`route_rates`]) come from the same open
+//! ladder an open lands with, so what players are offered, what status
+//! shows and what opens agree.
 
+use crate::endpoint::WINDOWS_ENDPOINT_MAX_RATE;
 use crate::rt::{OpenedOutput, Resume, RtCmd, RtEvent};
 use crate::shared::Shared;
 use crate::stats::StreamWatch;
@@ -110,10 +115,17 @@ pub(crate) struct Control<S: DacSystem> {
     streams: StreamWatch,
     /// The id of the last open or close asked of the audio thread: only
     /// its answer counts (a late answer to an expired request is dropped).
+    /// A resume carries the id of the open it plays, so a later open or
+    /// close (a release included) makes its `Resumed` stale too.
     request_id: u64,
+    /// Audio-thread event drops already logged from the control thread.
+    logged_event_drops: u64,
     /// The last open failed (the audio thread runs on its own clock): a
     /// change that may make it playable asks again.
     aborted: bool,
+    /// An explicit release yielded the output group (followers closed):
+    /// re-armed once the main plays again after an acquire.
+    group_yielded: bool,
 }
 
 impl<S: DacSystem> Control<S> {
@@ -152,7 +164,9 @@ impl<S: DacSystem> Control<S> {
             acquire: None,
             streams: StreamWatch::default(),
             request_id: 0,
+            logged_event_drops: 0,
             aborted: false,
+            group_yielded: false,
         }
     }
 
@@ -222,9 +236,20 @@ impl<S: DacSystem> Control<S> {
             }
             self.retry_open();
             self.streams.poll(&self.shared);
+            self.log_event_drops();
         }
         self.streams.finish(&self.shared);
+        self.log_event_drops();
         self.finish();
+    }
+
+    fn log_event_drops(&mut self) {
+        let total = self.shared.event_drops.load(Ordering::Relaxed);
+        if total > self.logged_event_drops {
+            let delta = total - self.logged_event_drops;
+            self.logged_event_drops = total;
+            log::warn!("audio thread event queue dropped {delta} events ({total} total)");
+        }
     }
 
     fn handle(&mut self, m: CtrlMsg<S::Error>) {
@@ -253,6 +278,7 @@ impl<S: DacSystem> Control<S> {
             } => {
                 if let Some(e) = &error {
                     log::warn!("output device failed: {e}");
+                    self.forget_caps();
                 }
                 if let Some(device) = self.holding.take()
                     && (error.is_some() || device != self.config.device)
@@ -269,10 +295,17 @@ impl<S: DacSystem> Control<S> {
                 }
                 self.reopen(reopen, rate, sink, fade_in);
             }
-            RtEvent::Resumed => {
+            // Only the resume of the current open plays: one that a
+            // release, a close or a newer open overtook (its answer may
+            // have been kept during that wait) answers nothing.
+            RtEvent::Resumed { id } if id == self.request_id && !self.released => {
+                self.rearm_group();
                 if let Some(reply) = self.acquire.take() {
                     let _ = reply.send(Ok(()));
                 }
+            }
+            RtEvent::Resumed { id } => {
+                log::debug!("dropping the stale resume {id}");
             }
             // Answers to requests that expired.
             RtEvent::Opened { .. } | RtEvent::Closed { .. } => {}
@@ -284,8 +317,6 @@ impl<S: DacSystem> Control<S> {
             let _ = tx.send(());
         }
     }
-
-    // ------------------------------------------------------------- opens
 
     /// Probe the selected device unless it is cached. An empty probe
     /// can mean the endpoint is busy, so try opening it blind.
@@ -324,31 +355,45 @@ impl<S: DacSystem> Control<S> {
         let eff = compute_effective_policy(&self.config, self.desired, caps)?;
         let p = rate_policies(eff, caps, &self.config.formats, self.desired);
         self.shared.set_policies(Some(p));
-        // The rates each player output offers on this device (what
-        // `try_open` lands); unknown until the device is probed.
-        let rates = caps.is_some().then(|| {
-            let device = DeviceRates::playable(caps, &self.config.formats);
-            let lands = |sink| {
-                // Player Direct plays native rates only, whoever plays now.
-                let desired = if sink == SinkChoice::Direct {
-                    self.desired.native_only()
+        // The rates each route plays on this device (what `try_open`
+        // lands), whoever plays now; unknown until the device is probed.
+        // Player Direct plays native rates only; the Windows endpoints
+        // follow the configured conversion and list rates through
+        // 384 kHz.
+        // A blind open may succeed, but an empty probe does not
+        // establish support for any particular rate.
+        let device = DeviceRates::playable(caps, &self.config.formats);
+        let (players, windows) = if device.is_some() {
+            let lands = |sink, player| {
+                let desired = route_desired(self.desired, sink, player);
+                let max = if player {
+                    u32::MAX
                 } else {
-                    self.desired
+                    WINDOWS_ENDPOINT_MAX_RATE
                 };
-                audivane_protocol::ALLOWED_RATES
-                    .iter()
-                    .copied()
-                    .filter(|&r| {
-                        desired
-                            .open_landing(sink, r, device, &Rungs::EMPTY)
-                            .is_some()
-                    })
-                    .collect::<Vec<_>>()
+                route_rates(desired, sink, device, max)
             };
-            [lands(SinkChoice::Dsp), lands(SinkChoice::Direct)]
-        });
+            (
+                Some([
+                    lands(SinkChoice::Dsp, true),
+                    lands(SinkChoice::Direct, true),
+                ]),
+                Some([
+                    lands(SinkChoice::Dsp, false),
+                    lands(SinkChoice::Direct, false),
+                ]),
+            )
+        } else {
+            (None, None)
+        };
         if let Ok(mut g) = self.shared.endpoint_rates.lock() {
-            g.lists = rates;
+            // A config change that makes a rate playable (or not) lets the
+            // players try again what the DAC refused before.
+            if g.lists.is_some() && players.is_some() && g.lists != players {
+                g.generation = g.generation.wrapping_add(1);
+            }
+            g.lists = players;
+            g.windows = windows;
         }
         Ok(())
     }
@@ -357,9 +402,12 @@ impl<S: DacSystem> Control<S> {
     /// unknown until the next probe, under a new generation.
     fn forget_caps(&mut self) {
         self.caps = None;
+        self.shared.set_caps(None);
+        self.shared.set_policies(None);
         if let Ok(mut g) = self.shared.endpoint_rates.lock() {
             g.generation = g.generation.wrapping_add(1);
             g.lists = None;
+            g.windows = None;
         }
     }
 
@@ -371,7 +419,10 @@ impl<S: DacSystem> Control<S> {
         // ownership changes during the device probe.
         let native_only =
             sink == SinkChoice::Direct && self.shared.direct_native_only.load(Ordering::Acquire);
-        let result = self.try_open(reopen, rate, sink, fade_in, native_only);
+        // Who asked: a player output (it refuses and picks another rate
+        // itself) or a Windows input (the user has to change something).
+        let player = native_only || self.shared.player_heard_on(sink);
+        let result = self.try_open(reopen, rate, sink, fade_in, native_only, player);
         self.retry_at = None;
         match result {
             Ok(()) => {
@@ -391,7 +442,6 @@ impl<S: DacSystem> Control<S> {
                     || matches!(failure, OpenFailure::Absent);
                 if self.missing || transient {
                     self.forget_caps();
-                    self.shared.set_caps(None);
                     let delay = if self.missing {
                         PRESENCE_POLL
                     } else {
@@ -443,6 +493,7 @@ impl<S: DacSystem> Control<S> {
         sink: SinkChoice,
         fade_in: bool,
         native_only: bool,
+        player: bool,
     ) -> Result<(), OpenFailure<S::Error>> {
         let device = self.config.device.clone();
         if device.trim().is_empty() {
@@ -470,6 +521,7 @@ impl<S: DacSystem> Control<S> {
                 sink,
                 &self.desired,
                 caps.as_ref(),
+                player,
             )));
         }
         let quantum = scaled_quantum(self.config.quantum, rate);
@@ -483,13 +535,19 @@ impl<S: DacSystem> Control<S> {
             rate,
             quantum,
             caps: caps.clone(),
+            native_only,
+            bypass_error: None,
             error: None,
         };
         let opened = open_and_keep(&mut opener, &mut desired, &mut held, base).map_err(|msg| {
-            opener
-                .error
-                .take()
-                .map_or(OpenFailure::Other(msg), OpenFailure::Device)
+            match (opener.error.take(), opener.bypass_error.take()) {
+                // The native retry cannot play this rate either. Report
+                // the actual conversion failure, preserving loss and busy
+                // errors so the normal device recovery still runs.
+                (Some(e), Some(reason)) if e.refuses_format() => OpenFailure::Unplayable(reason),
+                (Some(e), _) => OpenFailure::Device(e),
+                (None, reason) => OpenFailure::Other(reason.unwrap_or(msg)),
+            }
         });
         if opened.is_ok() {
             // Direct's native-only open leaves the bypass leg as configured.
@@ -531,6 +589,8 @@ impl<S: DacSystem> Control<S> {
             sink
         );
         self.push(RtCmd::Resume(Resume {
+            // The open it plays was the last request.
+            id: self.request_id,
             graph_rate: rate,
             ratio: opened.negotiation.ratio,
             sink,
@@ -615,8 +675,6 @@ impl<S: DacSystem> Control<S> {
         }
     }
 
-    // ---------------------------------------------------------- requests
-
     fn on_update(&mut self, config: EngineDriverConfig, force: bool) {
         let device_changed = config.device != self.config.device;
         let view_changed = config.output_channels != self.config.output_channels
@@ -693,9 +751,23 @@ impl<S: DacSystem> Control<S> {
     fn on_release(&mut self) -> Result<(), String> {
         self.released = true;
         self.close_remote(true);
+        // An acquire still waiting for its open or chain fails now: the
+        // release closed what it waited for (a `Resumed` from before the
+        // close is stale).
+        if let Some(reply) = self.acquire.take() {
+            let _ = reply.send(Err("the output was released".into()));
+        }
+        self.forget_caps();
         if let Some(device) = self.holding.take() {
             self.shared.run_release_hook(ReleaseKind::HandOver, &device);
         }
+        // An explicit release frees every DAC: the followers close too,
+        // muted ones included, even when the main was not held (waiting
+        // for it, or a failed open), and stay closed through edits until
+        // an acquire. Reopens for a rate or a device change never do this.
+        self.group_yielded = true;
+        self.shared
+            .run_release_hook(ReleaseKind::YieldGroup, &self.config.device);
         self.missing = false;
         self.retry_at = None;
         self.retry_delay = PRESENCE_POLL;
@@ -712,6 +784,7 @@ impl<S: DacSystem> Control<S> {
             // Held: answered once it can play, never while it cannot.
             match self.shared.state() {
                 EngineState::Ready | EngineState::Playing => {
+                    self.rearm_group();
                     let _ = reply.send(Ok(()));
                 }
                 EngineState::Error => {
@@ -738,6 +811,16 @@ impl<S: DacSystem> Control<S> {
             let _ = old.send(Err("superseded by another acquire".into()));
         }
         self.push(RtCmd::Reopen);
+    }
+
+    /// Let the followers run again after an explicit release, once the
+    /// main plays (as on Linux, a failed acquire leaves them closed until
+    /// the main recovers).
+    fn rearm_group(&mut self) {
+        if std::mem::take(&mut self.group_yielded) {
+            self.shared
+                .run_release_hook(ReleaseKind::RearmGroup, &self.config.device);
+        }
     }
 
     fn retry_open(&mut self) {
@@ -769,29 +852,98 @@ impl<S: DacSystem> Control<S> {
     }
 }
 
-/// Why `sink` cannot play `rate` on the device (no ladder entry lands).
+/// The config a route opens with: player Direct plays native rates only
+/// (its players pick another rate), every other route converts as
+/// configured. Windows routes never take the player's native-only mode.
+fn route_desired(desired: DesiredDspConfig, sink: SinkChoice, player: bool) -> DesiredDspConfig {
+    if player && sink == SinkChoice::Direct {
+        desired.native_only()
+    } else {
+        desired
+    }
+}
+
+/// The engine rates through `max` that `sink` plays on a device that
+/// plays `rates`: those whose open ladder lands
+/// ([`DesiredDspConfig::open_landing`], the check `try_open` makes). The
+/// ladder already keeps to the pairs the chain (or the bypass resampler)
+/// builds for; the configured allowed rates are no limit here.
+fn route_rates(
+    desired: DesiredDspConfig,
+    sink: SinkChoice,
+    rates: Option<DeviceRates>,
+    max: u32,
+) -> Vec<u32> {
+    audivane_protocol::ALLOWED_RATES
+        .iter()
+        .copied()
+        .filter(|&r| {
+            r <= max
+                && desired
+                    .open_landing(sink, r, rates, &Rungs::EMPTY)
+                    .is_some()
+        })
+        .collect()
+}
+
+/// Why `sink` cannot play `rate` on the device (no ladder entry lands),
+/// and what to do. A player output hears the refusal and picks another
+/// rate; a Windows input cannot be told, so the text says what to change.
 fn cannot_play(
     device: &str,
     rate: u32,
     sink: SinkChoice,
     desired: &DesiredDspConfig,
     caps: Option<&DeviceCapabilities>,
+    player: bool,
 ) -> String {
     let supports = caps.map_or_else(|| "unknown".into(), |c| c.summary());
-    if desired.is_bypass(sink) {
-        let who = if sink == SinkChoice::Direct {
-            "Audivane Direct"
-        } else {
-            "With DSP off, Audivane"
-        };
-        format!(
-            "{who} cannot play {rate} Hz on '{device}': the device does not play it natively (device supports {supports}). Play to Audivane DSP, or play the source at a rate the device takes"
-        )
+    let direct = sink == SinkChoice::Direct;
+    let endpoint = if direct {
+        "Direct (Audivane)"
     } else {
-        format!(
-            "'{device}' cannot play {rate} Hz at any allowed ratio (device supports {supports})"
-        )
+        "DSP (Audivane)"
+    };
+    let set_rate =
+        format!("set the app or the {endpoint} format in Windows to a rate the device plays");
+    if !desired.is_bypass(sink) {
+        let fix = if player {
+            String::new()
+        } else {
+            format!(
+                ". Change the app's rate or the {endpoint} format in Windows, or choose another output device"
+            )
+        };
+        return format!(
+            "'{device}' cannot play {rate} Hz at any allowed ratio (device supports {supports}){fix}"
+        );
     }
+    let who = match (direct, player) {
+        (true, true) => "Audivane Direct",
+        (true, false) => "Direct (Audivane)",
+        (false, _) => "With DSP off, Audivane",
+    };
+    let fix = match (player, direct, desired.bypass.engine) {
+        (true, true, _) => {
+            "Play to Audivane DSP, or play the source at a rate the device takes".to_string()
+        }
+        (true, false, _) => {
+            "Turn DSP on, or play the source at a rate the device takes".to_string()
+        }
+        (false, true, true) => format!(
+            "The engine cannot convert it for this device. Play to DSP (Audivane), or {set_rate}"
+        ),
+        (false, false, true) => {
+            format!("The engine cannot convert it for this device. Turn DSP on, or {set_rate}")
+        }
+        (false, true, false) => {
+            format!("Turn on engine conversion, play to DSP (Audivane), or {set_rate}")
+        }
+        (false, false, false) => format!("Turn on engine conversion or DSP, or {set_rate}"),
+    };
+    format!(
+        "{who} cannot play {rate} Hz on '{device}': the device does not play it natively (device supports {supports}). {fix}"
+    )
 }
 
 /// [`BypassOpen`] over the audio thread's open.
@@ -802,7 +954,21 @@ struct RemoteOpen<'a, S: DacSystem> {
     rate: u32,
     quantum: u32,
     caps: Option<DeviceCapabilities>,
+    /// Player Direct: every attempt, a fallback's included, plays native
+    /// rates only.
+    native_only: bool,
+    bypass_error: Option<String>,
     error: Option<S::Error>,
+}
+
+impl<S: DacSystem> RemoteOpen<'_, S> {
+    fn route(&self, desired: DesiredDspConfig) -> DesiredDspConfig {
+        if self.native_only {
+            desired.native_only()
+        } else {
+            desired
+        }
+    }
 }
 
 impl<S: DacSystem> BypassOpen for RemoteOpen<'_, S> {
@@ -814,6 +980,7 @@ impl<S: DacSystem> BypassOpen for RemoteOpen<'_, S> {
         _previous: Option<Self::Output>,
         desired: DesiredDspConfig,
     ) -> Result<Self::Output, String> {
+        let desired = self.route(desired);
         let c = &self.ctl.config;
         let req = OpenRequest {
             device: c.device.clone(),
@@ -838,6 +1005,7 @@ impl<S: DacSystem> BypassOpen for RemoteOpen<'_, S> {
         out: &Self::Output,
         desired: DesiredDspConfig,
     ) -> (Self::Negotiated, Option<BypassMiss>) {
+        let desired = self.route(desired);
         let params = out.params;
         let ro = &out.negotiation;
         let c = &self.ctl.config;
@@ -863,6 +1031,7 @@ impl<S: DacSystem> BypassOpen for RemoteOpen<'_, S> {
             .unwrap_or_default();
         let miss = negotiated.bypass_miss(self.rate, params.rate);
         if let Some(m) = miss {
+            self.bypass_error.clone_from(&negotiated.error);
             log::info!(
                 "{} Hz to {} Hz: the engine's resampler {}; opening at x1 instead",
                 m.input,

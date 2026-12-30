@@ -1,0 +1,15 @@
+[package]
+name = "audivane-web-firewall"
+description = "The root helper that opens or closes the web gateway's port in firewalld or ufw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# No dependencies: the helper runs as root and links only the standard
+# library. `avdsp` uses the library half for the same argument lists.
+
+[[bin]]
+name = "audivane-web-firewall"
+path = "src/main.rs"

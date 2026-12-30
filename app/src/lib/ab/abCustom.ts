@@ -3,15 +3,16 @@
 // once). The selection names target states ("crossfeed off"), not flips, so
 // a saved custom B means the same thing against whatever A is later.
 
-import type { ChainConfig, DitherKind, FilterDesign, HarmonicsSystem } from "../../api/types";
+import type { AbConfig, ChainConfig, DitherKind, FilterDesign, HarmonicsSystem } from "../../api/types";
 import { COMPARE_STAGE_NAME, filterName, stagePatch, type CompareMemory, type CompareStage } from "./abCompare";
-import { deepEqual } from "../chain";
+import { bitrateError, CODECS, codecChoice, type CodecChoice } from "../liveCodec";
+import { deepEqual, fileName } from "../chain";
 import { RECOMMENDED_PRESET } from "../upsampling/filterDesign";
-import { patchError } from "./abPatch";
+import { chainB, patchError } from "./abPatch";
 import { configFromSystem, ditherInfo, loadsOf } from "../effects";
 
 /** The stages the builder switches on or off, in the order it lists them. */
-export const CUSTOM_STAGES: readonly CompareStage[] = ["harmonics", "eq", "tilt", "crossfeed", "conv", "dc", "pitch"];
+export const CUSTOM_STAGES: readonly CompareStage[] = ["harmonics", "eq", "tilt", "crossfeed", "conv", "pitch"];
 
 /** The NOS filter preset: the seamless stand-in for "upsampling off". */
 export const NOS_PRESET = "nos";
@@ -26,6 +27,9 @@ export interface CustomSel {
   stages: Partial<Record<CompareStage, StageTarget>>;
   /** Harmonics on with this system's layers (wins over `stages.harmonics`). */
   harmonicsSystem?: string;
+  // Omitted follows A. Null explicitly removes the stage, even if A is off now.
+  codec?: CodecChoice | number | null;
+  speaker?: Pick<NonNullable<ChainConfig["speaker"]>, "path" | "drive_db" | "trim_db" | "woofer_db" | "tweeter_db"> | null;
   filter?: CustomFilter;
   output?: { bits: number; dither: DitherKind };
   /** The user's own label; absent: built from the summary. */
@@ -36,7 +40,7 @@ export const EMPTY_SEL: CustomSel = { stages: {} };
 
 /** Every optional stage off, upsampling NOS: "B = A with everything off". */
 export function everythingOffSel(): CustomSel {
-  return { stages: Object.fromEntries(CUSTOM_STAGES.map((s) => [s, "off"])) as CustomSel["stages"], filter: { preset: NOS_PRESET } };
+  return { codec: null, speaker: null, stages: Object.fromEntries(CUSTOM_STAGES.map((s) => [s, "off"])) as CustomSel["stages"], filter: { preset: NOS_PRESET } };
 }
 
 export interface CustomBuild {
@@ -65,7 +69,7 @@ export function combinePatches(a: Obj, b: Obj): Obj {
   return out;
 }
 
-const lower = (s: string) => (s === "EQ" || s === "DC block" ? s : s.toLowerCase());
+const lower = (s: string) => (s === "EQ" ? s : s.toLowerCase());
 
 /** A filter's words in the summary. */
 export function customFilterText(f: CustomFilter): string {
@@ -102,7 +106,7 @@ export function buildCustom(a: ChainConfig, sel: CustomSel, systems: readonly Ha
     if (stage === "harmonics" && sel.harmonicsSystem) {
       const sys = systems.find((s) => s.id === sel.harmonicsSystem);
       if (!sys) {
-        errors.push(`Harmonics system “${sel.harmonicsSystem}” is not offered by this engine.`);
+        errors.push(`Circuit Lab system “${sel.harmonicsSystem}” is not offered by this engine.`);
         continue;
       }
       // The whole stage from the system: its layers replace A's.
@@ -124,6 +128,26 @@ export function buildCustom(a: ChainConfig, sel: CustomSel, systems: readonly Ha
       continue;
     }
     add(flip.patch, `${lower(name)} ${target}`);
+  }
+
+  if (sel.codec !== undefined) {
+    if (sel.codec === null) add({ codec: null }, "Codec off");
+    else {
+      const { kind, kbps } = codecChoice(sel.codec);
+      const issue = bitrateError(kind, kbps);
+      if (issue) errors.push(issue);
+      // Merge patches inherit omitted fields from A, including a non-Opus kind.
+      else add({ codec: { enabled: true, kind, kbps } }, `${CODECS[kind].name} ${kbps} kbps`);
+    }
+  }
+  if (sel.speaker !== undefined) {
+    if (!sel.speaker) add({ speaker: null }, "virtual speaker off");
+    else {
+      const { path, drive_db, trim_db, woofer_db = 0, tweeter_db = 0 } = sel.speaker;
+      if (!path?.trim() || !(drive_db >= -36 && drive_db <= 0 && trim_db >= -60 && trim_db <= 0)) errors.push("Check the virtual speaker model, drive and trim.");
+      else if (![woofer_db, tweeter_db].every(db => db >= -24 && db <= 6)) errors.push("Check speaker driver gains.");
+      else add({ speaker: { enabled: true, path, drive_db, trim_db, woofer_db, tweeter_db } }, `speaker ${fileName(path)} (drive ${drive_db}, trim ${trim_db} dB)`);
+    }
   }
 
   if (sel.filter) {
@@ -167,13 +191,19 @@ export function stageState(c: ChainConfig, stage: CompareStage, memory: CompareM
  * what side B is now, whatever made it (a stage compare, a filter compare,
  * Flat, a preset). Only on/off is seen per stage: a preset's EQ bands are not.
  */
-export function selFromChain(a: ChainConfig, b: ChainConfig, systems: readonly HarmonicsSystem[] = [], memory: CompareMemory = {}): CustomSel {
+export function selFromChain(a: ChainConfig, b: ChainConfig, systems: readonly HarmonicsSystem[] = [], memory: CompareMemory = {}, pinned: Obj = {}): CustomSel {
   const sel: CustomSel = { stages: {} };
   for (const stage of CUSTOM_STAGES) {
     const sa = stageState(a, stage, memory) === "on";
     const sb = stageState(b, stage, memory) === "on";
     if (sa !== sb) sel.stages[stage] = sb ? "on" : "off";
   }
+  const codecA = a.codec?.enabled ? codecChoice(a.codec) : null;
+  const codecB = b.codec?.enabled ? codecChoice(b.codec) : null;
+  if ("codec" in pinned || !deepEqual(codecA, codecB)) sel.codec = codecB;
+  const model = (s: ChainConfig["speaker"]) => s?.enabled ? { path: s.path, drive_db: s.drive_db, trim_db: s.trim_db,
+    ...(s.woofer_db && { woofer_db: s.woofer_db }), ...(s.tweeter_db && { tweeter_db: s.tweeter_db }) } : null;
+  if ("speaker" in pinned || !deepEqual(model(a.speaker), model(b.speaker))) sel.speaker = model(b.speaker);
   const hb = b.harmonics;
   const system = hb?.enabled ? systems.find((item) => deepEqual(hb, comparisonHarmonics(item, a.harmonics))) : undefined;
   if (system && !deepEqual(a.harmonics, hb)) {
@@ -192,10 +222,8 @@ export function selFromChain(a: ChainConfig, b: ChainConfig, systems: readonly H
 
 /** Whether the selection picks anything at all. */
 export function selIsEmpty(sel: CustomSel): boolean {
-  return !sel.harmonicsSystem && !sel.filter && !sel.output && !Object.values(sel.stages).some(Boolean);
+  return sel.codec === undefined && sel.speaker === undefined && !sel.harmonicsSystem && !sel.filter && !sel.output && !Object.values(sel.stages).some(Boolean);
 }
-
-// ------------------------------------------------------------ saved custom Bs
 
 export interface SavedCustomB {
   name: string;
@@ -209,7 +237,10 @@ export function loadSaved(): SavedCustomB[] {
   try {
     const raw = localStorage.getItem(SAVED_KEY);
     const list = raw ? (JSON.parse(raw) as unknown) : [];
-    return Array.isArray(list) ? list.filter((s): s is SavedCustomB => isObj(s) && typeof s.name === "string" && isObj(s.sel) && isObj((s.sel as Obj).stages)) : [];
+    if (!Array.isArray(list)) return [];
+    const saved = list.filter((s): s is SavedCustomB => isObj(s) && typeof s.name === "string" && isObj(s.sel) && isObj((s.sel as Obj).stages));
+    for (const entry of saved) Reflect.deleteProperty(entry.sel.stages, "dc");
+    return saved;
   } catch {
     return [];
   }
@@ -226,4 +257,12 @@ export function storeSaved(list: SavedCustomB[]): void {
 /** The list with `entry` saved under its name (replacing one of that name), newest first. */
 export function withSaved(list: readonly SavedCustomB[], entry: SavedCustomB): SavedCustomB[] {
   return [structuredClone(entry), ...list.filter((s) => s.name !== entry.name)].slice(0, SAVED_MAX);
+}
+
+/** Side B as it plays now, as the editor's rows (label kept when it is the user's own). */
+export function playingSel(a: ChainConfig, ab: AbConfig | null, systems: readonly HarmonicsSystem[], memory: CompareMemory): CustomSel {
+  if (!ab) return EMPTY_SEL;
+  const sel = selFromChain(a, chainB(ab, a), systems, memory, "patch" in ab.b && isObj(ab.b.patch) ? ab.b.patch : {});
+  const auto = buildCustom(a, sel, systems, memory).label;
+  return ab.label && ab.label !== auto ? { ...sel, label: ab.label } : sel;
 }

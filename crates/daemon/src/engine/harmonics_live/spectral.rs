@@ -311,22 +311,18 @@ impl Spectral {
 
     /// The low band's power spectra of the music and of the added content
     /// `a = y − g x` (`g` fitted over the span; `g0`, the window's, when the
-    /// span has no music, or `fixed`), its DC out.
+    /// span has no music), its DC out.
     pub(super) fn long_powers(
         &mut self,
         x: &[f64],
         y: &[f64],
         g0: f64,
-        fixed: bool,
     ) -> Option<(Vec<f64>, Vec<f64>)> {
         if self.long_bins.bands.is_empty() || x.len() != self.long.buf.len() {
             return None;
         }
         let w = Arc::clone(&self.long.window);
-        let g = match Projection::new(&w, x).of(y) {
-            Some(g) if !fixed => g,
-            _ => g0,
-        };
+        let g = Projection::new(&w, x).of(y).unwrap_or(g0);
         let mut a: Vec<f64> = x.iter().zip(y).map(|(x, y)| y - g * x).collect();
         let sw: f64 = w.iter().sum();
         let dc = a.iter().zip(w.iter()).map(|(a, w)| a * w).sum::<f64>() / sw;
@@ -345,30 +341,6 @@ impl Spectral {
             self.long_bins.read(l, &mut out);
         }
         out
-    }
-
-    /// Linear power read by each resolution independently, for tests.
-    #[cfg(test)]
-    pub(super) fn probe(
-        &self,
-        music: &[f64],
-        added: &[f64],
-        music_long: Option<&[f64]>,
-        added_long: Option<&[f64]>,
-    ) -> [Vec<f64>; 4] {
-        let long_only = |p: Option<&[f64]>| {
-            let mut out = vec![0.0; self.count];
-            if let Some(p) = p {
-                self.long_bins.read(p, &mut out);
-            }
-            out
-        };
-        [
-            self.read(music, None),
-            self.read(added, None),
-            long_only(music_long),
-            long_only(added_long),
-        ]
     }
 
     /// Per log bin, dB to 0.1.

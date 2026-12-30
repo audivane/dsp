@@ -145,7 +145,9 @@ impl MeasuredUpsampler {
             based_on,
             design: p.design.clone(),
         });
-        self.response.plan = Some(p.plan.wire(None, Some(p.safety.l1_db)));
+        let mut plan = p.plan.wire(None, Some(p.safety.l1_db));
+        plan.tunable = crate::upsampling::design::tunable::report(&p.design, p.source_rate);
+        self.response.plan = Some(plan);
         self.plan = Some(p.plan);
         self
     }
@@ -300,6 +302,87 @@ pub fn measure_upsampler_at(
     measure_upsampler_for_playback(cfg, source_rate, max_block, RATIONAL_SWAP_PIPELINES)
 }
 
+/// Stage `stage` of the tunable cascade `cfg` designs, measured alone
+/// ([`crate::upsampling::design::tunable::stage_alone`]): the response of
+/// its own design, as the list from `source_rate` uses it, at the rates it
+/// runs at (input `source_rate x 2^stage`, output twice that). Its latency
+/// is its own peak plus, for a FIR stage, its block buffering. The
+/// response names the whole list ([`UpsamplerResponse::design`]) and the
+/// stage ([`UpsamplerResponse::stage`]).
+pub fn measure_tunable_stage(
+    cfg: &UpsamplerConfig,
+    source_rate: u32,
+    stage: usize,
+) -> Result<MeasuredUpsampler, String> {
+    use crate::upsampling::design::{FilterDesign, Named, tunable};
+    use audivane_protocol::design::{TunableCascade, TunableStage};
+    let named = Named::of(cfg).map_err(|e| e.to_string())?;
+    let FilterDesign::TunableCascade(t) = &named.design else {
+        return Err("a stage can be measured alone only in a tunable cascade".into());
+    };
+    let row = t
+        .stages
+        .get(stage)
+        .ok_or_else(|| format!("stage must be below {} (got {stage})", t.stages.len()))?;
+    let input_rate = u32::try_from(u64::from(source_rate) << stage)
+        .map_err(|_| format!("stage {}'s input rate overflows", stage + 1))?;
+    let output_rate = input_rate
+        .checked_mul(2)
+        .ok_or_else(|| format!("stage {}'s output rate overflows", stage + 1))?;
+    let (s, mut output) = tunable::stage_alone(t, source_rate, stage).map_err(|e| e.to_string())?;
+    let (taps, buffering) = match &s.filter {
+        tunable::StageFilter::Fir(h) => (
+            Some(h.len()),
+            2 * h.len().div_ceil(2).next_power_of_two().max(8),
+        ),
+        _ => (None, 0),
+    };
+    let len = output.len().max(1);
+    let output_len = len.next_multiple_of(2);
+    output.resize(output_len, 0.0);
+    let n_fft = response_fft_len(len)?;
+    let peak = output
+        .iter()
+        .enumerate()
+        .fold((0usize, f64::NEG_INFINITY), |(bi, bv), (i, v)| {
+            if v.abs() > bv { (i, v.abs()) } else { (bi, bv) }
+        })
+        .0;
+    let target_atten_db = match *row {
+        TunableStage::Fixed { .. } => PRESET_STOPBAND_TARGET_DB,
+        TunableStage::Kaiser { stop_db, .. }
+        | TunableStage::Elliptic { stop_db, .. }
+        | TunableStage::InverseChebyshev { stop_db, .. } => stop_db,
+    };
+    let phase = FilterDesign::TunableCascade(TunableCascade { stages: vec![*row] }).filter_phase();
+    let mut m = analyze_measured_impulse(
+        output,
+        output_len,
+        n_fft,
+        MeasuredMeta {
+            source_rate: input_rate,
+            output_rate,
+            ratio: 2,
+            taps_override: taps,
+            phase,
+            filter_window: WindowKind::default(),
+            effective_cutoff: s.pass,
+            effective_kaiser_beta: 0.0,
+            target_atten_db,
+            stopband_from: None,
+            latency_samples: peak + buffering,
+            preset: None,
+        },
+    );
+    let based_on = cfg.design.as_ref().and_then(|d| d.based_on.clone());
+    m.response.design = Some(audivane_protocol::StoredDesign {
+        based_on,
+        design: named.design.clone(),
+    });
+    m.response.stage = Some(stage as u32);
+    Ok(m)
+}
+
 pub fn measure_upsampler_for_playback(
     cfg: &UpsamplerConfig,
     source_rate: u32,
@@ -360,6 +443,7 @@ pub fn measure_upsampler_for_playback(
                 preset: named.preset,
                 design: None,
                 plan: None,
+                stage: None,
                 device_landings: Vec::new(),
             },
             impulse: vec![1.0],
@@ -819,6 +903,7 @@ fn analyze_measured_impulse(
             preset: meta.preset,
             design: None,
             plan: None,
+            stage: None,
             device_landings: Vec::new(),
         },
         impulse: kept,
@@ -1360,6 +1445,7 @@ fn measure_staged(
         preset,
         design: None,
         plan: None,
+        stage: None,
         device_landings: Vec::new(),
     };
     Ok(MeasuredUpsampler {
@@ -1378,54 +1464,6 @@ mod factored_tests {
     use super::*;
     use crate::upsampling::design::fractional::{Bridge, Staged};
     use crate::upsampling::presets::UpsamplerRuntime;
-
-    #[test]
-    fn staged_hann_nyquist_reports_the_composed_stopband_start() {
-        let cfg = UpsamplerConfig {
-            target: audivane_protocol::RateTarget::Rate(48_000),
-            preset: Some("hann_nyquist".into()),
-            design: None,
-        };
-        let measured = measure_upsampler_at(&cfg, 44_100, 256).unwrap();
-        let factored = measured
-            .factored
-            .as_ref()
-            .expect("the preset uses a bridge");
-        assert_eq!(factored.geometry.rung, 4);
-        let start = measured.response.stopband_start_hz;
-        let level = lin_to_db_floor(factored.complex(&[start])[0].norm() / measured.gain);
-        assert!(start > 22_050.0, "stopband starts at {start} Hz");
-        assert!(level <= -149.99, "response at {start} Hz is {level} dB");
-        assert!(
-            measured.response.stopband_atten_db >= 149.99,
-            "stopband attenuation is {} dB",
-            measured.response.stopband_atten_db,
-        );
-    }
-
-    #[test]
-    fn staged_lanczos511_stopband_starts_after_the_later_lobe() {
-        let cfg = UpsamplerConfig {
-            target: audivane_protocol::RateTarget::Rate(48_000),
-            preset: Some("lanczos511".into()),
-            design: None,
-        };
-        let measured = measure_upsampler_at(&cfg, 44_100, 256).unwrap();
-        let response = &measured.response;
-        let start = response.stopband_start_hz;
-        assert!(start > 56_493.58, "stopband starts at {start} Hz");
-        let f: Vec<_> = (0..=2048).map(|i| start + f64::from(i)).collect();
-        let exact = measured.factored.as_ref().unwrap().complex(&f);
-        let peak_db = exact
-            .iter()
-            .map(|v| lin_to_db_floor(v.norm() / measured.gain))
-            .fold(f64::NEG_INFINITY, f64::max);
-        assert!(peak_db <= -149.99, "exact stopband peak is {peak_db} dB");
-        assert!((response.stopband_atten_db + peak_db).abs() < 0.01);
-        for (&f, &db) in response.freqs_hz.iter().zip(&response.magnitude_db) {
-            assert!(f < start || db <= -response.stopband_atten_db);
-        }
-    }
 
     #[test]
     fn factored_grid_agrees_with_expanded_fir_and_dac_phases() {

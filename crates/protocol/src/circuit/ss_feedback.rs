@@ -3,6 +3,15 @@
 use super::check;
 use serde::{Deserialize, Serialize};
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub enum FeedbackFrontEnd {
+    #[default]
+    Reference,
+    Vintage,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct FeedbackAmpSupply {
@@ -37,6 +46,8 @@ impl FeedbackAmpSupply {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct FeedbackAmpCircuit {
+    #[serde(default)]
+    pub front_end: FeedbackFrontEnd,
     pub input_cap_uf: f64,
     pub input_bias_ohm: f64,
     pub input_emitter_ohm: f64,
@@ -63,6 +74,7 @@ pub struct FeedbackAmpCircuit {
 }
 
 pub const SS_FEEDBACK_REFERENCE: FeedbackAmpCircuit = FeedbackAmpCircuit {
+    front_end: FeedbackFrontEnd::Reference,
     input_cap_uf: 10.0,
     input_bias_ohm: 10_000.0,
     input_emitter_ohm: 100.0,
@@ -93,6 +105,11 @@ pub const SS_FEEDBACK_REFERENCE: FeedbackAmpCircuit = FeedbackAmpCircuit {
         diode_v: 0.8,
         diode_ohm: 0.03,
     },
+};
+
+pub const SS_FEEDBACK_VINTAGE: FeedbackAmpCircuit = FeedbackAmpCircuit {
+    front_end: FeedbackFrontEnd::Vintage,
+    ..SS_FEEDBACK_REFERENCE
 };
 
 impl FeedbackAmpCircuit {
@@ -129,5 +146,28 @@ impl FeedbackAmpCircuit {
             check(name, value, min, max)?;
         }
         self.supply.validate()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::circuit::{CircuitModel, circuit_presets};
+
+    #[test]
+    fn legacy_settings_and_stock_front_ends() {
+        let mut legacy = serde_json::to_value(SS_FEEDBACK_REFERENCE).unwrap();
+        legacy.as_object_mut().unwrap().remove("front_end");
+        assert_eq!(
+            serde_json::from_value::<FeedbackAmpCircuit>(legacy).unwrap(),
+            SS_FEEDBACK_REFERENCE
+        );
+        for (id, expected) in [
+            ("ss_feedback_reference", SS_FEEDBACK_REFERENCE),
+            ("ss_feedback_vintage", SS_FEEDBACK_VINTAGE),
+        ] {
+            let preset = circuit_presets().iter().find(|p| p.id == id).unwrap();
+            assert_eq!(preset.circuit.model, CircuitModel::SsFeedback(expected));
+        }
     }
 }

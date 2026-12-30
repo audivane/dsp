@@ -4,8 +4,9 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { TauriPhone } from "./phone";
 import type { KeysState, MainViewMemory, OsdPayload, ShellEvent, ShellView, UiSettings, WindowLabel } from "./shell";
-import { type AppImageSetup, type AppUpdateState, DaemonError, ErrorCode, type IrInfo, type ParsedImpedance, type Transport, type TransportHandlers } from "./transport";
+import { type AppImageSetup, type AppUpdateState, type Companion, type DesktopLibrary, DaemonError, ErrorCode, type IrInfo, type ParsedImpedance, type SpeakerResponse, type Transport, type TransportHandlers, toError } from "./transport";
 import type { DaemonEvent, EngineConfig, ResponseWindowRequest, UpsamplerConfig, UpsamplerResponse } from "./types";
 
 /** Messages on the `daemon_subscribe` channel (see `Hub` in src-tauri/src/app.rs). */
@@ -13,20 +14,13 @@ type UiMessage =
   | { kind: "connection"; state: "connecting" | "up" | "down"; detail?: string | null }
   | ({ kind: "event" } & DaemonEvent);
 
-function toError(e: unknown): DaemonError {
-  if (e && typeof e === "object" && "code" in e && "message" in e) {
-    const o = e as { code: number; message: string };
-    return new DaemonError(o.code, o.message);
-  }
-  return new DaemonError(ErrorCode.INTERNAL, typeof e === "string" ? e : "Unexpected error from the app process");
-}
-
 export function isTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
 export class TauriTransport implements Transport {
   readonly kind = "tauri" as const;
+  readonly phoneControl = new TauriPhone();
   private analysisSeq = 0;
 
   async afterUpsamplerBuild(): Promise<EngineConfig> {
@@ -80,10 +74,10 @@ export class TauriTransport implements Transport {
     void invoke("spectrum_enable", { enabled }).catch(() => undefined);
   }
 
-  async upsamplerResponse(config: UpsamplerConfig | null, sourceRate: number | null, window?: ResponseWindowRequest): Promise<UpsamplerResponse> {
+  async upsamplerResponse(config: UpsamplerConfig | null, sourceRate: number | null, window?: ResponseWindowRequest, stage?: number | null): Promise<UpsamplerResponse> {
     const seq = ++this.analysisSeq;
     try {
-      const params = window ? { config, source_rate: sourceRate, window } : { config, source_rate: sourceRate };
+      const params = { config, source_rate: sourceRate, ...(window ? { window } : {}), ...(stage != null ? { stage } : {}) };
       const res = await this.call<UpsamplerResponse>("upsampler_response", params);
       if (seq !== this.analysisSeq) {
         throw new DaemonError(ErrorCode.SUPERSEDED, "Superseded by a newer measurement.");
@@ -168,6 +162,21 @@ export class TauriTransport implements Transport {
     return typeof picked === "string" ? picked : null;
   }
 
+  speakerResponse(path: string, level: number, gains: [number, number]) {
+    return invoke<SpeakerResponse>("speaker_response", { path, level, gains });
+  }
+
+  async pickSpeaker(): Promise<string | null> {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({
+      title: "Load Speaker Lab export",
+      multiple: false,
+      directory: false,
+      filters: [{ name: "Speaker Lab coefficients", extensions: ["json", "JSON"] }],
+    });
+    return typeof picked === "string" ? picked : null;
+  }
+
   async pickCalibrationBundle(): Promise<string | null> {
     const { open } = await import("@tauri-apps/plugin-dialog");
     const picked = await open({
@@ -176,6 +185,24 @@ export class TauriTransport implements Transport {
       directory: false,
       filters: [{ name: "Calibration bundle", extensions: ["json", "JSON"] }],
     });
+    return typeof picked === "string" ? picked : null;
+  }
+
+  async desktopLibrary(): Promise<DesktopLibrary> {
+    return invoke<DesktopLibrary>("desktop_library");
+  }
+
+  async openCompanion(app: Companion): Promise<void> {
+    try {
+      await invoke("companion_open", { app });
+    } catch (e) {
+      throw toError(e);
+    }
+  }
+
+  async pickStemsModel(): Promise<string | null> {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({ title: "Import a stem model folder", multiple: false, directory: true });
     return typeof picked === "string" ? picked : null;
   }
 
@@ -234,8 +261,6 @@ export class TauriTransport implements Transport {
       throw toError(e);
     }
   }
-
-  // ---------------------------------------------------------------- shell
 
   windowLabel(): WindowLabel {
     const l = getCurrentWindow().label;

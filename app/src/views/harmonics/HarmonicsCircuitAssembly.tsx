@@ -1,5 +1,4 @@
 import { useId, useMemo, useRef, useState } from "react";
-import type { CircuitModel } from "../../api/generated";
 import { Plus } from "../../components/Icons";
 import { Seg } from "../../components/Seg";
 import { ValueSlider } from "../../components/ValueSlider";
@@ -8,9 +7,11 @@ import { parseNumber } from "../../lib/format";
 import {
   assembleCircuit, circuitFamilies, circuitParts, circuitTopology, DEFAULT_CIRCUIT_LINE_LOAD, defaultCircuitPart, splitCircuit,
   circuitFieldProblem, circuitValue, optionalCircuitValue, ppSupplyProblem, referenceCircuitDevice, withTube,
-  type CircuitAssembly, type CircuitFamily, type CircuitWire,
+  type CircuitAssembly, type CircuitFamily, type StockCircuitModel as CircuitModel,
 } from "../../lib/harmonics/harmonicsCircuitAssembly";
 import { Row } from "./HarmonicsCircuitParts";
+import { CircuitWorkspace, type WorkspacePart } from "./CircuitWorkspace";
+import { StockCircuitDiagram } from "./StockCircuitDiagram";
 
 type Part = ReturnType<typeof circuitParts>[number];
 type PartValues = CircuitAssembly["parts"][string];
@@ -18,15 +19,12 @@ type Field = Part["fieldDefinitions"][number];
 
 const availableLayouts: Record<CircuitFamily, string> = {
   se_triode: "One driver, a single power triode and a gapped output transformer. Capacitor or direct grid coupling.",
-  pp_triode: "A phase splitter driving two power triodes and a center-tapped output transformer.",
+  pp_triode: "A long-tailed pair or cathodyne driving two power triodes and a center-tapped output transformer.",
   pp_pentode: "A phase splitter driving two power pentodes, a center-tapped transformer and the global feedback loop.",
   ss_feedback: "A bipolar Class AB power amplifier with global feedback and a shared split-rail supply.",
   mosfet_follower: "A JFET input and a Class A MOSFET output, with a DC servo or an output coupling capacitor.",
   line_stage: "One gain triode, with an optional cathode bypass and cathode follower. A speaker or headphone output requires the follower.",
 };
-
-const terminals = new Map([["input", "Input"], ["output", "Output"]]);
-const wireId = ({ kind, from, to }: CircuitWire) => `${kind}:${from}:${to}`;
 
 const biasParts = ["driver_cathode", "driver_bypass", "power_cathode", "power_bypass"];
 
@@ -63,85 +61,6 @@ function withParts(assembly: CircuitAssembly, given: CircuitAssembly["parts"]): 
   const used = new Set(topology.parts.map((part) => part.id));
   for (const id of Object.keys(parts)) if (!used.has(id)) delete parts[id];
   return { ...assembly, parts, wires: [...topology.wires] };
-}
-
-/** The signal flows down the page. Power and auxiliary parts sit to its side. */
-export function CircuitDiagram({ assembly, parts, wires, names, selected, setSelected,
-  flow, alignBranches, label = "Circuit diagram" }: {
-  assembly: CircuitAssembly;
-  parts: readonly Part[];
-  wires: readonly CircuitWire[];
-  names: ReadonlyMap<string, string>;
-  selected: string | null;
-  setSelected: (id: string | null) => void;
-  flow?: (wire: CircuitWire) => boolean;
-  alignBranches?: boolean;
-  label?: string;
-}) {
-  const feedback = assembly.family === "mosfet_follower" && assembly.parts.coupling?.output_coupling !== "capacitor" ? "coupling" : "feedback";
-  const shunts = assembly.family === "ss_feedback" ? [feedback, "input_bias", "miller", "zobel"] : [feedback];
-  const isForward = flow ?? ((wire: CircuitWire) => wire.kind === "signal" && !shunts.includes(wire.from) && !shunts.includes(wire.to));
-  const signal = wires.filter(isForward);
-  const levels = new Map([["input", 0]]);
-  for (let i = 0; i <= parts.length; i++) {
-    for (const { from, to } of signal) {
-      const previous = levels.get(from);
-      if (previous !== undefined && !levels.has(to)) levels.set(to, previous + 1);
-    }
-  }
-  const rows: string[][] = [];
-  const side: string[] = [];
-  for (const id of ["input", ...parts.map((part) => part.id), "output"]) {
-    const level = levels.get(id);
-    if (level === undefined) side.push(id);
-    else (rows[level] ??= []).push(id);
-  }
-  const coordinates = new Map<string, { x: number; y: number }>();
-  rows.forEach((row, level) => row.forEach((id, lane) => {
-    const span = side.length > 0 ? 65 : 100;
-    coordinates.set(id, { x: (lane + 0.5) * span / row.length, y: 24 + level * 52 });
-  }));
-  const sideIds = [...side.filter((id) => id.includes("supply")), ...side.filter((id) => !id.includes("supply"))];
-  sideIds.forEach((id, index) => {
-    const incoming = alignBranches ? wires.find((wire) => wire.to === id && !isForward(wire)) : undefined;
-    const y = (incoming && coordinates.get(incoming.from)?.y) ?? 24 + index * 52;
-    coordinates.set(id, { x: 83, y });
-  });
-  const height = Math.max(rows.length, side.length) * 52;
-  return (
-    <div className="harm-circuit-board" role="group" aria-label={label} tabIndex={0}>
-      <div className="harm-circuit-board-inner" style={{ height }}>
-        <svg aria-hidden="true" viewBox={`0 0 100 ${height}`} preserveAspectRatio="none">
-          {assembly.wires.map((wire) => {
-            const from = coordinates.get(wire.from);
-            const to = coordinates.get(wire.to);
-            if (!from || !to) return null;
-            const middle = (from.y + to.y) / 2;
-            const bus = wire.kind === "signal" ? 64 : 69 + (sideIds.indexOf(wire.from) + 1) % 3 * 3;
-            const d = from.x === to.x
-              ? `M${from.x} ${from.y} V${to.y}`
-              : isForward(wire)
-              ? `M${from.x} ${from.y} V${middle} H${to.x} V${to.y}`
-              : `M${from.x} ${from.y} H${bus} V${to.y} H${to.x}`;
-            return <path key={wireId(wire)} d={d} className={wire.kind} vectorEffect="non-scaling-stroke" />;
-          })}
-        </svg>
-        {Array.from(coordinates, ([id, { x, y }]) => {
-          const position = { left: `${x}%`, top: y };
-          const name = names.get(id);
-          return terminals.has(id) ? (
-            <span key={id} className="harm-circuit-terminal" style={position}>{name}</span>
-          ) : id in assembly.parts ? (
-            <button key={id} type="button" className="harm-circuit-node" style={position}
-              aria-label={`Edit ${name}`} aria-pressed={selected === id}
-              onClick={() => setSelected(id)}>{name}</button>
-          ) : (
-            <span key={id} className="harm-circuit-node vacant" style={position} title={`Add ${name} from the component picker`}>{name}</span>
-          );
-        })}
-      </div>
-    </div>
-  );
 }
 
 type Mode = "drag" | "commit";
@@ -202,6 +121,7 @@ export function CircuitField({ field, value, fallback, disabled, onChange, end }
 }
 
 function partSummary(part: Part, values: PartValues): string {
+  if (values.dual_mono === true) return "Independent rails";
   const keyFields = part.id === "driver" || part.id === "power" ? ["tube", "bias_v", "drive_v"] :
     part.id === "transformer" ? ["primary_h", "nominal_ohm"] : part.fields;
   return keyFields.flatMap((id) => {
@@ -217,7 +137,7 @@ function partSummary(part: Part, values: PartValues): string {
  * starts as the reference device; optional parts (a line stage's cathode
  * bypass and follower) come and go with buttons, switching the variant;
  * the SE cathode set follows the power triode's Stage bias. The diagram
- * shows the wiring and jumps to a part's card.
+ * shows the wiring and selects a part in the inspector.
  */
 export function HarmonicsCircuitAssembly({ family, model, disabled, blocked, onApply, onCancel, end }: {
   family?: CircuitFamily;
@@ -229,10 +149,8 @@ export function HarmonicsCircuitAssembly({ family, model, disabled, blocked, onA
   end?: () => void;
 }) {
   const [pending, setPending] = useState<{ assembly: CircuitAssembly; base: CircuitModel | undefined } | null>(null);
-  const [selected, setSelected] = useState<string | null>(null);
   const [tubeNotice, setTubeNotice] = useState<{ model: CircuitModel; text: string }>();
   const id = useId();
-  const sections = useRef(new Map<string, HTMLDetailsElement>());
   const editedFields = useRef(new Map<string, Set<string>>());
   // The store can refresh equivalent models during playback. Keep drafts only
   // while their starting model still represents the circuit on the device.
@@ -250,7 +168,7 @@ export function HarmonicsCircuitAssembly({ family, model, disabled, blocked, onA
   const assembly = draft ?? base;
   const allParts = circuitParts(activeFamily);
   const topology = circuitTopology(activeFamily, assembly.parts);
-  const names = new Map([...terminals, ...allParts.map((part) => {
+  const names = new Map(allParts.map((part) => {
     const values = assembly.parts[part.id];
     const variant = part.id === "supply" && values && "kind" in values
       ? ({ regulated: "Regulated B+ supply", tube_rectifier: "Tube rectifier supply", silicon_rectifier: "Silicon rectifier supply" } as Record<string, string>)[String(values.kind)]
@@ -258,7 +176,7 @@ export function HarmonicsCircuitAssembly({ family, model, disabled, blocked, onA
         ? values.output_coupling === "capacitor" ? "Output coupling capacitor" : "DC servo"
         : undefined;
     return [part.id, variant ?? part.label] as const;
-  })]);
+  }));
   const speakerOutput = assembly.lineLoad?.kind === "output_stage";
   const candidate = (draft || !model) ? assembleCircuit(assembly) : undefined;
   const reason = candidate ? blocked(candidate) : undefined;
@@ -274,15 +192,6 @@ export function HarmonicsCircuitAssembly({ family, model, disabled, blocked, onA
   const optional = Object.entries(OPTIONAL_PARTS[activeFamily] ?? {});
   const optionalOf = (part: string) => optional.find(([, ids]) => ids[0] === part);
   const label = circuitFamilies.find((item) => item.id === activeFamily)?.label;
-  const jumpToPart = (part: string | null) => {
-    setSelected(part);
-    if (!part) return;
-    const section = sections.current.get(part);
-    if (!section) return;
-    section.open = true;
-    section.querySelector("summary")?.focus({ preventScroll: true });
-    section.scrollIntoView({ block: "nearest" });
-  };
   /** A change to the circuit: applied at once when it leaves a playable circuit, else kept as a draft with its reason. */
   const stage = (next: CircuitAssembly, mode?: Mode, tubeChange?: string) => {
     const valid = assembleCircuit(next);
@@ -309,7 +218,6 @@ export function HarmonicsCircuitAssembly({ family, model, disabled, blocked, onA
       }
     }
     stage(withParts(assembly, parts));
-    if (on) setSelected(ids[0]);
   };
   const changePart = (part: Part, field: Field, value: unknown, mode?: Mode) => {
     if (!model && activeFamily === "line_stage") {
@@ -364,26 +272,57 @@ export function HarmonicsCircuitAssembly({ family, model, disabled, blocked, onA
     setPending(null);
     setTubeNotice(undefined);
     editedFields.current.clear();
-    setSelected(null);
   };
   const status = followerNeeded ? "A speaker or headphone output needs the cathode follower: add it or choose a line output."
     : reason ?? componentProblem ?? (candidate ? (model ? "" : "Ready to add.") : "Check the component values.");
   const shownModel = draft ? (reason ? undefined : candidate) : model;
   const notice = tubeNotice && deepEqual(tubeNotice.model, shownModel) ? tubeNotice.text : undefined;
+  const parts: WorkspacePart[] = topology.parts.map(part => {
+    const values = assembly.parts[part.id];
+    const removable = optionalOf(part.id);
+    return {
+      id: part.id,
+      label: names.get(part.id) ?? part.label,
+      summary: partSummary(part, values),
+      edited: !!draft && !deepEqual(values, base.parts[part.id]),
+      fields: part.fieldDefinitions.filter(field =>
+        part.id !== "driver_load" || values.kind === "resistor" || field.id === "kind"
+      ).map(field => ({
+        id: field.id,
+        label: field.label,
+        control: (
+          <CircuitField field={field.id === "ohm" || field.id === "rail_v" ? { ...field, optional: false } : field}
+            value={values[field.id]} disabled={disabled} end={end}
+            fallback={field.optional ? optionalCircuitValue(activeFamily, part.id, field.id) : undefined}
+            onChange={(value, mode) => changePart(part, field, value, mode)} />
+        ),
+      })),
+      extra: removable && (
+        <button type="button" className="btn small" disabled={disabled} onClick={() => toggleOptional(removable[1], false)}
+          aria-label={`Remove ${part.label}`}>Remove</button>
+      ),
+    };
+  });
+  const addOptional = optional.filter(([part]) => !Object.hasOwn(assembly.parts, part));
+  const optionalButtons = addOptional.map(([part, ids]) => (
+    <button type="button" key={part} className="btn small" disabled={disabled} data-circuit-part={part}
+      onClick={() => toggleOptional(ids, true)}><Plus />{names.get(part)}</button>
+  ));
   return (
     <section className="harm-circuit-assembly" aria-label="Circuit assembly" data-circuit-family={activeFamily}>
-      <div className="harm-circuit-toolbar">
-        <h3>{model ? `Circuit: ${label}` : label}</h3>
-        <div className="row">
-          {optional.map(([part, ids]) => {
-            const on = Object.hasOwn(assembly.parts, part);
-            return !on && <button type="button" key={part} className="btn small" disabled={disabled} data-circuit-part={part}
-              onClick={() => toggleOptional(ids, true)}><Plus />{names.get(part)}</button>;
-          })}
-          {onCancel && <button type="button" className="btn small" onClick={onCancel}>Cancel circuit</button>}
-        </div>
-      </div>
-      <p className="stage-note">{availableLayouts[activeFamily]}</p>
+      {(!model || onCancel) && (
+        <>
+          <div className="harm-circuit-toolbar">
+            <h3>{label}</h3>
+            <div className="row">
+              {optionalButtons}
+              {onCancel && <button type="button" className="btn small" onClick={onCancel}>Cancel circuit</button>}
+            </div>
+          </div>
+          <p className="stage-note">{availableLayouts[activeFamily]}</p>
+        </>
+      )}
+      {primaryTooHigh && <p className="harm-part-error" role="alert">{componentProblem}</p>}
       {notice && <p className="stage-note" role="status">{notice}</p>}
       {activeFamily === "line_stage" && (
         <Row id={`${id}-output-jack`} label="Output jack" title="Choose the signal level of this circuit's output">
@@ -394,38 +333,11 @@ export function HarmonicsCircuitAssembly({ family, model, disabled, blocked, onA
           </select>
         </Row>
       )}
-      <div className="circ-body">
-        <div className="circ-diagram">
-          <CircuitDiagram assembly={assembly} parts={topology.parts} wires={topology.wires} names={names} selected={selected} setSelected={jumpToPart} />
-        </div>
-        <div className="circ-cards">
-          {allParts.filter((part) => Object.hasOwn(assembly.parts, part.id)).map((part) => {
-            const values = assembly.parts[part.id];
-            const fields = part.fieldDefinitions.filter((field) =>
-              part.id !== "driver_load" || values.kind === "resistor" || field.id === "kind");
-            const removable = optionalOf(part.id);
-            return (
-              <details key={part.id} className={"harm-part" + (selected === part.id ? " selected" : "")} open data-circuit-section={part.id}
-                ref={(node) => { if (node) sections.current.set(part.id, node); else sections.current.delete(part.id); }}>
-                <summary><strong>{part.label}</strong><span>{partSummary(part, values)}</span></summary>
-                <div className="harm-part-settings" role="group" aria-label={`${part.label} settings`}>
-                  {fields.map((field) => (
-                    <CircuitField key={field.id} field={field.id === "ohm" || field.id === "rail_v" ? { ...field, optional: false } : field}
-                      value={values[field.id]} disabled={disabled} end={end}
-                      fallback={field.optional ? optionalCircuitValue(activeFamily, part.id, field.id) : undefined}
-                      onChange={(value, mode) => changePart(part, field, value, mode)} />
-                  ))}
-                  {part.id === "transformer" && primaryTooHigh && (
-                    <p className="harm-part-error" role="alert">{componentProblem}</p>
-                  )}
-                  {removable && <button type="button" className="btn small" disabled={disabled} onClick={() => toggleOptional(removable[1], false)}
-                    aria-label={`Remove ${part.label}`}>Remove</button>}
-                </div>
-              </details>
-            );
-          })}
-        </div>
-      </div>
+      <CircuitWorkspace pending={!!draft} identity={activeFamily} title="Circuit components" parts={parts}
+        toolbar={model && !onCancel && optionalButtons.length > 0 ? <div className="row">{optionalButtons}</div> : undefined}
+        diagram={(selected, select) => (
+          <StockCircuitDiagram assembly={assembly} parts={parts} selected={selected} select={select} />
+        )} />
       {(!model || draft) && (
         <div className="harm-circuit-toolbar">
           <span className="hint" role="status" aria-label="Circuit status">{status}</span>

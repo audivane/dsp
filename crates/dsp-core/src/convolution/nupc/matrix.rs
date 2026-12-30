@@ -29,8 +29,6 @@ struct Entry {
     parts: Vec<SplitSpectrum>,
 }
 
-// ---------------------------------------------------------------- stage 0
-
 /// Stage 0 of a matrix: UPOLS on the base block, computed immediately.
 pub(crate) struct MatrixHead {
     block: usize,
@@ -178,8 +176,6 @@ impl MatrixHeadState {
         }
     }
 }
-
-// ---------------------------------------------------------------- tail stages
 
 /// One job of a matrix tail stage's period: a job of one input's forward
 /// transform, or of one output's multiply-accumulate and inverse

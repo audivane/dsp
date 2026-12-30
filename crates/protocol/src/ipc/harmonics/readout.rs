@@ -6,6 +6,14 @@ use super::*;
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct HarmonicsReadout {
+    /// When present, the small-signal gain is unavailable. Ignore its numerical placeholders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub small_signal_failure: Option<String>,
+    /// When present, the reference level is unavailable. Ignore its numerical placeholders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub level_failure: Option<String>,
     /// Output rate the stage was built at, Hz.
     pub rate_hz: f64,
     /// Internal solver rate of the built circuit, Hz. Present in Circuit mode.
@@ -108,6 +116,173 @@ pub struct HarmonicsReadout {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub amp_clip_db: Option<f64>,
+    /// Loaded clip calibration, independent of the mono distortion grids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub clip_probe: Option<HarmonicsClipProbe>,
+    /// Each active custom circuit on the path, in path order: its own
+    /// solver figures at its output jack (empty, and left out, without
+    /// one).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<Vec<CustomCircuitReadout>>", optional))]
+    pub custom_circuits: Vec<CustomCircuitReadout>,
+    /// The readout is of the revision playing while a live custom circuit
+    /// edit settles ([`crate::ipc::Status::custom_circuit_edit`] pending or
+    /// lanes swapping): read it again once it has.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub stale: bool,
+}
+
+/// Result of `harmonics_readout` with `clip_only`. Skips the distortion
+/// grids, alias tests and loudness render while adjusting sensitivity.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct HarmonicsClipReadout {
+    pub rate_hz: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub amp_clip_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub clip_probe: Option<HarmonicsClipProbe>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub stale: bool,
+}
+
+/// Outcome of the knob sweep, independent of any fixed upstream compression.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum HarmonicsClipStatus {
+    /// The threshold is in `HarmonicsReadout.amp_clip_db`.
+    Crossing,
+    /// The sweep finished without reaching 0.5 dB compression.
+    NoCrossing,
+    /// The probe could not establish a reliable result.
+    Unavailable,
+    /// The master volume is after Harmonics.
+    FixedDrive,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct HarmonicsClipProbe {
+    pub status: HarmonicsClipStatus,
+    pub rate_hz: f64,
+    /// Channels driven together with the same tone.
+    pub channels: u32,
+    /// Loaded 1 kHz transfer gain at -40 dBFS with the knob fully open,
+    /// protection off and output compensation included, in dB. Excludes
+    /// the daemon's asynchronous load correction so trials are comparable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub quiet_gain_db: Option<f64>,
+    /// Maximum cumulative 1 kHz compression before the knob at full input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub upstream_compression_db: Option<f64>,
+    /// First identifiable device reaching 0.5 dB before the knob.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub upstream_device: Option<String>,
+    /// First device where the full-input path with the knob fully open
+    /// reaches 0.5 dB compression. Omitted for an inseparable solver pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub first_compression_device: Option<String>,
+    /// Full-input 1 kHz measurements in signal order, omitting pairs
+    /// with a single solver and no independent measurement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<Vec<HarmonicsClipDevice>>", optional))]
+    pub devices: Vec<HarmonicsClipDevice>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct HarmonicsClipDevice {
+    pub device: String,
+    /// Peak after the input trim and sensitivity, volts.
+    pub input_peak_v: f64,
+    /// Loaded jack peak before any outgoing series resistor, volts.
+    pub output_peak_v: f64,
+    /// Cumulative fundamental loss from the source to this output, dB.
+    pub compression_db: f64,
+}
+
+/// A custom circuit device's readout ([`HarmonicsReadout::custom_circuits`]),
+/// measured at its output jack (a generic voltage tap: the path traced up
+/// to the device) through playback's own path, cached by the circuit's
+/// values, load and rate.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct CustomCircuitReadout {
+    pub device: String,
+    /// The solver rate it runs at, Hz.
+    pub solver_rate_hz: f64,
+    /// The fixed output ceiling the stage clamps to, V.
+    pub ceiling_v: f64,
+    /// The output at rest, V.
+    pub rest_v: f64,
+    /// Signed harmonics at the readout points (1 kHz and 40 Hz at 0 and
+    /// −18 dBFS at the path's input).
+    pub signed: Vec<CustomSignedPoint>,
+    /// The solver over those tones.
+    pub solver: CustomSolverCounts,
+    /// Ticks whose input was limited during the readout tones, bounded mode only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
+    pub bounded_ticks: Option<u64>,
+    /// Largest input reduction over those test tones, in dB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub peak_attenuation_db: Option<f64>,
+    /// What the stock circuits' internal meters (rails, bias, plate
+    /// currents) read for a custom circuit: "Stock internal meters
+    /// unavailable."
+    pub internal_meters: String,
+}
+
+/// One readout point of a custom circuit ([`CustomCircuitReadout::signed`]).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct CustomSignedPoint {
+    /// When present, the measurement is unavailable. Ignore its numerical placeholders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub failure: Option<String>,
+    /// Sine peak level at the path's input, dBFS.
+    pub input_dbfs: f64,
+    pub freq_hz: f64,
+    /// H2..=H15 relative to the fundamental, linear and signed: the part
+    /// in phase with the fundamental's own phase times the order
+    /// (positive: in phase, as a rising static curve makes it; negative:
+    /// inverted). 0 above Nyquist.
+    pub signed: [f64; crate::HARMONICS_READOUT_ORDERS],
+}
+
+/// A custom circuit's solver counts over its readout tones
+/// ([`CustomCircuitReadout::solver`]).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct CustomSolverCounts {
+    /// Solver ticks solved by the full step and by the half-step pair.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub full: u64,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub halves: u64,
+    /// Ticks without output (no convergence, no credit).
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub failed: u64,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub skipped: u64,
+    /// Faults (fade, restore, recover).
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub faults: u64,
+    /// Device evaluations per tick, on average and at most.
+    pub mean_evals: f64,
+    pub max_evals: u32,
 }
 
 /// [`HarmonicsReadout::drive_follow`]: the drive offset at one master
@@ -225,9 +400,13 @@ pub struct OutputStageReadout {
 /// spectrum (every order, cross terms of series layers and tape layers
 /// included). Every partial landing in 20 Hz..=20 kHz other than the tone
 /// itself is aliasing: the tone's own harmonics all lie above 20 kHz.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct HarmonicsAliasing {
+    /// When present, the measurement is unavailable. Ignore its numerical placeholders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub failure: Option<String>,
     /// The test tone, Hz.
     pub tone_hz: f64,
     /// Every alias in 20 Hz..=20 kHz together (power sum), dB relative to
@@ -282,6 +461,10 @@ pub struct HarmonicsBiasLimit {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct HarmonicsReadoutPoint {
+    /// When present, the measurement is unavailable. Ignore its numerical placeholders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub failure: Option<String>,
     /// Sine peak level, dBFS.
     pub input_dbfs: f64,
     pub freq_hz: f64,
@@ -310,7 +493,6 @@ pub struct HarmonicsReadoutPoint {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct HarmonicsAlias {
-    /// The harmonic's order.
     pub order: u32,
     /// Where it lands after folding at the readout's rate, Hz.
     pub freq_hz: f64,
@@ -403,6 +585,10 @@ pub struct HarmonicsSpectrumBins {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct HarmonicsSpectrumLine {
+    /// When present, the measurement is unavailable. Ignore its numerical placeholders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub failure: Option<String>,
     pub trace: HarmonicsSpectrumTrace,
     /// The fundamental out over in, dB.
     pub gain_db: f64,

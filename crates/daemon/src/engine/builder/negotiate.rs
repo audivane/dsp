@@ -148,6 +148,18 @@ impl BuilderState {
             );
         }
 
+        // Direct may land at a native rate different from the fixed DSP
+        // graph. No 48 kHz stage can be kept warm at that rate.
+        if active_sink == SinkChoice::Direct
+            && graph_rate != 48_000
+            && (speaker::any_active(&cfg_clone) || codec::any_active(&cfg_clone))
+        {
+            return NegotiatedChain {
+                generation: cfg_gen,
+                ..Default::default()
+            };
+        }
+
         let build_ratio = if active_sink == SinkChoice::Direct {
             // Where a switch to the DSP sink would land, from what this open
             // found, as for an edit while Direct plays.
@@ -198,6 +210,7 @@ impl BuilderState {
             Ok(((mut chain, ab_gains, chain_effect), convolution)) => {
                 self.built_convolution = Some(convolution);
                 self.publication.note_dsp_period(period_out);
+                self.master_panic_retry.reset();
                 chain.set_load_calibration(cal);
                 mirror.clear_chain_error();
                 let has_effect = chain_effect || dsp_has_effect(&cfg_clone, software_db);

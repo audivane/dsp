@@ -2,6 +2,7 @@
 // table beside them, and the field errors that belong to no panel.
 
 import { useRef } from "react";
+import type { FilterDesign } from "../../../api/types";
 import type { FieldError, Length } from "../../../api/types";
 import { NumField } from "../../../components/NumField";
 import { Seg } from "../../../components/Seg";
@@ -26,6 +27,10 @@ import { FieldErrors, Row, RowPair } from "./parts";
 import { PhaseRow } from "./phase";
 import { PlanReadout } from "./plan";
 import { SincControls } from "./sinc";
+import { TunableControls } from "./tunable";
+import { stageCountFor, stagePath, startingDesign } from "../../../lib/upsampling/tunableCascade";
+import { resolveRateRatio } from "../../../lib/upsampling/upsamplerRate";
+import { store } from "../../../store/store";
 import type { CustomProps } from "./types";
 
 export function CustomDesignControls(props: CustomProps) {
@@ -34,16 +39,28 @@ export function CustomDesignControls(props: CustomProps) {
   const memory = useRef<KindMemory>({});
   const lengths = useRef<Partial<Record<LengthRule, Length>>>({});
   if (d.kind === "windowed_sinc") lengths.current[d.length.rule] = d.length;
-  const general: FieldError[] = [...(groups.general ?? []), ...(groups.kind ?? []), ...(groups.target ?? [])];
+  // A tunable list shows its own refusals at its rows.
+  const tunable = d.kind === "tunable_cascade";
+  const general: FieldError[] = [...(groups.general ?? []), ...(groups.kind ?? []), ...(groups.target ?? [])].filter((e) => !tunable || stagePath(e.path) === null);
   if (!advancedOpen) for (const g of Object.keys(groups) as ErrorGroup[]) if (isAdvancedGroup(g)) general.push(...(groups[g] ?? []));
+  // A tunable list starts as a draft (rows for the ratio at the previewed
+  // rate): it plays once applied.
+  const rows = stageCountFor(resolveRateRatio(props.target, props.readoutRate)) ?? 1;
+  const tune = (from: FilterDesign) => store().setDesignDraft(startingDesign(from, rows));
   const switchKind = (kind: DesignKind) => {
     memory.current[d.kind] = d;
+    if (kind === "tunable_cascade") {
+      const kept = memory.current.tunable_cascade;
+      tune(kept && d.kind !== "cascade" ? kept : d);
+      return;
+    }
     onEdit(setKind(d, kind, memory.current));
   };
   return (
     <>
       <StartFrom onEdit={onEdit} off={off} />
-      <DesignAdvice check={props.check} onEdit={onEdit} off={off} />
+      {/* A refused tunable list shows its refusals at its rows. */}
+      {!(tunable && props.check.check?.advice?.applied === false) && <DesignAdvice check={props.check} onEdit={onEdit} off={off} />}
       {/* The design rows, with the cost table beside them on a wide panel (below on a narrow one). */}
       <div className="ups-design">
         <div className="ups-design-grid">
@@ -61,6 +78,7 @@ export function CustomDesignControls(props: CustomProps) {
                   ["cascade", KIND_LABEL.cascade, "Fixed ×2 and ×3 stages in a row. Even integer ratios made of 2 and 3 only (×2, ×4, ×6, ×8…)"],
                   ["interpolator", KIND_LABEL.interpolator, "A short fixed interpolator: very light on CPU, soft top octave. Integer ratios only"],
                   ["block_fft", KIND_LABEL.block_fft, "Spectral zero-padding of overlapping blocks: a brick-wall response. Power-of-two ratios only"],
+                  ["tunable_cascade", "Tunable", "One ×2 stage per doubling, each a fixed recipe or a Kaiser, elliptic or inverse Chebyshev filter you tune. Power-of-two ratios only (×2 to ×64). Edits stay a draft until you apply them"],
                 ]}
               />
             </Row>
@@ -103,8 +121,12 @@ export function CustomDesignControls(props: CustomProps) {
                     ["inverse_chebyshev", CASCADE_LABEL.inverse_chebyshev, "A recursive inverse-Chebyshev stage: flat passband, light, not linear phase"],
                   ]}
                 />
+                <button type="button" className="btn small" disabled={off} title="Expand this recipe into its ×2 stages as a tunable cascade: the same sound until you change a stage. A draft until you apply it" onClick={() => tune(d)}>
+                  Tune stages
+                </button>
               </Row>
             )}
+            {d.kind === "tunable_cascade" && <TunableControls {...props} design={d} />}
             {d.kind === "interpolator" && (
               <Row label="Method">
                 <Seg

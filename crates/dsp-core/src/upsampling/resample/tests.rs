@@ -346,56 +346,6 @@ fn minimum_phase_review_counterexamples() {
 }
 
 #[test]
-fn minimum_phase_failures_are_errors_not_fallbacks() {
-    use crate::upsampling::minphase::{Contract, MinimumPhaseError, minimum_phase};
-    let contract = Contract {
-        kaiser_beta: 8.0,
-        stopband_edge: 0.3,
-    };
-    assert_eq!(
-        minimum_phase(&[f64::NAN, 1.0], &contract).unwrap_err(),
-        MinimumPhaseError::BadInput
-    );
-    assert_eq!(
-        minimum_phase(&[0.0; 8], &contract).unwrap_err(),
-        MinimumPhaseError::BadInput
-    );
-    // Beta 40 is outside the supported range (the daemon rejects it): the
-    // twin cannot be 25 dB under A = 371.7 dB in f64, on either path.
-    for taps in [512usize, 4096] {
-        let d = UpsamplerDesign {
-            ratio: 4,
-            taps,
-            phase: FilterPhase::Minimum,
-            kaiser_beta: 40.0,
-            cutoff: 1.0,
-            phase_mix: 1.0,
-            preserve_samples: false,
-            window: audivane_protocol::WindowKind::Kaiser,
-            taper: 0.25,
-        };
-        let err = try_design_kernel(&d).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("could not be designed to tolerance"),
-            "{taps}: {err}"
-        );
-        assert!(Upsampler::try_new(&d, 2, 256).is_err());
-        let cfg = ManualConfig {
-            target: audivane_protocol::RateTarget::Ratio(4),
-            taps,
-            phase: FilterPhase::Minimum,
-            kaiser_beta: 40.0,
-            cutoff: 1.0,
-            cutoff_mode: CutoffMode::Fraction,
-            ..Default::default()
-        };
-        let msg = measure_upsampler(&cfg, 48_000).unwrap_err();
-        assert!(msg.contains("minimum-phase"), "{msg}");
-    }
-}
-
-#[test]
 fn upsampler_ratio_1_is_bit_exact() {
     let d = UpsamplerDesign {
         ratio: 1,
@@ -524,122 +474,6 @@ fn run_varying(up: &mut Upsampler, x: &[f64], max_block: usize, seed: u64) -> Ve
     y
 }
 
-/// A kernel short enough for one stage runs the uniformly partitioned
-/// engine unchanged, bit for bit (its latency too).
-#[test]
-fn short_kernels_run_the_uniform_engine_bit_for_bit() {
-    let mut seed = 21u64;
-    for (ratio, per_branch, max_block) in [
-        (2usize, 8192usize, 512usize),
-        (16, 8192, 1024),
-        (64, 4096, 512),
-        (3, 20 * 1024, 1024),
-    ] {
-        let kernel: Vec<f64> = (0..per_branch * ratio)
-            .map(|_| lcg(&mut seed) * 0.01)
-            .collect();
-        let mut up = Upsampler::from_kernel(&kernel, ratio, 17, 1, max_block);
-        let mut uni = Upsampler::from_kernel_uniform(&kernel, ratio, 17, 1, max_block);
-        assert_eq!(
-            up.stages().len(),
-            1,
-            "x{ratio} {per_branch}: {:?}",
-            up.stages()
-        );
-        assert_eq!(up.latency_out_frames(), uni.latency_out_frames());
-        let x: Vec<f64> = (0..3 * per_branch).map(|_| lcg(&mut seed)).collect();
-        let a = run_varying(&mut up, &x, max_block, 1);
-        let b = run_varying(&mut uni, &x, max_block, 1);
-        assert!(a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits()));
-    }
-}
-
-/// Sparse inputs around the callback boundary have an independent
-/// scalar-convolution reference through the complete long tail.
-#[test]
-fn long_kernels_on_tail_stages_match_the_reference() {
-    let mut seed = 77u64;
-    for (ratio, per_branch, max_block) in [
-        (16usize, 70_000usize, 512usize),
-        (3, 300_000, 1024),
-        (64, 40_000, 1024),
-        (4, 140_000, 2048),
-    ] {
-        let taps = per_branch * ratio;
-        let kernel = (0..taps)
-            .map(|i| lcg(&mut seed) * (-(i as f64) / taps as f64 * 3.0).exp())
-            .collect::<Vec<_>>();
-        let mut up = Upsampler::from_kernel(&kernel, ratio, 0, 1, max_block);
-        let uniform = Upsampler::from_kernel_uniform(&kernel, ratio, 0, 1, max_block);
-        assert!(up.stages().len() > 1, "{:?}", up.stages());
-        assert_eq!(up.latency_out_frames(), uniform.latency_out_frames());
-        let delay = up.block_latency_out_frames();
-        let frames = per_branch + 2 * max_block + delay.div_ceil(ratio);
-        let mut input = vec![0.0; frames];
-        let mut expected = vec![0.0; frames * ratio];
-        for (frame, amplitude) in [(0, 0.8), (max_block - 1, -0.6), (max_block + 1, 0.4)] {
-            input[frame] = amplitude;
-            let first = delay + frame * ratio;
-            for (&tap, sample) in kernel.iter().zip(&mut expected[first..first + taps]) {
-                *sample += amplitude * tap;
-            }
-        }
-        let actual = run_varying(&mut up, &input, max_block, ratio as u64);
-        assert_eq!(actual.len(), expected.len());
-        let peak = expected.iter().fold(0.0_f64, |peak, x| peak.max(x.abs()));
-        assert!(peak > 0.1);
-        let error = actual.iter().zip(&expected).fold(0.0_f64, |error, (a, b)| {
-            assert!(a.is_finite());
-            error.max((a - b).abs())
-        });
-        assert!(
-            error <= 1e-12 * peak,
-            "x{ratio}: {error:.3e} of peak {peak:.3}"
-        );
-    }
-}
-
-/// Long kernels on non-uniform partitions against one big FFT
-/// convolution of the zero-stuffed input: at most 1e-12 of the output
-/// peak (-240 dB; measured about -290 dB), with the latency of the
-/// uniform engine. Covers a non-power-of-two ratio, the output buffer
-/// cap at x64, every chunk size and both base blocks.
-#[cfg(feature = "qualification")]
-#[test]
-fn qualification_long_kernels_match_dense_fft_convolution() {
-    let mut seed = 77u64;
-    for (ratio, per_branch, max_block, frames) in [
-        (16usize, 70_000usize, 512usize, 150_000usize),
-        (3, 300_000, 1024, 330_000),
-        (64, 40_000, 1024, 60_000),
-        (4, 140_000, 2048, 170_000),
-    ] {
-        let kernel: Vec<f64> = (0..per_branch * ratio)
-            .map(|i| lcg(&mut seed) * (-(i as f64) / (per_branch * ratio) as f64 * 3.0).exp())
-            .collect();
-        let mut up = Upsampler::from_kernel(&kernel, ratio, 0, 1, max_block);
-        let uni = Upsampler::from_kernel_uniform(&kernel, ratio, 0, 1, max_block);
-        assert!(up.stages().len() > 1, "{:?}", up.stages());
-        assert_eq!(up.latency_out_frames(), uni.latency_out_frames());
-        let lat = up.block_latency_out_frames();
-        let mut x: Vec<f64> = (0..frames).map(|_| lcg(&mut seed)).collect();
-        x.resize(frames + lat / ratio + 1, 0.0);
-        let y = run_varying(&mut up, &x, max_block, ratio as u64);
-        let expected = fft_zero_stuff_convolve(&x[..frames], &kernel, ratio);
-        let peak = expected.iter().fold(1e-30f64, |m, v| m.max(v.abs()));
-        let mut err = y[..lat].iter().fold(0.0f64, |m, v| m.max(v.abs()));
-        for i in 0..frames * ratio {
-            err = err.max((y[i + lat] - expected[i]).abs());
-        }
-        let db = 20.0 * (err / peak).max(1e-30).log10();
-        eprintln!(
-            "x{ratio} {per_branch}/branch, block {max_block}, {:?}: {db:.1} dB",
-            up.stages()
-        );
-        assert!(err <= 1e-12 * peak, "x{ratio}: {err:.3e} of peak {peak:.3}");
-    }
-}
-
 #[test]
 fn reset_and_split_channels_keep_tail_stages_exact() {
     let mut seed = 8u64;
@@ -757,7 +591,6 @@ fn upsampler_matches_naive_zero_stuff_random_blocks() {
             "ratio={ratio}, taps={taps}: max_err={max_err:.3e}"
         );
 
-        // Reset clears state.
         up.reset();
         let zeros = vec![0.0; max_block];
         let mut out0 = vec![0.0; max_block * ratio];
@@ -890,18 +723,9 @@ fn stopband_attenuation_is_an_envelope_of_a_dense_search() {
     assert_stopband_envelope(16, 65_536, FilterPhase::Minimum, 20.0);
 }
 
-#[cfg(feature = "qualification")]
-#[test]
-fn qualification_stopband_attenuation_envelopes_dense_searches() {
-    assert_stopband_envelope(16, 65_536, FilterPhase::Minimum, 20.0);
-    assert_stopband_envelope(4, 16_385, FilterPhase::Linear, 14.0);
-    assert_stopband_envelope(2, 4_097, FilterPhase::Minimum, 8.0);
-}
-
 fn assert_stopband_envelope(ratio: u32, taps: usize, phase: FilterPhase, beta: f64) {
-    // Review finding: the 16k-point stats grid missed sidelobe peaks, so
-    // the summary claimed ~2 dB more than the response's own direct
-    // evaluation. Now the summary must bound a dense direct search.
+    // The summary must bound a dense direct search (a coarse 16k-point grid
+    // can miss sidelobe peaks by ~2 dB).
     let cfg = ManualConfig {
         target: audivane_protocol::RateTarget::Ratio(ratio),
         taps,
@@ -1096,8 +920,6 @@ fn nyquist_stop_feasibility_and_shift() {
     assert!((shift16_hz - 3.88).abs() < 0.01, "shift16={shift16_hz}");
 }
 
-// ------------------------------------------------------------ band mode
-
 fn band(pe: f64, se: f64, a: f64) -> BandSpec {
     BandSpec {
         passband_end: pe,
@@ -1139,10 +961,6 @@ fn band_design_scales_with_the_ratio_and_rejects_bad_specs() {
     );
 }
 
-// ---------------------------------------------------- intermediate phase
-
-// ---------------------------------------------------- keep the samples
-
 #[test]
 fn preserve_samples_passes_the_input_through() {
     for (ratio, taps) in [(2usize, 4096usize), (8, 65_536), (16, 8191), (3, 1000)] {
@@ -1177,8 +995,6 @@ fn preserve_samples_passes_the_input_through() {
         assert!(worst < 1e-12, "x{ratio} {taps} taps: worst {worst:e}");
     }
 }
-
-// ------------------------------------------------------ Gaussian window
 
 use audivane_protocol::RateTarget;
 

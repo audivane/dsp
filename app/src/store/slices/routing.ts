@@ -3,9 +3,11 @@
 import type { AppStore } from "../store";
 import { isUnknownMethod } from "../../api/transport";
 import type { DeviceAssignment, DeviceInfo, OutputChannels, RoutingMode, SinkChoice, StreamInfo, StreamVolume } from "../../api/types";
+import { findDevice, isEndpointId, nameOf, sameDeviceId } from "../../lib/device/devices";
 import { followerOn } from "../../lib/device/followers";
 import { DEFAULT_PAIR, isDefaultPair } from "../../lib/device/outputChannels";
 import { reportsStreamLevels, STREAM_VOLUME_NEEDS_UPDATE, type StreamLevelEdit, streamLimitNote, type StreamMessage } from "../../lib/volume/streamVolume";
+import type { StreamRoute } from "../../lib/device/windowsRouting";
 import { throttleLatest } from "../../lib/throttle";
 import { errorText, VOLUME_INTERVAL_MS } from "../shared";
 import type { AppState } from "../types";
@@ -34,7 +36,26 @@ export const routingMethods = {
     if (drafts) patch.streamDrafts = drafts;
     const messages = keep(this.state.streamMessages);
     if (messages) patch.streamMessages = messages;
+    const routes = keep(this.state.streamRoutes);
+    if (routes) patch.streamRoutes = routes;
     this.set(patch);
+  },
+
+  /** Record or clear one stream's route request/outcome state. */
+  setStreamRoute(node: number, route: StreamRoute | null) {
+    const current = this.state.streamRoutes;
+    if (route === null) {
+      if (!(node in current)) return;
+      const next = { ...current };
+      delete next[node];
+      this.set({ streamRoutes: next });
+    } else {
+      this.set({ streamRoutes: { ...current, [node]: route } });
+    }
+  },
+
+  clearStreamRoutes() {
+    if (Object.keys(this.state.streamRoutes).length > 0) this.set({ streamRoutes: {} });
   },
 
   /** A stream's level as shown: the draft of an edit on its way, else the engine's. */
@@ -137,6 +158,8 @@ export const routingMethods = {
 
   /** A routing mode, or an edit of the mode the daemon holds when the job runs. */
   async setRoutingMode(mode: RoutingMode | ((cur: RoutingMode) => RoutingMode | null)) {
+    // Routes from the old mode are no longer the ones this view asked for.
+    this.clearStreamRoutes();
     await this.mutate(async () => {
       const next = typeof mode === "function" ? mode((await this.freshConfig()).routing) : mode;
       if (next) await this.call("set_routing_mode", next);
@@ -146,17 +169,28 @@ export const routingMethods = {
 
   /** Move a stream now; in Selected-apps mode also remember it for the app. */
   async routeStream(s: StreamInfo, sink: SinkChoice) {
-    await this.mutate(async () => {
-      await this.call("route", { target: { node: s.node }, sink });
-      const app = s.app_name || s.binary;
-      const routing = (await this.freshConfig()).routing;
-      if (routing.mode === "apps" && app) {
-        const rules = routing.rules.filter((r) => r.app.toLowerCase() !== app.toLowerCase());
-        if (sink !== "default") rules.push({ app, sink });
-        await this.call("set_routing_mode", { mode: "apps", rules });
+    const seq = ++this.streamRouteSeq;
+    this.setStreamRoute(s.node, { sink, pending: true, seq });
+    let ok = false;
+    try {
+      ok = await this.mutate(async () => {
+        await this.call("route", { target: { node: s.node }, sink });
+        const app = s.app_name || s.binary;
+        const routing = (await this.freshConfig()).routing;
+        if (routing.mode === "apps" && app) {
+          const rules = routing.rules.filter((r) => r.app.toLowerCase() !== app.toLowerCase());
+          if (sink !== "default") rules.push({ app, sink });
+          await this.call("set_routing_mode", { mode: "apps", rules });
+        }
+        await this.refreshStreams();
+      });
+    } finally {
+      const current = this.state.streamRoutes[s.node];
+      if (current?.seq === seq) {
+        if (ok) this.setStreamRoute(s.node, { ...current, pending: false });
+        else this.setStreamRoute(s.node, null);
       }
-      await this.refreshStreams();
-    });
+    }
   },
 
   async removeAppRule(app: string) {
@@ -167,20 +201,27 @@ export const routingMethods = {
   /**
    * The configured device's list entry. The daemon marks it `active`, which
    * also covers other spellings of the same device (`hw:1,0`, `hw:USB,0,0`).
+   * A Windows engine marks only an exact ID, so a main output saved by
+   * friendly name or in another case is matched here as the engine
+   * resolves it.
    */
   currentDevice(): DeviceInfo | undefined {
     const s = this.state;
-    return s.devices.find((d) => d.active) ?? s.devices.find((d) => d.id === s.config?.device);
+    const device = s.config?.device;
+    return s.devices.find((d) => d.active) ?? (device ? findDevice(s.devices, device) : undefined);
   },
 
   async setDevice(id: string) {
     const cfg = this.state.config;
-    if (!cfg || cfg.device === id || this.currentDevice()?.id === id) return;
+    if (!cfg || sameDeviceId(cfg.device, id) || this.currentDevice()?.id === id) return;
     // The engine refuses a main device that a follower plays: say why and
     // let the Device page offer to remove the follower first.
-    if (followerOn(id, this.followers())) {
+    if (followerOn(id, this.followers(), this.state.devices)) {
       this.set({ deviceConflict: id });
-      if (this.state.view !== "device") this.toast(`${id} is already saved under “Also play on”. Remove it there on the Device page first.`, "error");
+      if (this.state.view !== "device") {
+        const label = isEndpointId(id) ? nameOf(this.state.devices, id) : id;
+        this.toast(`${label} is already saved under “Also play on”. Remove it there on the Device page first.`, "error");
+      }
       return;
     }
     if (this.state.deviceConflict !== null) this.set({ deviceConflict: null });
@@ -212,8 +253,10 @@ export const routingMethods = {
   /** Remove the follower on `id`, then move the main device there. */
   async moveDeviceToFollower(id: string) {
     this.set({ deviceConflict: null });
-    if (followerOn(id, this.followers())) {
-      const ok = await this.mutate(() => this.call("set_follower", { device: id, remove: true }));
+    // Removed under the name it is saved as (a Windows output may be saved by friendly name).
+    const saved = followerOn(id, this.followers(), this.state.devices);
+    if (saved) {
+      const ok = await this.mutate(() => this.call("set_follower", { device: saved.device, remove: true }));
       if (!ok) return;
     }
     await this.setDevice(id);

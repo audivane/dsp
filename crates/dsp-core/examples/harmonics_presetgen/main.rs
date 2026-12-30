@@ -45,8 +45,6 @@ mod presets;
 mod projection;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-use common::harmonics_wiring as wiring;
 
 /// Highest harmonic order in a preset.
 const ORDERS: usize = 9;

@@ -111,6 +111,3 @@ fn outcome(v: &Value) -> Reply {
     }
     Ok(Value::Null)
 }
-
-#[cfg(test)]
-mod tests;

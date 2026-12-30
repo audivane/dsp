@@ -7,8 +7,6 @@ use audivane_protocol::{
     CircuitModel, HarmonicsDevice, HarmonicsDeviceKind, HarmonicsInputJack, HarmonicsJackLevel,
     HarmonicsModelKind,
 };
-#[cfg(test)]
-pub(super) use wiring::output_stage as fitted_output_stage;
 use wiring::*;
 
 pub(crate) use print::*;
@@ -412,7 +410,7 @@ pub(crate) fn harmonics_circuit_command(
             let preset = circuit_preset(&id)
                 .ok_or_else(|| anyhow::anyhow!("unknown circuit preset {id:?}"))?;
             let circuit = preset.circuit.clone();
-            let level = circuit.output_level();
+            let level = circuit.output_level().unwrap_or(HarmonicsJackLevel::Line);
             let mut device = HarmonicsDevice::fitted_line("", Vec::new());
             let HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind else {
                 unreachable!()
@@ -646,6 +644,7 @@ pub(crate) fn harmonics_dispatch(
                     }
                     // An older daemon has no readouts: skip them.
                     if let Ok(v) = client.call(Call::HarmonicsReadout {
+                        clip_only: false,
                         config: None,
                         sweep: false,
                         sweep_freq_hz: None,

@@ -1,6 +1,7 @@
 // Ctrl+=, Ctrl+-, Ctrl+0 and Ctrl+wheel zoom the main window (see
-// lib/appZoom.ts). Only in the app: in the browser mock the browser's own
-// zoom keeps these keys.
+// lib/appZoom.ts). Only in the app: in the browser mock and on the web
+// gateway the browser's own zoom keeps these keys, and the browser keeps
+// the zoom per site.
 
 import { useEffect } from "react";
 import { WheelAccumulator, wheelNotchPx } from "../components/sliderWheel";

@@ -117,7 +117,7 @@ export class MockHarmonicsFits {
     const target = config?.devices.find((node): node is Amplifier => node.id === job.device && node.kind === "amplifier");
     if (!config || !target || source(config, target) !== status.approximation.circuit_fit?.source_hash ||
       canonical(target.approximation ?? null) !== job.previous) {
-      throw new DaemonError(ErrorCode.BAD_STATE, "The circuit, its load, or its approximation changed during the fit. Fit again to use the current settings.");
+      throw new DaemonError(ErrorCode.BAD_STATE, "The circuit, its load, or its parametric model changed during the fit. Fit again to use the current settings.");
     }
     return { ...config, devices: config.devices.map((node) =>
       node === target ? { ...target, approximation: status.approximation } : node,

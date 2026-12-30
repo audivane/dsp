@@ -145,7 +145,30 @@ Var AudivaneFinish
   !insertmacro AUDIVANE_USE_DESKTOP_ACCOUNT "$INSTDIR\uninstall.exe"
 !macroend
 
+; The web gateway's task (`avdsp web setup` registers it, the installer
+; never creates one): "stop" ends its supervisor and gateway before files
+; are replaced, "start" re-registers and runs it again only if its task
+; exists (including an old task that ran audivane-web.exe directly),
+; "remove" deletes the task and the firewall rule on a real uninstall (one
+; administrator prompt when the rule is there). Only an install that shipped
+; the gateway has these verbs.
+!macro AUDIVANE_WEB STEP
+  ${If} ${FileExists} "$INSTDIR\bin\audivane-web.exe"
+  ${AndIf} ${FileExists} "$INSTDIR\bin\avdsp.exe"
+    nsExec::ExecToLog '"$INSTDIR\bin\avdsp.exe" web installer ${STEP}'
+    Pop $0
+    ${If} $0 != 0
+      DetailPrint "avdsp web installer ${STEP} reported a problem (exit $0)."
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+; The engine's per-user setup, with the web gateway around it: stopped
+; before the engine, started after it.
 !macro AUDIVANE_SETUP VERB
+  !if "${VERB}" == "uninstall"
+    !insertmacro AUDIVANE_WEB "stop"
+  !endif
   ${If} ${FileExists} "$INSTDIR\bin\avdsp.exe"
     nsExec::ExecToLog '"$AudivaneHelper" user-setup "$INSTDIR\bin\avdsp.exe" ${VERB}'
     Pop $0
@@ -153,10 +176,14 @@ Var AudivaneFinish
       DetailPrint "avdsp setup ${VERB} reported a problem (exit $0)."
     ${EndIf}
   ${EndIf}
+  !if "${VERB}" == "install"
+    !insertmacro AUDIVANE_WEB "start"
+  !endif
 !macroend
 
-; Sets $AudivaneResult to 4003 when the engine or its supervisor still runs
-; from the install folder after "avdsp setup uninstall" (for example when
+; Sets $AudivaneResult to 4003 when the engine, its supervisor or the web
+; gateway still runs from the install folder after "avdsp setup uninstall"
+; (for example when
 ; Windows Security quarantined avdsp.exe, so nothing could stop them).
 ; Windows cannot replace a running program file, and setup would otherwise
 ; leave the old engine in place and still report success. A running image
@@ -179,6 +206,14 @@ Var AudivaneFinish
       System::Call 'kernel32::CreateFileW(w "$INSTDIR\bin\audivane-dsp-supervisor.exe", i 0x40000000, i 0, p 0, i 3, i 0x80, p 0) p.r16'
       ${If} $R6 = -1
         StrCpy $R5 "audivane-dsp-supervisor.exe"
+      ${Else}
+        System::Call 'kernel32::CloseHandle(p r16)'
+      ${EndIf}
+    ${EndIf}
+    ${If} ${FileExists} "$INSTDIR\bin\audivane-web.exe"
+      System::Call 'kernel32::CreateFileW(w "$INSTDIR\bin\audivane-web.exe", i 0x40000000, i 0, p 0, i 3, i 0x80, p 0) p.r16'
+      ${If} $R6 = -1
+        StrCpy $R5 "audivane-web.exe"
       ${Else}
         System::Call 'kernel32::CloseHandle(p r16)'
       ${EndIf}
@@ -317,7 +352,7 @@ Var AudivaneFinish
   ${If} $AudivaneResult = 1223
     MessageBox MB_ICONSTOP "Audivane setup was cancelled at the administrator prompt." /SD IDOK
   ${ElseIf} $AudivaneResult = 4003
-    MessageBox MB_ICONSTOP "Audivane setup could not stop the running Audivane engine, so it cannot replace its files. Setup stopped before replacing application files.$\r$\n$\r$\nIn Task Manager, end audivane-dsp.exe and audivane-dsp-supervisor.exe, then run setup again. If Microsoft Defender quarantined or blocked an Audivane file, do not run setup again: report it on the Audivane DSP GitHub issues page with the Protection history entry." /SD IDOK
+    MessageBox MB_ICONSTOP "Audivane setup could not stop the running Audivane engine, so it cannot replace its files. Setup stopped before replacing application files.$\r$\n$\r$\nIn Task Manager, end audivane-dsp.exe, audivane-dsp-supervisor.exe and audivane-web.exe, then run setup again. If Microsoft Defender quarantined or blocked an Audivane file, do not run setup again: report it on the Audivane DSP GitHub issues page with the Protection history entry." /SD IDOK
   ${ElseIf} $AudivaneTier == "limited"
     MessageBox MB_ICONSTOP "Audivane setup could not set up the Audivane DSP and Audivane Direct player outputs for Player mode. Setup stopped before replacing application files." /SD IDOK
   ${ElseIf} $AudivaneResult = 4001
@@ -459,6 +494,9 @@ Var AudivaneFinish
     ${EndIf}
     !insertmacro AUDIVANE_DRIVER_ERROR
   ${EndIf}
+  ; The web UI's file names change with every build: start its folder
+  ; afresh, so old files neither pile up nor outlive an uninstall.
+  RMDir /r "$INSTDIR\bin\web"
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
@@ -512,7 +550,7 @@ Var AudivaneFinish
       !insertmacro AUDIVANE_SETUP "install"
       !insertmacro AUDIVANE_RESTORE_ROUTES
       Delete "$AudivaneRoutes"
-      MessageBox MB_ICONSTOP "Audivane could not stop the running Audivane engine, so it cannot remove its files. Nothing was removed.$\r$\n$\r$\nIn Task Manager, end audivane-dsp.exe and audivane-dsp-supervisor.exe, then uninstall again." /SD IDOK
+      MessageBox MB_ICONSTOP "Audivane could not stop the running Audivane engine, so it cannot remove its files. Nothing was removed.$\r$\n$\r$\nIn Task Manager, end audivane-dsp.exe, audivane-dsp-supervisor.exe and audivane-web.exe, then uninstall again." /SD IDOK
       SetErrorLevel 1
       Abort
     ${EndIf}
@@ -548,6 +586,14 @@ Var AudivaneFinish
     ${EndIf}
   ${EndIf}
   Delete "$AudivaneRoutes"
+  ; Nothing is restored after this point: the gateway's task and its
+  ; firewall rule go.
+  ${If} $UpdateMode <> 1
+    !insertmacro AUDIVANE_WEB "remove"
+    ; Also the web UI files of earlier builds, which this uninstaller does
+    ; not list.
+    RMDir /r "$INSTDIR\bin\web"
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL

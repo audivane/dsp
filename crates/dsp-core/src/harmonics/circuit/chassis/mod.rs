@@ -8,12 +8,13 @@
 //! lanes, solves the chunk, then rebuilds the output frames from it. The
 //! circuit's policy sets the coupling at build ([`super::policy::Coupling`]):
 //!
-//! - **Every sample** (most shared supplies): each solver sample reads the
+//! - **Every sample**: each solver sample reads the
 //!   rail, steps both lanes, and advances the supply by both lanes' draws
 //!   and the idle lanes' in order.
-//! - **By sub-block** ([`SUB_BLOCK`] samples for the Class AB amp,
-//!   [`TUBE_SUB_BLOCK`] for the cathode-bias SET and the push-pull triode
-//!   amp): see below.
+//! - **By sub-block**: Class AB exchanges every [`SUB_BLOCK`] solver samples.
+//!   Cathode-bias SET and push-pull triode exchange every [`TUBE_SUB_BLOCK`].
+//!   Where the rate and filter capacitance allow, push-pull pentode uses
+//!   the same interval and fixed-bias SET exchanges every two samples.
 //!
 //! # Sub-blocks
 //!
@@ -76,8 +77,7 @@ type Rails = [f64; 2];
 /// and the most any chassis uses.
 pub(super) const SUB_BLOCK: usize = 16;
 /// The tube chassis's sub-block. Against coupling every sample, the
-/// worst music peak difference is about -100 dBFS (design note,
-/// 2026-12-10).
+/// worst music peak difference is about -100 dBFS.
 pub(super) const TUBE_SUB_BLOCK: usize = 4;
 /// Output frames staged at once. Longer callbacks run in several chunks
 /// with the same result.
@@ -113,8 +113,8 @@ enum Supply {
     /// The Class AB reservoir pair and the solver step.
     Feedback(ss_feedback::Supply, f64),
     SeTriode(se_triode::ChassisRail),
-    /// The push-pull triode's CLC and the solver step.
-    PpTriode(pp_pentode::supply::Supply, f64),
+    /// The push-pull amps' CLC and the solver step.
+    PushPull(pp_pentode::supply::Supply, f64),
 }
 
 impl Supply {
@@ -128,7 +128,11 @@ impl Supply {
             Amp::SeTriode(amp) => Self::SeTriode(amp.chassis_rail().expect("a shared SET rail")),
             Amp::PpTriode(amp) => {
                 let (supply, h) = amp.chassis_supply();
-                Self::PpTriode(supply, h)
+                Self::PushPull(supply, h)
+            }
+            Amp::PpPentode(amp) => {
+                let (supply, h) = amp.chassis_supply();
+                Self::PushPull(supply, h)
             }
             _ => unreachable!("a split chassis lane"),
         }
@@ -139,7 +143,8 @@ impl Supply {
         match (&mut lane.amp, self) {
             (Amp::SsFeedback(amp), Self::Feedback(supply, _)) => *amp.supply_mut().0 = *supply,
             (Amp::SeTriode(amp), Self::SeTriode(rail)) => amp.set_chassis_rail(rail),
-            (Amp::PpTriode(amp), Self::PpTriode(supply, _)) => amp.set_chassis_supply(supply),
+            (Amp::PpPentode(amp), Self::PushPull(supply, _)) => amp.set_chassis_supply(supply),
+            (Amp::PpTriode(amp), Self::PushPull(supply, _)) => amp.set_chassis_supply(supply),
             _ => unreachable!("a split chassis lane"),
         }
     }
@@ -149,7 +154,7 @@ impl Supply {
         match self {
             Self::Feedback(supply, _) => supply.rail(),
             Self::SeTriode(rail) => [rail.rail(), 0.0],
-            Self::PpTriode(supply, _) => [supply.rail(), 0.0],
+            Self::PushPull(supply, _) => [supply.rail(), 0.0],
         }
     }
 
@@ -159,7 +164,7 @@ impl Supply {
         match self {
             Self::Feedback(supply, h) => supply.advance(draw, *h),
             Self::SeTriode(rail) => rail.advance(draw[0]),
-            Self::PpTriode(supply, h) => supply.advance(draw[0], *h, *h),
+            Self::PushPull(supply, h) => supply.advance(draw[0], *h, *h),
         }
     }
 }
@@ -169,6 +174,13 @@ fn total(own: Rails, other: Rails, idle: Rails) -> Rails {
     std::array::from_fn(|i| own[i] + other[i] + idle[i])
 }
 
+#[derive(Clone, Copy)]
+struct Prediction {
+    other: Rails,
+    /// Only a partial run carries its local reservoir into the next run.
+    carry: bool,
+}
+
 /// One lane's run of samples against its local reservoir, which advances
 /// with the lane's own draw plus `other` and the idle lanes. Writes each sample's
 /// output and draw.
@@ -176,18 +188,32 @@ fn solve_run(
     lane: &mut SolverLane,
     staged: &[Staged],
     supply: &mut Supply,
-    other: Rails,
+    prediction: Prediction,
     chassis: Chassis,
     output: &mut [f64],
     draws: &mut [Rails],
 ) {
-    for ((entry, out), draw) in staged.iter().zip(output).zip(draws) {
+    let mut samples = staged.iter().zip(output).zip(draws);
+    // At a boundary commit replaces both local supplies. Keep the final
+    // draw for the exact replay, but omit its unused prediction.
+    let last = if prediction.carry {
+        None
+    } else {
+        samples.next_back()
+    };
+    let mut solve = |entry: &Staged, out: &mut f64, draw: &mut Rails, supply: &Supply| {
         if let Some(drive) = entry.drive {
             lane.set_overload_drive(drive);
         }
         *out = lane.sample_at_rail(entry.input, Some(supply.rail()));
         *draw = lane.amp.shared_draw().0;
-        supply.advance(total(*draw, other, chassis.idle));
+    };
+    for ((entry, out), draw) in samples {
+        solve(entry, out, draw, supply);
+        supply.advance(total(*draw, prediction.other, chassis.idle));
+    }
+    if let Some(((entry, out), draw)) = last {
+        solve(entry, out, draw, supply);
     }
 }
 
@@ -429,19 +455,27 @@ impl<'a> Exchanged<'a> {
             let state = &mut *self.blocks;
             let len = (state.exchange() - state.pos).min(n - t);
             let range = t..t + len;
+            let carry = state.pos + len < state.exchange();
+            let right = Prediction {
+                other: state.mean[0],
+                carry,
+            };
             if let Some(worker) = &mut self.block {
-                worker.post(&staged[1][range.clone()], state.local[1], state.mean[0]);
+                worker.post(&staged[1][range.clone()], &state.local[1], right);
             }
             solve_run(
                 a,
                 &staged[0][range.clone()],
                 &mut state.local[0],
-                state.mean[1],
+                Prediction {
+                    other: state.mean[1],
+                    carry,
+                },
                 self.chassis,
                 &mut solved[0][range.clone()],
                 &mut self.draws[0][..len],
             );
-            let mut inline = true;
+            let mut reply = None;
             let mut abandoned = false;
             if let Some(worker) = &mut self.block {
                 let replied = worker.collect(b).unwrap_or_else(|included| {
@@ -451,9 +485,10 @@ impl<'a> Exchanged<'a> {
                 if replied {
                     let slot = worker.committed(worker.seq);
                     solved[1][range.clone()].copy_from_slice(&slot.output[..len]);
-                    self.draws[1][..len].copy_from_slice(&slot.draws[..len]);
-                    state.local[1] = slot.supply;
-                    inline = false;
+                    if carry {
+                        state.local[1] = slot.supply;
+                    }
+                    reply = Some(&slot.draws[..len]);
                     #[cfg(feature = "test-worker-sync")]
                     worker
                         .worker
@@ -463,22 +498,29 @@ impl<'a> Exchanged<'a> {
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
-            if abandoned {
-                self.block = None;
-            }
-            if inline {
+            // Consume a published slot before posting again or dropping the block.
+            let right_draws = if let Some(draws) = reply {
+                draws
+            } else {
                 solve_run(
                     b,
                     &staged[1][range.clone()],
                     &mut state.local[1],
-                    state.mean[0],
+                    right,
                     self.chassis,
                     &mut solved[1][range.clone()],
                     &mut self.draws[1][..len],
                 );
+                &self.draws[1][..len]
+            };
+            state.commit(
+                [&self.draws[0][..len], right_draws],
+                &mut self.shared,
+                self.chassis,
+            );
+            if abandoned {
+                self.block = None;
             }
-            let draws = [&self.draws[0][..len], &self.draws[1][..len]];
-            state.commit(draws, &mut self.shared, self.chassis);
             t += len;
         }
     }
@@ -611,7 +653,9 @@ impl CircuitStage {
     }
 
     pub(crate) fn take_feedback_work(&mut self) -> FeedbackWork {
-        self.feedback_worker.take_outcome()
+        self.feedback_worker
+            .take_outcome()
+            .max(self.line_worker.take_outcome())
     }
 
     pub(super) fn new_chassis(&mut self) {

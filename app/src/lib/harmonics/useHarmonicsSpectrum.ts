@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { CircuitPreset, HarmonicsConfig, HarmonicsPreset, HarmonicsSpectrum, HarmonicsSpectrumBins, HarmonicsSpectrumTrace } from "../../api/types";
-import { errorText, store, useApp } from "../../store/store";
+import { errorText } from "../../store/shared";
+import { store, useApp } from "../../store/store";
 import { harmonicsDeviceName } from "../effects";
 import { xPresetSpan, type HarmCompare, type XPreset, type YPreset } from "../plot/graphPrefs";
 import { pathFromConfig } from "./harmonicsDevices";
@@ -204,7 +205,8 @@ export function useSpectrumState(config: HarmonicsConfig, presets: HarmonicsPres
   const traces = useMemo(() => named.map((n) => n.trace), [named]);
   const { data, error, updating } = useSpectrum(config, freq, level, traces, rate, skip, prefs.followSpec !== "off");
   const nyq = rate !== null ? rate / 2 : data ? data.rate_hz / 2 : prefs.nyq;
-  const stageLine = data?.lines[data.lines.length - 1];
+  const last = data?.lines[data.lines.length - 1];
+  const stageLine = last?.failure ? undefined : last;
   const floor = stageLine?.floor_db ?? -170;
   const home = useMemo(() => spectrumHome(scale), [scale]);
   const limits: ViewLimits = { x0: scale === "log" ? 10 : 0, x1: Math.max(nyq, 100000), y0: -260, y1: 20, minSpanX: scale === "log" ? 1.05 : 10, minSpanY: Math.max(1, DEFAULT_MIN_SPAN_Y_DB) };

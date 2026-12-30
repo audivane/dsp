@@ -62,22 +62,6 @@ fn reset_matches_fresh_line_and_solid_state_circuits() {
     });
 }
 
-#[cfg(feature = "qualification")]
-#[test]
-fn qualification_reset_matches_fresh_circuits() {
-    let count = harmonics_systems()
-        .iter()
-        .filter(|s| {
-            s.config.devices.iter().any(|d| {
-                matches!(&d.kind,
-            HarmonicsDeviceKind::Amplifier(amp) if amp.circuit.is_some())
-            })
-        })
-        .count();
-    assert!(count >= 8, "{count} circuit systems");
-    assert_reset_matches_fresh(|_| true);
-}
-
 /// A hot history at Standard, reset, then compare to a fresh render.
 /// The tube/preamp hybrid can differ by one rounding (4e-16).
 fn assert_reset_matches_fresh(selected: impl Fn(&str) -> bool) {

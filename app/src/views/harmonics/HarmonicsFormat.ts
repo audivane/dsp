@@ -4,6 +4,10 @@ import type { HarmonicsAlias, HarmonicsReadout, HarmonicsReadoutPoint } from "..
 import { fmtDb, fmtFreq, fmtRate } from "../../lib/format";
 import { fmtPctValue, type HarmUnit } from "../../lib/harmonics/harmonicsPlot";
 
+// JSON represents a nonfinite native measurement as null.
+export const fmtGm = (value: number | null | undefined) =>
+  value != null && Number.isFinite(value) ? value.toFixed(3) : "unavailable";
+
 /** 40 → "40 Hz", 1000 → "1 kHz". */
 export const fmtHz = (f: number) => (f >= 1000 ? `${fmtFreq(f).slice(0, -1)} kHz` : `${fmtFreq(f)} Hz`);
 export const fmtLevel = (db: number, unit: HarmUnit = "db") => (db <= -199 ? "none" : unit === "pct" ? fmtPctValue(db) : `${fmtDb(db, 1)} dB`);
@@ -34,12 +38,16 @@ export function pointsSummary(points: readonly HarmonicsReadoutPoint[], unit: Ha
   const levels = [...new Set(points.map((p) => p.input_dbfs))];
   if (!freqs.length) return "No test sines.";
   const at = levels.map((l) => {
-    const v = freqs.map((f) => points.find((p) => p.freq_hz === f && p.input_dbfs === l)?.thd_db ?? -200);
-    const txt = unit === "pct" ? v.map((d) => (d <= -199 ? "none" : fmtPctValue(d))).join(" / ") : `${v.map((d) => (d <= -199 ? "none" : fmtDb(d, 1))).join(" / ")} dB`;
+    const txt = freqs.map((f) => {
+      const point = points.find((p) => p.freq_hz === f && p.input_dbfs === l);
+      if (!point || point.failure) return "unavailable";
+      if (point.thd_db <= -199) return "none";
+      return unit === "pct" ? fmtPctValue(point.thd_db) : `${fmtDb(point.thd_db, 1)} dB`;
+    }).join(" / ");
     return `${txt} at ${fmtDb(l, 0, false)} dBFS`;
   });
-  const folds = points.some((p) => p.aliased?.length) ? " · some orders fold back" : "";
+  const folds = points.some((p) => p.aliased?.length) ? " / some orders fold back" : "";
   return `THD at ${freqs.map(fmtHz).join(" / ")}: ${at.join(", ")}${folds}`;
 }
 
-export const fmtThd = (db: number, unit: HarmUnit) => (db <= -199 ? "none" : unit === "pct" ? `${fmtPctValue(db)} · ${fmtDb(db, 1)} dB` : `${fmtDb(db, 1)} dB · ${fmtPctValue(db)}`);
+export const fmtThd = (db: number, unit: HarmUnit) => (db <= -199 ? "none" : unit === "pct" ? `${fmtPctValue(db)} / ${fmtDb(db, 1)} dB` : `${fmtDb(db, 1)} dB / ${fmtPctValue(db)}`);

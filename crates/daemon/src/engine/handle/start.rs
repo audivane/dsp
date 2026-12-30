@@ -11,11 +11,14 @@ impl RealEngine {
         Self::start_with_recovery(cfg).map_err(|failure| failure.error)
     }
 
-    /// Start the engine and retain any failed measured crossfeed file for
+    /// Start the engine and retain any failed profile file for
     /// the daemon's waiting watcher.
     pub fn start_with_recovery(cfg: &EngineConfig) -> Result<Arc<RealEngine>, StartFailure> {
         // Measure the CPU for the upsampler admission check meanwhile.
         crate::control::cpu_budget::warm();
+        // The saved tunable cascades' gates, on workers, before the masks
+        // and the builder read them.
+        crate::control::config::preflight(&crate::control::config::tunable_lists(cfg));
         let mut startup = Startup::new(cfg)?;
         startup.start_varispeed(cfg);
         startup.build_builder(cfg);
@@ -54,19 +57,16 @@ struct Startup {
     swap_state: Option<Arc<AtomicU64>>,
     chain_generation: Arc<AtomicU64>,
     fractional_rungs: Arc<AtomicU32>,
-    #[cfg(test)]
-    rt_drain_paused: Arc<AtomicBool>,
     has_pending_swap: Arc<AtomicBool>,
     vs_host: Option<varispeed::VarispeedHost>,
     tee: Option<tee::TeeHost>,
+    stems: Option<crate::engine::stems::StemsHost>,
     /// The non-RT side, then the driver and the reaper.
     builder: Option<Arc<Mutex<BuilderState>>>,
     waker_slot: Option<Arc<OnceLock<DriverWaker>>>,
     driver: Option<PlatformDriver>,
     sink_requests: Option<std::sync::mpsc::Receiver<SinkVolumeRequest>>,
     reaper_stop: Option<Arc<AtomicBool>>,
-    #[cfg(test)]
-    reaper_paused: Option<Arc<AtomicBool>>,
     measure_retired: Option<Arc<Mutex<Vec<Arc<measure::MeasureJob>>>>>,
     reaper_thread: Option<JoinHandle<()>>,
 }
@@ -81,7 +81,7 @@ impl Startup {
             validate_engine_config(cfg, &mut ir_cache, init_rate).map_err(|error| {
                 StartFailure {
                     error,
-                    failed_brir: ir_cache.failed_brir.take(),
+                    failed_profile: ir_cache.failed_profile.take(),
                 }
             })?;
 
@@ -120,6 +120,7 @@ impl Startup {
 
         let ab_side_atomic = Arc::new(AtomicU8::new(0));
         let measure_slot = Arc::new(measure::MeasureSlot::default());
+        let initial_volume = volume::target(&cfg.volume);
         let processor = DaemonProcessor::new(
             ActiveChain::Bypass,
             cfg.dsp_enabled,
@@ -136,33 +137,49 @@ impl Startup {
         .with_requested_swap_seq(Arc::clone(&mirror.requested_swap_seq))
         .with_spectrum(spectrum_rt)
         .with_harmonics_live(live_rt)
-        .with_initial_volume(initial_volume_target(cfg))
+        .with_initial_volume(initial_volume)
         .with_varispeed(vs_rx, vs_recycle_tx, DEFAULT_CHANNELS)
         .with_stretch_recycle(stretch_recycle_tx)
         .with_measure(Arc::clone(&measure_slot), DEFAULT_CHANNELS);
         let varispeed_applied = processor.varispeed_applied();
-        #[cfg(test)]
-        if std::env::var_os("AUDIVANE_TEST_PAUSE_RT_DRAIN").is_some_and(|v| v == "1" || v == "true")
-        {
-            processor.set_swap_drain_paused(true);
-        }
         let shared_volume = processor.volume_handle();
         let dac_bits = processor.dac_bits_handle();
         let chain_generation = processor.active_generation_handle();
         let fractional_rungs = processor.fractional_rungs_handle();
         let swap_state = processor.swap_state_handle();
-        #[cfg(test)]
-        let rt_drain_paused = processor.swap_drain_paused_handle();
         let has_pending_swap = Arc::new(AtomicBool::new(false));
 
         let vs_host = varispeed::VarispeedHost::new(vs_tx, DEFAULT_CHANNELS);
         let (tee_host, tee_rt) = tee::TeeHost::pair(DEFAULT_CHANNELS);
         // The followers' level until the first apply: the master's planned one.
-        tee_host
-            .shared()
-            .master_level
-            .store(initial_volume_target(cfg));
+        tee_host.shared().master_level.store(initial_volume);
         let processor = processor.with_tee(tee_rt);
+        // On wasm `current_exe()` is unsupported: the bundled model lives in
+        // the OPFS data folder the host mounts, next to the user's imports.
+        #[cfg(target_os = "wasi")]
+        let stems_models = crate::engine::stems::Models {
+            user: audivane_platform::paths::data_dir()
+                .as_ref()
+                .map(|d| d.join("stems")),
+            bundled: Some(std::path::PathBuf::from("/data/stems-bundled")),
+        };
+        #[cfg(not(target_os = "wasi"))]
+        let stems_models =
+            crate::engine::stems::Models::discover(audivane_platform::paths::data_dir().as_deref());
+        #[cfg(feature = "stems")]
+        if let Some(dir) = &stems_models.bundled
+            && !(cfg!(target_os = "wasi") && audivane_stems::bundled::is_absent_or_empty(dir))
+        {
+            let models = stems_models.clone();
+            // Describe the bundled models now (this parses graphs), not
+            // under the builder lock at the first status or list.
+            let _ = std::thread::Builder::new()
+                .name("stems-describe".into())
+                .spawn(move || models.warm_bundled());
+        }
+        let (stems_host, stems_slot) =
+            crate::engine::stems::StemsHost::pair(stems_models, init_rate);
+        let processor = processor.with_stems(stems_slot);
 
         Ok(Self {
             ir_cache: Some(ir_cache),
@@ -186,19 +203,16 @@ impl Startup {
             swap_state: Some(swap_state),
             chain_generation,
             fractional_rungs,
-            #[cfg(test)]
-            rt_drain_paused,
             has_pending_swap,
             vs_host: Some(vs_host),
             tee: Some(tee_host),
+            stems: Some(stems_host),
             // Filled by the phases below.
             builder: None,
             waker_slot: None,
             driver: None,
             sink_requests: None,
             reaper_stop: None,
-            #[cfg(test)]
-            reaper_paused: None,
             measure_retired: None,
             reaper_thread: None,
         })
@@ -258,7 +272,7 @@ impl Startup {
                 .shared_volume
                 .take()
                 .expect("engine start: volume handle"),
-            hardware_switch: Arc::new(read_alsa_switch),
+            hardware_switch: crate::platform::devices::playback_switch,
             hardware_muted: false,
             amp_clip: super::super::amp_clip::AmpClipProber::new(Arc::clone(
                 &self.mirror.amp_clips,
@@ -266,7 +280,7 @@ impl Startup {
             load_cal: super::super::load_cal::LoadCalibrator::spawn(),
             load_requested: [None; 2],
             load_sent: [(0, None); 2],
-            software_db: initial_volume_target(cfg).volume_db,
+            software_db: volume::target_db(&cfg.volume),
             dac_bits: self.dac_bits.take().expect("engine start: dac bits"),
             clock: Arc::new(Instant::now),
             sink_port: None,
@@ -284,12 +298,29 @@ impl Startup {
             varispeed_hold: Default::default(),
             varispeed_hold_seq: 0,
             tee: self.tee.take().expect("engine start: tee"),
+            stems: {
+                let mut host = self.stems.take().expect("engine start: stems");
+                // The configured stage loads in the background; the device
+                // takes it once it opens. No follower holds a worker yet:
+                // they make room for its threads when they first sync.
+                let cores = crate::platform::cpus();
+                host.set_thread_budget(crate::engine::workers::stems_thread_budget(
+                    cfg,
+                    cores,
+                    crate::engine::workers::master_worker_reservation(cfg, cores),
+                    0,
+                ));
+                let _ = host.apply(&cfg.stems, cfg.quantum, false);
+                host
+            },
             followers: follower_host(Arc::clone(&rate_plan)),
             align: follower::AlignControl::default(),
             comp: follower::CompControl::default(),
             align_t0: Instant::now(),
             rate_plan,
             built_substitute: None,
+            master_worker_panics_seen: super::super::workers::master_worker_panics(),
+            master_panic_retry: super::super::workers::PanicRetry::default(),
         }));
 
         let waker_slot: Arc<OnceLock<DriverWaker>> = Arc::new(OnceLock::new());
@@ -416,14 +447,6 @@ impl Startup {
     /// followers, and flushes a pending swap.
     fn spawn_reaper(&mut self) -> Result<(), EngineError> {
         let reaper_stop = Arc::new(AtomicBool::new(false));
-        #[cfg(test)]
-        let paused =
-            std::env::var_os("AUDIVANE_TEST_PAUSE_REAPER").is_some_and(|v| v == "1" || v == "true");
-        #[cfg(not(test))]
-        let paused = false;
-        let reaper_paused_flag = Arc::new(AtomicBool::new(paused));
-        #[cfg(test)]
-        let reaper_paused = Arc::clone(&reaper_paused_flag);
         let reaper_stop_flag = Arc::clone(&reaper_stop);
         let driver = self.driver.as_ref().expect("engine start: driver");
         let reaper_waker = driver.waker();
@@ -450,31 +473,34 @@ impl Startup {
             .spawn(move || {
                 while !reaper_stop_flag.load(Ordering::Acquire) {
                     let mut woke_rt = false;
-                    if !reaper_paused_flag.load(Ordering::Acquire) {
-                        let mut reaped = false;
-                        while let Ok(old_chain) = recycle_rx.pop() {
-                            drop(old_chain);
-                            reaped = true;
-                        }
-                        while let Ok(old_stage) = vs_recycle_rx.pop() {
-                            drop(old_stage);
-                            reaped = true;
-                        }
-                        while let Ok(old_stage) = stretch_recycle_rx.pop() {
-                            drop(old_stage);
-                            reaped = true;
-                        }
-                        if reaped {
-                            reaper_waker.wake_rt();
-                            woke_rt = true;
-                        }
+                    let mut reaped = false;
+                    while let Ok(old_chain) = recycle_rx.pop() {
+                        drop(old_chain);
+                        reaped = true;
+                    }
+                    while let Ok(old_stage) = vs_recycle_rx.pop() {
+                        drop(old_stage);
+                        reaped = true;
+                    }
+                    while let Ok(old_stage) = stretch_recycle_rx.pop() {
+                        drop(old_stage);
+                        reaped = true;
+                    }
+                    if reaped {
+                        reaper_waker.wake_rt();
+                        woke_rt = true;
                     }
                     let mut clock_save = None;
                     if let Ok(mut st) = builder_reaper.try_lock() {
                         st.expire_load_hold(&mirror_reaper, &reaper_waker);
                         st.reconcile_varispeed(&mirror_reaper);
+                        if st.stems.tick() {
+                            reaper_waker.wake_rt();
+                            woke_rt = true;
+                        }
                         let tee_reaped = st.tee.reap() != 0;
                         st.tick_followers();
+                        st.recover_worker_panics(&mirror_reaper, Some(&reaper_waker));
                         // The tick can queue a delay change. Recycling can
                         // also unblock retirement after the last follower.
                         if tee_reaped || st.tee.has_pending_commands() {
@@ -527,10 +553,6 @@ impl Startup {
                 )
             })?;
         self.reaper_stop = Some(reaper_stop);
-        #[cfg(test)]
-        {
-            self.reaper_paused = Some(reaper_paused);
-        }
         self.measure_retired = Some(measure_retired);
         self.reaper_thread = Some(reaper_thread);
         Ok(())
@@ -550,10 +572,6 @@ impl Startup {
             driver: self.driver.expect("engine start: driver"),
             device_name: Mutex::new(cfg.device.clone()),
             reaper_stop: self.reaper_stop.expect("engine start: reaper stop"),
-            #[cfg(test)]
-            reaper_paused: self.reaper_paused.expect("engine start: reaper pause"),
-            #[cfg(test)]
-            rt_drain_paused: self.rt_drain_paused,
             varispeed_applied: self.varispeed_applied,
             reaper_thread: Mutex::new(self.reaper_thread),
             measure_slot: self.measure_slot,

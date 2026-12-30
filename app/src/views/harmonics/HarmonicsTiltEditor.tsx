@@ -1,5 +1,6 @@
 /** A Chebyshev layer's frequency tilt and per-order overrides. */
 
+import { Hint } from "../../components/Hint";
 import type { ChebyshevLayer, HarmonicsTilt, OrderTilt, TiltShelf } from "../../api/types";
 import { Seg } from "../../components/Seg";
 import { ValueSlider } from "../../components/ValueSlider";
@@ -84,9 +85,9 @@ export function TiltEditor({ index, layer, disabled: off, edit, end }: { index: 
   return (
     <div className="harm-tilt">
       <div className="row">
-        <div className="side-label" title="Harmonic levels that change with the fundamental's frequency. Small signals keep a flat response.">
+        <Hint as="div" className="side-label" text="Harmonic levels that change with the fundamental's frequency. Small signals keep a flat response.">
           Against frequency
-        </div>
+        </Hint>
         {layer.tilt && <button type="button" className="btn small" disabled={disabled} onClick={() => edit((config) => withLayer(config, index, (current) => {
           if (current.kind !== "chebyshev") return current;
           const { tilt: _tilt, ...rest } = current;
@@ -104,16 +105,16 @@ export function TiltEditor({ index, layer, disabled: off, edit, end }: { index: 
       <ShelfRows id={id("high")} name="Treble" shelf={t.high} range={TILT_HIGH_HZ} defaultSlope={TILT_HIGH_DEFAULT_SLOPE} cornerTitle={HIGH_CORNER_TITLE} riseTitle={HIGH_RISE_TITLE} disabled={disabled} onChange={(high, mode) => setTilt((x) => ({ ...x, high }), mode)} end={end} />
       <details className="harm-advanced">
         <summary>
-          Advanced: per-order tilt{overrides > 0 && <span className="hint"> · {overrides} overridden</span>}
+          Advanced: per-order tilt{overrides > 0 && <span className="hint"> / {overrides} overridden</span>}
         </summary>
-        <p className="stage-note">An order with its own tilt ignores the approximation’s (its bass rise applies whatever its order).</p>
+        <p className="stage-note">An order with its own tilt ignores the model’s (its bass rise applies whatever its order).</p>
         {layer.levels_db.map((v, i) => {
           const k = i + 2;
           const own = t.orders?.[i] ?? null;
           const setOwn = (o: OrderTilt | null, mode: "drag" | "commit" = "commit") => setTilt((x) => withOrderTilt(x, k, o), mode);
           return (
             <div className="harm-order-tilt" key={k}>
-              <label className="check" title={own ? `H${k} back to the approximation’s tilt` : `Give H${k} its own tilt, starting from what it gets now`}>
+              <label className="check" title={own ? `H${k} back to the model’s tilt` : `Give H${k} its own tilt, starting from what it gets now`}>
                 <input type="checkbox" checked={own !== null} disabled={disabled} onChange={(e) => setOwn(e.target.checked ? orderShelves(t, k) : null)} />
                 <span>
                   H{k} own tilt{v === null || v === undefined ? <span className="hint"> (order off)</span> : null}

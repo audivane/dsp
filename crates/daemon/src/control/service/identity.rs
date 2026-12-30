@@ -4,8 +4,6 @@ use super::helpers::*;
 use super::*;
 
 impl Service {
-    // ------------------------------------------------------------ device identity
-
     pub(super) fn lock_identity(&self) -> MutexGuard<'_, IdentityState> {
         self.identity.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -75,6 +73,8 @@ impl Service {
         if self.lock_identity().cards.as_ref() == Some(&cards) {
             return;
         }
+        // The current lists' verdicts, before the lock (kept: a lookup).
+        config::preflight(&config::tunable_lists(&self.config()));
         let _mutation = self.lock_mutation();
         let current = self.config();
         let mut next = current.clone();
@@ -112,6 +112,106 @@ impl Service {
         }
         self.note_config_change();
         let _ = self.persist(&next);
+    }
+
+    /// Windows: bind newly chosen followers to exact endpoint ids and
+    /// refuse aliases of the main output, of each other, and our own
+    /// inputs ([`device_identity::endpoints::select`]). One enumeration,
+    /// only for an edit that names a device by something other than an id
+    /// or changes which devices the outputs name. Elsewhere, and when the
+    /// endpoints cannot be listed, the syntax checks of
+    /// [`config::validate`] still apply.
+    pub(super) fn select_endpoints(
+        &self,
+        old: &EngineConfig,
+        next: &mut EngineConfig,
+    ) -> Result<(), RpcError> {
+        if !cfg!(windows) {
+            return Ok(());
+        }
+        let named = next
+            .outputs
+            .followers
+            .iter()
+            .any(|f| !device_identity::endpoints::is_endpoint_id(&f.device));
+        if !named && !device_identity::devices_changed(old, next) {
+            return Ok(());
+        }
+        let Some(endpoints) = crate::platform::devices::render_endpoints() else {
+            return Ok(());
+        };
+        let notes =
+            device_identity::endpoints::select(old, next, &endpoints).map_err(invalid_params)?;
+        for note in notes {
+            log::info!("{note}");
+        }
+        Ok(())
+    }
+
+    /// The follower slot a client's `device` addresses. Linux: as given.
+    /// Windows: a saved follower's id in any case, else a unique friendly
+    /// name resolved to its endpoint id, so an edit or removal reaches the
+    /// same slot (and keeps its output ID) whichever spelling the client
+    /// sends. A name that resolves to nothing is returned as given; adding
+    /// it then fails in [`Self::select_endpoints`].
+    pub(super) fn follower_selector(&self, followers: &[FollowerConfig], device: String) -> String {
+        use device_identity::endpoints::{is_endpoint_id, resolve, same_id};
+        if !cfg!(windows) || followers.iter().any(|f| f.device == device) {
+            return device;
+        }
+        if let Some(f) = followers.iter().find(|f| same_id(&f.device, &device)) {
+            return f.device.clone();
+        }
+        if is_endpoint_id(device.trim()) {
+            return device.trim().to_string();
+        }
+        let Some(endpoints) = crate::platform::devices::render_endpoints() else {
+            return device;
+        };
+        match resolve(&endpoints, &device) {
+            Ok(e) => followers
+                .iter()
+                .find(|f| same_id(&f.device, &e.id))
+                .map_or_else(|| e.id.clone(), |f| f.device.clone()),
+            Err(_) => device,
+        }
+    }
+
+    /// Windows: a calibration manifest names its followers by friendly
+    /// name or id. Bind each to its endpoint id before saved slots are
+    /// matched ([`crate::control::calibration::bind_replacement`]), which
+    /// keeps a saved part on its stored id even when the name now
+    /// resolves elsewhere. Returns the enumeration for [`Self::check_manifest_bound`].
+    pub(super) fn bind_manifest_endpoints(
+        &self,
+        cal: &mut audivane_protocol::ipc::CalibrationConfig,
+    ) -> Result<Option<Vec<crate::platform::devices::RenderEndpoint>>, RpcError> {
+        if !cfg!(windows) || cal.followers.is_empty() {
+            return Ok(None);
+        }
+        let endpoints = crate::platform::devices::render_endpoints();
+        if let Some(all) = &endpoints {
+            device_identity::endpoints::bind_manifest(&mut cal.followers, all)
+                .map_err(|e| invalid_params(format!("bundle_load: nothing changed: {e}")))?;
+        }
+        Ok(endpoints)
+    }
+
+    /// Windows: after slot matching, every installed part names an
+    /// endpoint id; a name that neither resolved nor matched a saved slot
+    /// is refused rather than installed by name.
+    pub(super) fn check_manifest_bound(
+        &self,
+        cal: &audivane_protocol::ipc::CalibrationConfig,
+        endpoints: Option<&[crate::platform::devices::RenderEndpoint]>,
+    ) -> Result<(), RpcError> {
+        if !cfg!(windows) {
+            return Ok(());
+        }
+        match device_identity::endpoints::unbound_part(&cal.followers, endpoints) {
+            Some(e) => Err(invalid_params(format!("bundle_load: nothing changed: {e}"))),
+            None => Ok(()),
+        }
     }
 
     /// Outputs held closed until the user says which card each is.
@@ -180,12 +280,19 @@ impl Service {
 
     pub(super) fn live_admission(&self, cfg: &EngineConfig) -> LiveAdmission {
         let caps = self.caps_for(cfg);
+        // A follower probe taken for another output pair's width would
+        // price (and refuse) the edit from a mode the pair does not use:
+        // admission then prices it without one, as before a probe.
         let followers = cfg
             .outputs
             .playing()
             .iter()
             .filter(|f| f.enabled)
-            .map(|f| self.engine.follower_device_caps(&f.device))
+            .map(|f| {
+                self.engine
+                    .follower_device_caps(&f.device)
+                    .filter(|c| crate::control::follower_chain::probe_fits(c, f.output_channels))
+            })
             .collect();
         LiveAdmission {
             caps,
@@ -204,8 +311,6 @@ impl Service {
             .device_caps
             .map(|c| config::caps_view(cfg, &c))
     }
-
-    // ------------------------------------------------------------ devices
 
     /// ALSA playback devices from `/proc/asound` (nothing is opened).
     pub fn devices(&self) -> Vec<DeviceInfo> {

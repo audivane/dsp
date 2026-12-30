@@ -22,6 +22,11 @@ struct SourceMute {
 }
 
 impl SourceMute {
+    fn target(&mut self, muted: bool, rate: u32) {
+        let step = 1.0 / (MUTE_RAMP_MS * 1e-3 * f64::from(rate.max(1))).max(1.0);
+        self.step = if muted { -step } else { step };
+    }
+
     fn gain(&self) -> f64 {
         rc(self.phase)
     }
@@ -51,6 +56,8 @@ pub struct BlockCtx {
     /// The chain's latency and its tail (latency included), output frames.
     pub chain_latency: usize,
     pub chain_tail: usize,
+    /// Full pre-arm history in output frames, including filter decay.
+    pub pre_mute: usize,
     /// Chains installed so far (a swap counts one), and a swap audible now
     /// (its crossfade or its fade through silence).
     pub chain_installs: u64,
@@ -75,6 +82,8 @@ pub struct MasterMeasure {
     pub mute_buf: Vec<f32>,
     pub planar: Vec<Vec<f64>>,
     armed: bool,
+    /// First full block of muted source before arming a capped run.
+    muted_from: Option<u64>,
     output_pair_matches: Option<bool>,
     /// An active measurement may have entered the DSP history. Keep this
     /// after an unpost until the samples drain or a fresh stream resets it.
@@ -110,6 +119,7 @@ impl MasterMeasure {
             mute_buf: vec![0.0; MAX_BLOCK * ch],
             planar: vec![vec![0.0; MAX_BLOCK]; ch],
             armed: false,
+            muted_from: None,
             output_pair_matches: None,
             reset_on_restart: false,
             ratio: RateRatio::ONE,
@@ -141,6 +151,7 @@ impl MasterMeasure {
     pub fn poll(&mut self) {
         if self.inj.poll() {
             self.armed = false;
+            self.muted_from = None;
             self.output_pair_matches = None;
             self.post.reset();
         }
@@ -168,7 +179,7 @@ impl MasterMeasure {
     /// go on. Returns whether a measurement runs on this block (inject).
     pub fn begin_block(&mut self, b: BlockCtx) -> bool {
         let Some((job, di)) = self.inj.posted() else {
-            self.set_mute_target(false, b.graph_rate);
+            self.mute.target(false, b.graph_rate);
             return false;
         };
         let dev = job.devices.get(di);
@@ -176,6 +187,8 @@ impl MasterMeasure {
         let out_rate = b.ratio.output_rate(b.graph_rate).unwrap_or(b.graph_rate);
         let pairs = job.output_pairs.as_ref();
         if !self.armed {
+            // If readiness is interrupted, start counting quiet frames anew.
+            let muted_from = self.muted_from.take();
             if let Some(guard) = job.arm_guard.get()
                 && !job.ending()
             {
@@ -201,7 +214,7 @@ impl MasterMeasure {
                 self.finish(job, rate);
                 return false;
             }
-            // Arm on the first block the DSP path plays plainly.
+            // Only prepare or arm while the DSP path plays plainly.
             if !b.full
                 || b.sink != SinkChoice::Dsp
                 || b.delay_fading
@@ -247,6 +260,29 @@ impl MasterMeasure {
             if b.graph_rate != job.graph_rate || dev.is_some_and(|d| d.device_rate != out_rate) {
                 job.set_fault(MeasureFault::Rate);
                 return false;
+            }
+            // The explicit cap covers the whole PCM block from the first
+            // keepalive sample. Fade ordinary playback out *before* that
+            // block and let its history leave all routed paths. Keep s0
+            // unset and the arm CAS pending during this bounded wait so
+            // Stop and configuration changes can still prevent playback.
+            if job.mute_others && job.ceiling.is_some() {
+                self.mute.target(true, rate);
+                if self.mute.phase > 0.0 {
+                    return false;
+                }
+                let quiet = muted_from.unwrap_or(b.index);
+                self.muted_from = Some(quiet);
+                let tail = b.ratio.max_frames_in_for(b.pre_mute);
+                let drain = b.delay.saturating_add(if dev.is_some() { tail } else { 0 });
+                job.note_pre_mute_frames(drain as u64);
+                if b.index.saturating_sub(quiet) < drain as u64
+                    || job.devices.iter().any(|d| {
+                        d.follower.is_some() && d.drained_source.load(Ordering::Acquire) < quiet
+                    })
+                {
+                    return false;
+                }
             }
             if job.ending() || !job.try_arm() {
                 return false;
@@ -319,9 +355,9 @@ impl MasterMeasure {
                 d.finish_unstarted();
             }
         }
-        // The mute holds from arming until the release.
+        // The mute holds until release.
         let lift = job.release.load(Ordering::Acquire);
-        self.set_mute_target(job.mute_others && !lift, rate);
+        self.mute.target(job.mute_others && !lift, rate);
         if lift && self.mute.settled_open() {
             self.finish(job, rate);
         }
@@ -350,15 +386,10 @@ impl MasterMeasure {
     }
 
     fn finish(&mut self, job: &MeasureJob, rate: u32) {
-        self.set_mute_target(false, rate);
+        self.mute.target(false, rate);
         if self.mute.settled_open() {
             job.released.store(true, Ordering::Release);
         }
-    }
-
-    fn set_mute_target(&mut self, muted: bool, rate: u32) {
-        let step = 1.0 / (MUTE_RAMP_MS * 1e-3 * f64::from(rate.max(1))).max(1.0);
-        self.mute.step = if muted { -step } else { step };
     }
 
     /// Mute the source (interleaved `f32`) into `scratch` when the mute is
@@ -374,10 +405,12 @@ impl MasterMeasure {
             // Too large for the scratch (not reached: blocks are smaller).
             return false;
         }
+        if !moving {
+            scratch[..input.len()].fill(0.0);
+            return true;
+        }
         for (i, frame) in input.chunks_exact(ch).enumerate() {
-            if moving {
-                self.mute.phase = (self.mute.phase + self.mute.step).clamp(0.0, 1.0);
-            }
+            self.mute.phase = (self.mute.phase + self.mute.step).clamp(0.0, 1.0);
             let g = self.mute.gain() as f32;
             for (c, x) in frame.iter().enumerate() {
                 scratch[i * ch + c] = x * g;
@@ -557,6 +590,7 @@ impl MasterMeasure {
     /// cleared its history. The old job cannot feed the fresh stream.
     pub fn output_restarted(&mut self) {
         self.interrupted();
+        self.muted_from = None;
         let was_armed = std::mem::take(&mut self.armed);
         self.output_pair_matches = None;
         self.post.reset();

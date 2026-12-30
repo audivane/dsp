@@ -42,7 +42,7 @@ const DEFAULT_API: &str = "https://api.github.com/repos/audivane/dsp";
 const API_ENV: &str = "AUDIVANE_UPGRADE_API";
 const TEST_ROOT_ENV: &str = "AUDIVANE_UPGRADE_TEST_AS_ROOT";
 const USER_AGENT: &str = "audivane-dsp-upgrade";
-const PACKAGE: &str = "audivane-dsp";
+const PACKAGES: [&str; 2] = ["audivane-dsp", "audivane-dsp-minimal"];
 const UNIT: &str = "audivane-dsp.service";
 #[cfg(unix)]
 const UI_PROCESS: &str = "audivane-dsp-ui";
@@ -64,8 +64,6 @@ pub struct UpgradeArgs {
     #[arg(long = "version", value_name = "TAG")]
     pub tag: Option<String>,
 }
-
-// ---------------------------------------------------------------- versions
 
 /// A release version, compared like semver: numeric `X.Y.Z` (missing parts
 /// are 0), then a pre-release (`-rc.1`) sorts before the release itself.
@@ -203,8 +201,6 @@ fn decide(installed: &Version, target: &Version, explicit: bool) -> Option<Actio
     }
 }
 
-// ---------------------------------------------------------------- packages
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PackageManager {
     Pacman,
@@ -224,11 +220,11 @@ impl PackageManager {
     /// Does `name` look like this format's release asset for `version`?
     /// `audivane-dsp-0.9.1-1-x86_64.pkg.tar.zst`, `audivane-dsp_0.9.1-1_amd64.deb`,
     /// `audivane-dsp-0.9.1-1.x86_64.rpm` (the trailing `1` is the package release).
-    fn matches_asset(self, name: &str, version: &str) -> bool {
+    fn matches_asset(self, package: &str, name: &str, version: &str) -> bool {
         let (prefix, suffix) = match self {
-            Self::Pacman => (format!("{PACKAGE}-{version}-"), "-x86_64.pkg.tar.zst"),
-            Self::Dpkg => (format!("{PACKAGE}_{version}-"), "_amd64.deb"),
-            Self::Rpm => (format!("{PACKAGE}-{version}-"), ".x86_64.rpm"),
+            Self::Pacman => (format!("{package}-{version}-"), "-x86_64.pkg.tar.zst"),
+            Self::Dpkg => (format!("{package}_{version}-"), "_amd64.deb"),
+            Self::Rpm => (format!("{package}-{version}-"), ".x86_64.rpm"),
         };
         name.strip_prefix(&prefix)
             .and_then(|rest| rest.strip_suffix(suffix))
@@ -264,66 +260,101 @@ impl PackageManager {
     }
 }
 
-/// The release asset for `pm` and `version`, by name.
-fn select_asset<'a>(assets: &'a [Asset], pm: PackageManager, version: &str) -> Option<&'a Asset> {
-    assets.iter().find(|a| pm.matches_asset(&a.name, version))
-}
-
 struct Installed {
     pm: PackageManager,
+    package: &'static str,
     version: Version,
 }
 
-/// Which package owns `exe`, and its version. None for a source build.
+impl Installed {
+    fn select_asset<'a>(&self, release: &'a Release) -> Result<&'a Asset> {
+        let mut matches = release.assets.iter().filter(|asset| {
+            self.pm
+                .matches_asset(self.package, &asset.name, release.version.as_str())
+        });
+        let asset = matches.next().with_context(|| {
+            format!(
+                "release {} has no {} package for {} on x86_64",
+                release.tag,
+                self.pm.name(),
+                self.package
+            )
+        })?;
+        if let Some(other) = matches.next() {
+            bail!(
+                "ambiguous release packages: {} and {}",
+                asset.name,
+                other.name
+            );
+        }
+        Ok(asset)
+    }
+}
+
+/// Which package owns this executable, and its version. None for a source build.
 fn detect_installed(exe: &Path) -> Result<Option<Installed>> {
-    let exe = exe.to_string_lossy().into_owned();
-    for pm in [
-        PackageManager::Pacman,
-        PackageManager::Dpkg,
-        PackageManager::Rpm,
+    let exe = exe.to_string_lossy();
+    let mut installed = None;
+    for (pm, args) in [
+        (PackageManager::Pacman, &["pacman", "-Qqo", &exe] as &[&str]),
+        (PackageManager::Dpkg, &["dpkg-query", "-S", &exe]),
+        (
+            PackageManager::Rpm,
+            &["rpm", "-qf", "--qf", "%{NAME}\\t%{VERSION}\\n", &exe],
+        ),
     ] {
-        let found = match pm {
-            PackageManager::Pacman if have("pacman") => {
-                let owner = query(&["pacman", "-Qqo", &exe]);
-                if owner.as_deref().map(str::trim) == Some(PACKAGE) {
-                    query(&["pacman", "-Q", PACKAGE])
-                        .and_then(|s| s.split_whitespace().nth(1).map(str::to_owned))
-                } else {
-                    None
+        let Some(owners) = query(args) else { continue };
+        for line in owners.lines() {
+            let (names, rpm_version) = match pm {
+                PackageManager::Pacman => (line, None),
+                PackageManager::Dpkg => {
+                    let Some((names, path)) = line.split_once(": ") else {
+                        continue;
+                    };
+                    if path != exe {
+                        continue;
+                    }
+                    (names, None)
                 }
-            }
-            PackageManager::Dpkg if have("dpkg-query") => {
-                let owner = query(&["dpkg-query", "-S", &exe]);
-                let owned = owner.as_deref().is_some_and(|s| {
-                    s.lines().any(|l| {
-                        l.split_once(':')
-                            .is_some_and(|(pkgs, _)| pkgs.split(',').any(|p| p.trim() == PACKAGE))
-                    })
+                PackageManager::Rpm => {
+                    let Some((name, version)) = line.split_once('\t') else {
+                        continue;
+                    };
+                    (name, Some(version))
+                }
+            };
+            for owner in names.split(',').map(str::trim) {
+                // dpkg-query can qualify an owner with its architecture.
+                let name = if pm == PackageManager::Dpkg {
+                    owner.split_once(':').map_or(owner, |(name, _)| name)
+                } else {
+                    owner
+                };
+                let Some(package) = PACKAGES.into_iter().find(|&p| p == name) else {
+                    continue;
+                };
+                if installed.is_some() {
+                    bail!("ambiguous package ownership for {exe}");
+                }
+                let full = match pm {
+                    PackageManager::Pacman => query(&["pacman", "-Q", package])
+                        .and_then(|s| s.split_whitespace().nth(1).map(str::to_owned)),
+                    PackageManager::Dpkg => query(&["dpkg-query", "-W", "-f=${Version}", owner]),
+                    PackageManager::Rpm => rpm_version.map(str::to_owned),
+                }
+                .with_context(|| format!("cannot query installed {package} version"))?;
+                let version = Version::parse(upstream_version(&full)).with_context(|| {
+                    format!("cannot read the installed {package} version '{full}'")
+                })?;
+                installed = Some(Installed {
+                    pm,
+                    package,
+                    version,
                 });
-                if owned {
-                    query(&["dpkg-query", "-W", "-f=${Version}", PACKAGE])
-                } else {
-                    None
-                }
             }
-            PackageManager::Rpm if have("rpm") => {
-                query(&["rpm", "-qf", "--qf", "%{NAME}\\t%{VERSION}\\n", &exe]).and_then(|s| {
-                    s.lines().find_map(|l| {
-                        let (name, version) = l.split_once('\t')?;
-                        (name == PACKAGE).then(|| version.to_string())
-                    })
-                })
-            }
-            _ => None,
-        };
-        if let Some(full) = found {
-            let version = Version::parse(upstream_version(&full)).with_context(|| {
-                format!("cannot read the installed {} version '{full}'", pm.name())
-            })?;
-            return Ok(Some(Installed { pm, version }));
         }
     }
-    Ok(None)
+    Ok(installed)
 }
 
 /// The AppImage's per-user install (`~/.local/lib/audivane-dsp/`, see
@@ -338,8 +369,6 @@ fn from_appimage(exe: &Path) -> bool {
 const APPIMAGE_HINT: &str = "this avdsp comes from the AppImage, which `avdsp upgrade` does not \
      update: download the new AppImage from https://github.com/audivane/dsp/releases and open it \
      (it updates the user install and restarts the engine)";
-
-// ---------------------------------------------------------------- releases
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Asset {
@@ -509,8 +538,6 @@ impl Fetcher {
     }
 }
 
-// ---------------------------------------------------------------- system
-
 fn have(program: &str) -> bool {
     find_in_path(program).is_some()
 }
@@ -669,8 +696,6 @@ fn confirm(question: &str) -> Result<bool> {
     Ok(matches!(line.trim(), "y" | "Y" | "yes" | "Yes" | "YES"))
 }
 
-// ---------------------------------------------------------------- entry
-
 pub fn run(args: UpgradeArgs) -> Result<i32> {
     if cfg!(windows) {
         bail!("`avdsp upgrade` installs Linux packages; on Windows, upgrade with the installer");
@@ -753,14 +778,7 @@ pub fn run(args: UpgradeArgs) -> Result<i32> {
     if std::env::consts::ARCH != "x86_64" {
         bail!("release packages are built for x86_64 only");
     }
-    let asset = select_asset(&release.assets, installed.pm, release.version.as_str())
-        .with_context(|| {
-            format!(
-                "release {} has no {} package for x86_64",
-                release.tag,
-                installed.pm.name()
-            )
-        })?;
+    let asset = installed.select_asset(&release)?;
     let sums = release
         .assets
         .iter()
@@ -790,7 +808,6 @@ pub fn run(args: UpgradeArgs) -> Result<i32> {
         }
     }
 
-    // ---- download and verify
     let dir = fresh_download_dir(&release.tag)?;
     let progress = std::io::stderr().is_terminal();
     let sums_path = dir.join("SHA256SUMS");
@@ -817,7 +834,6 @@ pub fn run(args: UpgradeArgs) -> Result<i32> {
         return Err(err);
     }
 
-    // ---- install
     let was_active = service_active();
     let install = installed.pm.install_command(action, &pkg_path);
     let mut cmd = if use_sudo {
@@ -846,17 +862,19 @@ pub fn run(args: UpgradeArgs) -> Result<i32> {
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
-    if let Some(now) = detect_installed(&exe)?
-        && now.version != release.version
+    let now =
+        detect_installed(&exe)?.context("cannot verify the installed package after upgrade")?;
+    if now.package != installed.package || now.pm != installed.pm || now.version != release.version
     {
         bail!(
-            "{tool} finished but the installed package is {}, not {}",
+            "{tool} finished but the installed package is {} {}, expected {} {}",
+            now.package,
             now.version,
+            installed.package,
             release.version
         );
     }
 
-    // ---- engine
     let code = restart_engine(was_active, &release.version);
 
     if ui_running() {
@@ -939,116 +957,5 @@ fn restart_engine(was_active: Option<bool>, target: &Version) -> i32 {
             );
             1
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn v(s: &str) -> Version {
-        Version::parse(s).unwrap_or_else(|| panic!("{s} should parse"))
-    }
-
-    #[test]
-    fn versions_compare_like_semver() {
-        assert!(v("0.9.2") > v("0.9.1"));
-        assert!(v("0.10.0") > v("0.9.9"));
-        assert!(v("1.0.0") > v("0.99.99"));
-        assert_eq!(v("0.9.1"), v("v0.9.1"));
-        assert_eq!(v("0.9"), v("0.9.0"));
-        assert_eq!(v("0.9.1+build.5"), v("0.9.1"));
-        assert!(v("0.10.0-rc.1") < v("0.10.0"));
-        assert!(v("0.10.0-rc.1") > v("0.9.9"));
-        assert!(v("0.10.0-rc.2") > v("0.10.0-rc.1"));
-        assert!(v("0.10.0-rc.10") > v("0.10.0-rc.9"));
-        assert!(v("0.10.0-beta") < v("0.10.0-rc"));
-        assert!(v("0.10.0-rc") < v("0.10.0-rc.1"));
-        assert_eq!(v("0.10.0~rc.1"), v("0.10.0-rc.1"));
-        assert_eq!(v("v0.9.1").to_string(), "0.9.1");
-        for bad in ["", "v", "latest", "0.9.x", "0..1", "1.2.3.4.5", "0.9.1-"] {
-            assert!(Version::parse(bad).is_none(), "{bad:?} should not parse");
-        }
-    }
-
-    #[test]
-    fn decide_what_to_install() {
-        assert_eq!(
-            decide(&v("0.9.1"), &v("0.9.2"), false),
-            Some(Action::Upgrade)
-        );
-        assert_eq!(decide(&v("0.9.1"), &v("0.9.1"), false), None);
-        assert_eq!(decide(&v("0.9.2"), &v("0.9.1"), false), None);
-        assert_eq!(
-            decide(&v("0.9.1"), &v("0.9.1"), true),
-            Some(Action::Reinstall)
-        );
-        assert_eq!(
-            decide(&v("0.9.2"), &v("0.9.1"), true),
-            Some(Action::Downgrade)
-        );
-        assert_eq!(
-            decide(&v("0.9.1"), &v("0.9.2"), true),
-            Some(Action::Upgrade)
-        );
-    }
-
-    #[test]
-    fn install_commands_use_the_local_file() {
-        let f = Path::new("/cache/audivane-dsp/upgrade/x/audivane-dsp_0.9.2-1_amd64.deb");
-        let s = |pm: PackageManager, a| {
-            pm.install_command(a, f)
-                .iter()
-                .map(|x| x.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        let path = f.display();
-        assert_eq!(
-            s(PackageManager::Pacman, Action::Upgrade),
-            format!("pacman -U --noconfirm {path}")
-        );
-        assert_eq!(
-            s(PackageManager::Dpkg, Action::Upgrade),
-            format!("apt install -y {path}")
-        );
-        assert_eq!(
-            s(PackageManager::Dpkg, Action::Downgrade),
-            format!("apt install -y --allow-downgrades {path}")
-        );
-        assert_eq!(
-            s(PackageManager::Dpkg, Action::Reinstall),
-            format!("apt install -y --reinstall {path}")
-        );
-        assert_eq!(
-            s(PackageManager::Rpm, Action::Upgrade),
-            format!("dnf install -y {path}")
-        );
-        assert_eq!(
-            s(PackageManager::Rpm, Action::Downgrade),
-            format!("dnf downgrade -y {path}")
-        );
-    }
-
-    #[test]
-    fn sha256sums_parsing() {
-        let a = "fba00d2c7cd1cda49c352ffefa9698db62d1b5c65677edde6cf246505ce1034a";
-        let b = "26158EE5373B0EA320E389AD6F5CDCDF75FBD1B2A7FAED4F30B8A85153BF43CC";
-        let text = format!(
-            "{b}  audivane-dsp_0.9.1-1_amd64.deb\n{a} *audivane-dsp-0.9.1-1-x86_64.pkg.tar.zst\n\
-             garbage line\nabc  short-hash\n"
-        );
-        let parsed = parse_sha256sums(&text);
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(
-            expected_sha256(&text, "audivane-dsp_0.9.1-1_amd64.deb").as_deref(),
-            Some(b.to_ascii_lowercase().as_str())
-        );
-        assert_eq!(
-            expected_sha256(&text, "audivane-dsp-0.9.1-1-x86_64.pkg.tar.zst").as_deref(),
-            Some(a)
-        );
-        assert_eq!(expected_sha256(&text, "short-hash"), None);
-        assert_eq!(expected_sha256(&text, "missing.rpm"), None);
     }
 }

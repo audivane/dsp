@@ -6,7 +6,6 @@ use crate::clock::EventFd;
 use crate::error::{PwError, Result};
 use crate::sink_volume::SinkVolumeRequest;
 use audivane_io_core::varispeed::sched::RING_ALLOC_FRAMES;
-use audivane_protocol::RateRatio;
 use audivane_protocol::ipc::{EngineState, SinkChoice};
 use pipewire as pw;
 use std::sync::atomic::Ordering;
@@ -58,7 +57,6 @@ impl EngineDriverHandle {
         let data_efd = Arc::new(EventFd::new()?);
         let ctrl_efd = Arc::new(EventFd::new()?);
 
-        // Step 1: Reserve card + open ALSA off-RT before starting RT thread.
         // A device that is not there (unplugged, a card that is not plugged
         // in) does not stop the start: the sinks come up and run on the
         // engine's own clock, and the control thread opens the device once
@@ -143,7 +141,6 @@ impl EngineDriverHandle {
             None => (None, false),
         };
 
-        // Step 2: Create lock-free audio rings (~16 * 1024 frames) and control rings.
         // Sized for varispeed's largest watermark schedule
         // (`RING_ALLOC_FRAMES`), once, before the thread turns real-time.
         let ring_samples = (RING_ALLOC_FRAMES * channels as usize).max(32 * 1024);
@@ -152,7 +149,6 @@ impl EngineDriverHandle {
         let (ctrl_to_rt_tx, ctrl_to_rt_rx) = rtrb::RingBuffer::<RtControlCmd>::new(32);
         let (rt_to_ctrl_tx, rt_to_ctrl_rx) = rtrb::RingBuffer::<RtEvent>::new(32);
 
-        // Step 3: Spawn PipeWire thread registering both sinks + metadata + registry listener.
         let (pw_tx, pw_rx) = pw::channel::channel::<PwMsg>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<SendRawStream>>(1);
 
@@ -203,7 +199,6 @@ impl EngineDriverHandle {
             }
         };
 
-        // Wait briefly for PipeWire to assign node IDs to both streams.
         let id_deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < id_deadline {
             let d1 = shared.dsp_node_id.load(Ordering::Acquire);
@@ -214,7 +209,6 @@ impl EngineDriverHandle {
             thread::sleep(Duration::from_millis(10));
         }
 
-        // Step 4: Spawn non-RT control thread.
         let (ctrl_req_tx, ctrl_req_rx) = mpsc::channel::<CtrlReq>();
         let ctrl_cfg = config.clone();
         let ctrl_shared = Arc::clone(&shared);
@@ -248,7 +242,6 @@ impl EngineDriverHandle {
             })
             .map_err(|e| PwError::Init(format!("spawn audivane-pw-ctrl failed: {e}")))?;
 
-        // Step 5: Spawn ALSA RT thread.
         let rt_shared = Arc::clone(&shared);
         let rt_cmd_efd = Arc::clone(&cmd_efd);
         let rt_data_efd = Arc::clone(&data_efd);
@@ -299,15 +292,16 @@ impl EngineDriverHandle {
         let error = self.shared.effective_error();
         let dsp_raw = self.shared.dsp_node_id.load(Ordering::Acquire);
         let direct_raw = self.shared.direct_node_id.load(Ordering::Acquire);
+        let timing = self.shared.output_timing();
         EngineDriverSnapshot {
-            state: self.shared.state(),
+            state: timing.state,
             error,
             format: format_from_u8(self.shared.format.load(Ordering::Acquire)),
-            graph_rate: self.shared.graph_rate.load(Ordering::Acquire),
-            output_rate: self.shared.output_rate.load(Ordering::Acquire),
-            ratio: RateRatio::from_bits(self.shared.ratio.load(Ordering::Acquire)),
-            quantum: self.shared.quantum.load(Ordering::Acquire),
-            alsa_delay_frames: self.shared.alsa_delay_frames.load(Ordering::Relaxed),
+            graph_rate: timing.graph_rate,
+            output_rate: timing.output_rate,
+            ratio: timing.ratio,
+            quantum: timing.quantum,
+            alsa_delay_frames: timing.delay,
             xruns: self.shared.xruns.load(Ordering::Relaxed),
             ring_underruns: self.shared.ring_underruns.load(Ordering::Relaxed),
             dsp_load: f64::from_bits(self.shared.dsp_load_bits.load(Ordering::Relaxed)),
@@ -367,7 +361,7 @@ impl EngineDriverHandle {
                 processed_periods: self.shared.rt.periods(),
             },
             device_caps: self.shared.device_caps.lock().ok().and_then(|g| g.clone()),
-            open_key: self.shared.open_key.lock().ok().and_then(|g| *g),
+            open_key: timing.key,
             playback_session: self.shared.playback_session.load(Ordering::Acquire),
             effective_policy: self
                 .shared

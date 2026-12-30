@@ -54,7 +54,6 @@ pub enum CrossoverLaw {
 pub struct HarmonicsCrossover {
     /// Bias class (A: none).
     pub class: BiasClass,
-    /// The devices' law.
     #[serde(default)]
     pub law: CrossoverLaw,
     /// Class AB idle setting (0..=8): for the power laws the overlap where

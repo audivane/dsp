@@ -20,7 +20,7 @@
 //!   the drift loop on every step. It always runs (a follower is on another
 //!   clock, so it is never bit-perfect).
 //! - **The chain** is the follower's own instance, built for its device from
-//!   its config slot (v1: the master's config, chain A only). A config edit
+//!   its config slot (the master's config, chain A only). A config edit
 //!   builds a new one on the control side (`FollowerHost::config_changed`);
 //!   it warms beside the playing one and takes over under a crossfade (or a
 //!   fade through silence when the latency changes), as the master's; the
@@ -51,8 +51,8 @@
 //! device and builds the stage and chain off the audio path, then runs
 //! [`run_device`], which is fixed-size and allocation-free per period
 //! ([`FollowerRt`], `tests/processor_no_alloc.rs`). Its device comes through
-//! [`FollowerPcm`]: ALSA ([`PlatformFollowerPcm`] on Linux) or a simulation
-//! in tests.
+//! [`FollowerPcm`]: ALSA on Linux, WASAPI exclusive on Windows
+//! ([`PlatformFollowerPcm`]), or a simulation in tests.
 //!
 //! Followers are added through the engine's internal API
 //! (`RealEngine::add_follower`); nothing reaches the protocol yet.
@@ -62,7 +62,6 @@ mod controls;
 mod device;
 mod governor;
 pub(super) mod host;
-mod num;
 mod opening;
 mod pad;
 mod rt;

@@ -170,6 +170,16 @@ pub(crate) struct ChainWarningState {
     pub(crate) cleared_through: Option<u64>,
 }
 
+pub(crate) struct OutputTiming {
+    pub key: Option<NegotiatedKey>,
+    pub state: EngineState,
+    pub graph_rate: u32,
+    pub output_rate: u32,
+    pub ratio: audivane_protocol::RateRatio,
+    pub quantum: u32,
+    pub delay: i64,
+}
+
 impl SharedEngineState {
     /// The configured output's presence for driver startup and recovery.
     pub(super) fn output_device_present(&self, device: &str) -> bool {
@@ -329,8 +339,29 @@ impl SharedEngineState {
         }
     }
 
+    /// Recovery publishes the open key after setting the rates and before
+    /// resuming. Keep that publication locked across the timing reads so a
+    /// same-rate reopen cannot pair the old delay with a new queue depth.
+    /// Only the control plane takes this lock. Read state last so a pending
+    /// switch suppresses the device readout until playback resumes.
+    pub(crate) fn output_timing(&self) -> OutputTiming {
+        let key = self.open_key.lock().ok();
+        OutputTiming {
+            graph_rate: self.graph_rate.load(Ordering::Acquire),
+            output_rate: self.output_rate.load(Ordering::Acquire),
+            ratio: audivane_protocol::RateRatio::from_bits(self.ratio.load(Ordering::Acquire)),
+            quantum: self.quantum.load(Ordering::Acquire),
+            delay: self.alsa_delay_frames.load(Ordering::Relaxed),
+            state: self.state(),
+            key: key.and_then(|g| *g),
+        }
+    }
+
     pub(crate) fn set_open_key(&self, key: NegotiatedKey) {
         if let Ok(mut g) = self.open_key.lock() {
+            // The old PCM is parked. Priming publishes Playing before its
+            // first delay sample, so discard the outgoing reading now.
+            self.alsa_delay_frames.store(0, Ordering::Relaxed);
             *g = Some(key);
         }
     }

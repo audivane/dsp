@@ -12,7 +12,7 @@ export const PART_NAME: Record<PresetPart, string> = {
   eq: "Parametric EQ",
   convolution: "Convolution",
   stereo: "Stereo image",
-  harmonics: "Harmonics",
+  harmonics: "Circuit Lab",
   upsampling: "Upsampling",
   output: "Output",
 };
@@ -24,7 +24,7 @@ export const PART_HOLDS: Record<PresetPart, string> = {
   stereo: "crossfeed and width",
   harmonics: "the harmonics layers",
   upsampling: "the rate and filter",
-  output: "DC block, pitch, limiter and headroom, output bits and dither",
+  output: "Codec, pitch, limiter and headroom, output bits and dither",
 };
 
 /** The chain keys each part owns. */
@@ -34,7 +34,7 @@ const PART_KEYS: Record<PresetPart, string[]> = {
   stereo: ["crossfeed"],
   harmonics: ["harmonics"],
   upsampling: ["upsampler"],
-  output: ["dc_block", "pitch", "limiter", "output"],
+  output: ["codec", "pitch", "limiter", "output"],
 };
 
 type Mutable = Record<string, unknown>;

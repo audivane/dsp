@@ -1,5 +1,5 @@
 //! Fixed-block Harmonics timing through the playback chain at unity rate.
-//! Run under `heavy --solo` for timing comparisons; see `--help`.
+//! Run under `laptop-run` for timing comparisons; see `--help`.
 
 #[path = "../../../test-support/callback_signal.rs"]
 mod callback_signal;
@@ -10,7 +10,8 @@ use audivane_dsp_core::chain::{Chain, ChainSpec};
 use audivane_dsp_core::harmonics::Harmonics;
 use audivane_dsp_core::level::gain::StereoGainRamp;
 use audivane_protocol::{
-    ChainConfig, CircuitSolverRate, EqProfile, HarmonicsConfig, harmonics_system,
+    ChainConfig, CircuitSolverRate, EqProfile, HarmonicsConfig, HarmonicsDeviceKind,
+    HarmonicsModelKind, harmonics_system,
 };
 use callback_signal::{music, quadrature};
 use std::f64::consts::TAU;
@@ -21,12 +22,13 @@ use std::time::{Duration, Instant};
 const HELP: &str = "Usage: bench_harmonics_callback [options]
   --preset ID                    Repeatable catalog system ID
                                  Default: class_ab_ss_amp and tube_pre_ss_power
+  --circuit                      Select Circuit on all amplifiers (default: catalog)
   --tier low|standard|high|highest|auto
                                  Default: preset tier (Auto starts at Standard)
   --rate 44100|48000|88200|96000|176400|192000
                                  Default: 48000
   --block FRAMES                 Default: 128
-  --signal music|tone1k|overload|budget
+  --signal music|asymmetric|tone1k|overload|budget
                                  Default: music
   --over DB                      Repeatable: the Source's voltage raised so
                                  full scale drives the amp DB over its clip
@@ -39,16 +41,19 @@ const HELP: &str = "Usage: bench_harmonics_callback [options]
   --runs COUNT                   Default: 3
   --paced                        Wait for the next playback deadline
 
-Overload runs separate 20 Hz, 400 Hz, 4 kHz and 10 kHz tones at +12 dBFS,
+Asymmetric drives the left channel at +12 dBFS and the right at -12 dBFS
+with a 1 kHz tone. Overload runs separate 20 Hz, 400 Hz, 4 kHz and 10 kHz tones at +12 dBFS,
 plus 3.7 FS at 20 Hz mixed with 0.25 FS at 4 kHz. Budget runs full-scale
 100 Hz, 1 kHz and 6 kHz tones and music, for the overload budget at each
 --over (the reference benchmark: --tier standard --signal budget --over 2 --over 4.5
 --over 6 --over 12 at --rate 48000 and --rate 176400). Timed blocks run back
 to back by default. Solver counts are from an untimed inline replay of the final
-circuit; the playback chain exposes only its worker deadline count.";
+circuit. worker_cpu_ms measures the entire lane thread including EQ and waiting
+overhead on Linux, or - when unavailable. inline_runs counts busy-worker fallbacks.";
 
 struct Options {
     presets: Vec<String>,
+    circuit: bool,
     tier: Option<CircuitSolverRate>,
     rate: u32,
     block: usize,
@@ -65,6 +70,7 @@ impl Options {
     fn parse(args: impl Iterator<Item = String>) -> Result<Self, String> {
         let mut opts = Self {
             presets: Vec::new(),
+            circuit: false,
             tier: None,
             rate: 48_000,
             block: 128,
@@ -78,6 +84,10 @@ impl Options {
         };
         let mut args = args;
         while let Some(flag) = args.next() {
+            if flag == "--circuit" {
+                opts.circuit = true;
+                continue;
+            }
             if flag == "--paced" {
                 opts.paced = true;
                 continue;
@@ -106,7 +116,10 @@ impl Options {
                 }
                 "--block" => opts.block = value.parse().map_err(|_| invalid())?,
                 "--signal"
-                    if matches!(value.as_str(), "music" | "tone1k" | "overload" | "budget") =>
+                    if matches!(
+                        value.as_str(),
+                        "music" | "asymmetric" | "tone1k" | "overload" | "budget"
+                    ) =>
                 {
                     opts.signal = value;
                 }
@@ -125,6 +138,9 @@ impl Options {
         if opts.block == 0 || opts.runs == 0 || !opts.seconds.is_finite() || opts.seconds <= 0.0 {
             return Err("block, runs and seconds must be positive".into());
         }
+        if opts.stereo == "mono" && opts.signal == "asymmetric" {
+            return Err("asymmetric signal requires stereo playback".into());
+        }
         if opts.stereo == "mono" && opts.mode == "worker" {
             return Err("worker mode requires stereo playback".into());
         }
@@ -140,6 +156,7 @@ enum Signal {
     Music,
     Tone(u32, f64),
     MixedBass,
+    Asymmetric,
 }
 
 fn source(opts: &Options, frames: usize, channels: usize, signal: Signal) -> Vec<f32> {
@@ -148,6 +165,7 @@ fn source(opts: &Options, frames: usize, channels: usize, signal: Signal) -> Vec
     let mut interleaved = Vec::with_capacity(frames * channels);
     let tone = match signal {
         Signal::Tone(hz, db) => Some((hz, 10f64.powf(db / 20.0), false)),
+        Signal::Asymmetric => Some((1_000, 10f64.powf(12.0 / 20.0), false)),
         Signal::MixedBass => Some((20, 3.7, true)),
         Signal::Music => None,
     };
@@ -165,7 +183,13 @@ fn source(opts: &Options, frames: usize, channels: usize, signal: Signal) -> Vec
             };
             interleaved.push(left as f32);
             if channels == 2 {
-                interleaved.push(if use_quadrature { quadrature } else { left } as f32);
+                let right = if use_quadrature { quadrature } else { left };
+                let gain = if matches!(signal, Signal::Asymmetric) {
+                    1.0 / (amplitude * amplitude)
+                } else {
+                    1.0
+                };
+                interleaved.push((right * gain) as f32);
             }
         }
     } else {
@@ -237,7 +261,20 @@ fn replay_solver(spec: &ChainSpec, input: &[f32]) -> Result<Replay, String> {
     })
 }
 
+// Resolve thread-self on the worker. Sample outside the timed loop so
+// even short callbacks pay no instrumentation cost.
+fn worker_cpu_ns(path: &std::path::Path) -> Option<u64> {
+    std::fs::read_to_string(path)
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
 struct Timing {
+    worker_cpu_ms: Option<f64>,
+    inline_runs: u64,
     median: f64,
     p99: f64,
     worst: f64,
@@ -250,11 +287,22 @@ fn measure(spec: &ChainSpec, input: &[f32], worker: bool, paced: bool) -> Result
     let mut chain = Chain::try_new(spec.clone()).map_err(|e| e.to_string())?;
     chain.set_harmonics_master_volume(0.0);
     let mut pool = None;
+    let mut clock = None;
     if worker {
-        let workers = LanePool::spawn(1, |_| ()).map_err(|e| e.to_string())?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let workers = LanePool::spawn(1, move |_| {
+            if let Ok(dir) = std::fs::canonicalize("/proc/thread-self") {
+                let _ = tx.send(dir.join("schedstat"));
+            }
+        })
+        .map_err(|e| e.to_string())?;
         if !workers.wait_started(Duration::from_secs(1)) || !chain.attach_workers(&workers) {
             return Err("could not attach the playback worker".into());
         }
+        clock = rx
+            .try_recv()
+            .ok()
+            .and_then(|path| Some((worker_cpu_ns(&path)?, path)));
         pool = Some(workers);
     }
     let samples = spec.max_block * spec.channels;
@@ -282,9 +330,17 @@ fn measure(spec: &ChainSpec, input: &[f32], worker: bool, paced: bool) -> Result
         );
         times.push(start.elapsed().as_secs_f64() * scale);
     }
+    let worker_cpu_ms = clock
+        .and_then(|(start, path)| Some(worker_cpu_ns(&path)?.checked_sub(start)? as f64 / 1e6));
     times.sort_unstable_by(f64::total_cmp);
     let n = times.len();
     Ok(Timing {
+        worker_cpu_ms,
+        inline_runs: pool.as_ref().map_or(0, |pool| {
+            pool.stats()
+                .inline_runs
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }),
         median: (times[(n - 1) / 2] + times[n / 2]) * 0.5,
         p99: times[(99 * n).div_ceil(100) - 1],
         worst: times[n - 1],
@@ -300,12 +356,23 @@ fn measure(spec: &ChainSpec, input: &[f32], worker: bool, paced: bool) -> Result
 
 fn catalog_config(
     id: &str,
+    circuit: bool,
     tier: Option<CircuitSolverRate>,
     over: Option<f64>,
 ) -> Result<HarmonicsConfig, String> {
     let mut config = harmonics_system(id)
         .ok_or_else(|| format!("unknown Harmonics system preset: {id}"))?
         .to_config();
+    if circuit {
+        for device in &mut config.devices {
+            if let HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind {
+                if amp.circuit.is_none() {
+                    return Err(format!("{id} has no Circuit for {}", device.id));
+                }
+                amp.active_model = HarmonicsModelKind::Circuit;
+            }
+        }
+    }
     if let Some(db) = over {
         let source = config
             .devices
@@ -334,7 +401,7 @@ fn run(opts: Options) -> Result<(), String> {
         .presets
         .iter()
         .flat_map(|id| overs.iter().map(move |&over| (id, over)))
-        .map(|(id, over)| Ok((id, over, catalog_config(id, opts.tier, over)?)))
+        .map(|(id, over)| Ok((id, over, catalog_config(id, opts.circuit, opts.tier, over)?)))
         .collect::<Result<Vec<_>, String>>()?;
     let channels = if opts.stereo == "mono" { 1 } else { 2 };
     let blocks = (opts.seconds * f64::from(opts.rate) / opts.block as f64).ceil() as usize;
@@ -344,6 +411,7 @@ fn run(opts: Options) -> Result<(), String> {
         .filter(|&frames| frames <= isize::MAX as usize / 128)
         .ok_or("requested signal is too long")?;
     let signals: &[(&str, Signal)] = match opts.signal.as_str() {
+        "asymmetric" => &[("asymmetric", Signal::Asymmetric)],
         "tone1k" => &[("tone1k", Signal::Tone(1_000, -6.0))],
         "overload" => &[
             ("overload20", Signal::Tone(20, 12.0)),
@@ -367,7 +435,7 @@ fn run(opts: Options) -> Result<(), String> {
     };
 
     println!(
-        "preset\tover_db\ttier\trate\tblock\tsignal\tstereo\tmode\trun\tcallbacks\tmedian_pct\tp99_pct\tworst_pct\tover_100\treplay_failed\treplay_skipped\treplay_evals_median\treplay_evals_p99\treplay_evals_max\tlate_worker_blocks\tpending_handbacks\tcadence"
+        "preset\tover_db\ttier\trate\tblock\tsignal\tstereo\tmode\trun\tcallbacks\tmedian_pct\tp99_pct\tworst_pct\tover_100\treplay_failed\treplay_skipped\treplay_evals_median\treplay_evals_p99\treplay_evals_max\tlate_worker_blocks\tpending_handbacks\tcadence\tworker_cpu_ms\tinline_runs"
     );
     let cadence = if opts.paced { "paced" } else { "back_to_back" };
     for &(label, signal) in signals {
@@ -406,7 +474,7 @@ fn run(opts: Options) -> Result<(), String> {
                 for &(mode, worker) in modes {
                     let timing = measure(&spec, &input, worker, opts.paced)?;
                     println!(
-                        "{id}\t{over}\t{tier}\t{}\t{}\t{label}\t{}\t{mode}\t{run}\t{}\t{:.2}\t{:.2}\t{:.2}\t{}\t{failed}\t{skipped}\t{evals_median:.2}\t{evals_p99:.2}\t{evals_max:.2}\t{}\t{}\t{cadence}",
+                        "{id}\t{over}\t{tier}\t{}\t{}\t{label}\t{}\t{mode}\t{run}\t{}\t{:.2}\t{:.2}\t{:.2}\t{}\t{failed}\t{skipped}\t{evals_median:.2}\t{evals_p99:.2}\t{evals_max:.2}\t{}\t{}\t{cadence}\t{}\t{}",
                         opts.rate,
                         opts.block,
                         opts.stereo,
@@ -416,7 +484,11 @@ fn run(opts: Options) -> Result<(), String> {
                         timing.worst,
                         timing.over_period,
                         timing.late,
-                        timing.pending_handbacks
+                        timing.pending_handbacks,
+                        timing
+                            .worker_cpu_ms
+                            .map_or_else(|| "-".into(), |ms| format!("{ms:.3}")),
+                        timing.inline_runs,
                     );
                 }
             }
@@ -437,5 +509,63 @@ fn main() -> ExitCode {
             eprintln!("{error}\n\n{HELP}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pentodes_keep_catalog_default_and_apply_tier_after_circuit_selection() {
+        for id in ["pp_amp", "pp_amp_tube_rectifier"] {
+            let defaults = Options::parse(["--preset", id].map(String::from).into_iter()).unwrap();
+            let catalog = catalog_config(id, defaults.circuit, None, None).unwrap();
+            assert_eq!(catalog, harmonics_system(id).unwrap().to_config());
+            assert!(catalog.active_circuit().is_none());
+
+            let explicit = Options::parse(
+                ["--preset", id, "--circuit", "--tier", "high"]
+                    .map(String::from)
+                    .into_iter(),
+            )
+            .unwrap();
+            let config = catalog_config(id, explicit.circuit, explicit.tier, None).unwrap();
+            let circuit = config.active_circuit().unwrap();
+            assert_eq!(circuit.solver_rate, CircuitSolverRate::High);
+            let expected = catalog
+                .devices
+                .iter()
+                .find_map(|device| match &device.kind {
+                    HarmonicsDeviceKind::Amplifier(amp) => amp.circuit.as_deref(),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(circuit.model, expected.model);
+        }
+    }
+
+    #[test]
+    fn missing_circuit_is_an_error() {
+        assert!(catalog_config("class_d_amp", true, None, None).is_err());
+    }
+
+    #[test]
+    fn asymmetric_tone_overdrives_only_the_left_lane() {
+        let opts =
+            Options::parse(["--signal", "asymmetric"].map(String::from).into_iter()).unwrap();
+        let input = source(&opts, 48, 2, Signal::Asymmetric);
+        assert_eq!(input[0], 0.0);
+        assert!((input[1] - 10_f32.powf(-0.6)).abs() < 1e-6);
+        assert!((input[24] - 10_f32.powf(0.6)).abs() < 1e-6);
+        assert!(input[25].abs() < 1e-6);
+        assert!(
+            Options::parse(
+                ["--signal", "asymmetric", "--stereo", "mono"]
+                    .map(String::from)
+                    .into_iter()
+            )
+            .is_err()
+        );
     }
 }

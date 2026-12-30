@@ -6,7 +6,86 @@
 
 import { useEffect, type RefObject } from "react";
 import type { MainViewMemory } from "../api/shell";
+import type { Transport } from "../api/transport";
+import type { LayoutClass } from "../lib/layoutClass";
 import { shellTransport } from "./shell";
+import { STEMS_ENABLED } from "../lib/features";
+import { canEditSpeaker } from "../lib/speaker";
+import type { EditorView, ViewId } from "./types";
+
+//
+// Remote is the home page of a phone browser only. The desktop app, and a
+// browser at medium or wide width, open on the remembered editor. A width
+// change never moves away from the page shown, except that wide has no
+// Remote: growing to wide returns to the remembered editor. Showing Remote
+// never replaces the remembered editor, so that return and the next start
+// find the editor last used.
+
+/** Session storage: the page this browser tab showed, so a reload keeps it. */
+export const SESSION_VIEW_KEY = "avdsp-session-view";
+
+const ALL_VIEW_IDS: readonly ViewId[] = ["eq", "files", "codec", "conv", "ups", "out", "visualizer", "routing", "ab", "device", "stems", "opus", "pitch", "speaker", "crossfeed", "harmonics", "limiter", "remote", "player"];
+
+/** The browser player owns its mixer independently of the packaged desktop stage. */
+export function offersStems(kind: Transport["kind"]) {
+  return kind === "engine" || STEMS_ENABLED;
+}
+
+function viewIds(stemsEnabled: boolean = STEMS_ENABLED): readonly ViewId[] {
+  return stemsEnabled ? ALL_VIEW_IDS : ALL_VIEW_IDS.filter((v) => v !== "stems");
+}
+
+const VIEW_IDS: readonly ViewId[] = viewIds();
+
+/** The default page a hidden page redirects to. */
+export const DEFAULT_VIEW: ViewId = "eq";
+
+/** Native file jobs are available only in the desktop shell and its dev harness. */
+export function desktopFiles(kind: Transport["kind"]) {
+  return kind === "tauri" || (import.meta.env.DEV && kind === "mock" && new URLSearchParams(globalThis.location?.search).has("files"));
+}
+
+export function visibleView(view: ViewId, stemsEnabled: boolean = STEMS_ENABLED, transport?: Transport["kind"]): ViewId {
+  if (view === "speaker" && transport && transport !== "engine" && !canEditSpeaker(transport)) return DEFAULT_VIEW;
+  if ((view === "files" || view === "codec") && transport && !desktopFiles(transport)) return DEFAULT_VIEW;
+  return transport !== "engine" && !stemsEnabled && view === "stems" ? DEFAULT_VIEW : view;
+}
+
+/** A stored page id, or null when it is not a page this build has. */
+export function knownView(id: unknown, stemsEnabled: boolean = STEMS_ENABLED): ViewId | null {
+  const ids = stemsEnabled === STEMS_ENABLED ? VIEW_IDS : viewIds(stemsEnabled);
+  return ids.includes(id as ViewId) ? (id as ViewId) : null;
+}
+
+/** The page a new window opens on. */
+export function startView(o: {
+  transport: Transport["kind"];
+  layout: LayoutClass;
+  /** The editor stored from the last run. */
+  editor: EditorView;
+  /** The page this browser tab showed before a reload (null: a fresh tab). */
+  session: ViewId | null;
+}): ViewId {
+  const stemsEnabled = offersStems(o.transport);
+  const editor = visibleView(o.editor, stemsEnabled, o.transport) as EditorView;
+  if (o.transport === "tauri") return editor;
+  const session = o.session ? visibleView(o.session, stemsEnabled, o.transport) : null;
+  const page = session ?? (o.layout === "compact" ? "remote" : editor);
+  return viewForLayout(page, o.layout, editor, stemsEnabled);
+}
+
+/** The page to show at this width class: the same one, except Remote at wide. A hidden Stems page redirects to the default. */
+export function viewForLayout(view: ViewId, layout: LayoutClass, editor: EditorView, stemsEnabled: boolean = STEMS_ENABLED): ViewId {
+  const shown = visibleView(view, stemsEnabled);
+  const remembered = visibleView(editor, stemsEnabled) as EditorView;
+  return shown === "remote" && layout === "wide" ? remembered : shown;
+}
+
+/** The remembered editor after `view` shows. */
+export function editorAfter(view: ViewId, editor: EditorView, stemsEnabled: boolean = STEMS_ENABLED): EditorView {
+  const shown = visibleView(view, stemsEnabled);
+  return shown === "remote" ? (visibleView(editor, stemsEnabled) as EditorView) : (shown as EditorView);
+}
 
 /** Saves at most once per `delayMs` while scrolling; the last value always goes out. */
 export function scrollKeeper(save: (m: MainViewMemory) => void, delayMs = 250) {
@@ -30,7 +109,7 @@ export function scrollKeeper(save: (m: MainViewMemory) => void, delayMs = 250) {
 }
 
 /** Where to scroll `view` back to, when the memory is about it. */
-export function restoreTop(m: MainViewMemory | null, view: string): number | null {
+function restoreTop(m: MainViewMemory | null, view: string): number | null {
   if (!m || m.view !== view || !Number.isFinite(m.scroll_top) || m.scroll_top <= 0) return null;
   return m.scroll_top;
 }

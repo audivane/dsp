@@ -2,8 +2,6 @@
 
 use super::*;
 
-// ---------------------------------------------------------------- Output
-
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "snake_case")]
@@ -105,11 +103,9 @@ impl Default for OutputConfig {
     }
 }
 
-// ---------------------------------------------------------------- Limiter
-
 /// The output limiter and the virtual DAC headroom.
 ///
-/// The output limiter always runs last (after Harmonics and the A/B mix) and
+/// When enabled, the output limiter runs last (after Harmonics and the A/B mix) and
 /// only keeps the DAC under its ceiling. The virtual DAC headroom is a gain
 /// held down for overs from EQ, room correction and the upsampler, learned
 /// from the music in 0.5 dB steps (never released mid-stream). It sits where

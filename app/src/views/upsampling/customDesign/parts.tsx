@@ -4,13 +4,19 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { FieldError } from "../../../api/types";
 import { fieldLabel } from "../../../lib/upsampling/filterDesign";
+import { useLayoutClass } from "../../../lib/layoutClass";
+import { Hint } from "../../../components/Hint";
 
 export function Row({ label, title, children }: { label: string; title?: string; children: React.ReactNode }) {
   return (
     <div className="row">
-      <span className="k" title={title}>
-        {label}
-      </span>
+      {title ? (
+        <Hint className="k" text={title}>
+          {label}
+        </Hint>
+      ) : (
+        <span className="k">{label}</span>
+      )}
       <div className="row-ctl">{children}</div>
     </div>
   );
@@ -23,7 +29,10 @@ export function Row({ label, title, children }: { label: string; title?: string;
  */
 export function RowPair({ children }: { children: React.ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
-  const [paired, setPaired] = useState(false);
+  const [fits, setPaired] = useState(false);
+  // Compact puts each label above its control: the rows stack.
+  const compact = useLayoutClass() === "compact";
+  const paired = fits && !compact;
   const measure = useRef(() => {});
   measure.current = () => {
     const el = ref.current;

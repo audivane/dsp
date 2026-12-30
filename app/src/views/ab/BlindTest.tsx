@@ -20,9 +20,12 @@ import {
   type BlindMode,
   type BlindPlan,
 } from "../../lib/ab/abBlind";
-import { store, type BlindRun } from "../../store/store";
+import type { BlindRun } from "../../store/types";
+import { store, useApp } from "../../store/store";
 import { Seg } from "../../components/Seg";
 import { NumField } from "../../components/StageParts";
+import { Hint } from "../../components/Hint";
+import { AbxNote } from "./AbxNote";
 
 const BUTTON_TIP: Record<BlindButton, string> = {
   a: "Listen to A (key A)",
@@ -43,13 +46,17 @@ export function BlindSetup({ disabled, sideA, sideB }: { disabled: boolean; side
   const [plan, setPlan] = useState<BlindPlan>({ mode: "abx", trials: TRIALS_DEFAULT, feedback: "end" });
   const [err, setErr] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
+  // Your music: a run starts only on a finished, level-matched pair.
+  const music = useApp((s) => !!s.music);
+  const musicBlocked = useApp((s) => (s.music ? st.musicBlindBlocker() : null));
+  const off = disabled || !!musicBlocked;
   return (
-    <div className="panel blind-setup">
+    <div className="panel blind-setup stack-rows">
       <h2>Blind test</h2>
       <div className="row">
-        <span className="k" title="ABX: switch between A, B and X, then say whether X is A or B. Blind A/B: two shuffled buttons, 1 and 2.">
+        <Hint className="k" text="ABX: switch between A, B and X, then say whether X is A or B. Blind A/B: two shuffled buttons, 1 and 2." name="About Test">
           Test
-        </span>
+        </Hint>
         <Seg
           label="Blind test kind"
           value={plan.mode}
@@ -62,9 +69,9 @@ export function BlindSetup({ disabled, sideA, sideB }: { disabled: boolean; side
         />
       </div>
       <div className="row">
-        <span className="k" title={`Fixed before the start, ${TRIALS_MIN} to ${TRIALS_MAX}. A run stopped early is not scored.`}>
+        <Hint className="k" text={`Fixed before the start, ${TRIALS_MIN} to ${TRIALS_MAX}. A run stopped early is not scored.`} name="About Trials">
           Trials
-        </span>
+        </Hint>
         <NumField
           label="Trials"
           value={plan.trials}
@@ -73,19 +80,19 @@ export function BlindSetup({ disabled, sideA, sideB }: { disabled: boolean; side
           check={(v) => (v === null || !Number.isInteger(v) ? "Enter a whole number" : v < TRIALS_MIN || v > TRIALS_MAX ? `${TRIALS_MIN} to ${TRIALS_MAX}` : null)}
           onCommit={(v) => v !== null && setPlan({ ...plan, trials: clampTrials(v) })}
         />
-        <span className="hint">{neededText(plan)}</span>
+        <span className="hint blind-threshold">{neededText(plan)}</span>
       </div>
       <div className="row">
-        <span className="k" title="When you see whether your answers were right. Fixed for the run; either way the run has its full number of trials and a run stopped early is not scored.">
+        <Hint className="k" text="When you see whether your answers were right. Fixed for the run; either way the run has its full number of trials and a run stopped early is not scored." name="About Feedback">
           Feedback
-        </span>
+        </Hint>
         <Seg<BlindFeedback>
           label="Feedback"
           value={plan.feedback}
           onChange={(feedback) => setPlan({ ...plan, feedback })}
           options={[
             ["end", FEEDBACK_TEXT.end, "Answers stay hidden until the last trial. Use this for a real test."],
-            ["each", FEEDBACK_TEXT.each, "Shows right or wrong and the running score after each answer: training, to learn what to listen for."],
+            ["each", "Each trial (practice)", "Shows right or wrong and the running score after each answer: training, to learn what to listen for."],
           ]}
         />
       </div>
@@ -94,17 +101,17 @@ export function BlindSetup({ disabled, sideA, sideB }: { disabled: boolean; side
         <button
           type="button"
           className="btn primary"
-          disabled={disabled || starting}
-          title={disabled ? "Turn A/B on (choose side B above) first." : "The level match and both sides are locked for the run; changing either ends it."}
+          disabled={off || starting}
+          title={musicBlocked ?? (disabled ? "Turn A/B on (choose side B above) first." : "The level match and both sides are locked for the run; changing either ends it.")}
           onClick={async () => {
             setStarting(true);
             setErr(await st.blindStart(plan, sideA, sideB));
             setStarting(false);
           }}
         >
-          Start blind test
+          {starting ? "Starting…" : "Start blind test"}
         </button>
-        <span className="hint">Uses the music playing now. The level match stays as it is; the meters and over counts are hidden until the end.</span>
+        {music && musicBlocked && <span className="hint">{musicBlocked}</span>}
         {err && (
           <span className="inline-err" role="alert">
             <span>{err}</span>
@@ -129,46 +136,42 @@ function Running({ run }: { run: BlindRun }) {
   return (
     <div className="panel blind-run">
       <div className="row blind-head">
-        <h2>
-          {MODE_TEXT[mode].title} · Trial {run.trial + 1} of {run.plan.trials}
-        </h2>
+        <h2 aria-live="polite">Trial {run.trial + 1} <span>of {run.plan.trials}</span></h2>
+        <span>{MODE_TEXT[mode].title}</span>
         <span className="tag">{run.plan.feedback === "each" ? "Practice" : "Answers hidden until the end"}</span>
         <div className="spacer" />
         <button type="button" className="btn small" title="Stop now. A run stopped early is not scored." onClick={() => st.blindAbandon("Stopped before the last trial.")}>
           Abandon
         </button>
       </div>
-      <div className="big-ab">
+      <progress className="blind-progress" aria-label="Trials answered" value={run.records.length} max={run.plan.trials} />
+      <div className="big-ab" role="group" aria-label="Listen">
         {buttonsFor(mode).map((b) => (
-          <button key={b} aria-pressed={run.playing === b} title={BUTTON_TIP[b]} onClick={() => void st.blindPlay(b)}>
+          <button key={b} type="button" aria-keyshortcuts={b} aria-pressed={run.playing === b} title={BUTTON_TIP[b]} onClick={() => void st.blindPlay(b)}>
             {b.toUpperCase()}
-            <small>{b === "a" ? run.sideA : b === "b" ? run.sideB : b === "x" ? "A or B?" : "A or B"}</small>
+            {(b === "a" || b === "b") && <small>{b === "a" ? run.sideA : run.sideB}</small>}
           </button>
         ))}
       </div>
-      <div className="row blind-answer">
-        <span className="k">{MODE_TEXT[mode].question}</span>
+      <div className="blind-answer" role="group" aria-labelledby="blind-question">
+        <h3 id="blind-question">{MODE_TEXT[mode].question}</h3>
         {choicesFor(mode).map((c, i) => (
-          <button key={c} type="button" className="btn" disabled={!run.playing} title={`${choiceLabel(mode, c)} (key ${i === 0 ? "F" : "J"})`} onClick={() => st.blindAnswer(c)}>
-            {choiceLabel(mode, c)} <kbd>{i === 0 ? "F" : "J"}</kbd>
+          <button key={c} type="button" aria-keyshortcuts={i === 0 ? "f" : "j"} className="btn" disabled={!run.playing} title={`${choiceLabel(mode, c)} (key ${i === 0 ? "F" : "J"})`} onClick={() => st.blindAnswer(c)}>
+            {choiceLabel(mode, c)} <kbd className="ab-kbd-only">{i === 0 ? "F" : "J"}</kbd>
           </button>
         ))}
       </div>
       {showLast && (
         <div className={"notice" + (last.correct === false ? " warn" : "")} role="status">
           Trial {last.index}: {last.correct === null ? `you preferred ${last.answer}` : last.correct ? "correct" : "wrong"}
-          {mode === "abx" ? ` (X was ${last.truth})` : mode === "identify" ? ` (B was ${last.truth === "B" ? "1" : "2"})` : ""} · {runningText(mode, run.records)}
+          {mode === "abx" ? ` (X was ${last.truth})` : mode === "identify" ? ` (B was ${last.truth === "B" ? "1" : "2"})` : ""} / {runningText(mode, run.records)}
         </div>
       )}
-      <p className="lede">
-        Press {mode === "abx" ? <><kbd>A</kbd>, <kbd>B</kbd> or <kbd>X</kbd></> : <><kbd>1</kbd> or <kbd>2</kbd></>} to listen, as often as you like, then answer with <kbd>F</kbd> or <kbd>J</kbd>. Leaving this view, turning A/B off or changing either side ends the run unscored.
-      </p>
-      <div className="row">
-        <span className="k" title="SHA-256 of a secret drawn at the start, which fixes every trial's hidden side. The secret is revealed at the end, so the run can be checked.">
-          Commitment
-        </span>
-        <span className="mono blind-hash">{run.commitment}</span>
-      </div>
+      <p className="lede">Leaving this view or changing the comparison ends the run without a score.</p>
+      <details className="blind-details">
+        <summary>Commitment</summary>
+        <span className="mono blind-hash" title="This hash fixes the hidden assignments before the first trial.">{run.commitment}</span>
+      </details>
     </div>
   );
 }
@@ -188,8 +191,8 @@ function Outcome({ run }: { run: BlindRun }) {
       </div>
       {r ? (
         <div className={r.pass ? "result" : "notice"} role="status">
-          <b>{mode === "prefer" ? `B preferred in ${r.k} of ${r.n}` : `${r.k} of ${r.n} correct`}</b> · {fmtP(r.p)}
-          {mode === "prefer" ? " (two-sided)" : " (one-tailed)"} · 95 % interval {fmtCi(r.ci)}
+          <b>{mode === "prefer" ? `B preferred in ${r.k} of ${r.n}` : `${r.k} of ${r.n} correct`}</b> / {fmtP(r.p)}
+          {mode === "prefer" ? " (two-sided)" : " (one-tailed)"} / 95 % interval {fmtCi(r.ci)}
           <br />
           {mode === "prefer"
             ? r.pass
@@ -205,47 +208,60 @@ function Outcome({ run }: { run: BlindRun }) {
         </div>
       )}
       {run.records.length > 0 && (
-        <div className="table-wrap">
-          <table className="streams blind-trials">
-            <thead>
-              <tr>
-                <th>Trial</th>
-                <th>Answer</th>
-                <th>{mode === "abx" ? "X was" : "1 was"}</th>
-                <th>{mode === "prefer" ? "" : "Right"}</th>
-                <th>Time</th>
-                <th>Switches</th>
-              </tr>
-            </thead>
-            <tbody>
-              {run.records.map((t) => (
-                <tr key={t.index}>
-                  <td className="mono">{t.index}</td>
-                  <td>{choiceLabel(mode, t.choice)}{mode === "abx" ? "" : ` (${t.answer})`}</td>
-                  <td className="mono">{t.truth}</td>
-                  <td>{t.correct === null ? "" : t.correct ? "✓" : "✗"}</td>
-                  <td className="mono">{fmtTrialMs(t.ms)}</td>
-                  <td className="mono">{t.switches}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <ol className="blind-tally" aria-label="Answered trials">
+          {run.records.map((t) => (
+            <li key={t.index} className={t.correct === null ? "" : t.correct ? "hit" : "miss"}>
+              <span aria-hidden="true">{t.index} <b>{t.correct === null ? t.answer : t.correct ? "✓" : "✗"}</b></span>
+              <span className="sr-only">Trial {t.index}, {t.correct === null ? `preferred ${t.answer}` : t.correct ? "correct" : "incorrect"}</span>
+            </li>
+          ))}
+        </ol>
       )}
+      <details className="blind-details">
+        <summary>Trial details and verification</summary>
+        {run.records.length > 0 && (
+          <div className="table-wrap">
+            <table className="streams blind-trials">
+              <thead>
+                <tr>
+                  <th>Trial</th>
+                  <th>Answer</th>
+                  <th>{mode === "abx" ? "X was" : "1 was"}</th>
+                  <th>{mode === "prefer" ? "" : "Right"}</th>
+                  <th>Time</th>
+                  <th>Switches</th>
+                </tr>
+              </thead>
+              <tbody>
+                {run.records.map((t) => (
+                  <tr key={t.index}>
+                    <td className="mono">{t.index}</td>
+                    <td>{choiceLabel(mode, t.choice)}{mode === "abx" ? "" : ` (${t.answer})`}</td>
+                    <td className="mono">{t.truth}</td>
+                    <td>{t.correct === null ? "" : t.correct ? "✓" : "✗"}</td>
+                    <td className="mono">{fmtTrialMs(t.ms)}</td>
+                    <td className="mono">{t.switches}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <div className="row">
+          <Hint className="k" text="Shown before the first trial: SHA-256 of the secret below." name="About Commitment">
+            Commitment
+          </Hint>
+          <span className="mono blind-hash">{run.commitment}</span>
+        </div>
+        <div className="row">
+          <Hint className="k" text="Revealed now. Each trial's hidden side is the low bit of SHA-256(secret, trial number); the export lets anyone check it against the commitment." name="About Secret">
+            Secret
+          </Hint>
+          <span className="mono blind-hash">{run.secretHex}</span>
+        </div>
+      </details>
+      {run.origin && <AbxNote />}
       <div className="row">
-        <span className="k" title="Shown before the first trial: SHA-256 of the secret below.">
-          Commitment
-        </span>
-        <span className="mono blind-hash">{run.commitment}</span>
-      </div>
-      <div className="row">
-        <span className="k" title="Revealed now. Each trial's hidden side is the low bit of SHA-256(secret, trial number); the export lets anyone check it against the commitment.">
-          Secret
-        </span>
-        <span className="mono blind-hash">{run.secretHex}</span>
-      </div>
-      <div className="row">
-        <span className="k" />
         <button type="button" className="btn primary" onClick={() => st.blindClose()}>
           New test
         </button>
@@ -256,4 +272,3 @@ function Outcome({ run }: { run: BlindRun }) {
     </div>
   );
 }
-

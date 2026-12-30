@@ -1,0 +1,74 @@
+{
+ "schema": "audivane-stems-micro-r3-v1",
+ "status": "micro-R3 test fixture: StemgenRT code with tiny widths and seeded random weights",
+ "released_weights_used": false,
+ "upstream": {
+  "repository": "sweetspotsoundsystem/StemgenRT-5.8"
+ },
+ "seed": 20261213,
+ "interface": {
+  "input_names": [
+   "audio_chunk",
+   "drums_audio_history",
+   "drums_local_hidden",
+   "drums_global_hidden",
+   "drums_spectral_numerator_tail",
+   "drums_waveform_numerator_tail",
+   "bass_audio_history",
+   "bass_local_hidden",
+   "bass_global_hidden",
+   "bass_spectral_numerator_tail",
+   "vocals_audio_history",
+   "vocals_local_hidden",
+   "vocals_global_hidden",
+   "vocals_spectral_numerator_tail"
+  ],
+  "output_names": [
+   "separated_chunk",
+   "next_drums_audio_history",
+   "next_drums_local_hidden",
+   "next_drums_global_hidden",
+   "next_drums_spectral_numerator_tail",
+   "next_drums_waveform_numerator_tail",
+   "next_bass_audio_history",
+   "next_bass_local_hidden",
+   "next_bass_global_hidden",
+   "next_bass_spectral_numerator_tail",
+   "next_vocals_audio_history",
+   "next_vocals_local_hidden",
+   "next_vocals_global_hidden",
+   "next_vocals_spectral_numerator_tail"
+  ],
+  "state_names": [
+   "drums_audio_history",
+   "drums_local_hidden",
+   "drums_global_hidden",
+   "drums_spectral_numerator_tail",
+   "drums_waveform_numerator_tail",
+   "bass_audio_history",
+   "bass_local_hidden",
+   "bass_global_hidden",
+   "bass_spectral_numerator_tail",
+   "vocals_audio_history",
+   "vocals_local_hidden",
+   "vocals_global_hidden",
+   "vocals_spectral_numerator_tail"
+  ]
+ },
+ "host_contract": {
+  "sample_rate": 44100,
+  "hop_samples": 128,
+  "residual": "other = previous_input_hop - ((drums + bass) + vocals)",
+  "source_order": [
+   "drums",
+   "bass",
+   "vocals",
+   "other"
+  ]
+ },
+ "export_report": {
+  "architecture": {
+   "graph_alignment_samples": 128
+  }
+ }
+}

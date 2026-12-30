@@ -13,26 +13,32 @@ use audivane_protocol::ipc::{
 
 use crate::api::{Engine, EngineError, EngineSnapshot};
 
-use super::ir::BrirFile;
+use super::ir::ProfileFile;
 
-/// A startup error, with the failed measured crossfeed file when applicable.
+/// A startup error, with the failed profile file when applicable.
 #[derive(Debug)]
 pub struct StartFailure {
     pub error: EngineError,
-    pub(super) failed_brir: Option<BrirFile>,
+    pub(super) failed_profile: Option<ProfileFile>,
 }
 
 impl From<EngineError> for StartFailure {
     fn from(error: EngineError) -> Self {
         Self {
             error,
-            failed_brir: None,
+            failed_profile: None,
         }
     }
 }
 
+#[derive(Clone)]
+struct WaitingConfig {
+    cfg: EngineConfig,
+    speaker_preview: Option<AbStatus>,
+}
+
 pub struct WaitingEngine {
-    config: Mutex<EngineConfig>,
+    config: Mutex<WaitingConfig>,
     /// Configs are validated as the running engine validates them (the
     /// convolution guards on both sides, the followers' chains), at the
     /// default rate: a config accepted while waiting is one the engine
@@ -42,7 +48,7 @@ pub struct WaitingEngine {
     /// Device the engine failed on, and why.
     start_device: String,
     reason: String,
-    failed_brir: Option<BrirFile>,
+    failed_profile: Option<ProfileFile>,
     config_validated: AtomicBool,
 }
 
@@ -51,11 +57,14 @@ impl WaitingEngine {
     pub fn new(config: EngineConfig, reason: String) -> Self {
         Self {
             start_device: config.device.clone(),
-            config: Mutex::new(config),
+            config: Mutex::new(WaitingConfig {
+                cfg: config,
+                speaker_preview: None,
+            }),
             ir_cache: Mutex::new(super::ir::IrCache::new()),
             conv_warnings: Mutex::new(Vec::new()),
             reason,
-            failed_brir: None,
+            failed_profile: None,
             config_validated: AtomicBool::new(false),
         }
     }
@@ -63,24 +72,24 @@ impl WaitingEngine {
     pub fn after_start_failure(config: EngineConfig, present: bool, failure: StartFailure) -> Self {
         let reason = start_error_text(&config.device, present, &failure.error.message);
         Self {
-            failed_brir: failure.failed_brir,
+            failed_profile: failure.failed_profile,
             ..Self::new(config, reason)
         }
     }
 
     /// A validated edit or a change to the file can clear the startup failure.
-    pub fn retry_crossfeed(&self) -> bool {
-        self.failed_brir
+    pub fn retry_profile(&self) -> bool {
+        self.failed_profile
             .as_ref()
             .is_some_and(|file| self.config_validated.load(Ordering::Acquire) || file.changed())
     }
 
     /// The device of the latest applied config.
     pub fn device(&self) -> String {
-        self.lock().device.clone()
+        self.lock().cfg.device.clone()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, EngineConfig> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, WaitingConfig> {
         self.config.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -118,6 +127,15 @@ fn start_error_text(device: &str, present: bool, err: &str) -> String {
 }
 
 impl Engine for WaitingEngine {
+    // Browsing, importing and removing models only need the filesystem.
+    // Playback stays unavailable until the real engine starts.
+    #[cfg(all(feature = "stems", not(target_os = "wasi")))]
+    fn stems_models(&self) -> Option<audivane_stems::catalog::Models> {
+        Some(audivane_stems::catalog::Models::discover(
+            audivane_platform::paths::data_dir().as_deref(),
+        ))
+    }
+
     fn load_conv(
         &self,
         convs: &[audivane_protocol::ConvolutionConfig],
@@ -128,12 +146,27 @@ impl Engine for WaitingEngine {
     }
 
     fn apply(&self, cfg: &EngineConfig) -> Result<(), EngineError> {
-        let warnings = {
+        let (warnings, speaker_preview) = {
             let mut cache = self.ir_cache.lock().unwrap_or_else(|e| e.into_inner());
-            super::validate_engine_config(cfg, &mut cache, cfg.rate.default_rate.max(8_000))?
+            let rate = cfg.rate.default_rate.max(8_000);
+            let warnings = super::validate_engine_config(cfg, &mut cache, rate)?;
+            // Validation already prepared the profiles. Save the estimate with
+            // this exact config, never read a file during a status poll.
+            let preview = if cfg.dsp_enabled && cfg.ab.is_some() && super::speaker::any_active(cfg)
+            {
+                super::estimate_ab_gains(cfg, rate, None, &mut cache)
+                    .ok()
+                    .map(|g| super::shared::ab_status(AbSide::A, g))
+            } else {
+                None
+            };
+            (warnings, preview)
         };
         *self.conv_warnings.lock().unwrap_or_else(|e| e.into_inner()) = warnings;
-        *self.lock() = cfg.clone();
+        *self.lock() = WaitingConfig {
+            cfg: cfg.clone(),
+            speaker_preview,
+        };
         self.config_validated.store(true, Ordering::Release);
         Ok(())
     }
@@ -150,7 +183,10 @@ impl Engine for WaitingEngine {
     }
 
     fn snapshot(&self) -> EngineSnapshot {
-        let cfg = self.lock().clone();
+        let WaitingConfig {
+            cfg,
+            speaker_preview,
+        } = self.lock().clone();
         EngineSnapshot {
             state: EngineState::Error,
             device: cfg.device.clone(),
@@ -162,13 +198,14 @@ impl Engine for WaitingEngine {
             quantum: audivane_protocol::scaled_quantum(cfg.quantum, cfg.rate.default_rate),
             latency_ms: 0.0,
             filter_latency_ms: 0.0,
+            alsa_buffer: None,
             fractional_bridges: [None; 2],
             conv_latency_ms: 0.0,
             xruns: 0,
             dsp_load: 0.0,
             dsp_active: false,
             active_sink: None,
-            ab: None,
+            ab: speaker_preview,
             load_calibration: [None, None],
             load_calibration_held_generation: None,
             volume: None,
@@ -184,6 +221,7 @@ impl Engine for WaitingEngine {
             playable_rates: Vec::new(),
             effective_default_rate: None,
             dither_bits: None,
+            dither_bits_b: None,
             bypass_resampler: None,
             rt_load_max: 0.0,
             varispeed: None,
@@ -195,7 +233,7 @@ impl Engine for WaitingEngine {
         &self,
         cfg: audivane_protocol::ipc::VarispeedConfig,
     ) -> Result<(), EngineError> {
-        self.lock().varispeed = cfg;
+        self.lock().cfg.varispeed = cfg;
         Ok(())
     }
 
@@ -232,6 +270,18 @@ impl Engine for WaitingEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "stems", not(target_os = "wasi")))]
+    #[test]
+    fn waiting_keeps_the_model_catalog_without_starting_stems() {
+        let engine = WaitingEngine::new(EngineConfig::default(), "no output".into());
+        let catalog = engine.stems_models().expect("offline catalog");
+        assert_eq!(
+            catalog.user,
+            audivane_platform::paths::data_dir().map(|dir| dir.join("stems"))
+        );
+        assert!(engine.stems_status().is_none());
+    }
 
     #[test]
     fn a_failed_crossfeed_load_retries_after_a_repair() {
@@ -283,15 +333,15 @@ mod tests {
         };
 
         let restored = start_waiting(&cfg);
-        assert!(!restored.retry_crossfeed());
+        assert!(!restored.retry_profile());
         assert!(restored.apply(&cfg).is_err());
-        assert!(!restored.retry_crossfeed());
+        assert!(!restored.retry_profile());
 
         let disabled = start_waiting(&cfg);
         let mut edited = cfg.clone();
         edited.chain.crossfeed.as_mut().unwrap().enabled = false;
         disabled.apply(&edited).unwrap();
-        assert!(disabled.retry_crossfeed());
+        assert!(disabled.retry_profile());
 
         let replaced = start_waiting(&cfg);
         let replacement = dir.join("replacement.wav");
@@ -301,11 +351,11 @@ mod tests {
             ..cfg.chain.crossfeed.clone().unwrap()
         });
         replaced.apply(&edited).unwrap();
-        assert!(replaced.retry_crossfeed());
-        assert!(!restored.retry_crossfeed());
+        assert!(replaced.retry_profile());
+        assert!(!restored.retry_profile());
 
         write_brir(&missing);
-        assert!(restored.retry_crossfeed());
+        assert!(restored.retry_profile());
         restored.apply(&cfg).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -363,7 +413,7 @@ mod tests {
             "{}",
             e.message
         );
-        assert_eq!(engine.lock().ab, None, "kept the accepted config");
+        assert_eq!(engine.lock().cfg.ab, None, "kept the accepted config");
         // The master's build at another rate refuses it too (the fallback
         // then drops the convolution).
         let mut cache = super::super::ir::IrCache::new();

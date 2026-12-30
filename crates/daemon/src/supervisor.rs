@@ -1,33 +1,43 @@
-//! `audivane-dsp-supervisor`: what the engine's scheduled task runs on
-//! Windows (see `audivane_platform::service`). It has no console window,
-//! runs `audivane-dsp.exe` from its own folder with the output going to
-//! `%LOCALAPPDATA%\Audivane\DSP\engine.log`, starts it again when it fails
-//! (after 2 s; it gives up after 5 failures in a minute) or asks for a
+//! `audivane-dsp-supervisor`: what the scheduled tasks run on Windows (see
+//! `audivane_platform::service`). It has no console window. Without
+//! arguments it runs `audivane-dsp.exe` from its own folder with the output
+//! going to `%LOCALAPPDATA%\Audivane\DSP\engine.log`, starts it again when it
+//! fails (after 2 s; it gives up after 5 failures in a minute) or asks for a
 //! restart, and ends when the engine stops cleanly. Ending the task ends
-//! the engine too (a job object). On Linux the systemd user unit does all
-//! of this, so this binary only says so.
+//! the engine too (a job object). With `--web` it does the same for the
+//! sibling `audivane-web.exe`, with its own single-instance mutex, its own
+//! log lines in `web.log`, and the gateway's own exit 0 stopping it. On
+//! Linux the systemd user units do all of this, so this binary only says
+//! so.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(not(windows))]
 fn main() {
     eprintln!(
-        "audivane-dsp-supervisor runs the engine for its Windows scheduled task; \
-         on Linux the systemd user unit (audivane-dsp.service) does that."
+        "audivane-dsp-supervisor runs the engine and (with --web) the web gateway for their \
+         Windows scheduled tasks; on Linux the systemd user units (audivane-dsp.service and \
+         audivane-web.service) do that."
     );
     std::process::exit(2);
 }
 
 #[cfg(windows)]
 fn main() {
-    std::process::exit(win::run());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = match args.as_slice() {
+        [] => win::Mode::Engine,
+        [a] if a == "--web" => win::Mode::Web,
+        _ => std::process::exit(2),
+    };
+    std::process::exit(win::run(mode));
 }
 
 #[cfg(windows)]
 mod win {
     use audivane_platform::service::{
         AfterExit, ENGINE_EXE, LOG_ROTATE_BYTES, RestartPolicy, SUPERVISED_ENV, log_path, sibling,
-        supervisor_mutex, task,
+        supervisor_mutex, task, web,
     };
     use std::ffi::OsStr;
     use std::fs::{File, OpenOptions};
@@ -46,6 +56,21 @@ mod win {
     use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    pub enum Mode {
+        Engine,
+        Web,
+    }
+
+    /// What one mode of the supervisor runs and how it says so.
+    struct Spec {
+        exe: &'static str,
+        mutex: fn(&str) -> String,
+        supervised: bool,
+        what: &'static str,
+        duplicate: &'static str,
+        hint: &'static str,
+    }
 
     /// `2026-12-06T10:11:12Z` (UTC), like the daemon's own log lines.
     fn timestamp() -> String {
@@ -73,6 +98,7 @@ mod win {
 
     struct Log {
         path: Option<PathBuf>,
+        label: &'static str,
     }
 
     impl Log {
@@ -96,7 +122,7 @@ mod win {
 
         fn line(&self, text: &str) {
             if let Some(mut f) = self.open() {
-                let _ = writeln!(f, "[{} supervisor] {text}", timestamp());
+                let _ = writeln!(f, "[{} {}] {text}", timestamp(), self.label);
             }
         }
     }
@@ -108,8 +134,8 @@ mod win {
             .collect()
     }
 
-    /// Put this process (and so the engine it starts) in a job that ends
-    /// with it: ending the task never leaves the engine behind.
+    /// Put this process (and so the program it starts) in a job that ends
+    /// with it: ending the task never leaves the program behind.
     fn join_kill_on_close_job() -> std::io::Result<()> {
         // SAFETY: plain Win32 calls with valid arguments; the job handle is
         // deliberately kept open for the life of the process.
@@ -136,18 +162,21 @@ mod win {
         Ok(())
     }
 
-    fn engine_path() -> Option<PathBuf> {
-        let exe = std::env::current_exe().ok()?;
-        sibling(&exe, ENGINE_EXE)
+    fn program_path(exe: &str) -> Option<PathBuf> {
+        let current = std::env::current_exe().ok()?;
+        sibling(&current, exe)
     }
 
-    fn spawn(engine: &Path, log: &Log) -> std::io::Result<std::process::Child> {
+    fn spawn(program: &Path, log: &Log, supervised: bool) -> std::io::Result<std::process::Child> {
         let (out, err) = match log.open() {
             Some(f) => (Stdio::from(f.try_clone()?), Stdio::from(f)),
             None => (Stdio::null(), Stdio::null()),
         };
-        Command::new(engine)
-            .env(SUPERVISED_ENV, "1")
+        let mut command = Command::new(program);
+        if supervised {
+            command.env(SUPERVISED_ENV, "1");
+        }
+        command
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(out)
@@ -155,26 +184,56 @@ mod win {
             .spawn()
     }
 
-    pub fn run() -> i32 {
-        let log = Log { path: log_path() };
+    pub fn run(mode: Mode) -> i32 {
+        let (spec, log) = match mode {
+            Mode::Engine => (
+                Spec {
+                    exe: ENGINE_EXE,
+                    mutex: supervisor_mutex,
+                    supervised: true,
+                    what: "engine",
+                    duplicate: "another supervisor is running; this one ends",
+                    hint: "Start it again from the app or with `avdsp service start`.",
+                },
+                Log {
+                    path: log_path(),
+                    label: "supervisor",
+                },
+            ),
+            Mode::Web => (
+                Spec {
+                    exe: web::WEB_EXE,
+                    mutex: web::supervisor_mutex,
+                    supervised: false,
+                    what: "web gateway",
+                    duplicate: "another web gateway supervisor is running; this one ends",
+                    hint: "Start it again from the app or with `avdsp web setup`.",
+                },
+                Log {
+                    path: web::log_path(),
+                    label: "web supervisor",
+                },
+            ),
+        };
         log.rotate();
         // One supervisor per session. The mutex is held until the process ends.
         let sid = task::user_id().unwrap_or_default();
-        let name = wide(&supervisor_mutex(&sid));
+        let name = wide(&(spec.mutex)(&sid));
         // SAFETY: a NUL-terminated name; the handle stays open on purpose.
         let mutex = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
         // SAFETY: reads this thread's last error, set by CreateMutexW.
         if mutex.is_null() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            log.line("another supervisor is running; this one ends");
+            log.line(spec.duplicate);
             return 0;
         }
-        let Some(engine) = engine_path().filter(|p| p.is_file()) else {
+        let Some(program) = program_path(spec.exe).filter(|p| p.is_file()) else {
             log.line(&format!(
-                "{ENGINE_EXE} is not next to the supervisor; nothing to run"
+                "{} is not next to the supervisor; nothing to run",
+                spec.exe
             ));
             return 1;
         };
-        if task::engine_answers() {
+        if matches!(mode, Mode::Engine) && task::engine_answers() {
             log.line("an engine already answers on the control socket; not starting another");
             return 0;
         }
@@ -184,26 +243,27 @@ mod win {
         let mut policy = RestartPolicy::default();
         loop {
             log.rotate();
-            log.line(&format!("starting {}", engine.display()));
-            let status = match spawn(&engine, &log).and_then(|mut c| c.wait()) {
+            log.line(&format!("starting {}", program.display()));
+            let status = match spawn(&program, &log, spec.supervised).and_then(|mut c| c.wait()) {
                 Ok(s) => s,
                 Err(e) => {
-                    log.line(&format!("cannot run {}: {e}", engine.display()));
+                    log.line(&format!("cannot run {}: {e}", program.display()));
                     return 1;
                 }
             };
             let code = status.code();
             match policy.after_exit(code, Instant::now()) {
                 AfterExit::Stop => {
-                    log.line("the engine stopped");
+                    log.line(&format!("the {} stopped", spec.what));
                     return 0;
                 }
                 AfterExit::Restart(delay) => {
                     if delay.is_zero() {
-                        log.line("the engine asked for a restart");
+                        log.line(&format!("the {} asked for a restart", spec.what));
                     } else {
                         log.line(&format!(
-                            "the engine exited ({status}); starting it again in {} s",
+                            "the {} exited ({status}); starting it again in {} s",
+                            spec.what,
                             delay.as_secs()
                         ));
                         std::thread::sleep(delay);
@@ -211,9 +271,11 @@ mod win {
                 }
                 AfterExit::GiveUp => {
                     log.line(&format!(
-                        "the engine failed {} times within {} s; giving up. Start it again from the app or with `avdsp service start`.",
+                        "the {} failed {} times within {} s; giving up. {}",
+                        spec.what,
                         RestartPolicy::BURST,
-                        RestartPolicy::WINDOW.as_secs()
+                        RestartPolicy::WINDOW.as_secs(),
+                        spec.hint
                     ));
                     return 1;
                 }

@@ -41,6 +41,7 @@ use audivane_protocol::circuit::{
     CircuitBias, Coupling, DriverLoad, SE_TRIODE_REFERENCE, SeTriodeCircuit, SupplyFilter,
     SupplyKind, tube_max_plate_v, tube_max_plate_w,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) mod connected;
 mod split;
@@ -708,6 +709,31 @@ fn settle_time(c: &SeTriodeCircuit, v: &Values) -> f64 {
 }
 
 impl Amp {
+    #[cfg(feature = "offline-coupled-load")]
+    pub(super) fn coupled_trial(
+        &mut self,
+        prev: &Self,
+        input_v: f64,
+        j: f64,
+        shared: bool,
+    ) -> Option<f64> {
+        self.dk.inherit_state(&prev.dk);
+        self.dev.flux = prev.dev.flux;
+        self.rail = prev.rail;
+        self.mains_ph = prev.mains_ph;
+        let n = self.vals.n2.sqrt();
+        self.load.external_j = Some(j / n);
+        self.external_rail = if shared { self.supply_voltage() } else { None };
+        let (_, ok) = self.step_full(input_v, 64);
+        self.external_rail = None;
+        ok.then_some(self.out[O_LOAD] / n)
+    }
+
+    #[cfg(feature = "offline-coupled-load")]
+    pub(super) fn coupled_g(&self) -> f64 {
+        self.vals.n2 * self.load.g0
+    }
+
     pub(in crate::harmonics::circuit) fn require_full_residual(&mut self, required: bool) {
         self.dk.require_full_residual(required);
     }
@@ -720,7 +746,7 @@ impl Amp {
     /// Build at `rate`, settle to the operating point and calibrate (module
     /// docs, "Scaling"). Off the audio thread (a few tenths of a second).
     pub fn new(c: &SeTriodeCircuit, load: &Load, rate: f64) -> Result<Self, String> {
-        Self::build(c, load, rate, false, 1)
+        Self::build(c, load, rate, false, 1, &AtomicBool::new(false))
     }
 
     pub(super) fn new_shared_rail(
@@ -728,7 +754,7 @@ impl Amp {
         load: &Load,
         rate: f64,
     ) -> Result<Self, String> {
-        Self::build(c, load, rate, true, 1)
+        Self::build(c, load, rate, true, 1, &AtomicBool::new(false))
     }
 
     pub(crate) fn new_for_chassis(
@@ -737,12 +763,23 @@ impl Amp {
         rate: f64,
         chassis_channels: usize,
     ) -> Result<Self, String> {
+        Self::new_for_chassis_cancellable(c, load, rate, chassis_channels, &AtomicBool::new(false))
+    }
+
+    pub(super) fn new_for_chassis_cancellable(
+        c: &SeTriodeCircuit,
+        load: &Load,
+        rate: f64,
+        chassis_channels: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
         Self::build(
             c,
             load,
             rate,
             c.supply.kind != SupplyKind::Regulated,
             chassis_channels,
+            cancel,
         )
     }
 
@@ -752,6 +789,7 @@ impl Amp {
         rate: f64,
         separate_rail: bool,
         chassis_channels: usize,
+        cancel: &AtomicBool,
     ) -> Result<Self, String> {
         let (vals, kd, kp) = Values::new(c)?;
         let h = 1.0 / rate;
@@ -823,6 +861,9 @@ impl Amp {
             let steps = (seconds / h_dc) as usize;
             let ramp = ((ramp_s / h_dc) as usize).max(1);
             for s in 0..steps {
+                if s.is_multiple_of(256) && cancel.load(Ordering::Relaxed) {
+                    return Err("Render cancelled.".into());
+                }
                 let r = if ramp_s > 0.0 {
                     (s as f64 / ramp as f64).min(1.0)
                 } else {
@@ -913,6 +954,9 @@ impl Amp {
             let tail = (0.1 * rate).min(n as f64) as usize;
             let mut acc = 0.0;
             for i in 0..n {
+                if i.is_multiple_of(256) && cancel.load(Ordering::Relaxed) {
+                    return Err("Render cancelled.".into());
+                }
                 if !amp.step_raw(0.0, 60) {
                     return Err("the circuit did not settle".into());
                 }
@@ -951,7 +995,7 @@ impl Amp {
         )?;
         // Calibrate: a small 1 kHz tone, gains to the power grid and out.
         let rest = amp.snapshot();
-        let (g_grid, g_out) = amp.small_signal_gain(rate, 1000.0)?;
+        let (g_grid, g_out) = amp.small_signal_gain(rate, 1000.0, cancel)?;
         amp.restore(&rest);
         amp.in_scale = c.drive_v / g_grid;
         amp.out_scale = 1.0 / (g_out * amp.in_scale);
@@ -1353,13 +1397,21 @@ impl Amp {
 
     /// Gains (volts of power grid, output volts) per volt at the driver
     /// grid at `f`, signed by the output's polarity.
-    fn small_signal_gain(&mut self, rate: f64, f: f64) -> Result<(f64, f64), String> {
+    fn small_signal_gain(
+        &mut self,
+        rate: f64,
+        f: f64,
+        cancel: &AtomicBool,
+    ) -> Result<(f64, f64), String> {
         let a = 0.01;
         let settle = (0.2 * rate) as usize;
         let n = (0.1 * rate) as usize;
         let w = std::f64::consts::TAU * f / rate;
         let (mut g, mut o) = ((0.0, 0.0), (0.0, 0.0));
         for s in 0..settle + n {
+            if s.is_multiple_of(256) && cancel.load(Ordering::Relaxed) {
+                return Err("Render cancelled.".into());
+            }
             let ph = w * s as f64;
             if !self.step_raw(a * ph.sin(), 60) {
                 return Err("the circuit did not converge on a small tone".into());

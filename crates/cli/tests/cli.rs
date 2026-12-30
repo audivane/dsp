@@ -196,3 +196,106 @@ fn process_passthrough_is_bit_exact() {
         "24-bit passthrough must be byte-identical"
     );
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn upgrade_preserves_package_edition() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (manager, suffix, script) in [
+        (
+            "pacman",
+            "-2.0.0-1-x86_64.pkg.tar.zst",
+            r#"
+case "$1" in
+    -Qqo) echo "$OWNER" ;;
+    -Q) [ "$2" = "$OWNER" ] && echo "$OWNER 1.0.0-1" ;;
+    *) exit 1 ;;
+esac"#,
+        ),
+        (
+            "dpkg-query",
+            "_2.0.0-1_amd64.deb",
+            r#"
+case "$1" in
+    -S) echo "$OWNER:amd64: $2" ;;
+    -W) case "$3" in "$OWNER:amd64"|audivane-dsp) echo 1.0.0-1 ;; *) exit 1 ;; esac ;;
+    *) exit 1 ;;
+esac"#,
+        ),
+        (
+            "rpm",
+            "-2.0.0-1.x86_64.rpm",
+            r#"
+printf '%s\t1.0.0\n' "$OWNER""#,
+        ),
+    ] {
+        let dir = TempDir::new(manager);
+        // Isolate PATH. Stop at the package download, before any installation.
+        for (tool, body) in [
+            (manager, script),
+            (
+                "curl",
+                r#"
+for arg do url=$arg; done
+case "$url" in
+    fixture/releases/latest) echo "$RELEASE" ;;
+    sums) exit 0 ;;
+    *) echo "requested $url" >&2; exit 1 ;;
+esac"#,
+            ),
+            ("sudo", "exit 1"),
+            ("apt", "exit 1"),
+            ("dnf", "exit 1"),
+        ] {
+            let path = dir.path(tool);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let run_upgrade = |owner: &str, packages: &[&str], check: bool| {
+            let mut assets =
+                vec![serde_json::json!({"name":"SHA256SUMS","browser_download_url":"sums"})];
+            for package in packages {
+                assets.push(serde_json::json!({"name":format!("{package}{suffix}"),"browser_download_url":package}));
+            }
+            Command::new(avdsp())
+                .args(["upgrade", if check { "--check" } else { "--yes" }])
+                .env("PATH", &dir.path)
+                .env("XDG_CACHE_HOME", &dir.path)
+                .env("AUDIVANE_UPGRADE_API", "fixture")
+                .env("AUDIVANE_UPGRADE_TEST_AS_ROOT", "1")
+                .env("OWNER", owner)
+                .env(
+                    "RELEASE",
+                    serde_json::json!({"tag_name":"v2.0.0","assets":assets}).to_string(),
+                )
+                .output()
+                .unwrap()
+        };
+        let packages = ["audivane-dsp", "audivane-dsp-minimal"];
+        for owner in packages {
+            let check = run_upgrade(owner, &packages, true);
+            assert_eq!(check.status.code(), Some(10), "{check:?}");
+            assert!(stdout(&check).contains("installed 1.0.0"));
+            let output = run_upgrade(owner, &packages, false);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr
+                    .lines()
+                    .any(|line| line == format!("requested {owner}")),
+                "{manager}: {stderr}"
+            );
+        }
+        if manager == "dpkg-query" {
+            let ambiguous = run_upgrade("audivane-dsp, audivane-dsp-minimal", &packages, false);
+            assert!(
+                String::from_utf8_lossy(&ambiguous.stderr).contains("ambiguous package ownership")
+            );
+        }
+        let missing = run_upgrade(packages[1], &packages[..1], false);
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("on x86_64"));
+        let duplicate = run_upgrade(packages[1], &[packages[1]; 2], false);
+        assert!(String::from_utf8_lossy(&duplicate.stderr).contains("ambiguous release packages"));
+    }
+}

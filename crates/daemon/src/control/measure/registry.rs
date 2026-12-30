@@ -577,11 +577,13 @@ impl Measurer {
             }
             let wav = read_wav(&req.file)
                 .map_err(|message| RunFailure::invalid(Code::InvalidParams, message))?;
+            let guarded = expect.output_pairs.is_some();
             let endpoint_id = expect
                 .output_pairs
                 .as_ref()
                 .and_then(|_| engine.open_endpoint_id());
-            let routes = check_request(&req, &cfg, endpoint_id.as_deref(), channels, &wav)?;
+            let routes =
+                check_request(&req, &cfg, endpoint_id.as_deref(), channels, guarded, &wav)?;
             let output_pairs = expect
                 .output_pairs
                 .map(|pairs| {

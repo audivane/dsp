@@ -4,7 +4,9 @@
 //!
 //! A bounded-slope attack is scheduled before the entire detector support,
 //! then held across that support. Monotonic queues make scheduling amortized
-//! O(1) per frame, independent of look-ahead and caller block size.
+//! O(1) per frame, independent of look-ahead and caller block size. Without
+//! support (the samples alone, from 8x) nothing is held: the frame leaving
+//! the delay carries the requirement that matures.
 
 use crate::upsampling::design::paths::fir::windows::bessel_i0_series;
 use crate::{Stage, math::db::db_to_lin};
@@ -74,7 +76,12 @@ impl Minimum {
     }
 }
 
-#[inline]
+/// The detector's one dot product. Always inlined, so each caller's
+/// compiled form (portable, or [`Limiter`]'s AVX2 copy) vectorises it with no
+/// call per phase. Either form performs the same unfused products and sums in
+/// the same order, so they agree bit for bit.
+#[cfg(not(all(target_family = "wasm", target_feature = "simd128")))]
+#[inline(always)]
 fn dot(taps: &[f64; TAPS], x: &[f64]) -> f64 {
     // Eight independent sums let the compiler vectorise the loop.
     let mut acc = [0.0_f64; 8];
@@ -86,6 +93,52 @@ fn dot(taps: &[f64; TAPS], x: &[f64]) -> f64 {
         }
     }
     ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]))
+}
+
+/// Explicit wasm SIMD128 form of [`dot`]: the same eight partial sums in
+/// four `f64x2` accumulators, the same unfused products and sums, and the
+/// same final reduction order, so it is bit for bit the scalar result.
+#[cfg(all(target_family = "wasm", target_feature = "simd128"))]
+#[inline(always)]
+fn dot(taps: &[f64; TAPS], x: &[f64]) -> f64 {
+    wasm_simd::dot(taps, x)
+}
+
+#[cfg(all(target_family = "wasm", target_feature = "simd128"))]
+mod wasm_simd {
+    use super::TAPS;
+    use core::arch::wasm32::*;
+
+    #[inline(always)]
+    fn load2(p: *const f64) -> v128 {
+        // SAFETY: callers only pass pointers to two live taps or samples.
+        unsafe { v128_load(p.cast()) }
+    }
+
+    #[inline(always)]
+    pub(super) fn dot(taps: &[f64; TAPS], x: &[f64]) -> f64 {
+        let x = &x[..TAPS];
+        let tp = taps.as_ptr();
+        let xp = x.as_ptr();
+        let z = f64x2_splat(0.0);
+        let (mut a0, mut a1, mut a2, mut a3) = (z, z, z, z);
+        let mut i = 0;
+        while i < TAPS {
+            // SAFETY: i is a multiple of 8 below TAPS = 192, so i + 8 <= TAPS.
+            unsafe {
+                a0 = f64x2_add(a0, f64x2_mul(load2(tp.add(i)), load2(xp.add(i))));
+                a1 = f64x2_add(a1, f64x2_mul(load2(tp.add(i + 2)), load2(xp.add(i + 2))));
+                a2 = f64x2_add(a2, f64x2_mul(load2(tp.add(i + 4)), load2(xp.add(i + 4))));
+                a3 = f64x2_add(a3, f64x2_mul(load2(tp.add(i + 6)), load2(xp.add(i + 6))));
+            }
+            i += 8;
+        }
+        // ((acc0 + acc4) + (acc1 + acc5)) + ((acc2 + acc6) + (acc3 + acc7))
+        let g0 = f64x2_add(a0, a2);
+        let g1 = f64x2_add(a1, a3);
+        (f64x2_extract_lane::<0>(g0) + f64x2_extract_lane::<1>(g0))
+            + (f64x2_extract_lane::<0>(g1) + f64x2_extract_lane::<1>(g1))
+    }
 }
 
 /// The detector's interpolation phases for `factor` points per output
@@ -266,6 +319,31 @@ impl PeakNeed {
     }
 }
 
+/// How a [`Limiter`] runs its detector, chosen once when it is built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Detector {
+    /// Factor one: the samples alone, with no interpolation history.
+    Samples,
+    /// The interpolated phases in portable code.
+    Portable,
+    /// The same code compiled for AVX2: identical bits, wider registers.
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+}
+
+impl Detector {
+    fn select(factor: usize) -> Self {
+        if factor == 1 {
+            return Self::Samples;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return Self::Avx2;
+        }
+        Self::Portable
+    }
+}
+
 /// The output limiter: a ceiling, a look-ahead and a release, nothing
 /// learnt. The virtual DAC headroom is the output's
 /// ([`crate::output::dac_headroom`]), applied before it.
@@ -275,11 +353,15 @@ pub struct Limiter {
     ceiling: f64,
     detector_ceiling: f64,
     delay: Vec<Vec<f64>>,
+    /// Mirrored detector input per channel; empty for [`Detector::Samples`].
     history: Vec<[f64; TAPS * 2]>,
     phases: Vec<[f64; TAPS]>,
+    detector: Detector,
     delay_pos: usize,
     history_pos: usize,
     attack: usize,
+    /// Requirements maturing after the attack, and their hold across the
+    /// support; both empty without support ([`Detector::Samples`]).
     pending: Vec<f64>,
     pending_pos: usize,
     future: Minimum,
@@ -321,15 +403,20 @@ impl Limiter {
             ceiling: db_to_lin(config.ceiling_dbfs),
             detector_ceiling: db_to_lin(detector_db),
             delay: vec![vec![0.0; latency]; channels],
-            history: vec![[0.0; TAPS * 2]; channels],
+            history: if phases.is_empty() {
+                Vec::new()
+            } else {
+                vec![[0.0; TAPS * 2]; channels]
+            },
             phases,
+            detector: Detector::select(factor),
             delay_pos: 0,
             history_pos: 0,
             attack,
-            pending: vec![1.0; attack],
+            pending: vec![1.0; if support > 0 { attack } else { 0 }],
             pending_pos: 0,
             future: Minimum::new(latency + 2, 1.0 / attack as f64),
-            hold: Minimum::new(latency + 2, 0.0),
+            hold: Minimum::new(if support > 0 { latency + 2 } else { 0 }, 0.0),
             time: 0,
             gain: 1.0,
             applied: 1.0,
@@ -378,32 +465,67 @@ impl Limiter {
     /// frames before (at most [`Stage::latency_frames`]): the last peak
     /// that entered over the detector, or the frame leaving when the exact
     /// sample ceiling acts. Allocation-free.
-    pub fn process_with(
-        &mut self,
-        chans: &mut [&mut [f64]],
-        mut on_event: impl FnMut(usize, usize),
-    ) {
+    pub fn process_with(&mut self, chans: &mut [&mut [f64]], on_event: impl FnMut(usize, usize)) {
         assert_eq!(chans.len(), self.delay.len());
         if self.mode == LimiterMode::Off {
             return;
         }
         let frames = chans[0].len();
         assert!(chans.iter().all(|c| c.len() == frames));
+        match self.detector {
+            Detector::Samples => self.run::<false, false>(chans, on_event),
+            Detector::Portable => self.run::<true, true>(chans, on_event),
+            #[cfg(target_arch = "x86_64")]
+            Detector::Avx2 => {
+                // SAFETY: selected only after detecting AVX2.
+                unsafe { self.run_avx2(chans, on_event) }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn run_avx2(&mut self, chans: &mut [&mut [f64]], on_event: impl FnMut(usize, usize)) {
+        self.run::<true, true>(chans, on_event);
+    }
+
+    /// The frame loop for every detector. `INTERPOLATE` runs the phases over
+    /// the mirrored history; without it (factor one, no phases) the peak is
+    /// the samples' alone, as the phase loop over no phases would give.
+    /// `HOLD` queues each requirement until it matures and holds it across
+    /// the support; without it (no support) the requirement maturing is
+    /// recomputed from the frame leaving the delay.
+    #[inline(always)]
+    fn run<const INTERPOLATE: bool, const HOLD: bool>(
+        &mut self,
+        chans: &mut [&mut [f64]],
+        mut on_event: impl FnMut(usize, usize),
+    ) {
+        debug_assert!(HOLD || self.attack == self.delay[0].len());
+        let frames = chans[0].len();
         for i in 0..frames {
             let mut peak = 0.0_f64;
-            for (chan, history) in chans.iter_mut().zip(&mut self.history) {
-                let x = if chan[i].is_finite() { chan[i] } else { 0.0 };
-                chan[i] = x;
-                history[self.history_pos] = x;
-                history[self.history_pos + TAPS] = x;
-                let mut channel_peak = x.abs();
-                let window = &history[self.history_pos + 1..self.history_pos + 1 + TAPS];
-                for taps in &self.phases {
-                    channel_peak = channel_peak.max(dot(taps, window).abs());
+            if INTERPOLATE {
+                for (chan, history) in chans.iter_mut().zip(&mut self.history) {
+                    let x = if chan[i].is_finite() { chan[i] } else { 0.0 };
+                    chan[i] = x;
+                    history[self.history_pos] = x;
+                    history[self.history_pos + TAPS] = x;
+                    let mut channel_peak = x.abs();
+                    let window = &history[self.history_pos + 1..self.history_pos + 1 + TAPS];
+                    for taps in &self.phases {
+                        channel_peak = channel_peak.max(dot(taps, window).abs());
+                    }
+                    peak = peak.max(channel_peak);
                 }
-                peak = peak.max(channel_peak);
+                self.history_pos = (self.history_pos + 1) % TAPS;
+            } else {
+                for chan in chans.iter_mut() {
+                    let x = if chan[i].is_finite() { chan[i] } else { 0.0 };
+                    chan[i] = x;
+                    peak = peak.max(x.abs());
+                }
             }
-            self.history_pos = (self.history_pos + 1) % TAPS;
             let required = if peak > self.detector_ceiling {
                 self.detector_ceiling / peak
             } else {
@@ -414,23 +536,30 @@ impl Limiter {
                 self.future.push(end, required);
                 self.last_over = self.time;
             }
-            let mature = self.pending[self.pending_pos];
-            self.pending[self.pending_pos] = required;
-            self.pending_pos = (self.pending_pos + 1) % self.pending.len();
-            let support = self.delay[0].len() - self.attack;
-            self.hold.push(self.time + support as u64, mature);
-            let target = self
-                .future
-                .get(self.time)
-                .min(self.hold.get(self.time))
-                .clamp(0.0, 1.0);
-            self.gain = target.min(self.gain + self.release * (1.0 - self.gain));
-            if target - self.gain < SNAP {
-                self.gain = target;
-            }
             let mut delayed_peak = 0.0_f64;
             for delay in &self.delay {
                 delayed_peak = delayed_peak.max(delay[self.delay_pos].abs());
+            }
+            let held = if HOLD {
+                let mature = self.pending[self.pending_pos];
+                self.pending[self.pending_pos] = required;
+                self.pending_pos = (self.pending_pos + 1) % self.pending.len();
+                let support = self.delay[0].len() - self.attack;
+                self.hold.push(self.time + support as u64, mature);
+                self.hold.get(self.time)
+            } else if delayed_peak > self.detector_ceiling {
+                // The requirement of the frame leaving the delay, an attack
+                // ago: the same sanitized samples and the same expression,
+                // so exactly what the hold would return. The future minimum
+                // alone can round a later, dominating entry an ulp above it.
+                self.detector_ceiling / delayed_peak
+            } else {
+                1.0
+            };
+            let target = self.future.get(self.time).min(held).clamp(0.0, 1.0);
+            self.gain = target.min(self.gain + self.release * (1.0 - self.gain));
+            if target - self.gain < SNAP {
+                self.gain = target;
             }
             // Exact sample ceiling even for extreme inputs or estimator error.
             let safe = if delayed_peak > self.ceiling {
@@ -500,6 +629,9 @@ impl Stage for Limiter {
         self.last_over = 0;
     }
 }
+
+#[cfg(test)]
+mod parity;
 
 #[cfg(test)]
 mod tests {

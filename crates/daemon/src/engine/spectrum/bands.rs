@@ -133,7 +133,7 @@ pub(super) fn tonal_peaks_in(
 /// (+12 dB; for a pure Hann-windowed sine the ratio exceeds +30 dB.)
 const TONAL_PROMINENCE_RATIO: f64 = 16.0;
 
-fn is_coherent_tone(power: &[f64], peak: usize, level: f64) -> bool {
+pub(super) fn is_coherent_tone(power: &[f64], peak: usize, level: f64) -> bool {
     let mut wings = [0.0_f64; 12];
     let mut n = 0usize;
     if peak >= 4 {

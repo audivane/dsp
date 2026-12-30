@@ -133,6 +133,17 @@ pub trait EngineAudioProcessor: Send + 'static {
     /// at the DAC from it.
     fn dac_read(&mut self, _delay: i64, _time_ns: u64) {}
 
+    /// [`Self::dac_read`] for a device whose reading times scatter about
+    /// its clock: `sync_ns` is the same reading's time on a coherent fit of
+    /// the device clock, for the position the processor publishes to
+    /// followers only. Everything else (measurements) takes the raw
+    /// `time_ns`, as from [`Self::dac_read`].
+    /// A rejected reading has no sync time. Keep the previous point until
+    /// a good reading arrives or [`Self::output_gap`] invalidates it.
+    fn dac_read_fitted(&mut self, delay: i64, time_ns: u64, _sync_ns: Option<u64>) {
+        self.dac_read(delay, time_ns);
+    }
+
     /// The part of [`Self::latency_out_frames`] that delays the source
     /// before any stage (multi-device alignment), graph frames, on the
     /// path `active_sink` plays. The clock's `delay` and the stream-end
@@ -164,6 +175,11 @@ pub trait EngineAudioProcessor: Send + 'static {
     /// The old PCM queue was discarded and the processor's history cleared.
     /// A stream may be parked with no new PCM preparation to report.
     fn output_queue_discarded(&mut self) {}
+
+    /// Invalidate the position followers use until fresh audio reaches
+    /// the DAC. Count `frames` of driver-inserted silence, or zero for
+    /// a clock discontinuity or a discarded queue.
+    fn output_gap(&mut self, _frames: usize) {}
 
     /// The device was reopened (at the same rate or another): a new stream
     /// on the device, unlike an xrun recovery. What the processor learnt

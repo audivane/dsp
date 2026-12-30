@@ -88,13 +88,27 @@ pub struct CircuitPolicy {
 pub(crate) fn shares_supply(model: &CircuitModel, chassis_channels: usize) -> bool {
     chassis_channels > 1
         && match model {
-            CircuitModel::PpTriode(_)
-            | CircuitModel::PpPentode(_)
-            | CircuitModel::SsFeedback(_) => true,
-            CircuitModel::SeTriode(amp) => amp.supply.kind != SupplyKind::Regulated,
+            CircuitModel::PpTriode(_) | CircuitModel::SsFeedback(_) => true,
+            CircuitModel::PpPentode(amp) => !amp.dual_mono,
+            CircuitModel::SeTriode(amp) => {
+                !amp.dual_mono && amp.supply.kind != SupplyKind::Regulated
+            }
             CircuitModel::LineStage(amp) => amp.supply.kind != SupplyKind::Regulated,
             CircuitModel::MosfetFollower(amp) => !amp.supply.regulated,
+            // Custom supplies are independent per channel.
+            CircuitModel::Custom(_) => false,
         }
+}
+
+fn tube_exchange(solver_hz: f64, filter_uf: f64, samples: usize) -> Coupling {
+    if solver_hz >= 88_200.0 && filter_uf >= 100.0 {
+        Coupling::Exchange {
+            samples,
+            joins: false,
+        }
+    } else {
+        Coupling::EverySample
+    }
 }
 
 impl CircuitPolicy {
@@ -106,6 +120,9 @@ impl CircuitPolicy {
         output: f64,
     ) -> Result<Self, String> {
         let model = &circuit.model;
+        if matches!(model, CircuitModel::Custom(_)) {
+            return Self::custom(circuit.solver_rate, output);
+        }
         let floor = model.min_solver_rate();
         let (solver_hz, ratio) = selected_rate(circuit, output)?;
         let at_floor = floor.fixed_rank().is_some_and(|rank| rank > 0)
@@ -126,11 +143,16 @@ impl CircuitPolicy {
                 samples: SUB_BLOCK,
                 joins: true,
             },
-            CircuitModel::PpTriode(_) => Coupling::Exchange {
-                samples: TUBE_SUB_BLOCK,
-                joins: false,
-            },
-            CircuitModel::SeTriode(amp) if amp.bias == CircuitBias::Cathode => Coupling::Exchange {
+            // Predicted B+ error grows with the solver step divided by
+            // the rail capacitance. Keep the synchronous path below the
+            // range exercised in chassis::tests::coverage.
+            CircuitModel::SeTriode(amp) if amp.bias == CircuitBias::Fixed => {
+                tube_exchange(solver_hz, amp.supply.filter_uf, 2)
+            }
+            CircuitModel::PpPentode(amp) => {
+                tube_exchange(solver_hz, amp.supply.filter_uf, TUBE_SUB_BLOCK)
+            }
+            CircuitModel::PpTriode(_) | CircuitModel::SeTriode(_) => Coupling::Exchange {
                 samples: TUBE_SUB_BLOCK,
                 joins: false,
             },
@@ -148,6 +170,38 @@ impl CircuitPolicy {
             coupling,
             chassis_worker: matches!(coupling, Coupling::Exchange { .. }),
             line_worker: !shared_supply && matches!(model, CircuitModel::LineStage(_)),
+        })
+    }
+
+    /// A custom circuit's policy: Standard or higher, Auto (and the
+    /// governor's reduced tier, which never goes below the floor) at
+    /// Standard, a pinned tier at its own rate; independent lanes, no
+    /// chassis worker, the line worker as stock line stages have it, the
+    /// deck's own caps ([`super::custom::play`]).
+    pub(crate) fn custom(tier: CircuitSolverRate, output: f64) -> Result<Self, String> {
+        let solver_hz = super::custom::solver_rate(output, tier)?;
+        let effective = if tier.is_adaptive() {
+            CircuitSolverRate::Standard
+        } else {
+            tier
+        };
+        let (rate, ratio) = resample::selected_rate(output, effective)?;
+        debug_assert_eq!(rate, solver_hz);
+        let (standard, _) = resample::selected_rate(output, CircuitSolverRate::Standard)?;
+        Ok(Self {
+            tier,
+            floor: CircuitSolverRate::Standard,
+            solver_hz,
+            ratio,
+            at_floor: solver_hz <= standard,
+            family: SolverFamily::Dk,
+            caps: CapModes::Span,
+            shared_supply: false,
+            coupling: Coupling::Independent,
+            chassis_worker: false,
+            // Independent lanes: the right channel can render on the line
+            // worker as a stock line stage's does (identical inline math).
+            line_worker: true,
         })
     }
 

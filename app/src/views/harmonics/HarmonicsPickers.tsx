@@ -56,7 +56,7 @@ export function SystemPicker({ systems, presets, loading, deviceCount, hasSettin
     <HarmonicsPicker title="Recommended systems" searchLabel="Search systems" onCancel={onCancel} controls={pending && (
         <div className="notice warn harm-system-confirm" role="alert">
           <span>
-            {pending.system === null ? "Clear this Harmonics stack and its settings?" :
+            {pending.system === null ? "Clear this Circuit Lab stack and its settings?" :
               `Replace ${deviceCount === 1 ? "the device" : deviceCount > 0 ? `the ${deviceCount} devices` : "the current settings"} with ${pending.system.name}?`}
           </span>
           <button type="button" className="btn small" onClick={() => onPick(pending.system)}>

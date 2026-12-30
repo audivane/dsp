@@ -1,5 +1,121 @@
 # Changelog
 
+## 0.15.0
+
+### Highlights
+
+- **Browser Stems:** Mix six stems before Codec in the local player.
+  Small, Medium and Quality download on demand. Use Export only to process
+  a whole track offline and save a dry stem or the processed mix as WAV.
+- **Audivane Stems 1.0 (bundled):** live 4-stem and 6-stem separation (drums,
+  bass, vocals, other, plus guitar and piano) running locally on CPU before all
+  other stages, with per-stem gain, mute, solo, 4-band EQ, stereo width, pan,
+  crossfeed, peak compression, and a separate residual control. Packages bundle
+  **Small**, **Medium** (128-frame alignment, 2.9 ms at 44.1 kHz), and
+  **Quality** (7 future hops, 1,024-frame alignment, 23.2 ms). Also imports a
+  single native tier folder (`model.json`, `weights.bin`, `SHA256SUMS`) or an
+  ONNX model folder through the existing importer (`Import folder…`, `avdsp ctl
+  stems import`, or the web UI).
+- **Audivane Labs 0.2.0 integration (Linux preview):** desktop app launch and
+  shared library discovery for **Roomcal** and **Speaker Lab**.
+  - **Virtual speaker:** load fitted Speaker Lab models for live 48 kHz stereo
+    playback (one main output, no followers, measured binaural off) with Drive,
+    Trim, driver level controls, an in-memory magnitude, phase, and `L - R`
+    phase response plot, and live A/B comparison. Render full-track coupled
+    physical speaker designs at 192 or 384 kHz under **Virtual speaker → File
+    preprocessing** (desktop and browser).
+  - **Roomcal:** models that include neutral Roomcal correction check against
+    separate room calibration to prevent double correction, and measured ear
+    responses saved from Roomcal appear directly in **Stereo image →
+    Binaural**.
+- **Desktop Files and offline export:** open local tracks (up to 2 hours, 8 to
+  192 kHz) in **Files** to stream, seek, and loop, or export whole tracks
+  through Chain A as 32-bit float WAV, 24-bit WAV, or 24-bit FLAC with optional
+  TPDF dither, trim (0 to −60 dB), tail retention, and **Original**, **DSP
+  chain**, or **DSP + destination** modes.
+- **Live Codec (`Stages → Codec`) and passage ABX:** live 48 kHz stereo codec
+  round trip before Pitch (one main output, no followers) with inline PCM16,
+  aptX, aptX HD, SBC, LDAC, Opus, and LC3 on all targets, plus bundled MP2,
+  AAC, Ogg Vorbis, and MP3 workers on Linux (no system FFmpeg needed; requires
+  a processing block of 2,048 frames or less). Compare two live codecs in **A/B
+  compare** with automatic delay alignment, append up to two offline codec
+  stages under **Codec → File preprocessing**, or run prepared 0.5 to 30 second
+  codec and DSP blind ABX tests under **A/B compare → File passage** with
+  saveable recipes and difference auditioning.
+- **Visualizer:** dedicated view with **Input**, **Output**, or **Both** FFT
+  spectrum (20 Hz to 20 kHz), scrolling spectrogram, fractional-octave
+  smoothing, **Peak** hold, **Freeze**, **Reset**, and independent **Settings**
+  (attack, release, display range, and spectrogram history). Includes Peak/RMS
+  output meters, stereo scope, phase correlation, side energy, and silent
+  in-memory Circuit Lab THD, THD+N, and H2 to H9 tone measurements. Hidden
+  during blind tests.
+- **Playback latency controls:** **Device → Advanced** adds **Main queue**
+  depth on Linux (**Standard** 3 periods or **Low latency** 2 periods) beside
+  **Processing block**, showing estimated total playback delay and idle queue
+  time for each block size and applying both in one reopen.
+- **Circuit Lab (formerly Harmonics):** renamed to Circuit Lab and expanded to
+  23 stock systems (adding Vintage Class AB, cathodyne push-pull triode,
+  dual-mono rectified SET and pentode supplies, and Tube preamp with Vintage
+  Class AB) and 11 built-in reference decks. Import SPICE-style decks (`.cir`,
+  `.net`, `.sp`) with triode, pentode, BJT, MOSFET, JFET, and output
+  transformer models; edit parts live in the schematic editor; fit large
+  designs offline with **Quick fit**; or enable opt-in **Expert** sparse
+  circuit playback (under **Device → Advanced**) with admission checks and
+  sustained-overload suspension.
+- **Phone and browser remote control (`audivane-web`):** control Audivane DSP
+  from a phone or another computer on your local network via **Device → Phone
+  and other computers** (or `avdsp web setup`, `check`, `fix`, and `off`), with
+  QR pairing, remote filter, bundle, and stem model uploads, responsive layouts
+  down to 480 px, Windows crash recovery via `audivane-dsp-supervisor.exe
+  --web`, and owner-only `web-devices.json`.
+- **Tunable Cascade upsampling filters:** build custom multi-stage cascades in
+  **Upsampling → Custom** with per-stage controls, live plots, and CPU pricing.
+- **Pitch and Stereo Image additions:** formant preservation and on-demand
+  tuning detection against A = 440 Hz in Pitch (using the pure-Rust Signalsmith
+  Stretch port on every target), plus mono bass and a side-channel (`L - R`)
+  curve in Stereo Image.
+- **Zero-delay limiter bypass:** optionally bypass the final true-peak limiter
+  with zero delay, with verified limiter standby after failed overdrive probes.
+- **Managed-storage file snapshots:** external IR, binaural/SOFA, and room
+  calibration files are copied into managed storage so moving or deleting the
+  original files does not break playback.
+- **Synchronized extra outputs on Windows (experimental):** run follower DACs
+  over WASAPI exclusive mode with physical endpoint binding, clock-drift
+  tracking, and live-apply per-app routing.
+- **In-page browser engine (WebAssembly):** run the engine in a browser with
+  `AudioWorklet` output, `wasm32` SIMD128 hot loops, a local file player (WAV,
+  FLAC, AIFF, ALAC, MP3, AAC, Ogg Vorbis, Opus, Matroska/WebM), 32-bit float
+  WAV preprocessing up to 256 MiB, and manual loading of native or physical
+  virtual speaker exports.
+
+### Performance, Reliability & Changes
+
+- **Faster DSP hot paths:** AVX2 limiter interpolation, FMA table-sinc
+  upsampling, AVX2 clip packing, and multi-core stereo rendering for fitted
+  power stages, fixed-bias SET, push-pull pentode, and independent stereo A/B
+  sides.
+- **Automatic worker panic recovery:** panicked processing lanes, stage
+  overlap workers, and load-calibration workers rebuild automatically instead
+  of leaving playback silent.
+- **ALSA reopen resilience:** transient ALSA open errors (such as a sleeping
+  USB DAC returning `EPIPE`) retry on a fresh handle with backoff instead of
+  sticking in an error state.
+- **A/B, codec, and calibration stability:** aligned fractional A/B codec
+  delays on the input grid, guarded single-chain transitions, preserved matched
+  levels during overload fallbacks, kept calibration notes and warnings visible
+  after edits, paced Visualizer repaints cleanly, and prevented RPC clients
+  from resending partly written calls.
+- **Circuit Lab editing and calibration:** separated drive from output
+  compensation on loaded stereo chains, retired the separate Harmonics Listen
+  overlay, preserved listener loads across custom amp edits and stock headphone
+  presets, and kept Edit panel writes bound to their active system and device.
+- **Removed:** retired standalone DC blocking across the engine, UI, and
+  control plane.
+- **Platform notes:** bundled live/offline codec tools (MP2, AAC, Vorbis, MP3,
+  and embedded FFmpeg/ffprobe/LDAC helper), Main queue depth, hardware mixer
+  sliders, and the Audivane Labs 0.2.0 preview are Linux-only. Windows uses the
+  7 inline live codecs and local FFmpeg on `PATH` for desktop file codec tools.
+
 ## 0.14.0
 
 Includes 378 commits in the private development repository since 0.13.0.

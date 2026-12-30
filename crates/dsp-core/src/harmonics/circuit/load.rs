@@ -44,10 +44,12 @@ pub struct LoadFit {
     k: f64,
     sections: Vec<Section>,
     /// Worst magnitude error of the fit, 20 Hz to 20 kHz, dB.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub error_db: f64,
     /// Instantaneous conductance, siemens (referred).
     pub g0: f64,
+    #[cfg(feature = "offline-coupled-load")]
+    pub(super) external_j: Option<f64>,
 }
 
 /// A load's running state, physical: the last sample's voltage and each
@@ -80,6 +82,30 @@ impl Clone for LoadState {
     }
 }
 
+impl LoadState {
+    /// Real state components: the voltage, then each section's current as
+    /// real and imaginary parts.
+    pub(in crate::harmonics::circuit) fn flat_len(&self) -> usize {
+        1 + 2 * self.i.len()
+    }
+
+    pub(in crate::harmonics::circuit) fn flat(&self, j: usize) -> f64 {
+        match j {
+            0 => self.v,
+            j if j % 2 == 1 => self.i[(j - 1) / 2].re,
+            j => self.i[(j - 1) / 2].im,
+        }
+    }
+
+    pub(in crate::harmonics::circuit) fn set_flat(&mut self, j: usize, x: f64) {
+        match j {
+            0 => self.v = x,
+            j if j % 2 == 1 => self.i[(j - 1) / 2].re = x,
+            j => self.i[(j - 1) / 2].im = x,
+        }
+    }
+}
+
 impl LoadFit {
     /// A plain resistor of `r` ohms, no dynamics: a line stage's
     /// next-stage input, stamped as its conductance alone.
@@ -89,8 +115,11 @@ impl LoadFit {
             d: 1.0 / r,
             k: 1.0,
             sections: Vec::new(),
+            #[cfg(test)]
             error_db: 0.0,
             g0: 1.0 / r,
+            #[cfg(feature = "offline-coupled-load")]
+            external_j: None,
         }
     }
 
@@ -184,6 +213,9 @@ impl LoadFit {
             k,
             sections,
             g0: 0.0,
+            #[cfg(feature = "offline-coupled-load")]
+            external_j: None,
+            #[cfg(test)]
             error_db,
         };
         fit.discretise(h)?;
@@ -260,6 +292,10 @@ impl LoadFit {
     /// The history current `J` this sample (`i = g0 v + J`).
     #[inline]
     pub fn history(&self, st: &LoadState) -> f64 {
+        #[cfg(feature = "offline-coupled-load")]
+        if let Some(j) = self.external_j {
+            return j;
+        }
         self.sections
             .iter()
             .zip(&st.i)

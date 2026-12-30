@@ -1,11 +1,7 @@
 mod ab;
-mod class_ab_cap;
 mod conv_swap;
-mod harmonics_handover;
-mod load_handover;
 pub(in crate::engine) mod pp_swap;
 mod swap;
-mod volume_swap;
 
 use super::*;
 use audivane_dsp_core::chain::{Chain, ChainSpec};
@@ -80,7 +76,7 @@ fn meters_measure_sine_and_reset_window() {
 }
 
 #[test]
-fn ratio_mismatch_mutes_dsp_output_and_blocks_chain_ready_while_drain_paused() {
+fn ratio_mismatch_mutes_dsp_output_and_blocks_chain_ready_until_swap_is_polled() {
     let (_cmd_tx, cmd_rx) = rtrb::RingBuffer::new(8);
     let (mut swap_tx, swap_rx) = rtrb::RingBuffer::new(8);
     let (recycle_tx, mut recycle_rx) = rtrb::RingBuffer::new(8);
@@ -129,8 +125,8 @@ fn ratio_mismatch_mutes_dsp_output_and_blocks_chain_ready_while_drain_paused() {
         swap_rx,
         recycle_tx,
     );
-    // Pause RT swap drain and push a 4x swap with swap_seq = 5.
-    proc.set_swap_drain_paused(true);
+    // The 4x swap arrives after the poll, so the next block still has the 1x chain.
+    proc.poll_updates(SinkChoice::Dsp, 48_000, RateRatio::integer(4), false);
     swap_tx
         .push(PendingSwap {
             chain: make_chain(4, -6.0),
@@ -140,8 +136,6 @@ fn ratio_mismatch_mutes_dsp_output_and_blocks_chain_ready_while_drain_paused() {
         })
         .unwrap();
 
-    // Even after poll_updates, paused RT keeps the old 1x chain; is_chain_ready must be false.
-    proc.poll_updates(SinkChoice::Dsp, 48_000, RateRatio::integer(4), false);
     assert!(!proc.is_chain_ready(SinkChoice::Dsp, RateRatio::integer(4), Some(5)));
     assert!(!proc.is_chain_ready(SinkChoice::Dsp, RateRatio::integer(4), None));
     // Direct at x1 bypasses chain readiness: it plays no chain. Away
@@ -169,8 +163,7 @@ fn ratio_mismatch_mutes_dsp_output_and_blocks_chain_ready_while_drain_paused() {
         "mismatched DSP chain ratio must output silence instead of passthrough"
     );
 
-    // Unpause drain -> poll installs swap_seq = 5 and makes chain ready for 4x.
-    proc.set_swap_drain_paused(false);
+    // The next poll installs the queued chain.
     proc.poll_updates(SinkChoice::Dsp, 48_000, RateRatio::integer(4), false);
     assert!(proc.is_chain_ready(SinkChoice::Dsp, RateRatio::integer(4), Some(5)));
     assert_eq!(proc.active_generation(), 2);

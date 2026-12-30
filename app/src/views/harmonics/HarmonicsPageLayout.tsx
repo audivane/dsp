@@ -16,6 +16,8 @@ const GRAPHS: [GraphId, string, string][] = [
 ];
 const graphName = (id: GraphId) => GRAPHS.find((g) => g[0] === id)![1];
 const PRIMARY_KEY = "avdsp-harm-primary";
+/** The graph shown in the compact and medium layouts: its own key, so a narrow session never changes the desktop's slot. */
+const NARROW_GRAPH_KEY = "avdsp-harm-graph-narrow";
 const PRIMARY_FILL_KEY = "avdsp-harm-primary-fill";
 const PRIMARY_HEIGHT_KEY = "avdsp-height-harm-primary";
 const PRIMARY_DEFAULT_HEIGHT = 560;
@@ -48,6 +50,31 @@ export function savePrimary(id: GraphId | null): void {
   } catch {
     /* storage unavailable */
   }
+}
+
+/** The one graph of the narrow layouts: the last one picked there, else the live spectrum. */
+export function loadNarrowGraph(): GraphId {
+  try {
+    const v = localStorage.getItem(NARROW_GRAPH_KEY);
+    return GRAPHS.some((g) => g[0] === v) ? (v as GraphId) : "live";
+  } catch {
+    return "live";
+  }
+}
+
+export function saveNarrowGraph(id: GraphId): void {
+  try {
+    localStorage.setItem(NARROW_GRAPH_KEY, id);
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+/** A graph's plot height in the narrow layouts: fixed (no resize grip), and short enough to leave room for its controls on a short screen. */
+export function narrowGraphHeight(id: GraphId, viewHeight: number): number {
+  const base = id === "history" ? HISTORY_DEFAULT_HEIGHT : id === "level" || id === "freq" ? 280 : 300;
+  const min = id === "history" ? HISTORY_MIN_HEIGHT : PRIMARY_MIN_HEIGHT;
+  return Math.max(min, Math.min(base, viewHeight - 150));
 }
 
 function loadFill(): boolean {
@@ -187,5 +214,32 @@ export function PrimarySlot({ id, onPick, unitSeg, children }: { id: GraphId; on
       </div>
       {children(h, resize)}
     </div>
+  );
+}
+
+/**
+ * The compact and medium layouts' graph: one at a time, picked from the same
+ * list as the slot on top. The plot comes first; the unit, its controls and
+ * legend follow it (harmonics-analysis.css). The others are not mounted.
+ */
+export function NarrowGraph({ id, onPick, unitSeg, children }: { id: GraphId; onPick: (id: GraphId) => void; unitSeg: ReactNode; children: ReactNode }) {
+  return (
+    <section className="harm-card harm-narrow-graph" aria-label="Graph">
+      <label className="harm-narrow-pick">
+        <span className="k">Graph</span>
+        <select className="plain" value={id} onChange={(e) => onPick(e.target.value as GraphId)} title={GRAPHS.find((g) => g[0] === id)![2]}>
+          {GRAPHS.map(([g, name]) => (
+            <option key={g} value={g}>{name}</option>
+          ))}
+        </select>
+      </label>
+      <div className="harm-narrow-body">{children}</div>
+      {unitSeg && (
+        <div className="row harm-narrow-unit">
+          <span className="k">Harmonic levels in</span>
+          {unitSeg}
+        </div>
+      )}
+    </section>
   );
 }

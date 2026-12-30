@@ -4,8 +4,6 @@ use super::registry::parse_u32;
 use super::*;
 
 impl Graph {
-    // -------------------------------------------------------- node events
-
     pub(super) fn on_node_props(&mut self, id: u32, dict: &DictRef) {
         let mut changed = false;
         {

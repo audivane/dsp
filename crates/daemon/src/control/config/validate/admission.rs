@@ -8,6 +8,7 @@ use crate::control::config::{
     ALLOWED_RATES, check_rational_at, design_ratios, engine_buildable_rate_pairs,
     rational_pipelines,
 };
+use crate::control::device_identity::same_output;
 use audivane_dsp_core::upsampling::design::{self, FilterDesign};
 use audivane_dsp_core::upsampling::resample::ManualConfig;
 use audivane_protocol::ipc::{
@@ -15,29 +16,48 @@ use audivane_protocol::ipc::{
 };
 use audivane_protocol::{RateRatio, RateTarget, UpsamplerConfig, resolve_rate_ratio};
 
+/// A follower's device as this OS names it, checked without listing or
+/// opening anything: an ALSA `hw:` device, or on Windows an exact render
+/// endpoint id (a name is resolved to its id when the output is chosen,
+/// [`crate::control::device_identity::endpoints::select`]).
+fn follower_device_error(at: &str, device: &str) -> Option<String> {
+    if cfg!(windows) {
+        (!crate::control::device_identity::endpoints::is_endpoint_id(device)).then(|| {
+            format!(
+                "{at}.device {device:?} must be a Windows output endpoint ID such as \
+                 \"{{0.0.0.00000000}}.{{<guid>}}\" (choose the output by its name to store its ID)"
+            )
+        })
+    } else if !device.starts_with("hw:") || device.trim() != device {
+        Some(format!(
+            "{at}.device {device:?} must be an ALSA `hw:` device such as \"hw:CARD=USB,DEV=0\""
+        ))
+    } else {
+        None
+    }
+}
+
 /// Check every saved slot, including parked devices. Only the playing
 /// prefix needs clock correction and admission on this machine.
 pub fn validate_outputs(cfg: &EngineConfig) -> Result<(), String> {
     let followers = &cfg.outputs.followers;
-    let mut devices = std::collections::HashSet::new();
+    let mut devices: Vec<&str> = Vec::with_capacity(followers.len());
     let mut patched_view = None;
     for (i, f) in followers.iter().enumerate() {
         let at = format!("outputs.followers[{i}]");
-        if !f.device.starts_with("hw:") || f.device.trim() != f.device {
-            return Err(format!(
-                "{at}.device {:?} must be an ALSA `hw:` device such as \"hw:CARD=USB,DEV=0\"",
-                f.device
-            ));
+        if let Some(e) = follower_device_error(&at, &f.device) {
+            return Err(e);
         }
-        if f.device == cfg.device {
+        if same_output(&f.device, &cfg.device) {
             return Err(format!(
                 "{at}.device {} is the main output device; a follower plays another one",
                 f.device
             ));
         }
-        if !devices.insert(&f.device) {
+        if devices.iter().any(|d| same_output(d, &f.device)) {
             return Err(format!("{at}.device {} is listed twice", f.device));
         }
+        devices.push(&f.device);
         if !f.trim_ms.is_finite() || f.trim_ms.abs() > FOLLOWER_MAX_TRIM_MS {
             return Err(format!(
                 "{at}.trim_ms must be between -{FOLLOWER_MAX_TRIM_MS} and {FOLLOWER_MAX_TRIM_MS} \
@@ -67,6 +87,7 @@ pub fn validate_outputs(cfg: &EngineConfig) -> Result<(), String> {
             // Its own chain, checked as chain A is (its filter at every
             // allowed rate, with the fallbacks of a custom design).
             let own = crate::control::follower_chain::chain(cfg, f, i)?;
+            crate::control::config::expert::follower(&own).map_err(|e| format!("{at}: {e}"))?;
             let view = patched_view.get_or_insert_with(|| {
                 let mut view = cfg.clone();
                 view.ab = None;
@@ -97,7 +118,7 @@ pub fn validate_outputs(cfg: &EngineConfig) -> Result<(), String> {
 }
 
 fn available_cores() -> usize {
-    std::thread::available_parallelism().map_or(1, usize::from)
+    crate::platform::cpus()
 }
 
 /// Approximate maximum playing prefix for this daemon. Only offer a
@@ -219,6 +240,19 @@ pub fn validate_against_device(
     // What `cfg`'s own output pair plays, not the pair the probe was
     // viewed for: a return to a pair with more rates is never refused.
     let caps = &caps_view(cfg, caps);
+    if cfg.dsp_enabled
+        && (crate::engine::speaker::any_active(cfg) || crate::engine::codec::any_active(cfg))
+        && crate::engine::predicted_landings(cfg, Some(caps))?.is_empty()
+    {
+        let stage = if crate::engine::codec::any_active(cfg) {
+            "live codec"
+        } else {
+            "Speaker Lab"
+        };
+        return Err(format!(
+            "This device cannot play the 48 kHz graph required by {stage} with the current output settings."
+        ));
+    }
     let formats: &[audivane_protocol::SampleFormat] = if cfg.formats.is_empty() {
         &audivane_io_core::output_plan::FORMAT_PREFERENCE
     } else {
@@ -300,7 +334,7 @@ pub(in crate::control::config) fn validate_automatic(
             novel_variants.push((up, named.design));
         }
     }
-    // Novel (step 4) automatic designs: check via searched_feasibility, the
+    // Novel automatic designs: check via searched_feasibility, the
     // ratios in parallel (longest first), the smallest refused reported.
     let mut novel_jobs: Vec<(&FilterDesign, audivane_protocol::RateRatio)> = novel_variants
         .iter()

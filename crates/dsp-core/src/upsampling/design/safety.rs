@@ -246,8 +246,6 @@ pub fn kernel_hash(k: &Kernel, ratio: audivane_protocol::RateRatio, max_block: u
     )
 }
 
-// ------------------------------------------------------------- measurement
-
 /// What the gate measures of one construction (cached).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Measured {
@@ -621,6 +619,30 @@ pub(crate) fn check_runtime(
         custom: false,
         design: Some(d),
         ratio: cx.ratio,
+    })
+}
+
+/// The gate on an impulse response computed offline (a tunable cascade's
+/// stage, or the whole cascade clocked through its stages): `h` with
+/// `branches` output phases, each summing to about 1. Strict: no legacy
+/// exemption applies.
+pub(crate) fn check_impulse(h: &[f64], branches: usize) -> Result<Safety, DesignError> {
+    let hash = crate::output::bypass::hash_u64(
+        [branches as u64, h.len() as u64]
+            .into_iter()
+            .chain(h.iter().map(|v| v.to_bits())),
+    );
+    let m = cached(crate::output::bypass::hash_u64([hash, 0x7475_6e61]), || {
+        let mut g = Gate::new(true);
+        g.branches(h, branches);
+        Ok(g.measured(branches, hash))
+    })?;
+    m.verdict(Policy {
+        dc_tol_db: 0.01,
+        delay_ok: true,
+        custom: false,
+        design: None,
+        ratio: audivane_protocol::RateRatio::integer(branches.max(1) as u32),
     })
 }
 

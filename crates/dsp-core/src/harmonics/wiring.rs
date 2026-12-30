@@ -12,15 +12,17 @@ use crate::{Stage, math::db::db_to_lin};
 use audivane_protocol::{
     ChebyshevLayer, CircuitModel, CircuitSolverRate, HarmonicsApproximation, HarmonicsCircuitModel,
     HarmonicsConfig, HarmonicsDevice, HarmonicsDeviceKind, HarmonicsLayer, HarmonicsModelKind,
-    HarmonicsVolumePosition, LoadRef, circuit::LineLoad,
+    HarmonicsSag, HarmonicsVolumePosition, LoadRef, circuit::LineLoad,
 };
 use std::collections::HashMap;
 
 mod analysis;
+mod clip_readout;
 mod probes;
 
 pub(super) use analysis::FitWiring;
 pub use analysis::{at_wiring_volume, stock_curve_input_gain_db, wiring_readout};
+pub use clip_readout::wiring_clip_readout;
 pub(super) use probes::{ClipProbe, probe_output_peak};
 pub use probes::{SMALL_SIGNAL_KNOB_DB, measure_floor_circuit_share};
 
@@ -157,7 +159,7 @@ impl<'a> Path<'a> {
     /// Something sits between path devices `i - 1` and `i` (the knob, or
     /// device `i`'s trim or input gain): they cannot share one solver.
     fn split_before(&self, i: usize) -> bool {
-        self.knob == Some(i) || self.input_db(i) != 0.0
+        self.knob == Some(i) || self.trim_at(i) != 0.0 || self.device(i).input_gain_db() != 0.0
     }
 
     /// The fixed gain at device `i`'s input, dB: its pot trim (none on the
@@ -265,6 +267,56 @@ fn align_buffered(stage: &mut Harmonics, mut before: usize, frames: usize) {
     }
 }
 
+// The physical supply replaces any saved sag, including at drives where
+// the reflected current stays below cutoff and the derived depth is zero.
+fn physical_pp_sag(
+    device: &HarmonicsDevice,
+    fit: &HarmonicsApproximation,
+) -> Result<Option<HarmonicsSag>, String> {
+    let Some(supply) = fit.pp_supply else {
+        return Ok(None);
+    };
+    let output = device
+        .outputs
+        .first()
+        .ok_or("PP supply requires an output")?;
+    let network = fit
+        .output_network
+        .as_ref()
+        .ok_or("PP supply requires an output network")?;
+    let loaded_peak_v = output.nominal_peak_v * network.nominal_ohm
+        / (network.nominal_ohm + fit.source_ohm(output));
+    pp_pentode::fitted_sag(
+        supply,
+        loaded_peak_v,
+        network.nominal_ohm,
+        device.fitted_supply_channels(),
+    )
+    .map(Some)
+}
+
+/// Whether playback needs joint channels for the active fit. For admission
+/// off the audio thread only, as a physical supply requires a load-step fit.
+pub fn fitted_supply_is_shared(device: &HarmonicsDevice) -> Result<bool, String> {
+    let Some(fit) = device.active_approximation() else {
+        return Ok(false);
+    };
+    if device.fitted_supply_channels() <= 1
+        || (fit.pp_supply.is_none() && fit.circuit_fit.is_none())
+    {
+        return Ok(false);
+    }
+    let physical = physical_pp_sag(device, fit)?;
+    Ok(fit
+        .layers
+        .iter()
+        .find_map(|layer| match layer {
+            HarmonicsLayer::Chebyshev(curve) if curve.enabled => physical.or(curve.sag),
+            _ => None,
+        })
+        .is_some_and(|sag| sag.is_on()))
+}
+
 fn fit_config(
     dc_block: bool,
     device: &HarmonicsDevice,
@@ -288,19 +340,7 @@ fn fit_config(
         .output_network
         .as_ref()
         .map(|network| network.terminated(fit.source_ohm(output), downstream.clone()));
-    if let Some(supply) = fit.pp_supply {
-        let network = fit
-            .output_network
-            .as_ref()
-            .expect("validated fitted power network");
-        let loaded_peak_v = output.nominal_peak_v * network.nominal_ohm
-            / (network.nominal_ohm + fit.source_ohm(output));
-        let sag = pp_pentode::fitted_sag(
-            supply,
-            loaded_peak_v,
-            network.nominal_ohm,
-            device.channels.count as usize,
-        )?;
+    if let Some(sag) = physical_pp_sag(device, fit)? {
         let Some(layer) = config.layers.iter_mut().find_map(|layer| match layer {
             HarmonicsLayer::Chebyshev(layer) => Some(layer),
             _ => None,
@@ -368,6 +408,20 @@ impl Harmonics {
         channels: usize,
         check_saved_rates: bool,
     ) -> Result<Self, HarmonicsError> {
+        // The browser build has no threads or clock for a custom circuit's
+        // admission gate and deadlines: refuse any, the inactive alternative
+        // models included (the candidates below compile those too).
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        if config.devices.iter().any(|device| {
+            matches!(&device.kind, HarmonicsDeviceKind::Amplifier(amp)
+            if amp.circuit.as_deref().is_some_and(|c| {
+                matches!(c.model, audivane_protocol::CircuitModel::Custom(_))
+            }))
+        }) {
+            return Err(HarmonicsError::Circuit(
+                "model: custom circuits are not supported in the browser build".into(),
+            ));
+        }
         let path = Path::new(config).map_err(HarmonicsError::Circuit)?;
         let stage = Self::compile_wiring(&path, rate, channels, None)?;
         if !config.enabled
@@ -389,6 +443,11 @@ impl Harmonics {
                 let (Some(fit), Some(circuit)) = (&amp.approximation, &mut amp.circuit) else {
                     continue;
                 };
+                // The inactive custom source is validated structurally. Build
+                // and admit its solver only on activation.
+                if matches!(circuit.model, CircuitModel::Custom(_)) {
+                    continue;
+                }
                 let original = amp.active_model;
                 if original == HarmonicsModelKind::Circuit && fit.circuit_fit.is_some() {
                     // A measured approximation is local to its fitting
@@ -469,6 +528,15 @@ impl Harmonics {
         let last = trace_pos.map_or(end - 1, |(i, _)| i);
         let isolated = trace_pos.is_some_and(|(_, isolated)| isolated);
         let input_trace = matches!(trace, Some(WiringTrace::Input(_)));
+        // A trace after a device in the path reads its output as playback
+        // loads it: a line stage connected to the next amp is solved with it.
+        let loaded_tap = matches!(
+            trace,
+            Some(WiringTrace::Output {
+                isolated: false,
+                ..
+            })
+        );
         let drive = if isolated {
             path.device(first).inputs[0].nominal_peak_v
         } else {
@@ -500,7 +568,7 @@ impl Harmonics {
                 root.series.push(Self::wire(drive, rate, channels)?);
                 while i <= recorded {
                     let (mut stage, next) =
-                        Self::wired_at(path, i, recorded, rate, channels, &root)?;
+                        Self::wired_at(path, i, recorded, false, rate, channels, &root)?;
                     let frames = stage.latency_frames();
                     align_buffered(&mut stage, latency, frames);
                     latency += frames;
@@ -540,12 +608,13 @@ impl Harmonics {
                 root.series.push(knob);
             }
             let input_db = path.input_db(i);
-            if !isolated && input_db != 0.0 {
+            // Equal and opposite sensitivity cancels the level change, but
+            // the partially closed pot still loads the signal.
+            let trim = path.trim_at(i);
+            if !isolated && (input_db != 0.0 || trim != 0.0) {
                 let mut wire = Self::wire(db_to_lin(input_db), rate, channels)?;
                 // A trim is the device's own pot, held part way down.
-                let trim = path.device(i).trim_db();
-                if path.knob != Some(i)
-                    && trim != 0.0
+                if trim != 0.0
                     && let Some(pot) = path.device(i).pot()
                 {
                     wire.pot = Some(Box::new(
@@ -562,6 +631,7 @@ impl Harmonics {
                 path,
                 i,
                 last - usize::from(input_trace),
+                loaded_tap,
                 rate,
                 channels,
                 &root,
@@ -589,8 +659,15 @@ impl Harmonics {
         // Output calibration: the terminal jack's peak-voltage reference
         // (the amp's output at its clip) lands at full scale. What a path
         // can reach beyond it meets the quantizer's hard ceiling.
+        // The final digital compensation shares this wire. Jack traces
+        // stop before it, while peak bounds and output probes include it.
+        let post = if trace.is_none() {
+            db_to_lin(path.config.post_gain_db)
+        } else {
+            1.0
+        };
         root.series
-            .push(Self::wire(reference.recip(), rate, channels)?);
+            .push(Self::wire(reference.recip() * post, rate, channels)?);
         let peak_db = root.peak_gain_db();
         if !peak_db.is_finite() || peak_db > MAX_OUTPUT_GAIN_DB {
             return Err(HarmonicsError::Circuit(format!(
@@ -602,21 +679,39 @@ impl Harmonics {
         let clip_probe = knob_at.map(|at| ClipProbe::new(path, trace_pos, at, rate, channels));
         // Measured for protection, and for a feedback amp's overload budget.
         let feedback = root.has_feedback();
-        let protected_clip = clip_probe
+        let measurement = clip_probe
             .as_ref()
             .filter(|_| !path.config.amp_protection.is_off() || feedback)
-            .and_then(|p| p.measure(&root));
+            .map(|p| p.measure(&root));
+        let protected_clip = measurement.and_then(Result::ok).flatten();
         if feedback && clip_probe.is_some() {
             // The budget reads the Source as the amp's own drive: its clip
             // (at Gain 0; past the probe's top when it never clips there)
             // reads FEEDBACK_CLIP_DRIVE, wherever the Source's voltage,
             // the input gains or the knob put it.
-            let clip_db = protected_clip.map_or(AMP_PROTECTION_MARGIN_DB + 2.0, |(db, _)| db)
+            // Extra headroom probes must not relax the feedback work budget.
+            let clip_db = protected_clip
+                .filter(|(db, _)| *db <= 4.0)
+                .map_or(AMP_PROTECTION_MARGIN_DB + 2.0, |(db, _)| db)
                 + path.config.amp_gain.db();
             root.source_drive =
                 crate::harmonics::circuit::source::FEEDBACK_CLIP_DRIVE / db_to_lin(clip_db);
         }
         let protected_clip = protected_clip.filter(|_| !path.config.amp_protection.is_off());
+        // A clean sweep without a crossing leaves protection on standby.
+        if knob_at.is_some()
+            && matches!(measurement, Some(Err(())))
+            && !path.config.amp_protection.is_off()
+            && (first..=last).any(|i| {
+                path.device(i)
+                    .active_circuit()
+                    .is_some_and(|c| matches!(c.model, CircuitModel::Custom(_)))
+            })
+        {
+            return Err(HarmonicsError::Circuit(
+                crate::harmonics::circuit::custom::play::NO_CLIP_POINT.into(),
+            ));
+        }
         root.clip_probe = clip_probe;
         if let Some(at) = knob_at
             && let Some((clip_db, input_peak)) = protected_clip
@@ -649,11 +744,16 @@ impl Harmonics {
 
     /// The stage of path device `i` (with the next one when their circuits
     /// share a solver, up to `last`), and the path index after it.
-    /// `prefix` is the path built so far, up to this device's input.
+    /// `prefix` is the path built so far, up to this device's input. With
+    /// `tap_last`, a line stage at `last` connected to the next amp is
+    /// solved with it and outputs its jack (the amp's input loads it as in
+    /// playback).
+    #[allow(clippy::too_many_arguments)]
     fn wired_at(
         path: &Path<'_>,
         i: usize,
         last: usize,
+        tap_last: bool,
         rate: f64,
         channels: usize,
         prefix: &Self,
@@ -686,10 +786,15 @@ impl Harmonics {
             return Ok((stage, i + 1));
         }
         if let Some(circuit) = device.active_circuit() {
-            let coupled = (i < last && !path.split_before(i + 1) && path.series_after[i] == 0.0)
+            let tap = tap_last && i == last;
+            let coupled = ((i < last || tap)
+                && i + 1 < path.order.len() - 1
+                && !path.split_before(i + 1)
+                && path.series_after[i] == 0.0)
                 .then(|| path.device(i + 1).active_circuit())
                 .flatten()
                 .filter(|next| circuit.can_couple_to(next));
+            let tap = tap && coupled.is_some();
             let (position, power, line) = if let Some(next) = coupled {
                 if circuit.solver_rate != next.solver_rate {
                     return Err(HarmonicsError::Circuit(
@@ -700,14 +805,21 @@ impl Harmonics {
             } else {
                 (i, circuit, None)
             };
-            let stage = Self::wired_circuit(
+            let (load, pad) = path.termination(position);
+            let mut stage = Self::wired_circuit(
                 path.device(position),
                 power,
                 line,
-                path.termination(position),
+                // A coupled line stage meets the amp with no series part.
+                (load, if tap { 1.0 } else { pad }),
                 rate,
                 channels,
+                tap,
+                None,
             )?;
+            // A connected pair has only one measured output. Do not
+            // attribute its compression to either device individually.
+            stage.device_index = coupled.is_none().then_some(path.order[i]);
             return Ok((stage, position + 1));
         }
         if let HarmonicsDeviceKind::LoadBox { pad_db } = &device.kind {
@@ -865,11 +977,12 @@ impl Harmonics {
                 _ => None,
             })
         {
-            stage.set_fitted_supply(sag, rate, device.channels.count as usize);
+            stage.set_fitted_supply(sag, rate, device.fitted_supply_channels());
         }
         Ok(stage)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn wired_circuit(
         device: &HarmonicsDevice,
         circuit: &HarmonicsCircuitModel,
@@ -877,7 +990,34 @@ impl Harmonics {
         (downstream, pad): (LoadRef, f64),
         rate: f64,
         channels: usize,
+        line_jack: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Self, HarmonicsError> {
+        if let CircuitModel::Custom(custom) = &circuit.model {
+            // Never coupled ([`HarmonicsCircuitModel::can_couple_to`]):
+            // separate devices load each other resistively.
+            debug_assert!(line.is_none() && !line_jack);
+            let circuit = custom_stage(device, custom, circuit.solver_rate, &downstream, rate)
+                .and_then(|deck| {
+                    CircuitStage::new_custom(
+                        &device.id,
+                        &deck,
+                        circuit.solver_rate,
+                        &downstream,
+                        rate,
+                        channels,
+                        cancel,
+                    )
+                })
+                .map_err(|error| {
+                    HarmonicsError::Circuit(format!("device {:?}: {error}", device.id))
+                })?;
+            let mut stage = Self::try_single_layer(&empty(true, false), rate, channels)?;
+            stage.bound = circuit.bound();
+            stage.output_trim = pad;
+            stage.circuit = Some(Box::new(circuit));
+            return Ok(stage);
+        }
         let mut model = circuit.model.clone();
         if let CircuitModel::LineStage(model) = &mut model
             && let LineLoad::Resistor { ohm } = &mut model.load
@@ -912,15 +1052,26 @@ impl Harmonics {
         } else {
             None
         };
-        let circuit = CircuitStage::new_wired(
-            &native,
-            &downstream,
-            downstream_input,
-            None,
-            rate,
-            channels,
-            device.channels.count as usize,
-        )
+        let circuit = if line_jack {
+            CircuitStage::new_line_jack(
+                &native,
+                &downstream,
+                downstream_input,
+                rate,
+                channels,
+                device.channels.count as usize,
+            )
+        } else {
+            CircuitStage::new_wired(
+                &native,
+                &downstream,
+                downstream_input,
+                None,
+                rate,
+                channels,
+                device.channels.count as usize,
+            )
+        }
         .map_err(|error| HarmonicsError::Circuit(format!("device {:?}: {error}", device.id)))?;
         let mut stage = Self::try_single_layer(&empty(true, false), rate, channels)?;
         stage.bound = circuit.bound();
@@ -945,9 +1096,281 @@ pub fn validate_wiring_at(config: &HarmonicsConfig, rate: f64) -> Result<(), Har
     Harmonics::build_wiring(config, rate, 1, true).map(drop)
 }
 
+/// A custom circuit's deck builds from the stored parts and the device's
+/// jacks (every value, name, wiring and size rule), whether or not it is
+/// the active model. Circuit playback requires Standard or higher.
+/// Storage needs nothing more; playback admits the deck at each rate it
+/// lands on ([`custom_admissions`]).
+fn validate_custom(device: &HarmonicsDevice) -> Result<(), String> {
+    use crate::harmonics::circuit::custom::play::STANDARD_OR_HIGHER;
+    let HarmonicsDeviceKind::Amplifier(amp) = &device.kind else {
+        return Ok(());
+    };
+    let Some(circuit) = amp.circuit.as_deref() else {
+        return Ok(());
+    };
+    let CircuitModel::Custom(custom) = &circuit.model else {
+        return Ok(());
+    };
+    if amp
+        .approximation
+        .as_ref()
+        .is_some_and(|fit| fit.circuit_fit.is_none())
+    {
+        return Err("A custom circuit requires a measured approximation.".into());
+    }
+    // Match output runs below Standard at 44.1 to 96 kHz: an output rate
+    // change would refuse the circuit at build time, so it is refused now.
+    if matches!(
+        circuit.solver_rate,
+        CircuitSolverRate::Low | CircuitSolverRate::Output
+    ) {
+        return Err(STANDARD_OR_HIGHER.into());
+    }
+    let (Some(input), Some(output)) = (device.inputs.first(), device.outputs.first()) else {
+        return Err("a custom circuit needs an input and an output jack".into());
+    };
+    crate::harmonics::circuit::custom::deck_from_wire(custom, input, output)
+        .map(drop)
+        .map_err(|e| format!("circuit: {e}"))
+}
+
+/// The deck of a custom `device` (its stored circuit and its jacks) as it
+/// plays at `tier` into `downstream` at output rate `rate`.
+fn custom_stage(
+    device: &HarmonicsDevice,
+    custom: &audivane_protocol::circuit::CustomCircuit,
+    tier: CircuitSolverRate,
+    downstream: &LoadRef,
+    rate: f64,
+) -> Result<crate::harmonics::circuit::custom::Deck, String> {
+    use crate::harmonics::circuit::custom as c;
+    // The rate and load first: their messages name what to change.
+    c::solver_rate(rate, tier)?;
+    c::terminal_load(downstream)?;
+    custom_deck(device, custom)
+}
+
+/// The deck a custom `device`'s stored circuit and jacks describe.
+fn custom_deck(
+    device: &HarmonicsDevice,
+    custom: &audivane_protocol::circuit::CustomCircuit,
+) -> Result<crate::harmonics::circuit::custom::Deck, String> {
+    let (Some(input), Some(output)) = (device.inputs.first(), device.outputs.first()) else {
+        return Err("a custom circuit needs an input and an output jack".into());
+    };
+    crate::harmonics::circuit::custom::deck_from_wire(custom, input, output)
+        .map_err(|e| format!("circuit: {e}"))
+}
+
+/// `next` differs from `playing` only in the values of custom circuits its
+/// path plays, each wired as before ([`crate::harmonics::circuit::custom::Deck::same_wiring`]):
+/// a live edit. The edited devices and their new decks, in config order;
+/// `None` when anything else differs (wiring, pins, jacks, part count,
+/// another field) or no deck changed.
+pub fn custom_live_edits(
+    playing: &HarmonicsConfig,
+    next: &HarmonicsConfig,
+) -> Option<Vec<(String, crate::harmonics::circuit::custom::Deck)>> {
+    // A live edit would retain the limiter calibrated for the old deck.
+    if !playing.enabled || !next.enabled || !next.amp_protection.is_off() {
+        return None;
+    }
+    let mut edits = Vec::new();
+    let mut probe = next.clone();
+    for (device, slot) in next.devices.iter().zip(probe.devices.iter_mut()) {
+        let Some((amp, circuit, stored)) = custom_of(device) else {
+            continue;
+        };
+        let old = playing.devices.iter().find(|d| d.id == device.id)?;
+        let (_, old_circuit, old_stored) = custom_of(old)?;
+        if stored == old_stored {
+            continue;
+        }
+        if amp.active_model != HarmonicsModelKind::Circuit
+            || circuit.solver_rate != old_circuit.solver_rate
+        {
+            return None;
+        }
+        let deck = custom_deck(device, stored).ok()?;
+        let was = custom_deck(old, old_stored).ok()?;
+        if !was.same_wiring(&deck) {
+            return None;
+        }
+        edits.push((device.id.clone(), deck));
+        if let HarmonicsDeviceKind::Amplifier(amp) = &mut slot.kind
+            && let Some(c) = amp.circuit.as_deref_mut()
+        {
+            c.model = old_circuit.model.clone();
+        }
+    }
+    // Every other field as it plays; the path must still build.
+    (!edits.is_empty() && probe == *playing && Path::new(next).is_ok()).then_some(edits)
+}
+
+/// A device's amplifier, circuit and stored custom circuit, when its
+/// circuit is custom.
+fn custom_of(
+    device: &HarmonicsDevice,
+) -> Option<(
+    &audivane_protocol::HarmonicsAmplifier,
+    &HarmonicsCircuitModel,
+    &audivane_protocol::circuit::CustomCircuit,
+)> {
+    let HarmonicsDeviceKind::Amplifier(amp) = &device.kind else {
+        return None;
+    };
+    let circuit = amp.circuit.as_deref()?;
+    let CircuitModel::Custom(stored) = &circuit.model else {
+        return None;
+    };
+    Some((amp, circuit, stored))
+}
+
+/// The solver rates a custom circuit at `tier` can land on, Hz, at any
+/// output rate the engine plays: Standard and Auto at 176.4 and 192 kHz,
+/// High and Highest at their own. None at Low or Match output (below
+/// Standard at some output rates).
+pub fn custom_landing_rates(tier: CircuitSolverRate) -> Vec<f64> {
+    use crate::harmonics::circuit::custom::{MAX_RATE, MIN_RATE};
+    let families = [44_100.0, 48_000.0];
+    let rates: Vec<f64> = match tier {
+        CircuitSolverRate::Low | CircuitSolverRate::Output => Vec::new(),
+        CircuitSolverRate::Standard | CircuitSolverRate::Auto | CircuitSolverRate::Reduced => {
+            families.iter().map(|f| 4.0 * f).collect()
+        }
+        CircuitSolverRate::High => families.iter().map(|f| 8.0 * f).collect(),
+        CircuitSolverRate::Highest => families.iter().map(|f| 16.0 * f).collect(),
+    };
+    rates
+        .into_iter()
+        .filter(|r| (MIN_RATE..=MAX_RATE).contains(r))
+        .collect()
+}
+
+/// The admissions the playing path of `config` needs at every rate it can
+/// land on ([`custom_landing_rates`]): each active custom circuit's deck,
+/// into the load it drives (the next device's input or the terminal load).
+/// Empty without a custom circuit, or when the path does not build (its
+/// own check reports that).
+pub fn custom_admissions(
+    config: &HarmonicsConfig,
+) -> Vec<crate::harmonics::circuit::custom::play::Job> {
+    use crate::harmonics::circuit::custom;
+    let mut jobs = Vec::new();
+    if !config.enabled {
+        return jobs;
+    }
+    let Ok(path) = Path::new(config) else {
+        return jobs;
+    };
+    for i in 1..path.order.len() - 1 {
+        let device = path.device(i);
+        let Some(circuit) = device.active_circuit() else {
+            continue;
+        };
+        let CircuitModel::Custom(stored) = &circuit.model else {
+            continue;
+        };
+        let (downstream, _) = path.termination(i);
+        let (Ok(deck), Ok(load)) = (
+            custom_deck(device, stored),
+            custom::terminal_load(&downstream),
+        ) else {
+            continue;
+        };
+        for rate in custom_landing_rates(circuit.solver_rate) {
+            jobs.push(custom::play::Job {
+                deck: deck.clone(),
+                load: load.clone(),
+                rate,
+            });
+        }
+    }
+    jobs
+}
+
+/// An advisory price of `config`'s custom circuits rendering a block of
+/// `frames` output frames on `channels` channels at output rate `rate`,
+/// us: each deck's solver ticks at
+/// [`crate::harmonics::circuit::custom::play::advisory_tick_micros`].
+/// `None` without a playable custom circuit. Shown until the probe
+/// measures the graph, never a reason to refuse.
+pub fn custom_advisory_micros(
+    config: &HarmonicsConfig,
+    rate: f64,
+    frames: usize,
+    channels: usize,
+) -> Option<f64> {
+    use crate::harmonics::circuit::custom;
+    if !config.enabled {
+        return None;
+    }
+    let path = Path::new(config).ok()?;
+    let mut micros = None;
+    for i in 1..path.order.len() - 1 {
+        let device = path.device(i);
+        let Some(circuit) = device.active_circuit() else {
+            continue;
+        };
+        let CircuitModel::Custom(stored) = &circuit.model else {
+            continue;
+        };
+        let (Ok(deck), Ok(solver)) = (
+            custom_deck(device, stored),
+            custom::solver_rate(rate, circuit.solver_rate),
+        ) else {
+            continue;
+        };
+        let size = deck.size();
+        let ticks = frames as f64 * channels as f64 * solver / rate;
+        *micros.get_or_insert(0.0) +=
+            ticks * custom::play::advisory_tick_micros(size.ports, size.reactives, size.sources);
+    }
+    micros
+}
+
+/// Every active custom circuit of `config` is admitted at every rate it
+/// can land on (kept verdicts after [`custom_admissions`] ran on a
+/// preflight; admitted now otherwise). Errs with the first refusal, its
+/// device named, as the gate words it.
+pub fn check_custom_admissions(config: &HarmonicsConfig) -> Result<(), String> {
+    use crate::harmonics::circuit::custom::play::verdict;
+    if !config.enabled {
+        return Ok(());
+    }
+    let path = Path::new(config)?;
+    for i in 1..path.order.len() - 1 {
+        let device = path.device(i);
+        let Some(circuit) = device.active_circuit() else {
+            continue;
+        };
+        let CircuitModel::Custom(stored) = &circuit.model else {
+            continue;
+        };
+        let (downstream, _) = path.termination(i);
+        let named = |e: String| format!("device {:?}: {e}", device.id);
+        let rates = custom_landing_rates(circuit.solver_rate);
+        if rates.is_empty() {
+            return Err(named(
+                crate::harmonics::circuit::custom::play::STANDARD_OR_HIGHER.into(),
+            ));
+        }
+        let deck = custom_deck(device, stored).map_err(named)?;
+        let load = crate::harmonics::circuit::custom::terminal_load(&downstream).map_err(named)?;
+        for rate in rates {
+            verdict(&deck, &load, rate).map_err(named)?;
+        }
+    }
+    Ok(())
+}
+
 /// Validate the graph and every fitting without starting solvers.
 pub fn validate_wiring(config: &HarmonicsConfig) -> Result<(), String> {
     let path = Path::new(config)?;
+    for device in &config.devices {
+        validate_custom(device).map_err(|error| format!("device {:?}: {error}", device.id))?;
+    }
     for i in 1..path.order.len() - 1 {
         let device = path.device(i);
         if let HarmonicsDeviceKind::Amplifier(amp) = &device.kind
@@ -962,141 +1385,4 @@ pub fn validate_wiring(config: &HarmonicsConfig) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn stock_curve_gain_uses_the_loaded_input_and_the_curve_edge() {
-        let mut config = HarmonicsConfig::from_preset("se_triode_high_mu").unwrap();
-        config.devices[0].outputs[0].impedance_ohm = 100_000.0;
-        let device = &mut config.devices[1];
-        device.inputs[0].impedance = LoadRef::Resistor { ohm: 100_000.0 };
-        let HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind else {
-            panic!("the preset has an amplifier");
-        };
-        amp.input_gain_db = 12.0;
-        let HarmonicsLayer::Chebyshev(layer) = &mut amp.approximation.as_mut().unwrap().layers[0]
-        else {
-            panic!("the preset has one curve");
-        };
-        layer.drive_db = -3.0;
-        config.amp_gain = audivane_protocol::AmpGain::Plus6;
-        let gain = stock_curve_input_gain_db(&config, "fit", 48_000.0).unwrap();
-        assert_eq!(gain, 9.02);
-        let curve_drive = gain - 20.0 * 2.0_f64.log10() - 3.0;
-        assert!((-0.01..=0.0).contains(&curve_drive));
-    }
-
-    use super::*;
-    use audivane_protocol::{HARMONICS_LINE_PEAK_V, HarmonicsInputJack};
-
-    #[test]
-    fn feedback_bass_clipping_keeps_its_fundamental() {
-        use audivane_protocol::harmonics_system;
-        use std::f64::consts::{PI, TAU};
-
-        let rate = 192_000.0;
-        let render = |mut stage: Harmonics, peak: f64, hz: f64| {
-            stage.set_master_volume_db(0.0);
-            stage.reset();
-            let period = (rate / hz) as usize;
-            let fade = (rate * 0.035) as usize;
-            // Half a second: past the fade-in and the rail settling, then
-            // the last four cycles are measured.
-            let mut left: Vec<_> = (0..period * hz as usize / 2)
-                .map(|i| {
-                    let t = i.min(fade) as f64 / fade as f64;
-                    peak * (TAU * i as f64 / period as f64).cos() * (0.5 - 0.5 * (PI * t).cos())
-                })
-                .collect();
-            let mut right = left.clone();
-            for (left, right) in left.chunks_mut(128).zip(right.chunks_mut(128)) {
-                stage.process(&mut [left, right]);
-            }
-            assert!(left.iter().chain(&right).all(|sample| sample.is_finite()));
-            let steady = &left[left.len() - period * 4..];
-            let (fundamental, peak, min_cycle_peak) = steady.chunks_exact(period).fold(
-                (f64::INFINITY, 0.0_f64, f64::INFINITY),
-                |(fundamental, peak, min_peak), cycle| {
-                    let (re, im, cycle_peak) = cycle.iter().enumerate().fold(
-                        (0.0, 0.0, 0.0_f64),
-                        |(re, im, p), (i, &sample)| {
-                            let (sin, cos) = (TAU * i as f64 / period as f64).sin_cos();
-                            (re + sample * cos, im + sample * sin, p.max(sample.abs()))
-                        },
-                    );
-                    (
-                        fundamental.min(2.0 * re.hypot(im) / period as f64),
-                        peak.max(cycle_peak),
-                        min_peak.min(cycle_peak),
-                    )
-                },
-            );
-            let min_quarter_rms = steady
-                .chunks_exact(period / 4)
-                .map(|quarter| {
-                    (quarter.iter().map(|x| x * x).sum::<f64>() / quarter.len() as f64).sqrt()
-                })
-                .fold(f64::INFINITY, f64::min);
-            let stats = stage.last_circuit().unwrap().solve_stats();
-            (fundamental, peak, min_cycle_peak, min_quarter_rms, stats)
-        };
-
-        let mut failures = Vec::new();
-        // One representative wired feedback amp.
-        for id in ["class_ab_ss_amp"] {
-            let graph = harmonics_system(id).unwrap().to_config();
-            let stage = Harmonics::try_new(&graph, rate, 2).unwrap();
-            let wiring = FitWiring::new(&graph, "power").unwrap();
-            let isolated = wiring.reference(None, rate).unwrap();
-            let input = wiring.device.inputs[0].nominal_peak_v;
-            let output = wiring.device.outputs[0].nominal_peak_v;
-            for hz in [160.0, 40.0] {
-                for db in [6.0, 12.0] {
-                    for (path, stage, peak, scale) in [
-                        ("playback", &stage, db_to_lin(db), 1.0),
-                        ("isolated", &isolated, input * db_to_lin(db), output),
-                    ] {
-                        let (f1, peak, min_peak, quarter, stats) = render(stage.clone(), peak, hz);
-                        eprintln!(
-                            "{id} {path} {hz} Hz +{db} dBFS: f1={:.6} peak={:.6} min_peak={:.6} quietest_quarter={:.6} {stats:?}",
-                            f1 / scale,
-                            peak / scale,
-                            min_peak / scale,
-                            quarter / scale
-                        );
-                        if !(f1 > 0.08 * scale
-                            && peak < 2.0 * scale
-                            && min_peak > 0.12 * scale
-                            && quarter > 0.025 * scale)
-                        {
-                            failures.push(format!("{id} {path} {hz} Hz +{db} dBFS"));
-                        }
-                    }
-                }
-            }
-        }
-        assert!(failures.is_empty(), "{failures:?}");
-    }
-    #[test]
-    fn a_stereo_circuit_chassis_builds_one_two_channel_stage() {
-        let circuit = HarmonicsCircuitModel {
-            model: CircuitModel::LineStage(audivane_protocol::circuit::LINE_STAGE_REFERENCE),
-            solver_rate: audivane_protocol::CircuitSolverRate::Output,
-            input_network: None,
-        };
-        let amp = HarmonicsDevice::with_circuit("preamp", circuit, HARMONICS_LINE_PEAK_V);
-        let graph = HarmonicsConfig::linear(vec![amp], HarmonicsInputJack::line(), 0.25);
-        let mut stereo = Harmonics::try_new(&graph, 48_000.0, 2).unwrap();
-        assert_eq!(
-            stereo.series.iter().filter(|d| d.circuit.is_some()).count(),
-            1
-        );
-        let mut left = vec![0.01; 32];
-        let mut right = vec![0.02; 32];
-        let mut mono = Harmonics::try_new(&graph, 48_000.0, 1).unwrap();
-        let mut probe = right.clone();
-        stereo.process(&mut [&mut left, &mut right]);
-        mono.process(&mut [&mut probe]);
-        assert_eq!(right, probe);
-        assert_ne!(left, right);
-    }
-}
+mod tests;

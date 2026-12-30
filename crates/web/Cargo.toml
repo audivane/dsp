@@ -1,0 +1,49 @@
+[package]
+name = "audivane-web"
+description = "Web gateway: control the Audivane DSP engine from a paired browser on the home network"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "audivane-web"
+path = "src/main.rs"
+
+[features]
+default = []
+stems = []
+
+[dependencies]
+# The daemon client, event subscription, IR header reader, overlays and the
+# engine service helpers, without the Tauri half (`gui`).
+audivane-dsp-ui = { path = "../../app/src-tauri", default-features = false }
+audivane-platform.workspace = true
+audivane-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+env_logger.workspace = true
+anyhow.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "signal", "fs", "io-util"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+socket2 = "0.6"
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.3"
+gethostname = "1"
+if-addrs = "0.13"
+qrcodegen = "1.8"
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tokio-tungstenite = "0.29"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }

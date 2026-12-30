@@ -1,3 +1,4 @@
+import { modelNotice } from "../../lib/harmonics/modelNotice";
 import { useId, useState } from "react";
 import type { CircuitModel, CircuitSolverRate } from "../../api/generated";
 import { Info } from "../../components/Icons";
@@ -8,7 +9,7 @@ import { useApp } from "../../store/store";
 /** The lowest fixed tier each circuit runs at; mirrors
  * `CircuitModel::min_solver_rate` in the protocol crate. Auto never goes
  * below it and the daemon refuses a lower tier. */
-const SOLVER_FLOORS: Partial<Record<CircuitModel["kind"], CircuitSolverRate>> = { ss_feedback: "standard" };
+const SOLVER_FLOORS: Partial<Record<CircuitModel["kind"], CircuitSolverRate>> = { ss_feedback: "standard", custom: "standard" };
 const FIXED_TIERS: CircuitSolverRate[] = ["low", "standard", "high", "highest"];
 
 export function solverFloor(kind: CircuitModel["kind"]): CircuitSolverRate {
@@ -38,7 +39,7 @@ export function SolverRateRow({ rate, kind, targetHz, disabled, onChange }: { ra
       : undefined;
   });
   const reducedCap = useApp((s) => s.status?.class_ab_work_cap === "reduced");
-  const floorNotice = useApp((s) => s.status?.circuit_floor?.message);
+  const floorNotice = useApp((s) => s.blindRun?.phase === "running" || s.status?.ab?.blind ? undefined : s.status?.circuit_floor?.message);
   const floor = FIXED_TIERS.indexOf(solverFloor(kind));
   const tier = (value: CircuitSolverRate, title?: string): [CircuitSolverRate, string, string?, boolean?] =>
     FIXED_TIERS.indexOf(value) < floor
@@ -68,7 +69,7 @@ export function SolverRateRow({ rate, kind, targetHz, disabled, onChange }: { ra
         {target !== undefined && (
           <span className="hint" role="status">
             {fmtRate(target)} target
-            {rate === "auto" && fallbackHz !== undefined ? ` · ${fmtRate(fallbackHz)} applied` : targetHz !== undefined ? ` · ${fmtRate(targetHz)} applied` : ""}
+            {rate === "auto" && fallbackHz !== undefined ? ` / ${fmtRate(fallbackHz)} applied` : targetHz !== undefined ? ` / ${fmtRate(targetHz)} applied` : ""}
           </span>
         )}
       </div>
@@ -77,11 +78,11 @@ export function SolverRateRow({ rate, kind, targetHz, disabled, onChange }: { ra
       )}
       {floorNotice && FIXED_TIERS.indexOf(solverFloor(kind)) > 0 && (
         <div className="notice warn" role="status">
-          <span>{floorNotice}</span>
+          <span>{modelNotice(floorNotice)}</span>
         </div>
       )}
       <p className="stage-note" id={infoId} hidden={!info}>
-        Low normally runs at 88.2 or 96 kHz, Standard 176.4 or 192 kHz, High 352.8 or 384 kHz, and Highest 705.6 or 768 kHz. Some circuits have a minimum tier: the class AB feedback amp runs at Standard or higher, so Low is not available for it. Auto starts at Standard, never goes below a circuit&apos;s minimum, and can lower qualified solver rates under sustained playback pressure. If this computer cannot run a circuit at its minimum, the engine says so instead of lowering it; its fitted Approximation runs much lighter. Match output runs every circuit at the upsampling output rate, and is refused when that rate is below the circuit&apos;s minimum. High output rates can increase CPU load.
+        Low normally runs at 88.2 or 96 kHz, Standard 176.4 or 192 kHz, High 352.8 or 384 kHz, and Highest 705.6 or 768 kHz. Some circuits have a minimum tier: the class AB feedback amp runs at Standard or higher, so Low is not available for it. Auto starts at Standard, never goes below a circuit&apos;s minimum, and can lower qualified solver rates under sustained playback pressure. If this computer cannot run a circuit at its minimum, the engine says so instead of lowering it; its fitted parametric model runs much lighter. Match output runs every circuit at the upsampling output rate, and is refused when that rate is below the circuit&apos;s minimum. High output rates can increase CPU load.
       </p>
     </>
   );

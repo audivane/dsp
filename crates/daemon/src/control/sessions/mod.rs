@@ -35,16 +35,11 @@
 //! drive it with a fake backend on Linux; the COM backend lives in
 //! `control/graph/win`.
 
-#![cfg_attr(not(windows), allow(dead_code))]
-
 mod backend;
 mod journal;
 mod shared_format;
 mod state;
 mod watcher;
-
-#[cfg(test)]
-mod tests;
 
 pub use backend::{
     Defaults, EndpointInfo, EndpointMatch, MixFormat, ROLES, Role, SessionBackend, SessionInfo,

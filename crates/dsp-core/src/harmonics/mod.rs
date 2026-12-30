@@ -339,11 +339,12 @@ mod reference;
 pub mod volume;
 pub use analysis::{HarmonicsAnalysisConfig, VolumePosition};
 #[cfg(test)]
-pub(crate) use reference::{fitted_system, preamp_power_curves};
+pub(crate) use reference::fitted_system;
 
 mod bank;
 mod build;
 mod math;
+mod measurement;
 mod points;
 pub(crate) mod process;
 mod readout_sim;
@@ -363,8 +364,10 @@ pub mod live;
 
 mod wiring;
 pub use wiring::{
-    SMALL_SIGNAL_KNOB_DB, at_wiring_volume, measure_floor_circuit_share, stock_curve_input_gain_db,
-    validate_wiring, validate_wiring_at, wiring_readout,
+    SMALL_SIGNAL_KNOB_DB, at_wiring_volume, check_custom_admissions, custom_admissions,
+    custom_advisory_micros, custom_landing_rates, custom_live_edits, fitted_supply_is_shared,
+    measure_floor_circuit_share, stock_curve_input_gain_db, validate_wiring, validate_wiring_at,
+    wiring_clip_readout, wiring_readout,
 };
 
 mod chassis;

@@ -5,10 +5,10 @@ import type { EngineConfig } from "../api/types";
 import type { AppState, StageId } from "./types";
 
 export const STAGE_NAME: Record<StageId, string> = {
-  dc_block: "DC block",
+  opus: "Codec",
   pitch: "Pitch",
   crossfeed: "Stereo image",
-  harmonics: "Harmonics",
+  harmonics: "Circuit Lab",
   limiter: "Limiter",
 };
 

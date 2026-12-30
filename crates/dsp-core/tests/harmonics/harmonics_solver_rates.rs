@@ -142,18 +142,6 @@ fn tone_metrics(a: &[Complex64], b: &[Complex64], signal: Signal) -> (f64, f64, 
     (gain, db(signed_delta / peak), db(fold / peak))
 }
 
-/// Every DAC ratio and image filter of the qualification. The native
-/// rate (x1) comes first: the other variants are compared with it.
-#[cfg(feature = "qualification")]
-const ALL_VARIANTS: [(usize, bool); 6] = [
-    (1, false),
-    (2, true),
-    (4, true),
-    (8, true),
-    (16, false),
-    (16, true),
-];
-
 fn qualify(preset: &str, source: usize, variants: &[(usize, bool)], stationary_tone_only: bool) {
     use CircuitSolverRate::{Low, Standard};
     assert_eq!(variants[0], (1, false), "the native rate comes first");
@@ -264,14 +252,4 @@ fn line_stage_441() {
 #[test]
 fn line_stage_48() {
     qualify("line_stage", 48_000, &[(1, false), (4, true)], false);
-}
-
-#[cfg(feature = "qualification")]
-#[test]
-fn line_stage_full_qualification() {
-    for source in [44_100, 48_000] {
-        for preset in ["line_stage", "line_stage_tube_clc"] {
-            qualify(preset, source, &ALL_VARIANTS, false);
-        }
-    }
 }

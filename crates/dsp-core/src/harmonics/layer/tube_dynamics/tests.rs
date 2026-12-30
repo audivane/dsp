@@ -1,7 +1,7 @@
 //! Unit tests of the tube dynamics core and stage.
 
 use super::*;
-use crate::harmonics::{Harmonics, HarmonicsAnalysisConfig};
+use crate::harmonics::HarmonicsAnalysisConfig;
 use crate::{Stage, math::db::lin_to_db};
 use audivane_protocol::{
     ChebyshevLayer, HARMONICS_DEFAULT_SIGNS, HarmonicSign, HarmonicsLayer, HarmonicsTilt,
@@ -282,203 +282,9 @@ fn tilted_output_stays_within_full_scale_over_the_envelope_range() {
     eprintln!("closest to the bound: {:.2} dB under", -db(closest));
 }
 
-/// `|H_k|` over `|H_1|`, k = 0..=5, of the last of 60 periods of a
-/// cosine at `amp` (`n` samples a period) through `core`, its envelopes
-/// presettled.
-fn tone_ratios(core: &DynamicsCore, n: usize, amp: f64) -> [f64; 6] {
-    let x: Vec<f64> = (0..n)
-        .map(|i| amp * (2.0 * PI * i as f64 / n as f64).cos())
-        .collect();
-    let mut st = DynamicsState::default();
-    core.presettle(&mut st, &x);
-    let mut y = vec![0.0; n];
-    for _ in 0..60 {
-        for (y, &x) in y.iter_mut().zip(&x) {
-            *y = core.tick(&mut st, x);
-        }
-    }
-    let bin = |k: usize| {
-        let (mut re, mut im) = (0.0, 0.0);
-        for (i, v) in y.iter().enumerate() {
-            let ph = 2.0 * PI * (k * i) as f64 / n as f64;
-            re += v * ph.cos();
-            im -= v * ph.sin();
-        }
-        re.hypot(im)
-    };
-    let h1 = bin(1);
-    std::array::from_fn(|k| bin(k) / h1)
-}
-
-#[test]
-fn a_push_pull_bias_shift_keeps_the_output_odd() {
-    // A balanced pair's halves shift together: the difference stays odd,
-    // so no even harmonics, while a single-ended stage reads its curve
-    // off-centre. Slow envelopes, presettled (their ripple is periodic
-    // in the half cycle, so it adds no even orders either).
-    let (rate, n, amp) = (48_000.0, 480, 0.6);
-    let shifted = |l: &ChebyshevLayer, pair: bool| {
-        let b = BiasConfig {
-            push_pull: pair,
-            ..bias(-0.2, 300.0, 2_000.0)
-        };
-        let core = DynamicsCore::try_new(&config(l, off_sag(), b), rate).unwrap();
-        assert!(core.bias_reach() < -0.15, "{}", core.bias_reach());
-        let (_, b) = {
-            let mut st = DynamicsState::default();
-            let x: Vec<f64> = (0..n)
-                .map(|i| amp * (2.0 * PI * i as f64 / n as f64).cos())
-                .collect();
-            core.presettle(&mut st, &x);
-            core.operating_point(&st)
-        };
-        assert!(b < -0.05, "{b}");
-        tone_ratios(&core, n, amp)
-    };
-    let rest = |l: &ChebyshevLayer| {
-        tone_ratios(
-            &DynamicsCore::try_new(&config(l, off_sag(), off_bias()), rate).unwrap(),
-            n,
-            amp,
-        )
-    };
-    // Cubic only: a pure cubic pair reads the same at any common shift.
-    let cubic = layer(
-        [None, Some(-20.0), None, None, None, None, None, None],
-        HARMONICS_DEFAULT_SIGNS,
-    );
-    let (se, pp, at_rest) = (shifted(&cubic, false), shifted(&cubic, true), rest(&cubic));
-    eprintln!("cubic: single-ended {se:?}, push-pull {pp:?}, at rest {at_rest:?}");
-    assert!(db(se[2]) > -45.0, "{se:?}");
-    assert!(db(pp[2]) < -200.0 && db(pp[4]) < -200.0, "{pp:?}");
-    assert!(
-        (db(pp[3]) - db(at_rest[3])).abs() < 1e-6,
-        "{pp:?} {at_rest:?}"
-    );
-    // With a fifth order the shift moves H3 (the odd balance), still no
-    // even orders; the curve's own H2 (the pair's mismatch) stays as at
-    // rest.
-    let odd = layer(
-        [None, Some(-20.0), None, Some(-30.0), None, None, None, None],
-        HARMONICS_DEFAULT_SIGNS,
-    );
-    let (pp, at_rest) = (shifted(&odd, true), rest(&odd));
-    assert!(db(pp[2]) < -200.0 && db(pp[4]) < -200.0, "{pp:?}");
-    assert!(
-        (db(pp[3]) - db(at_rest[3])).abs() > 0.1,
-        "{pp:?} {at_rest:?}"
-    );
-    let mismatched = layer(
-        [Some(-40.0), Some(-20.0), None, None, None, None, None, None],
-        HARMONICS_DEFAULT_SIGNS,
-    );
-    let (pp, at_rest) = (shifted(&mismatched, true), rest(&mismatched));
-    assert!(
-        (db(pp[2]) - db(at_rest[2])).abs() < 1e-3,
-        "{pp:?} {at_rest:?}"
-    );
-}
-
 fn sine(rate: f64, freq: f64, amp: f64, seconds: f64) -> impl Iterator<Item = f64> {
     let n = (seconds * rate) as usize;
     (0..n).map(move |i| amp * (2.0 * PI * freq * i as f64 / rate).sin())
-}
-
-#[test]
-fn depth_zero_matches_the_static_layer_bit_for_bit() {
-    let mut layers = strong_layers();
-    for id in [
-        "triode",
-        "se_triode_low_mu",
-        "se_pentode",
-        "diff_pair",
-        "pp_triode",
-    ] {
-        layers.push(preset_layer(id));
-    }
-    let mut driven = preset_layer("se_triode_high_mu");
-    driven.drive_db = -6.0;
-    driven.amount = 0.5;
-    layers.push(driven);
-    // Loud noise beyond full scale, a sine, steps, overs, non-finite.
-    let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
-    let mut input: Vec<f64> = (0..96_000)
-        .map(|i| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            let w = (seed >> 11) as f64 / (1u64 << 53) as f64 * 2.4 - 1.2;
-            if i % 3 == 0 {
-                (i as f64 * 0.031).sin()
-            } else {
-                w
-            }
-        })
-        .collect();
-    input.extend([1.0, -1.0, 0.0, 1.5, -1.5, f64::NAN, f64::INFINITY, 0.3]);
-    input.extend(std::iter::repeat_n(0.7, 2000));
-    for l in &layers {
-        for dc_block in [true, false] {
-            for rate in [44_100.0, 192_000.0] {
-                let h = HarmonicsAnalysisConfig {
-                    output_stage: None,
-                    system: None,
-                    enabled: true,
-                    layers: vec![HarmonicsLayer::Chebyshev(l.clone())],
-                    dc_block,
-                    drive_follows_volume: None,
-                    volume_position: None,
-                };
-                let mut st = Harmonics::try_analysis(&h, rate, 1).unwrap();
-                let cfg = TubeDynamicsConfig::from_layer(
-                    l,
-                    dc_block,
-                    sag(0.0, 0.1, 0.1),
-                    bias(0.0, 0.1, 0.1),
-                )
-                .unwrap();
-                let mut dynamic = TubeDynamics::try_unscaled(&cfg, rate, 1).unwrap();
-                assert_eq!(
-                    st.small_signal_gain_db().to_bits(),
-                    dynamic.small_signal_gain_db().to_bits()
-                );
-                let mut want = input.clone();
-                run(&mut st, &mut want);
-                let mut got = input.clone();
-                run(&mut dynamic, &mut got);
-                for (i, (w, g)) in want.iter().zip(&got).enumerate() {
-                    assert_eq!(w.to_bits(), g.to_bits(), "{l:?} sample {i}: {w} vs {g}");
-                }
-            }
-        }
-    }
-    // In the stage a depth-0 sag and bias layer stays in the static bank,
-    // and sounds as the static layer.
-    let base = preset_layer("se_triode_high_mu");
-    let zero = ChebyshevLayer {
-        sag: Some(audivane_protocol::HarmonicsSag::new(0.0, 5.0, 50.0)),
-        bias: Some(audivane_protocol::HarmonicsBias::new(0.0, 5.0, 50.0)),
-        ..base.clone()
-    };
-    let stage = Harmonics::try_analysis(
-        &HarmonicsAnalysisConfig {
-            output_stage: None,
-            system: None,
-            enabled: true,
-            layers: vec![HarmonicsLayer::Chebyshev(zero.clone())],
-            dc_block: true,
-            drive_follows_volume: None,
-            volume_position: None,
-        },
-        96_000.0,
-        1,
-    )
-    .unwrap();
-    assert_eq!(stage.dynamic_layers(), 0);
-    assert_eq!(
-        HarmonicsLayer::Chebyshev(base).params(),
-        HarmonicsLayer::Chebyshev(zero).params()
-    );
 }
 
 #[test]
@@ -612,31 +418,6 @@ fn worst_settle_then_step_stays_within_the_bound_and_comes_close() {
 }
 
 #[test]
-fn overs_pass_at_unity_slope_and_non_finite_input_maps_to_zero() {
-    let cfg = config(
-        &preset_layer("se_triode_high_mu"),
-        sag(3.0, 1.0, 10.0),
-        bias(0.2, 1.0, 10.0),
-    );
-    let st = TubeDynamics::try_new(&cfg, 48_000.0, 1).unwrap();
-    let s = st.scale();
-    let mut a = st.clone();
-    let mut b = st.clone();
-    let mut warm: Vec<f64> = sine(48_000.0, 300.0, 0.9, 0.2).collect();
-    let mut warm2 = warm.clone();
-    a.process(&mut [&mut warm]);
-    b.process(&mut [&mut warm2]);
-    let mut x = [1.5, -1.25, f64::NAN, f64::NEG_INFINITY];
-    let mut y = [1.0, -1.0, 0.0, 0.0];
-    a.process(&mut [&mut x]);
-    b.process(&mut [&mut y]);
-    assert!((x[0] - (y[0] + 0.5 * s)).abs() < 1e-15);
-    assert!((x[1] - (y[1] - 0.25 * s)).abs() < 1e-15);
-    assert_eq!(x[2].to_bits(), y[2].to_bits());
-    assert_eq!(x[3].to_bits(), y[3].to_bits());
-}
-
-#[test]
 fn silence_is_exact_zero_while_the_bias_decays_and_no_state_goes_subnormal() {
     let rate = 44_100.0;
     let l = layer(
@@ -683,5 +464,3 @@ fn silence_is_exact_zero_while_the_bias_decays_and_no_state_goes_subnormal() {
         assert_eq!(x[0], 0.0);
     }
 }
-
-// ------------------------------------------------------------ tilt

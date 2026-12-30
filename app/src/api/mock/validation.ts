@@ -2,7 +2,10 @@
 // `bad` carry `this: MockDaemon`: TypeScript drops `never`-call narrowing
 // when `this` comes from ThisType.
 
-import { ALLOWED_SOURCE_RATES, bandRationalProblem, manualRationalProblem, minimumPhaseBlockReason, nyquistStopBlockReason } from "../../lib/upsampling/upsamplerLimits";
+import { liveRouteIssue } from "../../lib/ab/liveStages";
+import { bitrateError } from "../../lib/liveCodec";
+import { customConfigProblem } from "./customCircuit";
+import { ALLOWED_SOURCE_RATES, RATIONAL_MAX_GRID_TAPS, RATIONAL_MAX_MACS, bandRationalProblem, manualRationalProblem, minimumPhaseBlockReason, nyquistStopBlockReason } from "../../lib/upsampling/upsamplerLimits";
 import { fractionalRungs, MAX_OUTPUT_RATE, pastTermLimit, resolveRateRatio } from "../../lib/upsampling/upsamplerRate";
 import { MOCK_LIMITS, RATES_HIGH } from "./fixtures";
 import { RECOMMENDED_PRESET, fromUpsamplerConfig } from "./upsamplerAdapter";
@@ -11,7 +14,7 @@ import { chainB, normalizeAbWithChainA, ratioStr } from "./model";
 import { defaultCrossfeed, HARMONIC_DRIVE, HYSTERESIS_H3, pitchCents } from "../../lib/effects";
 import { presetEntry, presetRatioNeed, presetRationalCost, rationalPipelines } from "../../lib/upsampling/filterPresets";
 import { tiltConfigError, tiltPairProblem, tiltProblem } from "../../lib/eq/tilt";
-import { type AbConfig, type ChainConfig, type EngineConfig, type FilterPreset, type OutputChannels, type UpsamplerConfig, DC_BLOCK_CUTOFF_MAX_HZ, DC_BLOCK_CUTOFF_MIN_HZ } from "../types";
+import { type AbConfig, type ChainConfig, type EngineConfig, type FilterPreset, type OutputChannels, type UpsamplerConfig } from "../types";
 import { knobIndex, networkStage, pathFromConfig, wiringProblem } from "../../lib/harmonics/harmonicsDevices";
 import { MAX_DEVICE_CHANNELS } from "../../lib/device/outputChannels";
 import { TONE_MAX_DB } from "../../lib/eq/tone";
@@ -28,6 +31,17 @@ export const validationMethods = {
   crossfeedAsStored(xf: NonNullable<ChainConfig["crossfeed"]>): NonNullable<ChainConfig["crossfeed"]> {
     const { level: _level, ...rest } = xf as NonNullable<ChainConfig["crossfeed"]> & { level?: unknown };
     return { ...defaultCrossfeed(), ...rest };
+  },
+  validateLiveStages(this: MockDaemon, config: EngineConfig) {
+    const issue = liveRouteIssue(config, "mock");
+    if (issue) this.bad(issue);
+    for (const chain of [config.chain, config.ab && chainB(config.ab, config.chain)]) {
+      if (!chain) continue;
+      const speaker = chain.speaker;
+      if (speaker?.enabled && speaker.compensated && ((config.calibration && config.calibration.enabled !== false) || chain.convolution.some((c) => c.calibration && c.enabled))) {
+        this.bad("Turn off room calibration. This export already includes neutral Roomcal.");
+      }
+    }
   },
   validateRate(this: MockDaemon, rate: EngineConfig["rate"]) {
     if (!rate.allowed_rates.length) this.bad("rate.allowed_rates must not be empty");
@@ -82,20 +96,21 @@ export const validationMethods = {
     });
   },
   validateChain(this: MockDaemon, chain: ChainConfig, allowedRates: readonly number[] = this.config.rate.allowed_rates) {
-    if (chain.dc_block) {
-      if (
-        !Number.isFinite(chain.dc_block.cutoff_hz) ||
-        chain.dc_block.cutoff_hz < DC_BLOCK_CUTOFF_MIN_HZ ||
-        chain.dc_block.cutoff_hz > DC_BLOCK_CUTOFF_MAX_HZ
-      ) {
-        this.bad(`dc_block.cutoff_hz must be between ${DC_BLOCK_CUTOFF_MIN_HZ} and ${DC_BLOCK_CUTOFF_MAX_HZ} Hz (got ${chain.dc_block.cutoff_hz})`);
-      }
+    const codec = chain.codec;
+    if (codec != null) {
+      if (typeof codec.enabled !== "boolean" || Object.keys(codec).some((k) => k !== "enabled" && k !== "kbps" && k !== "kind")) this.bad("Invalid codec settings.");
+      const issue = bitrateError(codec.kind === undefined ? "opus" : codec.kind, codec.kbps);
+      if (issue) this.bad(issue);
     }
+    const speaker = chain.speaker;
+    if (speaker && (typeof speaker.enabled !== "boolean" || typeof speaker.path !== "string" || !/\.json$/i.test(speaker.path)
+        || !inRange(speaker.drive_db, -36, 0) || !inRange(speaker.trim_db, -60, 0))) this.bad("Invalid fitted speaker settings.");
+    if (chain.speaker?.enabled && chain.crossfeed?.enabled && chain.crossfeed.mode === "binaural") this.bad("Turn off binaural crossfeed.");
     const xf = chain.crossfeed;
     if (xf) {
       for (const [key, min, max] of [
         ["cutoff_hz", 300, 2000], ["feed_db", 1, 15],
-        ["width", 0, 2], ["width_corner_hz", 200, 2000],
+        ["width", 0, 2], ["width_corner_hz", 200, 2000], ["mono_bass_hz", 40, 300],
         ["speaker_azimuth_deg", 5, 90], ["speaker_elevation_deg", -30, 30],
         ["binaural_left_trim_db", -12, 12], ["binaural_right_trim_db", -12, 12],
       ] as const) {
@@ -110,6 +125,8 @@ export const validationMethods = {
       if (!path) this.bad("Harmonics needs a single source-to-load path");
       const problem = wiringProblem(path.devices, knobIndex(path.devices, h.volume_position));
       if (problem) this.bad(problem);
+      const custom = customConfigProblem(h);
+      if (custom) this.bad(custom);
       const layers = path.devices.flatMap((device) => device.kind === "amplifier" ? device.approximation?.layers ?? [] : []);
       layers.forEach((l, n) => {
         if (l.kind === "chebyshev") {
@@ -248,7 +265,6 @@ export const validationMethods = {
       if (r.down !== 1 && pastTermLimit(r, rate)) this.bad(`${f}.target: at ${rate} Hz the ratio ${r.up}/${r.down} has no supported playback geometry`);
     }
     const hint = (rate: number) => `(or remove ${rate} Hz from rate.allowed_rates)`;
-    const MAX_GRID = 1_048_576;
     const pipelines = rationalPipelines(!!this.config.ab);
     if (u.preset !== null && u.design !== null) {
       this.bad(`${f}: preset and design cannot both be set`);
@@ -272,7 +288,7 @@ export const validationMethods = {
         if (r.down === 1) continue;
         const { gridTaps, macs } = presetRationalCost(preset, rate, r, pipelines);
         const staged = fractionalRungs(rate, r).some(({ rung }) => (gridTaps / r.up) * rung <= MOCK_LIMITS.max_kernel_taps);
-        if (!staged && (pastTermLimit(r) || gridTaps > MAX_GRID || macs > 800e6)) {
+        if (!staged && (pastTermLimit(r) || gridTaps > RATIONAL_MAX_GRID_TAPS || macs > RATIONAL_MAX_MACS)) {
           this.bad(`${f}.preset: at ${rate} Hz, ${u.preset} needs ${gridTaps} taps on the ${r.up}x grid: use a shorter preset or a lower output rate ${hint(rate)}`);
         }
       }
@@ -303,7 +319,7 @@ export const validationMethods = {
       if (bp) {
         const { rate, ratio: r, gridTaps } = bp;
         const fix = `widen the band's transition or lower its attenuation, or use a preset ${hint(rate)}`;
-        if (gridTaps > MAX_GRID) this.bad(`${f}: at ${rate} Hz (${ratioStr(r)}) the design needs ${gridTaps} taps on the ${r.up}x grid, more than ${MAX_GRID}: ${fix}`);
+        if (gridTaps > RATIONAL_MAX_GRID_TAPS) this.bad(`${f}: at ${rate} Hz (${ratioStr(r)}) the design needs ${gridTaps} taps on the ${r.up}x grid, more than ${RATIONAL_MAX_GRID_TAPS}: ${fix}`);
         const out = (rate * r.up) / r.down;
         const one = out * Math.ceil(gridTaps / r.up);
         this.bad(
@@ -341,7 +357,7 @@ export const validationMethods = {
     if (problem) {
       const { rate, ratio: r, gridTaps, maxPerInput: n } = problem;
       const fix = n === 0 ? `use a preset ${hint(rate)}` : `use taps_unit "input" with at most ${n} taps per input sample, or a preset ${hint(rate)}`;
-      if (gridTaps > MAX_GRID) this.bad(`${f}: at ${rate} Hz (${ratioStr(r)}) the design needs ${gridTaps} taps on the ${r.up}x grid, more than ${MAX_GRID}: ${fix}`);
+      if (gridTaps > RATIONAL_MAX_GRID_TAPS) this.bad(`${f}: at ${rate} Hz (${ratioStr(r)}) the design needs ${gridTaps} taps on the ${r.up}x grid, more than ${RATIONAL_MAX_GRID_TAPS}: ${fix}`);
       // Like the daemon's `check_rational_budget`: within the size, over the cost.
       const out = (rate * r.up) / r.down;
       const one = out * Math.ceil(gridTaps / r.up);

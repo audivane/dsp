@@ -1,0 +1,48 @@
+{
+ "states": {
+  "drums": [
+   "drums_audio_history",
+   "drums_local_hidden",
+   "drums_global_hidden",
+   "drums_spectral_numerator_tail",
+   "drums_waveform_numerator_tail"
+  ],
+  "bass": [
+   "bass_audio_history",
+   "bass_local_hidden",
+   "bass_global_hidden",
+   "bass_spectral_numerator_tail"
+  ],
+  "vocals": [
+   "vocals_audio_history",
+   "vocals_local_hidden",
+   "vocals_global_hidden",
+   "vocals_spectral_numerator_tail"
+  ]
+ },
+ "frontier": {
+  "drums": [
+   "/Gather_output_0",
+   "/drums/Add_6_output_0"
+  ],
+  "bass": [
+   "/Gather_1_output_0",
+   "/bass/Div_3_output_0"
+  ],
+  "vocals": [
+   "/Gather_2_output_0",
+   "/Slice_output_0",
+   "/vocals/Div_2_output_0"
+  ]
+ },
+ "merge_inputs": [
+  "/Gather_output_0",
+  "/drums/Add_6_output_0",
+  "/Gather_1_output_0",
+  "/bass/Div_3_output_0",
+  "/Gather_2_output_0",
+  "/Slice_output_0",
+  "/vocals/Div_2_output_0"
+ ],
+ "merge_nodes": 6
+}

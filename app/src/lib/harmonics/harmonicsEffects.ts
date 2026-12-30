@@ -70,7 +70,6 @@ export const TAPE_FORMULATIONS: readonly { id: string; name: string; gap: number
   { id: "high_output", name: "High output", gap: 2.5 },
   { id: "mastering", name: "High output mastering", gap: 4.5 },
 ];
-/** The most layers a stage holds. */
 /** Tilt shelf ranges: corners as fundamental frequencies, Hz; rise in dB. */
 export const TILT_LOW_HZ = { min: 20, max: 2000 } as const;
 export const TILT_HIGH_HZ = { min: 200, max: 20000 } as const;
@@ -80,7 +79,7 @@ export const TILT_SLOPES = [6, 12, 18, 24] as const;
 export const TILT_LOW_DEFAULT_SLOPE = 12;
 export const TILT_HIGH_DEFAULT_SLOPE = 6;
 
-/** `s` at slope `v` dB/oct; the default slope is stored as no `slope` at all. */
+/** The default slope is omitted when stored. */
 export function withShelfSlope(s: TiltShelf, v: number, defaultSlope: number): TiltShelf {
   const { slope: _old, ...rest } = s;
   return v === defaultSlope ? rest : { ...rest, slope: v };
@@ -107,7 +106,7 @@ export function layerFromPreset(p: HarmonicsPreset): HarmonicsLayer {
 }
 
 /** The listener's loads (impedance and response), one per jack level. */
-export type KeptLoads = Partial<Record<string, { impedance: LoadRef; sections: LoadDevice["sections"] }>>;
+export type KeptLoads = Partial<Record<string, { peak?: number; impedance: LoadRef; sections: LoadDevice["sections"] }>>;
 
 /**
  * A system preset's wiring. With `keep`, the listener's load stays (their
@@ -129,14 +128,12 @@ function onlyLoad(c: HarmonicsConfig | null | undefined): LoadDevice | undefined
   return loads.length === 1 && loads[0].inputs.length === 1 ? loads[0] : undefined;
 }
 
-/** `loads` with `c`'s load (when it has one) at its jack level. */
 export function loadsOf(c: HarmonicsConfig | null | undefined, loads: KeptLoads = {}): KeptLoads {
   const load = onlyLoad(c);
   if (!load) return loads;
-  return { ...loads, [load.inputs[0].level]: { impedance: structuredClone(load.inputs[0].impedance), sections: structuredClone(load.sections) } };
+  return { ...loads, [load.inputs[0].level]: { peak: load.inputs[0].nominal_peak_v, impedance: structuredClone(load.inputs[0].impedance), sections: structuredClone(load.sections) } };
 }
 
-/** `c` with the kept load of its load's jack level, if there is one. */
 function withLoads(c: HarmonicsConfig, keep: KeptLoads): HarmonicsConfig {
   const load = onlyLoad(c);
   const kept = load && keep[load.inputs[0].level];
@@ -151,7 +148,6 @@ function withLoads(c: HarmonicsConfig, keep: KeptLoads): HarmonicsConfig {
 
 const LOADS_KEY = "audivane.harmonics.listenerLoads";
 
-/** The listener's loads remembered in this browser (empty when storage is unavailable). */
 export function rememberedLoads(): KeptLoads {
   try {
     const v = JSON.parse(localStorage.getItem(LOADS_KEY) ?? "{}");
@@ -193,19 +189,17 @@ export function systemChain(s: HarmonicsSystem, presets: readonly HarmonicsPrese
   return (pathFromConfig(s.config)?.devices ?? []).map((device) => harmonicsDeviceName(device, presets)).join(" → ");
 }
 
-/** A flat tilt (both shelves at 0 dB, low corner 100 Hz, high corner 2 kHz), as the engine's default. */
 export function defaultTilt(): HarmonicsTilt {
   return { low: { hz: 100, db: 0 }, high: { hz: 2000, db: 0 } };
 }
 
-/** The shelves order `k` (2..9) gets: its override, else the layer's (low shelf on odd orders unless `low_even`). */
+/** Order `k` (2..9) shelves: its override, else the layer's (low shelf on odd orders unless `low_even`). */
 export function orderShelves(t: HarmonicsTilt, k: number): OrderTilt {
   const o = t.orders?.[k - 2];
   if (o) return o;
   return { low: { ...t.low, db: k % 2 === 1 || t.low_even ? t.low.db : 0 }, high: t.high };
 }
 
-/** Whether every order's shelves are at 0 dB (sounds as no tilt). */
 export function tiltFlat(t: HarmonicsTilt | null | undefined): boolean {
   if (!t) return true;
   for (let k = 2; k <= 9; k++) {
@@ -215,12 +209,10 @@ export function tiltFlat(t: HarmonicsTilt | null | undefined): boolean {
   return true;
 }
 
-/** Sag at depth 0 with the engine's default times: what a layer without sag shows. */
 export function defaultSag(): HarmonicsSag {
   return { depth_db: 0, attack_ms: 20, release_ms: 200 };
 }
 
-/** Bias at depth 0 with the engine's default times. */
 export function defaultBias(): HarmonicsBias {
   return { depth: 0, attack_ms: 300, release_ms: 2000 };
 }
@@ -255,12 +247,10 @@ export function layerSagDepth(l: ChebyshevLayer, layers: readonly HarmonicsLayer
   return l.sag ? (sagRailDb(l.sag) + sagScreenDb(l.sag)) * l.amount : 0;
 }
 
-/** Whether the layer is a Chebyshev layer with sag or bias on. */
 export function layerDynamic(l: HarmonicsLayer, layers: readonly HarmonicsLayer[]): boolean {
   return l.kind === "chebyshev" && l.enabled && l.amount > 0 && (layerSagDepth(l, layers) > 0 || biasOn(l.bias));
 }
 
-/** `c` with the sag of Chebyshev layer `i` replaced by `fn` of it (depth 0 when it has none). */
 export function withSag(c: LayerSettings, i: number, fn: (s: HarmonicsSag) => HarmonicsSag): LayerSettings {
   return withLayer(c, i, (l) => (l.kind === "chebyshev" ? { ...l, sag: fn(l.sag ?? defaultSag()) } : l));
 }
@@ -324,7 +314,6 @@ export function withLoadLaw(c: LayerSettings, i: number, law: HarmonicsLoadLaw |
   });
 }
 
-/** `c` with the load law of layer `i` changed by `fn` (no law: unchanged). */
 export function editLoadLaw(c: LayerSettings, i: number, fn: (law: HarmonicsLoadLaw) => HarmonicsLoadLaw): LayerSettings {
   const l = c.layers[i];
   if (l?.kind !== "chebyshev" || !l.load_law) return c;
@@ -351,7 +340,6 @@ export function clipForDevice(device: ClipDevice): HarmonicsClip {
   }
 }
 
-/** `c` with the clip curve of Chebyshev layer `i` replaced (`null`: the generic one). */
 export function withClip(c: LayerSettings, i: number, clip: HarmonicsClip | null): LayerSettings {
   return withLayer(c, i, (l) => {
     if (l.kind !== "chebyshev") return l;
@@ -360,7 +348,6 @@ export function withClip(c: LayerSettings, i: number, clip: HarmonicsClip | null
   });
 }
 
-/** `c` with the crossover of Chebyshev layer `i` replaced (`null`: none). */
 export function withCrossover(c: LayerSettings, i: number, x: HarmonicsCrossover | null): LayerSettings {
   return withLayer(c, i, (l) => {
     if (l.kind !== "chebyshev") return l;
@@ -369,7 +356,6 @@ export function withCrossover(c: LayerSettings, i: number, x: HarmonicsCrossover
   });
 }
 
-/** `c` with the bias of Chebyshev layer `i` replaced by `fn` of it (depth 0 when it has none). */
 export function withBias(c: LayerSettings, i: number, fn: (b: HarmonicsBias) => HarmonicsBias): LayerSettings {
   return withLayer(c, i, (l) => (l.kind === "chebyshev" ? { ...l, bias: fn(l.bias ?? defaultBias()) } : l));
 }
@@ -479,21 +465,18 @@ export function layerModified(l: HarmonicsLayer, presets: readonly HarmonicsPres
   return JSON.stringify(layerParams(l)) !== JSON.stringify(layerParams(p.layer));
 }
 
-/** The layer back at its preset's parameters (kept on or off); unchanged when it has none. */
 export function resetLayer(l: HarmonicsLayer, presets: readonly HarmonicsPreset[]): HarmonicsLayer {
   const id = layerPresetId(l);
   const p = id ? presets.find((x) => x.id === id) : undefined;
   return p ? { ...layerFromPreset(p), enabled: l.enabled } : l;
 }
 
-/** Per-kind labels: the tag shown on a layer, and the name of one built by hand. */
 export const LAYER_KINDS: Record<HarmonicsLayer["kind"], { tag: string; customName: string }> = {
   chebyshev: { tag: "Chebyshev", customName: "Custom Chebyshev" },
   flux: { tag: "Flux", customName: "Custom flux" },
   hysteresis: { tag: "Hysteresis", customName: "Custom hysteresis" },
 };
 
-/** The layer's display name: its preset's, else "Custom" and its kind. */
 export function layerName(l: HarmonicsLayer, presets: readonly HarmonicsPreset[] = []): string {
   const id = layerPresetId(l);
   const p = id ? presets.find((x) => x.id === id) : undefined;
@@ -502,7 +485,6 @@ export function layerName(l: HarmonicsLayer, presets: readonly HarmonicsPreset[]
   return LAYER_KINDS[l.kind].customName;
 }
 
-/** `c` with layer `i` replaced by `fn` of it. */
 export function withLayer(c: LayerSettings, i: number, fn: (l: HarmonicsLayer) => HarmonicsLayer): LayerSettings {
   const layers = c.layers.map((l, j) => (j === i ? fn(l) : l));
   return { ...c, layers: layers.map((l, j) => remapSupply(l, (i) => {
@@ -525,7 +507,6 @@ export function removeLayer(c: LayerSettings, i: number): LayerSettings {
   return { ...c, layers };
 }
 
-/** `c` with layer `i` moved to position `to` (the others keep their order); `c` itself when either is out of range. */
 export function moveLayer(c: LayerSettings, i: number, to: number): LayerSettings {
   const n = c.layers.length;
   if (i === to || i < 0 || to < 0 || i >= n || to >= n) return c;
@@ -535,7 +516,6 @@ export function moveLayer(c: LayerSettings, i: number, to: number): LayerSetting
   return { ...c, layers: layers.map((l) => remapSupply(l, (j) => movedIndex(j, i, to) ?? j)) };
 }
 
-/** Where the open layer card goes after layer `i` moves to `to`. */
 export function movedIndex(open: number | null, i: number, to: number): number | null {
   if (open === null) return null;
   if (open === i) return to;
@@ -544,7 +524,7 @@ export function movedIndex(open: number | null, i: number, to: number): number |
   return open;
 }
 
-/** `c` with one Chebyshev order of layer `i` set (index 0 is H2; null = off). */
+/** Index 0 is H2; null = off. */
 export function withOrderLevel(c: LayerSettings, i: number, order: number, db: number | null): LayerSettings {
   return withLayer(c, i, (l) => {
     if (l.kind !== "chebyshev") return l;
@@ -554,7 +534,6 @@ export function withOrderLevel(c: LayerSettings, i: number, order: number, db: n
   });
 }
 
-/** `c` with one Chebyshev order's sign of layer `i` set. */
 export function withOrderSign(c: LayerSettings, i: number, order: number, sign: HarmonicSign): LayerSettings {
   return withLayer(c, i, (l) => {
     if (l.kind !== "chebyshev") return l;
@@ -564,12 +543,11 @@ export function withOrderSign(c: LayerSettings, i: number, order: number, sign: 
   });
 }
 
-/** `c` with the tilt of Chebyshev layer `i` replaced by `fn` of it (a flat default when it has none). */
 export function withTilt(c: LayerSettings, i: number, fn: (t: HarmonicsTilt) => HarmonicsTilt): LayerSettings {
   return withLayer(c, i, (l) => (l.kind === "chebyshev" ? { ...l, tilt: fn(l.tilt ?? defaultTilt()) } : l));
 }
 
-/** `t` with order `k`'s (2..9) override set (`null`: back to the layer's shelves); `orders` dropped when none is left. */
+/** `k` is 2..9; `null` reverts to the layer's shelves, dropping `orders` when empty. */
 export function withOrderTilt(t: HarmonicsTilt, k: number, o: OrderTilt | null): HarmonicsTilt {
   const orders = Array.from({ length: 8 }, (_, i) => (i === k - 2 ? o : (t.orders?.[i] ?? null))) as NonNullable<HarmonicsTilt["orders"]>;
   const { orders: _old, ...rest } = t;
@@ -679,6 +657,7 @@ export const CIRCUIT_KINDS: Record<CircuitModel["kind"], string> = {
   ss_feedback: "Class AB solid state",
   mosfet_follower: "Class A follower",
   line_stage: "Tube line stage",
+  custom: "Custom circuit",
 };
 
 export function harmonicsDeviceName(device: HarmonicsPath["devices"][number], presets: readonly HarmonicsPreset[] = [], circuits: readonly CircuitPreset[] = []): string {

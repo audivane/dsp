@@ -5,6 +5,22 @@ use crate::harmonics::{Harmonics, wiring::FitWiring};
 use crate::{Complex64, Stage, math::db::db_to_lin};
 use std::f64::consts::TAU;
 
+pub(super) fn check_reference(stage: &Harmonics, samples: &[f64]) -> Result<(), String> {
+    if let Some(circuit) = stage.circuit().filter(|c| c.is_custom()) {
+        let stats = circuit.solve_stats();
+        let ceiling = circuit.bound() * stage.output_trim.abs();
+        if samples.iter().any(|s| !s.is_finite() || s.abs() >= ceiling)
+            || circuit.custom_muted()
+            || stats.failed | stats.skipped | stats.resets | stats.clipped != 0
+        {
+            return Err(
+                "Custom reference clamped, held, muted or faulted during measurement.".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 const BURST_WINDOW_MS: usize = 20;
 const BURST_WINDOWS: usize = 20;
 
@@ -100,6 +116,7 @@ impl<'a> Bench<'a> {
             } else {
                 stage.process(&mut [output]);
             }
+            check_reference(stage, output)?;
             if let Some(circuit) = stage.circuit().filter(|circuit| circuit.has_mains_hum()) {
                 for (i, sample) in output.iter_mut().enumerate() {
                     *sample -= circuit.fit_idle_sample(start + i) * stage.output_trim;
@@ -188,6 +205,7 @@ impl<'a> Bench<'a> {
                 frames,
                 if offset == 0 { fade.min(frames) } else { 0 },
             );
+            check_reference(stage, &self.left)?;
             offset += frames;
         }
         let mut previous = None;
@@ -204,6 +222,7 @@ impl<'a> Bench<'a> {
             self.drive(stage, hz, peak * self.input_v, window, 0);
             // The idle waveform is a separately measured signal from the
             // same solver rest state, including its mains phase and latency.
+            check_reference(stage, &self.left)?;
             if let Some(circuit) = stage.circuit().filter(|circuit| circuit.has_mains_hum()) {
                 for (i, sample) in self.left.iter_mut().enumerate() {
                     *sample -= circuit.fit_idle_sample(offset + i) * stage.output_trim;
@@ -212,6 +231,11 @@ impl<'a> Bench<'a> {
             row = project(&self.left, hz);
             let settled = previous.is_some_and(|last| settled_bins(&row, &last));
             if attempt + 1 == attempts || settled {
+                if !settled && stage.circuit().is_some_and(|c| c.is_custom()) {
+                    return Err(format!(
+                        "Custom reference did not settle at {hz} Hz, {level_db} dBFS."
+                    ));
+                }
                 return self.finish_tone(stage, hz, level_db, peak, row, settled);
             }
             previous = Some(row);
@@ -295,6 +319,7 @@ impl<'a> Bench<'a> {
             for _ in 0..BURST_WINDOWS {
                 self.check_cancelled()?;
                 self.drive(stage, MID_HZ, drive * peak, frames, 0);
+                check_reference(stage, &self.left)?;
                 let gain = db(project(&self.left, MID_HZ)[1].norm() / (self.output_v * peak));
                 let rail = if let Some(circuit) = stage.circuit() {
                     circuit.fit_rail_voltage()

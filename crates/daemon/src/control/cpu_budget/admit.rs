@@ -13,16 +13,34 @@ use super::plan::khz;
 /// The refusal for `worst` (over [`RT_BUDGET`]). When chain A alone fits
 /// and A/B's side B is what tips it over, it names side B.
 pub fn refusal(rates: &KernelRates, worst: &Worst) -> String {
+    // What is held to the budget: a tunable cascade's estimate left out.
+    let load = worst.binding_load();
     // In all, over the threads; the share is the busiest thread's.
     let lanes = worst.lanes.max(1) as f64;
-    let needed = worst.load * lanes * CHANNELS as f64 * rates.reference_rate();
+    let needed = load * lanes * CHANNELS as f64 * rates.reference_rate();
     let sustained = sustained_macs(rates) * lanes;
     let core = if worst.lanes > 1 {
         "of a core on each channel's thread"
     } else {
         "of one core"
     };
-    if worst.load_conv > 0.0 && worst.load - worst.load_conv <= RT_BUDGET {
+    if worst.load_codec > 0.0 && load - worst.load_codec <= RT_BUDGET {
+        return format!(
+            "Live codec reserves {:.0}% of one core for packet processing. The complete chain needs {:.0}%, over the {:.0}% real-time budget. Increase the processing block size or turn off Live codec.",
+            worst.load_codec * 100.0,
+            load * 100.0,
+            RT_BUDGET * 100.0
+        );
+    }
+    if worst.load_speaker > 0.0 {
+        return format!(
+            "Speaker Lab reserves about {:.0}% of one core at 48 kHz. The complete chain needs {:.0}%, over the {:.0}% real-time budget. Increase the processing block size, reduce upsampling or disable Speaker Lab.",
+            worst.load_speaker * 100.0,
+            load * 100.0,
+            RT_BUDGET * 100.0
+        );
+    }
+    if worst.load_conv > 0.0 && load - worst.load_conv <= RT_BUDGET {
         return format!(
             "Too heavy for this CPU at {} from a {} source: the convolution filter matrix or per-channel convolution \
              needs about \
@@ -31,12 +49,12 @@ pub fn refusal(rates: &KernelRates, worst: &Worst) -> String {
             khz(worst.output_rate),
             khz(worst.source_rate),
             worst.load_conv * 100.0,
-            worst.load * 100.0
+            load * 100.0
         );
     }
-    if let Some(b) = worst.load_b
+    if let Some(b) = worst.binding_b()
         && b > 0.0
-        && worst.load - b <= RT_BUDGET
+        && load - b <= RT_BUDGET
     {
         return format!(
             "Too heavy for this CPU at {} from a {} source with A/B: side B's upsampler (and its own \
@@ -59,7 +77,7 @@ pub fn refusal(rates: &KernelRates, worst: &Worst) -> String {
         khz(worst.output_rate),
         khz(worst.source_rate),
         needed / 1e9,
-        worst.load * 100.0,
+        load * 100.0,
         sustained / 1e9
     )
 }
@@ -84,18 +102,25 @@ fn upsampler_part(cfg: &EngineConfig) -> impl PartialEq + '_ {
     )
 }
 
-/// The convolution lists (both sides): a change there is admitted too,
-/// for what the room convolution costs.
+/// Re-admit either pipeline when it starts or stops a live stage.
 fn convolution_part(cfg: &EngineConfig) -> impl PartialEq + '_ {
+    fn part(chain: &audivane_protocol::ChainConfig) -> impl PartialEq + '_ {
+        (
+            &chain.convolution,
+            crate::engine::speaker::active(chain),
+            chain.codec.filter(|c| c.enabled).map(|c| c.kind),
+        )
+    }
     (
-        &cfg.chain.convolution,
-        cfg.ab.as_ref().map(|ab| &ab.chain_b.convolution),
+        part(&cfg.chain),
+        cfg.ab.as_ref().map(|ab| part(&ab.chain_b)),
     )
 }
 
 /// Refuse `next` when it brings a new upsampler (or a rate, device or A/B
 /// change that makes the current one run elsewhere) this machine cannot
-/// run in real time ([`RT_BUDGET`]) at the source rate playing now
+/// run in real time ([`RT_BUDGET`], on [`super::Worst::binding_load`]: a
+/// tunable cascade's estimate never refuses) at the source rate playing now
 /// (`playing`: the one playing, else the last one played; the worst case
 /// without one, [`admission_case`]). Other source rates over budget fall
 /// back per rate ([`super::plan::plan_rates`]). With convolution in `old`
@@ -117,11 +142,15 @@ pub fn admit(
         return Ok(());
     }
     match admission_case(rates, next, caps, playing)? {
-        Some(w) if w.load > RT_BUDGET => {
+        Some(w) if w.binding_load() > RT_BUDGET => {
             // Convolution edits may still apply over budget when they
             // lighten the path. An upsampler alone must fit the budget.
             let before = admission_case(rates, old, caps, playing).ok().flatten();
-            if before.is_some_and(|b| (w.load_conv > 0.0 || b.load_conv > 0.0) && w.load <= b.load)
+            if w.load_speaker == 0.0
+                && w.load_codec == 0.0
+                && before.is_some_and(|b| {
+                    (w.load_conv > 0.0 || b.load_conv > 0.0) && w.binding_load() <= b.binding_load()
+                })
             {
                 return Ok(());
             }
@@ -170,12 +199,12 @@ pub fn admit_follower(
     let worst = follower_worst_case(rates, &next_view, caps)
         .map_err(|e| format!("follower {}: {e}", f.device))?;
     if let Some(w) = worst
-        && w.load > RT_BUDGET
+        && w.binding_load() > RT_BUDGET
     {
         let before = before
             .as_ref()
             .and_then(|view| follower_worst_case(rates, view, caps).ok().flatten());
-        if !before.is_some_and(|b| w.load <= b.load) {
+        if !before.is_some_and(|b| w.binding_load() <= b.binding_load()) {
             return Err(format!("follower {}: {}", f.device, refusal(rates, &w)));
         }
     }

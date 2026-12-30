@@ -4,7 +4,13 @@ use audivane_dsp_core::upsampling::cpu_bench::KernelRates;
 use audivane_dsp_core::upsampling::design;
 use std::sync::OnceLock;
 
-/// The share of one core the upsampler may take: 90 %.
+/// The share of one core the upsampler may take: 90 % on native, 60 % in
+/// the browser (S1 measured 0.5 scalar and 0.6 with SIMD128; the browser has
+/// no real-time scheduling and a deep-lead overload guard).
+#[cfg(target_os = "wasi")]
+pub const RT_BUDGET: f64 = 0.6;
+/// The share of one core the upsampler may take: 90 % on native.
+#[cfg(not(target_os = "wasi"))]
 pub const RT_BUDGET: f64 = 0.9;
 
 /// Channels the engine runs.
@@ -101,13 +107,33 @@ pub fn total_ram() -> Option<u64> {
         .filter(|&bytes| bytes > 0)
 }
 
+/// The machine's total memory in bytes: the host's maximum wasm memory on
+/// wasm.
+#[cfg(target_os = "wasi")]
+pub fn total_ram() -> Option<u64> {
+    let bytes = audivane_platform::host::memory_max_bytes();
+    (bytes > 0).then_some(bytes)
+}
+
+/// The design workspace cap for `ram`: a quarter of total RAM within the
+/// floor and ceiling, capped at half of the module's wasm memory maximum on
+/// wasm so the cap can never exceed what the instance can allocate.
+fn workspace_for_ram(ram: Option<u64>) -> u64 {
+    let cap = design::budget::design_workspace_for_ram(ram);
+    #[cfg(target_os = "wasi")]
+    if let Some(ram) = ram {
+        return cap.min(ram / 2);
+    }
+    cap
+}
+
 /// Set the design workspace cap from the machine's total RAM
 /// ([`design::budget::design_workspace_for_ram`]: total, not free memory,
 /// so the cap and the rate masks stay the same for the daemon's lifetime),
 /// once, before any design is validated. Returns the cap.
 pub fn init_design_workspace() -> u64 {
     let ram = total_ram();
-    let cap = design::budget::set_design_workspace(design::budget::design_workspace_for_ram(ram));
+    let cap = design::budget::set_design_workspace(workspace_for_ram(ram));
     match ram {
         Some(ram) => log::info!(
             "design workspace {:.2} GiB (a quarter of {:.1} GiB of RAM, within {:.1} to {:.0} \

@@ -9,6 +9,7 @@
       "../../target/windows-installer/stage/bin/audivane-dsp.exe": "bin/audivane-dsp.exe",
       "../../target/windows-installer/stage/bin/audivane-dsp-supervisor.exe": "bin/audivane-dsp-supervisor.exe",
       "../../target/windows-installer/stage/bin/avdsp.exe": "bin/avdsp.exe",
+      "../../target/windows-installer/stage/bin/audivane-web.exe": "bin/audivane-web.exe",
       "../../target/windows-installer/stage/licenses/LICENSE.txt": "licenses/LICENSE.txt",
       "../../target/windows-installer/stage/licenses/MS-PL-driver.txt": "licenses/MS-PL-driver.txt",
       "../../target/windows-installer/stage/licenses/THIRD_PARTY_LICENSES.txt": "licenses/THIRD_PARTY_LICENSES.txt",
@@ -17,7 +18,8 @@
       "../../target/windows-installer/stage/licenses/font-licensing.md": "licenses/font-licensing.md",
       "../../target/windows-installer/stage/licenses/targets-SOURCES.md": "licenses/targets-SOURCES.md",
       "../../target/windows-installer/stage/licenses/research-targets-SOURCES.md": "licenses/research-targets-SOURCES.md",
-      "../../target/windows-installer/stage/docs/control-plane.md": "docs/control-plane.md"
+      "../../target/windows-installer/stage/docs/control-plane.md": "docs/control-plane.md",
+      "../../target/windows-installer/stage/docs/web-gateway.md": "docs/web-gateway.md"
     },
     "windows": {
       "nsis": {

@@ -91,8 +91,6 @@ impl Drop for MprisWatcher {
     }
 }
 
-// ---------------------------------------------------------------- thread
-
 fn watch(shared: Arc<Shared>, interval: Duration) {
     let connection = match zbus::block_on(Connection::session()) {
         Ok(connection) => connection,

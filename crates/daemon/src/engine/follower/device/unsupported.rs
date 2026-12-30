@@ -9,6 +9,7 @@ pub enum UnsupportedFollowerPcm {}
 impl UnsupportedFollowerPcm {
     pub(in crate::engine::follower) fn probe(
         _device: &str,
+        _pair: Option<OutputChannels>,
         _controls: &Arc<FollowerControls>,
     ) -> Option<Arc<DeviceCapabilities>> {
         None

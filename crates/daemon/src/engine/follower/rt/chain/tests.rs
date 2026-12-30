@@ -1027,6 +1027,54 @@ fn follower_worker_panic_silences_both_channels_and_keeps_the_frame_grid() {
 }
 
 #[test]
+fn follower_rebuilt_chain_resumes_audio_after_a_worker_panic() {
+    use audivane_protocol::RateTarget;
+
+    let pool = pool();
+    let mut chain = worker_chain(RateTarget::Off, -1.0);
+    attach(&mut chain, &pool);
+    let (mut rt, mut host) = test_follower(chain, 44_100);
+    let before = {
+        let n = render_block(&mut rt, 229, None);
+        let out = rt.pending(n).to_vec();
+        rt.advance(n);
+        out
+    };
+    assert!(
+        before.iter().any(|&v| v != 0),
+        "audio before the worker panic"
+    );
+    pool.panic_next(0);
+    let n = render_block(&mut rt, 229, None);
+    assert!(
+        rt.pending(n).iter().all(|&v| v == 0),
+        "a panicked follower lane silences the chain"
+    );
+    rt.advance(n);
+    assert_eq!(pool.stats().panics.load(Ordering::Relaxed), 1);
+
+    let mut rebuilt = worker_chain(RateTarget::Off, -1.0);
+    attach(&mut rebuilt, &pool);
+    host.offer(rebuilt, PlaybackIdentity::default());
+    let mut resumed = false;
+    for _ in 0..40 {
+        host.reap();
+        let n = render_block(&mut rt, 229, None);
+        let out = rt.pending(n).to_vec();
+        rt.advance(n);
+        if out.iter().any(|&v| v != 0) {
+            resumed = true;
+            break;
+        }
+    }
+    assert!(
+        resumed,
+        "audio must resume after the rebuilt chain takes over"
+    );
+    assert_eq!(rt.swaps_done, 1);
+}
+
+#[test]
 fn enabling_pp_triode_renders_a_single_chain_per_follower_period() {
     check_pp_triode_swap(false);
 }

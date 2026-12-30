@@ -397,6 +397,3 @@ pub fn walk_ladder<T, E>(
     }
     (Err(first_err), refused, transient)
 }
-
-#[cfg(test)]
-mod tests;

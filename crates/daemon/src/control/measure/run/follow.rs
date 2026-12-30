@@ -8,6 +8,27 @@ use audivane_protocol::ipc::{EngineState, MeasureContinuity, MeasureState};
 use super::super::continuity::{continuity, continuity_note};
 use super::super::limits::{ARM_TIMEOUT, DRAIN_MARGIN, RELEASE_TIMEOUT, STALL_TIMEOUT};
 
+/// Allow time for pre-existing playback to drain without letting a
+/// changing path extend the wait indefinitely. At most 15 s including
+/// the ordinary arm allowance, within Roomcal's 60 s burst timeout.
+fn arm_budget(job: &MeasureJob) -> Duration {
+    let frames = job.pre_mute_frames.load(Ordering::Relaxed);
+    let seconds = frames as f64 / f64::from(job.graph_rate.max(1));
+    ARM_TIMEOUT + Duration::from_secs_f64(seconds.min(12.0))
+}
+
+/// A follower may still report i64::MIN for a tick after arming. Start
+/// the stall clock then, excluding the whole pre-arm wait.
+fn stalled(last: &mut Option<(Instant, i64)>, now: Instant, pos: i64) -> bool {
+    if let Some((at, previous)) = *last
+        && pos == previous
+    {
+        return now.duration_since(at) > STALL_TIMEOUT;
+    }
+    *last = Some((now, pos));
+    false
+}
+
 impl Run {
     /// Publish the job's progress and timing.
     fn publish(&self, job: &MeasureJob, state: MeasureState) {
@@ -70,7 +91,7 @@ impl Run {
     /// up on one), and the master's mute is back up.
     pub(super) fn follow(&self, job: &Arc<MeasureJob>) -> Result<MeasureState, RunFailure> {
         let posted = Instant::now();
-        let mut last_progress = (Instant::now(), i64::MIN);
+        let mut last_progress = None;
         let mut stall: Option<String> = None;
         // When the injection ended everywhere (or the run began to end).
         let mut fed_at: Option<Instant> = None;
@@ -100,10 +121,10 @@ impl Run {
             let disarmed = ending && job.disarm_unstarted();
             let armed = job.s0().is_some();
             // Claim the pending arm before reporting that nothing played.
-            if !armed && !ending && posted.elapsed() > ARM_TIMEOUT && job.disarm_unstarted() {
+            if !armed && !ending && posted.elapsed() > arm_budget(job) && job.disarm_unstarted() {
                 let message = format!(
-                    "the engine did not arm the measurement within {} s ({:?} on {:?})",
-                    ARM_TIMEOUT.as_secs(),
+                    "the engine did not arm the measurement within {:.2} s ({:?} on {:?})",
+                    arm_budget(job).as_secs_f64(),
                     snap.state,
                     snap.active_sink,
                 );
@@ -126,9 +147,7 @@ impl Run {
                 .map(|d| d.pos.load(Ordering::Relaxed))
                 .min()
                 .unwrap_or(i64::MAX);
-            if pos != last_progress.1 {
-                last_progress = (Instant::now(), pos);
-            } else if armed && !fed && !ending && last_progress.0.elapsed() > STALL_TIMEOUT {
+            if armed && !fed && !ending && stalled(&mut last_progress, Instant::now(), pos) {
                 job.set_fault(MeasureFault::Interrupted);
                 stall = Some(format!(
                     "playback stopped ({:?}: {})",
@@ -286,5 +305,28 @@ impl Run {
             .filter(|(d, _)| !d.finished(disarmed))
             .map(|(_, t)| t.device.clone())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use audivane_protocol::ipc::MeasureChain;
+
+    #[test]
+    fn long_pre_mute_extends_only_the_arm_budget_and_never_without_bound() {
+        let job = MeasureJob::new(MeasureChain::Bypass, true, 1e-5, 72_000, 48_000, vec![])
+            .with_ceiling_dbfs(-40.0);
+        assert_eq!(arm_budget(&job), ARM_TIMEOUT);
+        job.note_pre_mute_frames(192_000);
+        job.note_pre_mute_frames(48_000);
+        assert_eq!(arm_budget(&job), ARM_TIMEOUT + Duration::from_secs(4));
+        let armed = Instant::now() + Duration::from_secs(4);
+        let mut last = None;
+        assert!(!stalled(&mut last, armed, i64::MIN));
+        assert!(!stalled(&mut last, armed + STALL_TIMEOUT, -1));
+        assert!(stalled(&mut last, armed + 3 * STALL_TIMEOUT, -1));
+        job.note_pre_mute_frames(u64::MAX);
+        assert_eq!(arm_budget(&job), Duration::from_secs(15));
     }
 }

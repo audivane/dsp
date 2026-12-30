@@ -1,0 +1,18 @@
+[package]
+name = "audivane-harmonics-wasm"
+description = "The isolated Harmonics stage for the browser: a raw C ABI over a few allowlisted stock systems"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# `cdylib` is the browser module (`--target wasm32-unknown-unknown`, which
+# panics by aborting by default); `rlib` lets the native tests call the same
+# exports. Not in the workspace's default members.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+audivane-dsp-core.workspace = true
+audivane-protocol.workspace = true

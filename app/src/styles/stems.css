@@ -1,0 +1,283 @@
+/* Stems: the header bar, the console of channel strips, the side options
+   and the selected strip's editor. Each strip and the editor take the
+   stem's colour from --stem. */
+
+.stems-view { --stem: var(--accent); }
+
+/* Header bar: model, layout, precision and the status chip on one line. */
+.panel.stems-bar { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 10px 22px; padding: 10px 14px; }
+.stems-bar-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.stems-bar-k { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .07em; }
+.stems-bar-k[title] { cursor: help; }
+.stems-bar .preset.page.stems-model .preset-btn { max-width: 300px; }
+.stems-bar .stems-about { flex-basis: 100%; margin: 2px 0 0; max-width: 80ch; }
+.stems-bar-group.model { flex-wrap: wrap; }
+.stems-fixed { color: var(--fg); padding: 0 6px; }
+.stem-warn-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); cursor: help; flex: none; }
+.stems-help { font-size: 12.5px; }
+
+.stems-chip {
+  display: inline-flex; align-items: center; gap: 0; height: 30px; padding: 0 4px 0 10px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--panel-2); font-size: 12.5px; cursor: default; white-space: nowrap;
+}
+.stems-chip-led { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); margin-right: 8px; flex: none; }
+.stems-chip-state { font-weight: 600; padding-right: 8px; }
+.stems-chip-part { color: var(--muted); padding: 0 8px; border-left: 1px solid var(--line); font-family: var(--mono); font-size: 11.5px; }
+.stems-chip-part.warn { color: var(--warn); }
+.stems-chip.ok { border-color: color-mix(in srgb, var(--ok) 45%, var(--line)); background: var(--ok-soft); }
+.stems-chip.ok .stems-chip-led { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 25%, transparent); animation: stems-pulse 2.4s ease-in-out infinite; }
+.stems-chip.busy .stems-chip-led, .stems-chip.warn .stems-chip-led { background: var(--warn); }
+.stems-chip.warn { border-color: var(--warn); background: var(--warn-soft); }
+.stems-chip.bad { border-color: var(--bad); background: var(--bad-soft); }
+.stems-chip.bad .stems-chip-led { background: var(--bad); }
+.stems-chip.idle .stems-chip-led { background: var(--muted); }
+@keyframes stems-pulse { 50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--ok) 0%, transparent); } }
+@media (prefers-reduced-motion: reduce) { .stems-chip.ok .stems-chip-led { animation: none; } }
+
+/* The console: strips across the width, the side options at the right. */
+.stems-console { display: block; }
+.panel.stems-strips {
+  display: grid; grid-template-columns: repeat(var(--strips), minmax(104px, 1fr)); gap: 8px; padding: 10px;
+}
+@media (max-width: 1100px) {
+  .panel.stems-strips { grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); }
+}
+
+.strip {
+  --soft: color-mix(in srgb, var(--stem) 12%, transparent);
+  position: relative; display: flex; flex-direction: column; align-items: stretch; gap: 10px; min-width: 0;
+  padding: 12px 10px 10px; border-radius: 10px; border: 1px solid var(--line);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--stem) 9%, transparent), transparent 42%), var(--panel-2);
+  transition: border-color .12s, box-shadow .12s;
+}
+.strip::before { content: ""; position: absolute; left: 10px; right: 10px; top: -1px; height: 3px; border-radius: 0 0 3px 3px; background: var(--stem); }
+.strip.selectable { cursor: pointer; }
+.strip.selectable:hover { border-color: color-mix(in srgb, var(--stem) 45%, var(--line)); }
+.strip.selected { border-color: var(--stem); box-shadow: 0 0 0 1px var(--stem), 0 10px 26px -14px var(--stem); }
+.strip.residual { background: repeating-linear-gradient(135deg, transparent 0 7px, color-mix(in srgb, var(--fg) 2.5%, transparent) 7px 8px), var(--panel-2); }
+
+.strip-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--stem); flex: none; box-shadow: 0 0 8px color-mix(in srgb, var(--stem) 55%, transparent); }
+.strip-name { font-weight: 600; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.strip-name[title] { cursor: help; text-decoration: underline dotted var(--line-strong); text-underline-offset: 3px; }
+.strip-tag { margin-left: auto; font-size: 9.5px; text-transform: uppercase; letter-spacing: .06em; padding: 1px 5px; border-radius: 4px; color: var(--stem); border: 1px solid color-mix(in srgb, var(--stem) 50%, transparent); }
+.strip-tag.warn { color: var(--faint); border-color: var(--line); }
+
+.strip-note { margin: 0; padding: 4px 2px; color: var(--faint); font-size: 11.5px; line-height: 1.4; }
+
+.strip-body { display: flex; justify-content: center; align-items: stretch; gap: 8px; height: 230px; padding: 4px 0; }
+
+/* The fader: scale, groove, the fill from 0 dB and the cap. */
+.fader { display: flex; gap: 6px; height: 100%; }
+.fader-scale { position: relative; width: 22px; font-family: var(--mono); font-size: 9.5px; color: var(--faint); }
+.fader-scale span { position: absolute; right: 0; transform: translateY(-50%); }
+.fader-scale span.zero { color: var(--muted); }
+.fader-track { position: relative; width: 30px; height: 100%; cursor: ns-resize; touch-action: none; outline: none; border-radius: 6px; }
+.fader-track:focus-visible { box-shadow: 0 0 0 1.5px var(--fg); }
+.fader-track[aria-disabled="true"] { cursor: default; }
+.fader-groove { position: absolute; left: 50%; top: 0; bottom: 0; width: 4px; margin-left: -2px; border-radius: 2px; background: color-mix(in srgb, var(--fg) 12%, transparent); }
+.fader-fill { position: absolute; left: 50%; width: 4px; margin-left: -2px; border-radius: 2px; background: var(--stem); opacity: .8; }
+.fader-zero { position: absolute; left: 4px; right: 4px; height: 1px; background: var(--line-strong); }
+.fader-cap {
+  position: absolute; left: 1px; right: 1px; height: 18px; margin-top: -9px; border-radius: 4px; cursor: grab;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--fg) 92%, var(--stem)), color-mix(in srgb, var(--fg) 70%, var(--bg)));
+  box-shadow: 0 2px 6px rgba(0, 0, 0, .35), inset 0 -1px 0 rgba(0, 0, 0, .25);
+}
+.fader-cap::after { content: ""; position: absolute; left: 4px; right: 4px; top: 50%; height: 2px; margin-top: -1px; border-radius: 1px; background: var(--stem); }
+.fader-track:active .fader-cap { cursor: grabbing; }
+.strip.muted .fader-fill, .strip.muted .fader-cap::after { background: var(--faint); }
+
+/* The level meter beside the fader. */
+.strip-meter { display: flex; gap: 4px; height: 100%; }
+.strip-meter-track {
+  position: relative; width: 8px; height: 100%; border-radius: 3px; overflow: hidden;
+  background: linear-gradient(0deg, color-mix(in srgb, var(--stem) 85%, transparent) 0 70%, color-mix(in srgb, var(--stem) 55%, var(--warn)) 82%, var(--bad) 96%);
+}
+.strip-meter-fill { position: absolute; inset: 0; background: color-mix(in srgb, var(--fg) 9%, var(--bg)); transform-origin: top; transform: scaleY(1); }
+.strip-meter-peak { position: absolute; left: 0; right: 0; height: 2px; bottom: 0; background: var(--fg); opacity: 0; }
+.strip-meter-peak.hot { background: var(--bad); }
+.strip-meter-scale { position: relative; width: 18px; font-family: var(--mono); font-size: 9px; color: var(--faint); }
+.strip-meter-scale span { position: absolute; left: 0; transform: translateY(-50%); }
+
+.strip-readout {
+  align-self: center; min-width: 76px; height: 24px; padding: 0 8px; border-radius: 6px; text-align: center;
+  font-family: var(--mono); font-size: 12px; color: var(--fg); background: color-mix(in srgb, var(--bg) 60%, transparent); border: 1px solid var(--line);
+}
+.strip-readout.muted { color: var(--bad); }
+.strip-readout.editing { width: 76px; outline: none; border-color: var(--stem); }
+
+.strip-btns { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.strip-btn {
+  height: 28px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel-2); color: var(--muted);
+  font-weight: 650; font-size: 12px; letter-spacing: .04em;
+}
+.strip-btn:hover:not(:disabled) { border-color: var(--line-strong); color: var(--fg); }
+.strip-btn.mute[aria-pressed="true"] { background: var(--bad); border-color: var(--bad); color: #fff; }
+.strip-btn.solo[aria-pressed="true"] { background: var(--warn); border-color: var(--warn); color: #1a1408; }
+.strip-btn.ghost { border-style: dashed; opacity: .35; background: transparent; }
+.strip.muted .strip-meter, .strip.muted .strip-chips { opacity: .5; }
+
+
+/* The selected strip's editor. */
+.panel.stem-editor { gap: 14px; }
+
+.stem-tab-grid { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 16px 32px; align-items: start; }
+@media (max-width: 860px) { .stem-tab-grid { grid-template-columns: minmax(0, 1fr); } }
+.stem-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px 28px; align-content: start; }
+.stem-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.stem-field-k { color: var(--muted); font-size: 12px; }
+.stem-field-k[title] { cursor: help; text-decoration: underline dotted var(--line-strong); text-underline-offset: 3px; width: fit-content; }
+.stem-field-v { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-height: 32px; }
+.stem-field-v .vslider { flex: 1; min-width: 0; }
+.stem-field-v .vslider input[type="range"] { width: 100%; min-width: 120px; }
+.stem-field-actions { display: flex; align-items: flex-end; }
+.stem-inline { display: inline-flex; align-items: center; gap: 4px; }
+
+.stem-stereo-field { width: 240px; height: auto; display: block; }
+.stem-stereo-field .arc { fill: none; stroke: var(--line-strong); stroke-width: 1.2; }
+.stem-stereo-field .arc.faint { stroke: var(--grid-strong); stroke-dasharray: 3 4; }
+.stem-stereo-field .wedge { fill: color-mix(in srgb, var(--stem) 30%, transparent); stroke: var(--stem); stroke-width: 1.5; stroke-linejoin: round; transition: d .12s; }
+.stem-stereo-field .pan { stroke: var(--fg); stroke-width: 1.5; stroke-linecap: round; }
+.stem-stereo-field text { fill: var(--faint); font-family: var(--mono); font-size: 11px; }
+.stem-stereo-field text.xf { fill: var(--stem); }
+
+.stem-eq-tab { display: flex; flex-direction: column; gap: 12px; }
+.stem-eq-wrap .graph-stage { height: 280px; }
+.stem-eq-wrap .off-banner { top: 50%; transform: translate(-50%, -50%); }
+
+.stem-tab-grid.dyn { grid-template-columns: auto minmax(0, 1fr); }
+.stem-dyn-visual { display: flex; flex-direction: column; gap: 12px; width: 240px; }
+.stem-transfer { width: 100%; height: auto; aspect-ratio: 1; border-radius: 10px; border: 1px solid var(--line); background: var(--graph-bg); }
+.stem-transfer .grid line { stroke: var(--grid); }
+.stem-transfer .unity { stroke: var(--grid-strong); stroke-dasharray: 3 4; }
+.stem-transfer .thr { stroke: color-mix(in srgb, var(--stem) 55%, transparent); stroke-dasharray: 2 3; }
+.stem-transfer .curve { fill: none; stroke: var(--stem); stroke-width: 2.2; stroke-linejoin: round; }
+.stem-transfer.off .curve { stroke: var(--faint); }
+.stem-transfer text { fill: var(--faint); font-family: var(--mono); font-size: 9px; }
+.stem-gr-meter { display: flex; flex-direction: column; gap: 4px; }
+.stem-gr-head { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+.stem-gr-head .mono { color: var(--warn); font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.stem-gr-track { position: relative; height: 10px; border-radius: 3px; background: color-mix(in srgb, var(--fg) 8%, transparent); overflow: hidden; }
+.stem-gr-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: linear-gradient(90deg, var(--warn), color-mix(in srgb, var(--warn) 60%, var(--bad))); }
+.stem-gr-scale { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 9.5px; color: var(--faint); }
+.stem-nums { display: flex; flex-wrap: wrap; gap: 12px 18px; grid-column: 1 / -1; }
+.stem-num { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--muted); }
+.stem-num .num-input { width: 72px; }
+.stem-field-v .vslider-track { flex: 1 1 auto; min-width: 0; max-width: 520px; }
+.stem-field.wide { grid-column: 1 / -1; }
+
+/* Strip header: a button that opens the stem in the editor below. */
+.strip-head {
+  display: flex; align-items: center; gap: 7px; min-width: 0; width: 100%; height: 30px; margin: -4px 0 0; padding: 0 8px;
+  border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--fg); text-align: left;
+}
+button.strip-head { cursor: pointer; }
+button.strip-head:hover:not(:disabled) { background: var(--soft); border-color: color-mix(in srgb, var(--stem) 40%, transparent); }
+button.strip-head[aria-pressed="true"] { background: var(--soft); }
+button.strip-head:focus-visible { outline: 1.5px solid var(--stem); outline-offset: 1px; }
+
+/* Section buttons: Stereo, EQ, Dyn. The dot says on or off; the chevron opens the editor. */
+.strip-chip {
+  display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 6px 0 8px; border-radius: 7px; min-width: 0; cursor: pointer;
+  border: 1px solid var(--line-strong); background: color-mix(in srgb, var(--raised) 55%, transparent); color: var(--muted); font-size: 12px; text-align: left;
+  box-shadow: 0 1px 0 color-mix(in srgb, var(--fg) 5%, transparent);
+  transition: border-color .12s, background-color .12s, color .12s;
+}
+.strip-chip:hover:not(:disabled) { color: var(--fg); border-color: var(--stem); background: var(--soft); }
+.strip-chip:active:not(:disabled) { transform: translateY(.5px); }
+.strip-chip:focus-visible { outline: 1.5px solid var(--stem); outline-offset: 1px; }
+.strip-chip-led { width: 7px; height: 7px; border-radius: 50%; flex: none; background: transparent; box-shadow: inset 0 0 0 1.5px var(--faint); }
+.strip-chip.on .strip-chip-led { background: var(--stem); box-shadow: 0 0 6px color-mix(in srgb, var(--stem) 70%, transparent); }
+.strip-chip-i { width: 15px; height: 15px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.strip-chip-k { font-weight: 600; flex: none; }
+.strip-chip-v { font-family: var(--mono); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: auto; color: var(--faint); }
+.strip-chip-go { width: 13px; height: 13px; flex: none; stroke: currentColor; fill: none; stroke-width: 2; opacity: .5; }
+.strip-chip:hover:not(:disabled) .strip-chip-go { opacity: 1; color: var(--stem); }
+.strip-chip.on { color: var(--fg); }
+.strip-chip.on .strip-chip-i { color: var(--stem); }
+.strip-chip.on .strip-chip-v { color: var(--fg); }
+.strip-chip[aria-current="true"] { border-color: var(--stem); background: color-mix(in srgb, var(--stem) 20%, transparent); color: var(--fg); }
+.strip-chip[aria-current="true"] .strip-chip-go { opacity: 1; color: var(--stem); }
+.strip-chip:disabled { cursor: default; opacity: .6; }
+
+/* Clear solo and Reset mix in the header bar. */
+.stems-actions { gap: 6px; padding-right: 4px; }
+
+/* Editor head: the stem's name, then its sections as tabs on the panel's top edge. */
+.stem-editor-head { display: flex; align-items: flex-end; gap: 18px; flex-wrap: wrap; margin: -14px -14px 0; padding: 0 14px; border-bottom: 1px solid var(--line); }
+.stem-editor-title { display: flex; align-items: center; gap: 8px; height: 44px; }
+.stem-editor-head h2 { font-size: 14px; margin: 0; }
+.stem-tabs { display: flex; gap: 2px; align-self: flex-end; }
+.stem-tab {
+  position: relative; display: inline-flex; align-items: center; gap: 7px; height: 38px; padding: 0 14px; margin-bottom: -1px;
+  border: 1px solid transparent; border-bottom: 0; border-radius: 8px 8px 0 0; background: transparent; color: var(--muted); font-weight: 500; cursor: pointer;
+}
+.stem-tab:hover { color: var(--fg); background: color-mix(in srgb, var(--fg) 4%, transparent); }
+.stem-tab[aria-selected="true"] { color: var(--fg); background: var(--panel); border-color: var(--line); }
+.stem-tab[aria-selected="true"]::after { content: ""; position: absolute; left: 10px; right: 10px; top: -1px; height: 2px; border-radius: 0 0 2px 2px; background: var(--stem); }
+.stem-tab:focus-visible { outline: 1.5px solid var(--stem); outline-offset: -2px; }
+.stem-tab-i { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.stem-tab[aria-selected="true"] .stem-tab-i { color: var(--stem); }
+.stem-tab-led { width: 7px; height: 7px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--faint); }
+.stem-tab.on .stem-tab-led { background: var(--stem); box-shadow: 0 0 6px var(--stem); }
+.stem-tab-sum { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+.strip-chips { display: flex; flex-direction: column; gap: 5px; min-height: 94px; }
+
+.strip-btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: 0; padding: 0 6px; letter-spacing: 0; font-weight: 600; }
+.strip-btn svg.strip-btn-i { width: 14px; height: 14px; }
+.strip-btn.solo[aria-pressed="true"] .strip-btn-i, .strip-btn.mute[aria-pressed="true"] .strip-btn-i { stroke-width: 2; }
+.stems-clear-solo { border-color: var(--warn); color: var(--fg); background: var(--warn-soft); }
+.stems-clear-solo svg.i { width: 14px; height: 14px; }
+
+/* The editor's tabs scroll sideways in their own row, faded where more are
+   (StemEditor.tsx), so the page never widens. */
+.app:is(.compact, .medium) .stem-editor-head { flex-wrap: nowrap; flex-direction: column; align-items: stretch; gap: 0; }
+.app:is(.compact, .medium) .stem-editor-title { height: 40px; }
+.app:is(.compact, .medium) .stem-tabs {
+  align-self: stretch; min-width: 0; margin-bottom: -1px; padding-top: 1px;
+  overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scrollbar-width: none;
+}
+.app:is(.compact, .medium) .stem-tabs::-webkit-scrollbar { display: none; }
+.app:is(.compact, .medium) .stem-tab { flex: none; margin-bottom: 0; white-space: nowrap; }
+.app:is(.compact, .medium) .stem-tabs.more-r { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 40px), transparent); mask-image: linear-gradient(90deg, #000 calc(100% - 40px), transparent); }
+.app:is(.compact, .medium) .stem-tabs.more-l { -webkit-mask-image: linear-gradient(90deg, transparent, #000 40px); mask-image: linear-gradient(90deg, transparent, #000 40px); }
+.app:is(.compact, .medium) .stem-tabs.more-l.more-r { -webkit-mask-image: linear-gradient(90deg, transparent, #000 40px, #000 calc(100% - 40px), transparent); mask-image: linear-gradient(90deg, transparent, #000 40px, #000 calc(100% - 40px), transparent); }
+/* Two strips to a row on a phone. */
+.app.compact .panel.stems-strips { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 8px; }
+.app.compact .strip { padding-left: 8px; padding-right: 8px; }
+.app.compact .strip-readout { min-width: 0; max-width: 100%; }
+.app:is(.compact, .medium) .stem-fields { grid-template-columns: minmax(0, 1fr); }
+.app:is(.compact, .medium) .stem-stereo-field, .app:is(.compact, .medium) .stem-dyn-visual { max-width: 100%; }
+.app:is(.compact, .medium) .stem-tab-grid.dyn { grid-template-columns: minmax(0, 1fr); }
+.app:is(.compact, .medium) .stem-dyn-visual { width: min(240px, 100%); }
+.app:is(.compact, .medium) .stems-chip { max-width: 100%; overflow: hidden; }
+.app:is(.compact, .medium) .stems-chip .why-tip.open { white-space: pre-line; }
+.app:is(.compact, .medium) .stem-eq-wrap .graph-stage { height: clamp(200px, 40svh, 280px); }
+.app:is(.compact, .medium) .stem-eq-wrap .graph-stage canvas { touch-action: pan-y pinch-zoom; -webkit-touch-callout: none; }
+.app:is(.compact, .medium) .stem-eq-wrap .off-banner .hint-coarse { display: none; }
+@media (pointer: coarse) {
+  .app:is(.compact, .medium) .stem-eq-wrap .off-banner .hint-fine { display: none; }
+  .app:is(.compact, .medium) .stem-eq-wrap .off-banner .hint-coarse { display: inline; }
+  /* A 44 px wide fader for a finger. The cap keeps the vertical drag; the
+     rest of the track lets the page scroll (StemStrip.tsx ignores a press
+     away from the cap). */
+  .app:is(.compact, .medium) .fader-track { width: 44px; }
+  .app:is(.compact, .medium) .stem-tab { height: 44px; }
+}
+/* Any touch screen, a laptop's too: StemStrip.tsx ignores a finger away from
+   the cap whatever the main pointer is, so the track must scroll there. */
+@media (any-pointer: coarse) {
+  .app:is(.compact, .medium) .fader-track { touch-action: pan-y; }
+  .app:is(.compact, .medium) .fader-cap { touch-action: none; }
+  .app:is(.compact, .medium) .fader-cap::before { content: ""; position: absolute; inset: -14px 0; }
+}
+
+.browser-stems { --strips: 6; }
+.browser-stems .stems-bar .btn { margin-left: auto; }
+.browser-stems .strip-btn { height: 36px; }
+@media (max-width: 1100px) {
+  .browser-stems .panel.stems-strips { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .browser-stems .strip-body { height: 160px; }
+}
+@media (max-width: 1220px) {
+  .browser-stems .strip-btn-i { display: none; }
+}

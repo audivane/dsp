@@ -11,7 +11,10 @@
 //!
 //! Run with `--help` for the commands and flags.
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "shared signal helpers; this example uses only music"
+)]
 #[path = "../../../test-support/callback_signal.rs"]
 mod callback_signal;
 
@@ -144,7 +147,7 @@ whole callback, the circuit stage and the Class AB lanes (zero where no
 stereo Class AB chassis runs at the floor rate), in ns and periods, with
 service overruns, schedule misses, worker timeouts and inline callbacks, and
 per-lane counters. Callbacks before the warm-up and a short last callback
-are excluded from the statistics. Run under a CPU reservation (heavy --solo).
+are excluded from the statistics. Run under an exclusive CPU reservation (rigpace exclusive --).
 
 Defaults: --rate 48000 --channels 2 --thread worker --pacing paced.
 

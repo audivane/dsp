@@ -26,12 +26,14 @@ fn round_trip_is_versioned_and_atomic() {
     let store = ConfigStore::new(dir.join("config.json"));
     let mut cfg = valid();
     cfg.quantum = 512;
+    cfg.alsa_periods = 2;
     cfg.dsp_enabled = false;
     store.save(&cfg).unwrap();
     let text = fs::read_to_string(store.path()).unwrap();
     let value: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(value["version"], CONFIG_VERSION);
     assert_eq!(value["config"]["device"], "hw:0,0");
+    assert_eq!(value["config"]["alsa_periods"], 2);
     let loaded = store.load();
     assert!(loaded.warning.is_none(), "{:?}", loaded.warning);
     assert_eq!(loaded.config, cfg);
@@ -105,6 +107,26 @@ fn bare_config_is_accepted_and_unknown_fields_ignored() {
     assert_eq!(loaded.config.device, "hw:1,2");
     assert_eq!(loaded.config.quantum, 256);
     assert!(loaded.warning.is_none());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn saved_enabled_stems_loads_even_without_a_model_installed() {
+    let dir = temp_dir("enabled-stems");
+    let path = dir.join("config.json");
+    fs::write(
+        &path,
+        r#"{"device":"hw:1,2","stems":{"enabled":true,"model":"four-0123456789ab"}}"#,
+    )
+    .unwrap();
+    let loaded = ConfigStore::new(&path).load();
+    assert!(loaded.warning.is_none());
+    assert!(loaded.config.stems.enabled);
+    assert_eq!(
+        loaded.config.stems.model.as_deref(),
+        Some("four-0123456789ab")
+    );
+    validate(&loaded.config).unwrap();
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -328,7 +350,49 @@ fn missing_file_yields_defaults_with_a_device() {
     let loaded = store.load();
     assert!(loaded.warning.is_none(), "{:?}", loaded.warning);
     assert_eq!(loaded.config.device, expected_fixture_device());
+    assert_eq!(
+        (loaded.config.quantum, loaded.config.alsa_periods),
+        (256, 3)
+    );
     fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn legacy_buffer_settings_survive_load_and_resave() {
+    let dir = temp_dir("legacy-buffer");
+    let store = store_with_fixture_device(dir.join("config.json"));
+    for quantum in [None, Some(512_u32)] {
+        let mut saved =
+            serde_json::json!({"version": CONFIG_VERSION, "config": {"device": FIXTURE_DEVICE}});
+        if let Some(q) = quantum {
+            saved["config"]["quantum"] = q.into();
+        }
+        fs::write(store.path(), saved.to_string()).unwrap();
+        let loaded = store.load();
+        assert!(loaded.warning.is_none(), "{:?}", loaded.warning);
+        assert_eq!(loaded.config.quantum, quantum.unwrap_or(1024));
+        assert_eq!(loaded.config.alsa_periods, 3);
+        store.save(&loaded.config).unwrap();
+        assert_eq!(store.load().config, loaded.config);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn invalid_saved_period_count_is_rejected() {
+    let dir = temp_dir("invalid-period-count");
+    let store = store_with_fixture_device(dir.join("config.json"));
+    for periods in [0, 1, 4, u32::MAX] {
+        let mut cfg = valid();
+        cfg.alsa_periods = periods;
+        assert!(validate(&cfg).unwrap_err().contains("alsa_periods"));
+        let saved = serde_json::json!({"version": CONFIG_VERSION, "config": cfg});
+        fs::write(store.path(), saved.to_string()).unwrap();
+        let loaded = store.load();
+        assert!(loaded.warning.unwrap().contains("alsa_periods"));
+        assert_eq!(loaded.config.alsa_periods, 3);
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 /// Old volume modes become a software knob at the level they were heard
@@ -721,5 +785,200 @@ fn malformed_limit_preserves_a_parked_chain_over_the_playing_budget() {
     assert!(loaded.warning.unwrap().contains("follower at 768000 Hz"));
     assert_eq!(loaded.config, cfg);
     assert_eq!(store.load().config, cfg);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_saved_custom_circuit_plays_when_admitted_and_is_skipped_when_refused() {
+    use crate::harmonics_test_wiring::{
+        REFUSED_DECK_REASON, custom_circuit_config, refused_circuit_config,
+    };
+    use serde_json::json;
+
+    let dir = temp_dir("custom-circuit");
+    let store = ConfigStore::new(dir.join("config.json"));
+    let saved = |harmonics: serde_json::Value| {
+        let saved = json!({"version": 1, "config": {
+            "device": FIXTURE_DEVICE, "quantum": 256, "chain": {"harmonics": harmonics},
+        }});
+        fs::write(store.path(), saved.to_string()).unwrap();
+        capture_warnings(|| store.load())
+    };
+    // An admitted deck restores.
+    let (loaded, warnings) = saved(json!(custom_circuit_config()));
+    assert!(loaded.warning.is_none(), "{:?}", loaded.warning);
+    assert!(loaded.config.chain.harmonics.is_some(), "{warnings:?}");
+    // A refused deck, or another version, is skipped and logged; the rest
+    // of the config loads.
+    let mut invalid = json!(custom_circuit_config());
+    invalid["devices"][1]["circuit"]["model"]["version"] = json!(9);
+    for (harmonics, why) in [
+        (json!(refused_circuit_config()), REFUSED_DECK_REASON),
+        (invalid, "version 9"),
+    ] {
+        let (loaded, warnings) = saved(harmonics);
+        assert!(loaded.warning.is_none(), "{:?}", loaded.warning);
+        assert_eq!(loaded.config.quantum, 256);
+        assert!(loaded.config.chain.harmonics.is_none());
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.starts_with("/chain: skipping Harmonics") && w.contains(why)),
+            "{warnings:?}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_unreadable_calibration_drops_and_clears_the_stale_chain_b_copy() {
+    use audivane_protocol::ConvolutionConfig;
+    use audivane_protocol::ipc::{AbConfig, CalibrationConfig};
+
+    let dir = temp_dir("unreadable-calibration");
+    let store = ConfigStore::new(dir.join("config.json"));
+    let ir = write_test_ir(&dir);
+    let item = ConvolutionConfig {
+        name: None,
+        enabled: true,
+        ir_path: ir.clone(),
+        gain_db: 0.0,
+        matrix: None,
+        calibration: true,
+        ir_lead: Some(audivane_protocol::CalibrationIrLead {
+            frames: 0,
+            rate: 48_000,
+        }),
+    };
+    let mut cfg = valid();
+    cfg.chain.convolution = vec![item.clone()];
+    cfg.calibration = Some(CalibrationConfig {
+        path: dir.join("bundle.json"),
+        label: "Room".into(),
+        design_rate_hz: 48_000,
+        enabled: true,
+        notes: None,
+        master: Some(item.clone()),
+        master_manifest_gain_db: None,
+        followers: Vec::new(),
+    });
+    let mut ab = AbConfig::new(AbB::Patch(serde_json::json!({})));
+    // The stale copy: chain B still holding the calibration's item.
+    ab.chain_b.convolution = vec![item];
+    cfg.ab = Some(ab);
+    store.save(&cfg).unwrap();
+    fs::remove_file(&ir).unwrap();
+
+    let loaded = store.load();
+    let cfg = loaded.config;
+    assert!(cfg.calibration.is_none());
+    let warning = loaded.warning.unwrap_or_default();
+    assert!(
+        warning.contains("room calibration") && warning.contains("is not loaded"),
+        "{warning}"
+    );
+    assert!(
+        cfg.chain.convolution.iter().all(|c| !c.calibration),
+        "{:?}",
+        cfg.chain.convolution
+    );
+    let ab = cfg.ab.as_ref().expect("A/B itself survives");
+    assert!(
+        ab.chain_b.convolution.iter().all(|c| !c.calibration),
+        "chain B kept a stale calibration copy: {:?}",
+        ab.chain_b.convolution
+    );
+    validate(&cfg).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_unreadable_calibration_b_drops_and_clears_chain_b() {
+    use audivane_protocol::ConvolutionConfig;
+    use audivane_protocol::ipc::{AbCalibration, AbConfig};
+
+    let dir = temp_dir("unreadable-calibration-b");
+    let store = ConfigStore::new(dir.join("config.json"));
+    let ir = write_test_ir(&dir);
+    let item = ConvolutionConfig {
+        name: None,
+        enabled: true,
+        ir_path: ir.clone(),
+        gain_db: -2.0,
+        matrix: None,
+        calibration: true,
+        ir_lead: Some(audivane_protocol::CalibrationIrLead {
+            frames: 0,
+            rate: 48_000,
+        }),
+    };
+    let mut cfg = valid();
+    let mut ab = AbConfig::new(AbB::Patch(serde_json::json!({})));
+    ab.chain_b.convolution = vec![item.clone()];
+    ab.calibration_b = Some(AbCalibration {
+        path: Some(dir.join("bundle.json")),
+        label: Some("Room B".into()),
+        master: Some(item),
+    });
+    cfg.ab = Some(ab);
+    store.save(&cfg).unwrap();
+    fs::remove_file(&ir).unwrap();
+
+    let loaded = store.load();
+    let cfg = loaded.config;
+    let warning = loaded.warning.unwrap_or_default();
+    assert!(
+        warning.contains("side B room calibration") && warning.contains("is not loaded"),
+        "{warning}"
+    );
+    let ab = cfg.ab.as_ref().expect("A/B itself survives");
+    assert!(ab.calibration_b.is_none());
+    assert!(
+        ab.chain_b.convolution.iter().all(|c| !c.calibration),
+        "chain B kept a stale calibration copy: {:?}",
+        ab.chain_b.convolution
+    );
+    validate(&cfg).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restore_never_enables_expert_without_machine_opt_in() {
+    let dir = temp_dir("expert-restore");
+    let store = ConfigStore::new(dir.join("config.json"));
+    let mut cfg = valid();
+    cfg.chain.harmonics = Some(crate::harmonics_test_wiring::expert_circuit_config());
+    cfg.quantum = 256;
+    store.save(&cfg).unwrap();
+    let loaded = store.load();
+    assert_eq!(loaded.config.quantum, 256);
+    assert!(!loaded.config.chain.harmonics.unwrap().enabled);
+    assert!(loaded.warning.unwrap().contains("custom_circuit_expert"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn retired_dc_block_is_written_out_once() {
+    use serde_json::json;
+    let dir = temp_dir("retired-dc-block");
+    let store = ConfigStore::new(dir.join("config.json"));
+    let saved = json!({
+        "version": CONFIG_VERSION,
+        "config": {
+            "device": FIXTURE_DEVICE,
+            "chain": {"dc_block": {"enabled": true}},
+            "ab": {"b": {"patch": {"dc_block": null, "crossfeed": {"width": 0.8}}}}
+        }
+    });
+    fs::write(store.path(), saved.to_string()).unwrap();
+    let loaded = store.load();
+    assert!(loaded.warning.is_none(), "{:?}", loaded.warning);
+    assert_eq!(
+        loaded.config.ab.unwrap().chain_b.crossfeed.unwrap().width,
+        0.8
+    );
+    let rewritten = fs::read_to_string(store.path()).unwrap();
+    assert!(!rewritten.contains("dc_block"));
+    assert!(!parse_migrating(&rewritten).unwrap().2);
     fs::remove_dir_all(dir).unwrap();
 }

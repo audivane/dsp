@@ -224,10 +224,6 @@ fn master_cfg() -> EngineConfig {
 
 const SIZES: [usize; 7] = [256, 1024, 64, 511, 2048, 1, 300];
 
-// --- the ring -------------------------------------------------------------
-
-// --- the position slot and the log ----------------------------------------
-
 #[test]
 fn the_position_slot_is_never_torn() {
     let slot = Arc::new(MasterPositionSlot::default());
@@ -269,8 +265,6 @@ fn the_position_slot_is_never_torn() {
     assert!(seen > 0);
 }
 
-// --- the delay line -------------------------------------------------------
-
 fn interleave(f: impl Fn(u64) -> f32, from: u64, n: usize) -> Vec<f32> {
     (0..n as u64)
         .flat_map(|i| [f(from + i), 0.5 * f(from + i)])
@@ -299,8 +293,6 @@ fn a_restarted_history_plays_silence_then_fades_in_without_stale_audio() {
     assert!(out[300..350].windows(2).all(|w| w[1] >= w[0]));
     assert!(out[350..].iter().all(|&y| y == 0.25));
 }
-
-// --- the per-device slots -------------------------------------------------
 
 #[test]
 fn a_large_group_and_its_floor_arrive_in_one_edit() {
@@ -414,8 +406,6 @@ fn final_removal_retries_without_followers_and_retires_only_with_space() {
     assert!(!rt.is_active() && !rt.has_delay());
     assert!(!host.has_pending_commands());
 }
-
-// --- the processor --------------------------------------------------------
 
 /// Run `blocks` blocks on a rig with the stage (speed changes on the way)
 /// or without, returning every output sample.

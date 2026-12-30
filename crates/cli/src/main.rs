@@ -52,6 +52,7 @@ mod setup;
 mod signal;
 mod upgrade;
 mod wavio;
+mod web;
 
 use anyhow::Result;
 use audivane_protocol::{DitherKind, FilterPhase};
@@ -106,6 +107,9 @@ enum Command {
     Setup(setup::SetupArgs),
     /// Update a packaged install to the latest release (or --version TAG).
     Upgrade(upgrade::UpgradeArgs),
+    /// Pair phones and other computers with the web gateway, list and
+    /// unpair them.
+    Web(web::WebArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -497,5 +501,6 @@ fn run(cli: Cli) -> Result<i32> {
         Command::Service(args) => service::run(args),
         Command::Setup(args) => setup::run(args),
         Command::Upgrade(args) => upgrade::run(args),
+        Command::Web(args) => web::run(args),
     }
 }

@@ -1,0 +1,13 @@
+.in in 100k 0.16
+.out out line 0.5
+V1 rail 0 dc 12
+Rfeed rail t2 58
+Cfeed t2 0 1000u
+Rd t2 d 221
+Rin in g 1k
+Rg g 0 47k
+J1 d g 0 j113_v1
+Cout d ac 10u
+Rsh ac 0 47k
+Rout ac out 150
+.end

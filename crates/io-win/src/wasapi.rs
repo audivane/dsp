@@ -9,7 +9,8 @@ use crate::system::{CmdEvent, Dac, DacError, DacParams, DacSystem, OpenRequest, 
 use audivane_io_core::output_plan::RatioOpen;
 use audivane_io_wasapi::render::{self, RenderThread};
 use audivane_io_wasapi::{
-    Event, TimerResolution, Wake as WWake, WasapiConfig, WasapiError, WasapiOutput, qpc_now_ns,
+    ClockFit, Event, TimerResolution, Wake as WWake, WasapiConfig, WasapiError, WasapiOutput,
+    qpc_now_ns,
 };
 use audivane_protocol::ipc::{DeviceCapabilities, OutputChannels};
 use std::sync::Arc;
@@ -47,8 +48,9 @@ impl DacError for WasapiError {
     }
 }
 
-/// An open WASAPI stream ([`Dac`]); lives on the audio thread.
-pub struct WasapiDac(WasapiOutput);
+/// An open WASAPI stream ([`Dac`]) and the coherent fit of its clock
+/// followers sync to; lives on the audio thread.
+pub struct WasapiDac(WasapiOutput, ClockFit);
 
 impl Dac for WasapiDac {
     type Error = WasapiError;
@@ -89,10 +91,18 @@ impl Dac for WasapiDac {
 
     #[inline]
     fn reading(&mut self) -> Result<Reading, WasapiError> {
+        let settled = self.0.tracker().position_stable();
         let r = self.0.wakeup_reading()?;
+        // The fit starts again at every gap in the position (a start, a
+        // reset, an underrun) and at a step it finds itself, not at a
+        // resync of the queue's lead. Followers wait while it is young: a
+        // reading's own time can sit a packet's worth off the clock.
+        let sync_qpc_ns = self.1.sync_time(settled, r.position, r.qpc_ns);
         Ok(Reading {
+            clock_gap: !self.1.ready(),
             delay_frames: r.delay_frames,
             qpc_ns: r.qpc_ns,
+            sync_qpc_ns,
         })
     }
 
@@ -120,7 +130,13 @@ impl Dac for WasapiDac {
 }
 
 /// MMCSS, COM and the fine timer for the process while audio runs.
-pub struct AudioThread(#[allow(dead_code)] Option<RenderThread>);
+pub struct AudioThread(
+    #[allow(
+        dead_code,
+        reason = "held so the MMCSS, COM and timer setup lives as long as the audio thread"
+    )]
+    Option<RenderThread>,
+);
 
 impl DacSystem for WasapiSystem {
     type Error = WasapiError;
@@ -211,7 +227,10 @@ impl DacSystem for WasapiSystem {
             &req.formats,
             req.caps.as_ref(),
         )
-        .map(|(out, ro)| (WasapiDac(out), ro))
+        .map(|(out, ro)| {
+            let fit = ClockFit::new(out.params().rate);
+            (WasapiDac(out, fit), ro)
+        })
     }
 
     fn probe(device: &str, min_channels: u32, rates: &[u32]) -> Result<DeviceCapabilities, String> {

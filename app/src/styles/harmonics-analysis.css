@@ -1,17 +1,12 @@
 /* Harmonics: distortion spectrum and the layer explainers. */
 .harm-spectrum { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 8px; min-width: 0; }
+.spectrum-options { display: inline-flex; align-items: center; gap: 6px; }
 .harm-spectrum-controls { display: flex; flex-wrap: wrap; gap: 6px 20px; }
 .harm-spectrum-controls .row { gap: 8px; flex-wrap: wrap; }
 /* Room for the widest "plays 10.002 kHz". */
 .harm-spectrum-controls .harm-plays { display: inline-block; min-width: 16ch; }
 .harm-spectrum-plot { height: 380px; }
 .harm-swatch { display: inline-block; width: 10px; height: 3px; border-radius: 2px; margin-right: 6px; vertical-align: middle; }
-.harm-explain { display: flex; flex-direction: column; gap: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
-.harm-explain > summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
-.harm-explain-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px 16px; align-items: start; }
-.harm-explain-grid > div { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.harm-explain .stage-note { margin: 0; }
-.harm-explain .mp-line { fill: none; stroke-width: 1.8; stroke-linejoin: round; }
 .zoom-limit-input {
   position: absolute; z-index: 2; height: 22px; padding: 0 5px; font: 500 11.5px var(--mono);
   color: var(--fg); background: var(--graph-bg); border: 1px solid var(--accent); border-radius: 4px; text-align: right;
@@ -228,3 +223,48 @@ select.plain, select.chip, .chip select, .spec-smooth select, .ov-line select, t
 /* A select inside a chip sits on the chip's own box: only the arrow, no box of its own. */
 .chip select { background-color: transparent; background-position: right 7px center, right 2px center; padding-right: 16px; }
 select.chip { padding-right: 24px; }
+
+/* Compact and medium (`HarmonicsPageLayout.tsx NarrowGraph`, rendered only below 901 px). */
+.harm-narrow-graph { display: flex; flex-direction: column; gap: 10px; }
+.harm-narrow-pick { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.harm-narrow-pick .k { color: var(--muted); font-size: 12.5px; }
+.harm-narrow-pick select { flex: 1 1 auto; min-width: 0; max-width: 320px; }
+.harm-narrow-body { min-width: 0; }
+.harm-narrow-unit { gap: 10px; flex-wrap: wrap; }
+.harm-narrow-unit .k { color: var(--muted); font-size: 12.5px; width: auto; }
+/* The picker names the graph. */
+.harm-narrow-graph .harm-graph-title { display: none; }
+.harm-narrow-graph .harm-graph-head { flex-wrap: wrap; row-gap: 6px; min-height: 0; }
+.harm-narrow-graph .harm-graph-head > .spacer:last-child { display: none; }
+.harm-narrow-graph :is(.harm-live-spectrum, .harm-live-history, .harm-spectrum, .harm-plot-section) { display: flex; flex-direction: column; gap: 8px; margin: 0; }
+.harm-narrow-graph :is(.harm-live-spectrum, .harm-live-history, .harm-spectrum, .harm-plot-section) > .notice { order: -1; }
+.harm-narrow-graph :is(.harm-live-spectrum, .harm-live-history, .harm-spectrum, .harm-plot-section) > .harm-graph-head { order: 2; }
+.harm-narrow-graph :is(.harm-live-spectrum, .harm-spectrum) > :is(.harm-graph-controls, .harm-spectrum-controls) { order: 3; }
+.harm-narrow-graph :is(.harm-live-spectrum, .harm-live-history, .harm-spectrum) > .legend { order: 4; }
+.harm-narrow-graph .harm-spectrum > .harm-plot-help { order: 5; }
+.harm-narrow-graph .harm-plot-section > .harm-graph-head { flex-wrap: wrap; }
+.harm-narrow-graph .harm-plot-section > .harm-graph-head .vslider-track,
+.harm-narrow-graph .harm-spectrum-controls .vslider-track { flex: 1 1 140px; min-width: 100px; }
+.harm-narrow-graph .harm-spectrum-controls { flex-direction: column; gap: 8px; }
+.harm-narrow-graph .harm-spectrum-controls .row > .k { width: auto; min-width: 44px; }
+.harm-narrow-graph .harm-spectrum-controls .vslider { flex: 1 1 auto; min-width: 0; }
+.harm-narrow-graph .vslider input[type="range"] { width: 100%; }
+.harm-narrow-graph .harm-spectrum-body.beside { grid-template-columns: minmax(0, 1fr); }
+.harm-tap-readout { margin: 0; min-height: 1.4em; font: 11.5px var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); white-space: pre-wrap; }
+@media (pointer: coarse) {
+  .harm-narrow-graph .harm-plot-help { display: none; }
+}
+
+/* Compact and medium: the analysis cards and table fit the width. */
+.app.compact .harm-stat-cards > .harm-stat { flex-basis: 130px; }
+.app.compact .harm-points :is(th, td) { padding-left: 4px; padding-right: 4px; white-space: normal; }
+.app.compact table.harm-points { font-size: 12px; }
+.app.compact .harm-group-k { width: auto; flex-wrap: wrap; }
+/* A card's name wraps rather than clip its (i) (components/Hint.tsx). */
+.app:is(.compact, .medium) .harm-stat > .k { white-space: normal; position: relative; }
+
+.harm-baseline { color: var(--muted); font-size: 12px; line-height: 1.8; }
+.harm-baseline summary { cursor: pointer; }
+.harm-baseline span { display: inline-block; font: 12px var(--mono); color: var(--fg); }
+.harm-baseline summary span { margin-inline-start: 12px; }
+.harm-baseline > div { display: grid; grid-template-columns: repeat(auto-fit, minmax(116px, 1fr)); gap: 6px; margin-block: 6px; }

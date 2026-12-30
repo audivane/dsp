@@ -90,9 +90,3 @@ export async function setAutostart(on: boolean): Promise<void> {
     set({ error: message(e) });
   }
 }
-
-/** Tests: forget everything. */
-export function resetShell() {
-  transport = null;
-  state = { view: null, error: null };
-}

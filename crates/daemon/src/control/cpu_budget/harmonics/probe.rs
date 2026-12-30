@@ -60,6 +60,7 @@ pub(super) fn measure(
     };
     let build = |harmonics| Chain::try_new(spec(harmonics)).map_err(|_| Missed::Unbuildable);
     let mut chain = build(Some(config.clone()))?;
+    chain.set_heard(false);
     let mut baseline = build(None)?;
     if let Some(worker) = worker
         && !chain.attach_workers(worker)

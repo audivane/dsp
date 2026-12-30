@@ -2,8 +2,8 @@
 //!
 //! The pieces live in sibling modules: `config` (what to open), `channels`
 //! (device channel placement), `negotiate` (the hardware-parameter steps of
-//! one open), `open` (the [`OpenPcm`] entry points), `sink` (the driver's
-//! output trait) and `output` (the opened [`AlsaOutput`]). The audio-path
+//! one open), `open` (the [`OpenPcm`] entry points) and `output` (the opened
+//! [`AlsaOutput`], the driver's output trait included). The audio-path
 //! sample packing is `audivane_io_core::pack`.
 
 mod channels;
@@ -11,7 +11,6 @@ mod config;
 mod negotiate;
 mod open;
 mod output;
-mod sink;
 #[cfg(test)]
 mod tests;
 

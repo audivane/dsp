@@ -92,6 +92,36 @@ pub(crate) fn bypass_muted_error(
     })
 }
 
+/// A custom Harmonics circuit latched muted: say so while playing (the
+/// devices and channels are in status, `custom_circuit_faults`).
+pub(crate) fn circuit_unstable_error(
+    drv: &audivane_io_core::driver::EngineDriverSnapshot,
+) -> Option<String> {
+    use audivane_dsp_core::harmonics::circuit::custom::play;
+    if drv.state != EngineState::Playing {
+        return None;
+    }
+    let lanes = play::lanes();
+    if lanes.iter().any(|lane| {
+        matches!(
+            lane.latched,
+            Some(play::Latched::Runaway | play::Latched::RepeatedFault)
+        )
+    }) {
+        return Some(play::UNSTABLE.into());
+    }
+    if lanes
+        .iter()
+        .any(|lane| lane.latched == Some(play::Latched::Overload))
+    {
+        return Some("Custom circuit muted after sustained CPU overload. Reset to retry.".into());
+    }
+    lanes
+        .iter()
+        .any(|lane| lane.latched.is_some())
+        .then(|| play::UNSTABLE.into())
+}
+
 /// `software_db`: the digital master gain actually applied on the DSP path.
 pub(crate) fn dsp_has_effect(cfg: &EngineConfig, software_db: f64) -> bool {
     if !cfg.dsp_enabled {
@@ -203,8 +233,8 @@ pub(crate) fn open_landing(
 /// runs at `running` from `current_rate` (`key`: what the open of the
 /// device found, when there is one; `sink`: the sink the driver plays).
 ///
-/// A new device, format list or quantum always reopens (real ALSA
-/// parameters). Edits that steer the ratio ladder (the upsampler target,
+/// A change of device, formats, quantum or period count always reopens
+/// (real ALSA parameters). Edits that steer the ratio ladder (the upsampler target,
 /// DSP on or off, a change of the rate pairs the chains can be built for:
 /// a preset change, A/B on or off) reopen only when a fresh open would
 /// land elsewhere than `running`, so the rate never depends on whether a
@@ -225,6 +255,7 @@ pub(crate) fn diff_requires_reopen(
         || old.output_channels != new.output_channels
         || old.formats != new.formats
         || old.quantum != new.quantum
+        || old.alsa_periods != new.alsa_periods
     {
         return true;
     }
@@ -287,7 +318,14 @@ pub fn predicted_landings(
     caps: Option<&audivane_protocol::ipc::DeviceCapabilities>,
 ) -> Result<Vec<(u32, RateRatio)>, String> {
     let caps = caps.filter(|c| c.device == cfg.device);
-    audivane_io_core::driver::predicted_dsp_landings(&to_driver_config(cfg), caps)
+    let mut landings =
+        audivane_io_core::driver::predicted_dsp_landings(&to_driver_config(cfg), caps)?;
+    // A fixed graph policy can still list Direct's other native rates.
+    // Price the speaker renderer and live codec only on their 48 kHz graph.
+    if cfg.dsp_enabled && (speaker::any_active(cfg) || codec::any_active(cfg)) {
+        landings.retain(|&(rate, _)| rate == 48_000);
+    }
+    Ok(landings)
 }
 
 /// `cfg` previewing upsampler `up` with DSP on, and the probe of its
@@ -396,7 +434,7 @@ pub(crate) fn to_driver_config(cfg: &EngineConfig) -> EngineDriverConfig {
         channels: DEFAULT_CHANNELS as u32,
         output_channels: cfg.output_channels,
         quantum: cfg.quantum.max(MIN_QUANTUM),
-        buffer_periods: DEFAULT_BUFFER_PERIODS,
+        buffer_periods: cfg.alsa_periods,
         keep_dac_awake: cfg!(target_os = "linux") && cfg.outputs.keep_dac_awake,
         dsp_enabled: cfg.dsp_enabled,
         dsp_rate_target: cfg.chain.upsampler.target,

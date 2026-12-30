@@ -38,6 +38,13 @@ pub struct Reading {
     pub delay_frames: i64,
     /// QPC time of the reading, ns.
     pub qpc_ns: u64,
+    /// The same reading's time on a coherent fit of the DAC clock, ns
+    /// (`audivane_io_wasapi::ClockFit`): what followers are synced to.
+    /// `None` holds the previous position for an isolated bad reading.
+    pub sync_qpc_ns: Option<u64>,
+    /// The clock is settling or its position jumped at this reading (or
+    /// its fit is too young to sync followers to).
+    pub clock_gap: bool,
 }
 
 /// Why a wait returned.

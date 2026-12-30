@@ -150,8 +150,6 @@ pub struct UpsampleSetArgs {
     pub list_presets: bool,
 }
 
-// ---------------------------------------------------------------- output
-
 pub(crate) fn print_design_check(check: &audivane_protocol::ipc::DesignCheck) {
     for e in &check.errors {
         println!("refused {}: {}", e.path, e.message);
@@ -457,6 +455,7 @@ pub(crate) fn upsample_dispatch(
                 config: None,
                 source_rate: response_args.rate,
                 window: None,
+                stage: None,
             })?;
             let response: audivane_protocol::ipc::UpsamplerResponse =
                 serde_json::from_value(value)?;

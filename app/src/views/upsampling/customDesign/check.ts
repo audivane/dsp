@@ -4,7 +4,8 @@
 import { useEffect, useRef, useState } from "react";
 import type { DesignCheck, FilterDesign, RateTarget } from "../../../api/types";
 import { designKey } from "../../../lib/upsampling/filterDesign";
-import { errorText, store, useApp } from "../../../store/store";
+import { errorText } from "../../../store/shared";
+import { store, useApp } from "../../../store/store";
 
 export interface CheckState {
   check: DesignCheck | null;

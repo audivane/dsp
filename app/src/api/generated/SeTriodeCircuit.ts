@@ -12,6 +12,10 @@ import type { TriodeStage } from "./TriodeStage";
  */
 export type SeTriodeCircuit = { 
 /**
+ * Each channel has its own supply loaded by that channel alone.
+ */
+dual_mono?: boolean,
+/**
  * The power grid's peak swing for a 0 dBFS 1 kHz sine at the drive
  * follow's reference (or at any volume without it), V (1..=300): how
  * hard the source drives the amp.

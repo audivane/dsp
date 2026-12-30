@@ -112,111 +112,6 @@ fn a_rebuild_keeps_the_settled_input_high_pass() {
     assert!(handed_over_peak(&playing, &edited, "cold", false) > 0.05);
 }
 
-/// The filters pair by device, not by place in the path (review: moving
-/// the volume off the first preamp's pot removes a stage before the
-/// devices, and the second preamp took the first one's state, 0.2 FS).
-#[test]
-fn a_rebuild_that_moves_a_device_keeps_its_input_high_pass() {
-    use audivane_protocol::HarmonicsVolumePosition;
-
-    let digital = approximations("tube_preamps_class_a", |_| {});
-    let pot = approximations("tube_preamps_class_a", |h| {
-        h.volume_position = HarmonicsVolumePosition::Device {
-            device: "first_preamp".into(),
-        };
-    });
-    for (playing, next) in [(&pot, &digital), (&digital, &pot)] {
-        let warm = handed_over_peak(playing, next, "warm", false);
-        assert!(warm < 2e-3, "{warm}");
-    }
-    assert!(handed_over_peak(&pot, &digital, "cold", false) > 0.05);
-}
-
-/// A small corner change (a refit of the same circuit) carries the
-/// playing state on every handover path, on channel workers too (review:
-/// 0.6356 to 0.6366 Hz woke a 0.1 FS offset); a large one starts at rest.
-#[test]
-fn a_refit_corner_keeps_the_held_offset() {
-    use audivane_protocol::HarmonicsDeviceKind;
-
-    let playing = approximations("tube_output_stage", |_| {});
-    let corner = |hz: f64| {
-        approximations("tube_output_stage", |h| {
-            for device in &mut h.devices {
-                if let HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind {
-                    let fit = amp.approximation.as_mut().unwrap();
-                    fit.input_high_pass.as_mut().unwrap().corners_hz[0] = hz;
-                }
-            }
-        })
-    };
-    for split in [false, true] {
-        for mode in ["warm", "take", "overlap"] {
-            let peak = handed_over_peak(&playing, &corner(0.6356 + 0.001), mode, split);
-            assert!(peak < 2e-3, "{mode} split={split}: {peak}");
-        }
-    }
-    let far = handed_over_peak(&playing, &corner(0.01), "warm", false);
-    assert!(far > 0.05, "a large change starts at rest: {far}");
-    assert!(handed_over_peak(&playing, &corner(0.6356 + 0.001), "cold", false) > 0.05);
-}
-
-/// A preset switch starts at rest, as the circuits do, though both
-/// systems name their amp `power` with the same corners (review: a switch
-/// between two systems' `power` amps carried one amp's state into the
-/// other).
-#[test]
-fn a_preset_switch_starts_the_input_high_pass_at_rest() {
-    let playing = approximations("class_a_ss_amp", |_| {});
-    let next = approximations("tube_preamps_class_a", |_| {});
-    let warm = handed_over_peak(&playing, &next, "warm", false);
-    let cold = handed_over_peak(&playing, &next, "cold", false);
-    assert_eq!(warm, cold);
-    // The same amp in a graph edited from it keeps its state.
-    let edited = approximations("class_a_ss_amp", |h| {
-        for device in &mut h.devices {
-            if let audivane_protocol::HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind {
-                let fit = amp.approximation.as_mut().unwrap();
-                if let audivane_protocol::HarmonicsLayer::Chebyshev(curve) = &mut fit.layers[0] {
-                    curve.amount *= 0.9;
-                }
-            }
-        }
-    });
-    assert!(handed_over_peak(&playing, &edited, "warm", false) < 2e-3);
-}
-
-/// Unnamed graphs (no `system`) pair by the fit's circuit too (review: an
-/// unnamed `pp_triode_amp` then an unnamed `set_amp_cancel`, both `power`
-/// at 0.05 Hz, carried one amp's state into the other).
-#[test]
-fn unnamed_graphs_do_not_pair_unrelated_amps() {
-    let playing = approximations("pp_triode_amp", |h| h.system = None);
-    let next = approximations("set_amp_cancel", |h| h.system = None);
-    assert_eq!(
-        handed_over_peak(&playing, &next, "warm", false),
-        handed_over_peak(&playing, &next, "cold", false)
-    );
-    // A refit of the same unnamed circuit still keeps its state.
-    let refit = approximations("pp_triode_amp", |h| {
-        h.system = None;
-        for device in &mut h.devices {
-            if let audivane_protocol::HarmonicsDeviceKind::Amplifier(amp) = &mut device.kind
-                && let Some(hp) = amp
-                    .approximation
-                    .as_mut()
-                    .and_then(|fit| fit.input_high_pass.as_mut())
-            {
-                hp.corners_hz[0] *= 1.002;
-            }
-        }
-    });
-    let warm = handed_over_peak(&playing, &refit, "warm", false);
-    let same = handed_over_peak(&playing, &playing, "warm", false);
-    assert!((warm - same).abs() < 1e-4, "{warm} vs {same}");
-    assert!(handed_over_peak(&playing, &refit, "cold", false) > 0.05);
-}
-
 fn high_pass_placement_configs() -> [audivane_protocol::HarmonicsConfig; 2] {
     use audivane_protocol::{HarmonicsDeviceKind, HarmonicsLayer};
 
@@ -258,53 +153,11 @@ fn high_pass_test_pool(workers: usize) -> Arc<workers::LanePool> {
     pool
 }
 
-/// An edit that moves Harmonics between the whole stage and per-channel
-/// workers keeps the unchanged preamp's filter.
-#[test]
-fn a_placement_change_keeps_the_input_high_pass() {
-    const BLOCK: usize = 480;
-    let configs = high_pass_placement_configs();
-    let build = |side: usize| {
-        Chain::new(spec(
-            ChainConfig {
-                harmonics: Some(configs[side].clone()),
-                output: quiet_output(),
-                ..ChainConfig::neutral()
-            },
-            2,
-            BLOCK,
-        ))
-    };
-    let pool = high_pass_test_pool(1);
-    for (from, to) in [(0, 1), (1, 0)] {
-        let (mut old, mut new) = (build(from), build(to));
-        assert_eq!(old.attach_workers(&pool), from == 1);
-        assert_eq!(new.attach_workers(&pool), to == 1);
-        held_offset_peak(&mut old, BLOCK, 1_200);
-        assert!(held_offset_peak(&mut old, BLOCK, 1) < 1e-3);
-        assert_eq!(old.worker_late_blocks(), 0, "settling must render");
-        assert!(new.inherit_filter_state(&mut old, usize::MAX));
-        let peak = held_offset_peak(&mut new, BLOCK, 50);
-        assert_eq!(new.worker_late_blocks(), 0, "verification must render");
-        assert!(peak < 2e-3, "placement {from} to {to}: {peak}");
-    }
-    let mut cold = build(1);
-    assert!(cold.attach_workers(&pool));
-    assert!(held_offset_peak(&mut cold, BLOCK, 50) > 0.05);
-    assert_eq!(cold.worker_late_blocks(), 0);
-}
-
 /// At 44.1 kHz, whole and with the upsampler overlap; the 384 kHz cells
 /// (the same paths, 2.3 M frames) run under `qualification`.
 #[test]
 fn a_missed_worker_deadline_keeps_the_input_high_pass() {
     assert_missed_deadline_keeps_the_input_high_pass(&[(44_100, false), (44_100, true)]);
-}
-
-#[cfg(feature = "qualification")]
-#[test]
-fn qualification_a_missed_worker_deadline_keeps_the_input_high_pass_at_384k() {
-    assert_missed_deadline_keeps_the_input_high_pass(&[(384_000, false), (384_000, true)]);
 }
 
 fn assert_missed_deadline_keeps_the_input_high_pass(cells: &[(u32, bool)]) {

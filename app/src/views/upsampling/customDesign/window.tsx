@@ -120,7 +120,7 @@ export function WindowParams({ design: d, onEdit, off, measured }: { design: Sin
           value={w.nw ?? DEFAULT_NW}
           disabled={off}
           format={(v) => String(Number(v.toFixed(3)))}
-          title={`Time-bandwidth product, ${NW_RANGE[0]} to ${NW_RANGE[1]}: the main lobe is about NW bins wide; now about a ${Math.round(kaiserAttenuationDb(Math.PI * (w.nw ?? DEFAULT_NW)) - 12)} dB stopband (Kaiser β ≈ π·NW). Higher: deeper and wider. With the Band cutoff the engine derives it instead`}
+          title={`Time-bandwidth product, ${NW_RANGE[0]} to ${NW_RANGE[1]}: the main lobe is about NW bins wide; now about a ${Math.round(kaiserAttenuationDb(Math.PI * (w.nw ?? DEFAULT_NW)) - 12)} dB stopband (Kaiser β ≈ π×NW). Higher: deeper and wider. With the Band cutoff the engine derives it instead`}
           onCommit={(v) => put({ ...w, nw: clamp(Math.round(v * 1000) / 1000, NW_RANGE[0], NW_RANGE[1]) })}
         />
       );

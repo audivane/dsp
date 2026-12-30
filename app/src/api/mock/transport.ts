@@ -10,9 +10,10 @@ import { type KeysState, type MainViewMemory, type OsdPayload, type ShellEvent, 
 import { snapZoom } from "../../lib/appZoom";
 import type { DaemonEvent, EngineConfig, ResponseWindowRequest, Topic, UpsamplerConfig, UpsamplerResponse } from "../types";
 import type { OverlayData } from "../../lib/plot/overlays";
+import type { PhoneControl } from "../phone";
 
 /** Delays of the mock socket, in ms. */
-export interface MockLatency {
+interface MockLatency {
   /** Until the daemon handles a request (requests are handled in the order sent). */
   request?: number;
   /** From handling a request to its reply arriving. */
@@ -35,6 +36,8 @@ export interface MockLatency {
 /** Transport backed by a MockDaemon (with a little latency, like a socket). */
 export class MockTransport implements Transport {
   readonly kind = "mock" as const;
+  /** The fake phone control, when `?phone=` asks for it. */
+  phoneControl?: PhoneControl;
   private latency: { request: number; reply: number; event: number; analysis?: number; analysisTimeout?: boolean; build?: number; buildTimeout?: number };
   /** The build the mock daemon is busy with: the next one starts after it. */
   private building: Promise<unknown> = Promise.resolve();
@@ -129,7 +132,7 @@ export class MockTransport implements Transport {
     this.daemon.setSpectrumEnabled(enabled);
   }
 
-  upsamplerResponse(config: UpsamplerConfig | null, sourceRate: number | null, window?: ResponseWindowRequest): Promise<UpsamplerResponse> {
+  upsamplerResponse(config: UpsamplerConfig | null, sourceRate: number | null, window?: ResponseWindowRequest, stage?: number | null): Promise<UpsamplerResponse> {
     const seq = ++this.analysisSeq;
     this.cancelPendingAnalysis?.();
     const delay = this.latency.analysis ?? this.latency.request;
@@ -150,7 +153,7 @@ export class MockTransport implements Transport {
           if (this.latency.analysisTimeout) {
             throw new DaemonError(ErrorCode.TIMEOUT, "The engine did not answer in time.");
           }
-          const result = await this.daemon.handle(clone({ method: "upsampler_response", params: { config, source_rate: sourceRate, window } }));
+          const result = await this.daemon.handle(clone({ method: "upsampler_response", params: { config, source_rate: sourceRate, window, ...(stage != null ? { stage } : {}) } }));
           if (this.latency.analysis === undefined && this.latency.reply > 0) {
             await new Promise((r) => setTimeout(r, this.latency.reply));
           }
@@ -215,6 +218,14 @@ export class MockTransport implements Transport {
     throw new Error("Only the AppImage has a setup.");
   }
 
+  async pickStemsModel(): Promise<string | null> {
+    return "/examples/stems/four-split";
+  }
+
+  async pickSpeaker(): Promise<string | null> {
+    return this.daemon.config.chain.speaker?.compensated ? "/examples/speaker/studio.json" : "/examples/speaker/neutral.json";
+  }
+
   async pickCalibrationBundle(): Promise<string | null> {
     return "/examples/room-correction/bundle.json";
   }
@@ -262,7 +273,6 @@ export class MockTransport implements Transport {
     this.daemon.overlays.delete(name);
   }
 
-  // ---------------------------------------------------------------- shell
   // The desktop shell in memory: settings, start at login, the volume keys'
   // state. URL switches: `?window=popup|osd` picks the window,
   // `?keys=none|declined|x11` what turning the keys on leads to, `?notray`
@@ -283,7 +293,7 @@ export class MockTransport implements Transport {
     return w === "popup" || w === "osd" ? w : "main";
   }
 
-  /** Send a shell message to this page (tests: a volume key, an OSD payload). */
+  /** Send a shell message to this page (a volume key, an OSD payload). */
   emitShell(e: ShellEvent): void {
     for (const h of this.shellHandlers) h(clone(e));
   }

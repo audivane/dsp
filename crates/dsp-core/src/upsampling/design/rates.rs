@@ -70,6 +70,7 @@ fn check_integer(d: &FilterDesign, ratio: usize) -> Result<(), DesignError> {
                 fail("an even ratio made of factors 2 and 3")
             }
         }
+        FilterDesign::TunableCascade(t) => super::tunable::check_ratio(t, r),
         FilterDesign::BlockFft(_) => {
             if ratio.is_power_of_two() {
                 Ok(())

@@ -448,6 +448,105 @@ fn priced_processor(chain: ActiveChain, rate: u32) -> DaemonProcessor {
     )
 }
 
+#[test]
+fn single_and_unheard_codec_faults_silence_swaps_and_retire_the_outgoing_chain() {
+    use audivane_dsp_core::chain::AbChain;
+    use audivane_dsp_core::level::ab_level::AbLevel;
+    use audivane_protocol::{CodecConfig, LimiterMode};
+
+    const RATE: u32 = 48_000;
+    let spec = |config| ChainSpec {
+        config,
+        sample_rate: RATE,
+        channels: 2,
+        max_block: 128,
+        irs: None,
+    };
+    let render = |proc: &mut DaemonProcessor, invalid: bool| {
+        let mut input = [0.25; 256];
+        if invalid {
+            input[255] = f32::NAN;
+        }
+        let mut out = [1; 256];
+        proc.process_block(
+            SinkChoice::Dsp,
+            &input,
+            &input,
+            &mut out,
+            2,
+            RateRatio::ONE,
+            RATE,
+            proc.next_pos,
+        );
+        out
+    };
+
+    // A 7.5 ms limiter matches Opus's 360 frames, but stays audible
+    // when the last sample faults the unheard B codec. A shorter limiter
+    // exercises the fade through silence as well.
+    for (lookahead, during_warmup, paired) in [
+        (7.5, true, true),
+        (7.5, false, true),
+        (5.0, false, true),
+        (7.5, true, false),
+        (7.5, false, false),
+        (5.0, false, false),
+    ] {
+        let mut old = ChainConfig::neutral();
+        old.limiter.mode = LimiterMode::Limit;
+        old.limiter.lookahead_ms = lookahead;
+        let mut proc = priced_processor(ActiveChain::Single(Box::new(Chain::new(spec(old)))), RATE);
+        for _ in 0..4 {
+            render(&mut proc, false);
+        }
+        assert!(render(&mut proc, false).iter().all(|&x| x > 0));
+
+        let a = ChainConfig::neutral();
+        let mut b = a.clone();
+        b.codec = Some(CodecConfig {
+            kind: audivane_protocol::LiveCodec::Opus,
+            enabled: true,
+            kbps: 128,
+        });
+        let incoming = if paired {
+            ActiveChain::Ab(Box::new(
+                AbChain::new(spec(a), spec(b), AbLevel::fixed(0.0)).unwrap(),
+            ))
+        } else {
+            ActiveChain::Single(Box::new(Chain::new(spec(b))))
+        };
+        proc.begin_swap(incoming, 2, 1, true, SinkChoice::Dsp, RateRatio::ONE, true);
+        assert!(matches!(proc.swap_phase, SwapPhase::Warming { .. }));
+        if !during_warmup {
+            for _ in 0..32 {
+                if !matches!(proc.swap_phase, SwapPhase::Warming { .. }) {
+                    break;
+                }
+                assert!(render(&mut proc, false).iter().all(|&x| x > 0));
+            }
+            if lookahead == 7.5 {
+                assert!(matches!(proc.swap_phase, SwapPhase::Crossfading { .. }));
+            } else {
+                assert!(matches!(proc.swap_phase, SwapPhase::FadeOutOld { .. }));
+            }
+        }
+
+        for invalid in [true, false, false] {
+            assert_eq!(render(&mut proc, invalid), [0; 256]);
+            assert!(proc.meters().codec_fault().is_some());
+            assert_eq!(matches!(proc.active_chain, ActiveChain::Ab(_)), paired);
+            assert!(matches!(proc.swap_phase, SwapPhase::Idle));
+            assert_eq!(proc.active_swap_seq(), 1);
+        }
+        proc.reset_dsp_state();
+        assert!(proc.meters().codec_fault().is_none());
+        for _ in 0..4 {
+            render(&mut proc, false);
+        }
+        assert!(render(&mut proc, false).iter().all(|&x| x > 0));
+    }
+}
+
 fn priced_chain(cfg: &audivane_protocol::ipc::EngineConfig, rate: u32) -> ActiveChain {
     crate::engine::chain_build::build_active_chain_for_period(
         cfg,
@@ -641,5 +740,55 @@ fn measured_overload_warns_without_changing_the_applied_solver_pin() {
                 .solver_rate,
             tier
         );
+    }
+}
+
+#[test]
+fn codec_swap_requires_fresh_eq_history() {
+    let build = |kbps: Option<u32>| {
+        ActiveChain::Single(Box::new(Chain::new(ChainSpec {
+            config: ChainConfig {
+                codec: kbps.map(|kbps| audivane_protocol::CodecConfig {
+                    kind: audivane_protocol::LiveCodec::Opus,
+                    enabled: true,
+                    kbps,
+                }),
+                eq: Some(EqProfile {
+                    bands: vec![Band {
+                        kind: FilterType::Notch,
+                        freq_hz: 100.0,
+                        gain_db: 0.0,
+                        q: 4.0,
+                        enabled: true,
+                    }],
+                    ..Default::default()
+                }),
+                convolution: vec![audivane_protocol::ConvolutionConfig {
+                    name: None,
+                    enabled: true,
+                    ir_path: "unused".into(),
+                    gain_db: 0.0,
+                    matrix: None,
+                    calibration: false,
+                    ir_lead: None,
+                }],
+                ..ChainConfig::neutral()
+            },
+            sample_rate: 48000,
+            channels: 2,
+            max_block: 128,
+            irs: Some(vec![vec![1.0, 0.1]].into()),
+        })))
+    };
+    let mut plain = build(None);
+    assert!(plain.settle_out_frames(48_000) > 0);
+    assert!(plain.inherit_filter_state(&mut build(None), usize::MAX));
+    assert_eq!(plain.settle_out_frames(48_000), 0);
+    for (old, new) in [(None, Some(96)), (Some(96), None), (Some(96), Some(128))] {
+        let mut incoming = build(new);
+        let settle = incoming.settle_out_frames(48_000);
+        assert!(settle > 0);
+        assert!(!incoming.inherit_filter_state(&mut build(old), usize::MAX));
+        assert_eq!(incoming.settle_out_frames(48_000), settle);
     }
 }

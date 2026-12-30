@@ -21,6 +21,7 @@ impl ProjectionMeter {
                 CpuStage::RoomCorrection => 3,
                 CpuStage::Binaural => 4,
                 CpuStage::Output => 5,
+                CpuStage::Codec => 6,
             };
             let load = projection.load.map_or(f32::NAN, |load| load as f32);
             (u64::from(load.to_bits()) << 32)
@@ -42,6 +43,7 @@ impl ProjectionMeter {
             3 => CpuStage::RoomCorrection,
             4 => CpuStage::Binaural,
             5 => CpuStage::Output,
+            6 => CpuStage::Codec,
             _ => return None,
         };
         let load = f64::from(f32::from_bits((bits >> 32) as u32));

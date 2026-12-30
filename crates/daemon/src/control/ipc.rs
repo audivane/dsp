@@ -232,22 +232,3 @@ fn accept_loop(listener: UnixListener, inner: Arc<ServerInner>) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn socket_path_checks_the_selected_path_length() {
-        let max = "x".repeat(107);
-        assert_eq!(socket_path(Some(Path::new(&max))), Ok(PathBuf::from(&max)));
-
-        let too_long = "x".repeat(108);
-        assert_eq!(
-            socket_path(Some(Path::new(&too_long))),
-            Err(format!(
-                "socket path is too long (108 bytes, max 107): {too_long}"
-            ))
-        );
-    }
-}

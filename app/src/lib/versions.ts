@@ -3,7 +3,7 @@
 // that is still the old one.
 
 /** Semver-style compare of "X.Y.Z[-pre]" (missing parts are 0); null when either does not parse. */
-export function compareVersions(a: string, b: string): number | null {
+function compareVersions(a: string, b: string): number | null {
   const pa = parse(a);
   const pb = parse(b);
   if (!pa || !pb) return null;

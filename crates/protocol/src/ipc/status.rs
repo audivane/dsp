@@ -2,8 +2,6 @@
 
 use super::*;
 
-// ---------------------------------------------------------------- status
-
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "snake_case")]
@@ -37,6 +35,38 @@ pub struct WindowsEndpointStatus {
     /// them instead ([`Call::PlayWindowsInput`]).
     #[serde(default)]
     pub inputs: Vec<WindowsInput>,
+    /// Extra outputs (followers) play in this engine, in either
+    /// installation mode. Absent on engines that predate them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub followers_supported: Option<bool>,
+    /// The source rates each input route plays on the main DAC. Absent
+    /// until the DAC was probed, and again after the probe is dropped (a
+    /// device, output pair, format or failed open): unknown, not none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub rates: Option<WindowsRates>,
+}
+
+/// The source rates, Hz ascending, that each Windows input route plays on
+/// the main DAC: the rates whose open ladder lands on a rate the probed
+/// device plays, with the DSP chain or the engine bypass resampler built
+/// for that pair. An empty list means nothing plays on that route. The
+/// configured allowed rates are not a limit here.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct WindowsRates {
+    /// "DSP (Audivane)" in Windows: an exclusive client or the shared
+    /// mix, through 384 kHz.
+    pub windows_dsp: Vec<u32>,
+    /// "Direct (Audivane)" in Windows, through 384 kHz. Converted by the
+    /// engine where `rate.bypass_resampler` is `engine`, else native only.
+    pub windows_direct: Vec<u32>,
+    /// The player output "Audivane DSP", through 768 kHz.
+    pub player_dsp: Vec<u32>,
+    /// The player output "Audivane Direct", through 768 kHz. Native rates
+    /// only: a player picks another rate itself.
+    pub player_direct: Vec<u32>,
 }
 
 /// A source of audio on Windows.
@@ -140,6 +170,7 @@ pub struct LoadCalibrationStatus {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "snake_case")]
 pub enum CpuStage {
+    Codec,
     Harmonics,
     Upsampling,
     RoomCorrection,
@@ -169,6 +200,14 @@ pub struct WindowsSharedFormat {
     pub direct: WindowsSharedEndpointFormat,
 }
 
+/// Main PCM settings negotiated by ALSA, in frames at the output rate.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct AlsaBuffer {
+    pub period_frames: u32,
+    pub buffer_frames: u32,
+}
+
 /// The format Windows reported after the last check of this endpoint.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
@@ -183,6 +222,18 @@ pub struct WindowsSharedEndpointFormat {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct Status {
+    /// The daemon can run the packaged AAC, MP3, MP2 and Vorbis workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub codec_workers: Option<bool>,
+    /// Latched fault of the live encoder or decoder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub codec_fault: Option<String>,
+    /// Latched fault of the live Speaker Lab renderer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub speaker_fault: Option<String>,
     pub version: String,
     /// The reservation-based measurement API is available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -217,6 +268,11 @@ pub struct Status {
     /// Graph quantum in frames at `graph_rate`. Uses the engine's
     /// estimate before the graph has negotiated a quantum.
     pub quantum: u32,
+    /// Negotiated main buffer during Linux playback. The device can round
+    /// both the requested period size and the buffer capacity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub alsa_buffer: Option<AlsaBuffer>,
     /// End-to-end added latency (DSP + buffers), ms: the ALSA output buffer
     /// delay plus [`Self::filter_latency_ms`], the varispeed stage and the
     /// multi-device alignment (`outputs.alignment_ms`).
@@ -252,6 +308,20 @@ pub struct Status {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub cpu_projection: Option<CpuProjection>,
+    /// Every lane of every custom Harmonics circuit heard (chain A, the A/B
+    /// side selected, followers), once per device and channel, and whether
+    /// it is muted by a numerical fault or a chain-local overload hold.
+    /// `Call::HarmonicsCustomReset` clears both. Empty without a custom circuit.
+    #[serde(default)]
+    pub custom_circuit_faults: Vec<CustomCircuitLane>,
+    /// The latest live custom circuit edit: a `set_harmonics` that changes
+    /// only custom circuit values on a playing chain A (no A/B). It returns
+    /// at once; the daemon admits the latest one off the locks (older ones
+    /// pending are dropped), commits it to the config and swaps it into the
+    /// playing lanes. Absent until the first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub custom_circuit_edit: Option<CustomCircuitEdit>,
     pub dsp_enabled: bool,
     /// Enabled tilt stage in chain A (both sections of a two-section tilt),
     /// interpreted at graph_rate.
@@ -324,10 +394,15 @@ pub struct Status {
     /// restriction (`rate.default_rate` when the device supports it).
     #[serde(default)]
     pub effective_default_rate: Option<u32>,
-    /// Bit depth dither targets: `chain.output.bits` capped at the container
-    /// width of [`Self::format`]. `None` while no device is open.
+    /// Bit depth dither targets on chain A: `chain.output.bits` capped at the
+    /// container width of [`Self::format`]. `None` while no device is open.
     #[serde(default)]
     pub dither_bits: Option<u32>,
+    /// Bit depth dither targets on chain B: `ab.chain_b.output.bits` capped at
+    /// the container width of [`Self::format`]. `None` when A/B is not
+    /// configured or while no device is open.
+    #[serde(default)]
+    pub dither_bits_b: Option<u32>,
     /// The virtual DAC headroom applied now, dB (`>= 0`, after the volume
     /// gave back what it could), for clients without the `meters` topic; 0
     /// when none is held or the limiter, DSP or playback is off. Same value
@@ -406,6 +481,14 @@ pub struct Status {
     /// `None` from daemons that predate varispeed.
     #[serde(default)]
     pub varispeed: Option<VarispeedStatus>,
+    /// Stem playback stage state. `None` from daemons that predate stems.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stems: Option<StemsStatus>,
+    /// The latest tuning scan ([`Call::DetectTuning`]); `None` before the
+    /// first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub tuning: Option<TuningStatus>,
     /// The engine's design and CPU limits on this machine. `None` from
     /// daemons that predate it.
     #[serde(default)]
@@ -807,6 +890,111 @@ pub enum PassthroughBreak {
     /// Streams are linked, but the output is not writing them (no format
     /// negotiated, a reopen in flight, an error): nothing reaches the DAC.
     NoOutput,
+}
+
+/// One lane of a playing custom Harmonics circuit
+/// ([`Status::custom_circuit_faults`]).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct CustomCircuitLane {
+    /// The amplifier's device ID in the Harmonics graph.
+    pub device: String,
+    /// The channel, from 0.
+    pub channel: u32,
+    /// Muted after a runaway, repeated fault or sustained playback overload.
+    pub muted: bool,
+    /// Why, when muted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub reason: Option<CustomCircuitMute>,
+    /// The live edit revision the lane plays (0: the config it was built
+    /// with; [`CustomCircuitEdit::applied`] once its swap is taken), the
+    /// oldest across the chains playing the device.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub revision: u64,
+    /// A live edit's swap in progress on the lane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub swap: Option<CustomCircuitSwap>,
+}
+
+/// How a live custom circuit edit reaches the playing lanes.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum CustomCircuitSwap {
+    /// Both revisions play for about 15 ms, crossing (twice the cost).
+    Crossfade,
+    /// The playing revision fades out, then the new one fades in (about
+    /// 10 ms; the advisory CPU budget had no room for both).
+    Serial,
+}
+
+/// The latest live custom circuit edit ([`Status::custom_circuit_edit`]).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct CustomCircuitEdit {
+    /// Live edits accepted since the daemon started: the latest one's
+    /// revision. A `set_harmonics` call that returned has a revision at or
+    /// below it.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub requested: u64,
+    /// The latest revision in the config and on its way to the lanes (0:
+    /// none yet).
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub applied: u64,
+    pub state: CustomCircuitEditState,
+    /// With `refused`: the device the gate refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub device: Option<String>,
+    /// With `refused`: the gate's diagnostic ("Node g has no DC return.");
+    /// with `rebuilt`: why the edit could not swap live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub reason: Option<String>,
+    /// With `applied`: how the lanes swap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub swap: Option<CustomCircuitSwap>,
+}
+
+/// Where the latest live custom circuit edit is.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum CustomCircuitEditState {
+    /// Being admitted (a second or so per landing rate on a new value);
+    /// the last applied revision plays.
+    Pending,
+    /// In the config and posted to the playing lanes, which swap at their
+    /// next block (`swap`, and each lane's `revision`).
+    Applied,
+    /// Applied by a chain rebuild instead (its ceiling rose above the
+    /// playing chain's bound): `reason`.
+    Rebuilt,
+    /// Admission refused it: the last applied revision keeps playing and
+    /// the config keeps it (`device`, `reason`).
+    Refused,
+    /// Another edit changed the circuit's wiring or the chain first: this
+    /// one was dropped.
+    Superseded,
+}
+
+/// Why a custom circuit lane is muted.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum CustomCircuitMute {
+    /// The circuit left its bounds.
+    Runaway,
+    /// A second fault (no output for 128 solver ticks) within 100 ms.
+    RepeatedFault,
+    /// Sustained CPU overload on this playback chain. The circuit is held until reset or replaced.
+    Overload,
+    /// Another channel of the device latched; they mute together.
+    OtherChannel,
 }
 
 /// Solver samples the harmonics circuits rendered, since daemon start.

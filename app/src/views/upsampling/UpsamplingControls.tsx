@@ -47,23 +47,27 @@ import { isRecommendedUpsampler, RECOMMENDED_BLURB, RECOMMENDED_DETAIL, RECOMMEN
 import { designKey, RECOMMENDED_PRESET, refusalField } from "../../lib/upsampling/filterDesign";
 import { AdvancedDesign, BasisNote, CustomDesignControls, useDesignCheck } from "./CustomDesign";
 import { store, useApp } from "../../store/store";
+import { windowsSystemWide } from "../../lib/device/windowsEngine";
+import { Hint } from "../../components/Hint";
 
 type Set = (p: Partial<UpsamplerConfig>, ok?: string) => Promise<boolean>;
 
 function Row({ label, title, children }: { label: string; title?: string; children: React.ReactNode }) {
   return (
     <div className="row">
-      <span className="k" title={title}>
-        {label}
-      </span>
+      {title ? (
+        <Hint className="k" text={title}>
+          {label}
+        </Hint>
+      ) : (
+        <span className="k">{label}</span>
+      )}
       <div className="row-ctl">{children}</div>
     </div>
   );
 }
 
 const khz = (r: number) => `${Number((r / 1000).toFixed(1))} kHz`;
-
-// ------------------------------------------------------------ rate
 
 export interface RateLive {
   /** The engine is running the DSP path now (playing or ready, not Direct). */
@@ -133,6 +137,9 @@ export function RateControls({ u, set, live, notes, allowedRates, pipelines }: {
   // The fixed rate last sent: a refused one stays named beside the control.
   const [tried, setTried] = useState<number | null>(null);
   const err = useApp((s) => s.upsamplerError);
+  // Windows: shared apps reach the engine at the Windows mix rate, players at the file's rate.
+  const windowsMix = useApp((s) => (windowsSystemWide(s.status) ? (s.status?.windows_shared_format?.dsp.rate ?? null) : null));
+  const playerOutputs = useApp((s) => !!s.status?.windows_endpoints?.player_outputs);
   const key = JSON.stringify([t, u.preset, u.design ? designKey(u.design) : null, pipelines]);
   useEffect(() => setOffer(null), [key]);
   // A custom design that does not run at the new rate would be refused:
@@ -147,7 +154,9 @@ export function RateControls({ u, set, live, notes, allowedRates, pipelines }: {
     // send it, so the engine's refusal is shown with the term note.
     const unreachable = unreachableSources(target, allowedRates).length > 0;
     if (u.design && !u.preset && target !== "off" && !unreachable) {
-      const check = await st.checkDesign(u.design, target).catch(() => null);
+      // A tunable cascade's rows follow the new ratio (`setUpsampler`).
+      const design = st.tunableFollowsTarget({ target }, false)?.patch.design ?? u.design;
+      const check = await st.checkDesign(design, target).catch(() => null);
       if (check && check.errors.length > 0) {
         setOffer({ target, text: check.errors.map((e) => e.message).join(" ") });
         return;
@@ -229,6 +238,12 @@ export function RateControls({ u, set, live, notes, allowedRates, pipelines }: {
             title="Any whole multiple the engine takes, from ×1 to ×64 (×5 for 44.1 kHz → 220.5 kHz). The DAC must play the result."
             onCommit={(v) => void send({ ratio: Math.round(clamp(v, 1, MAX_INTEGER_RATIO)) })}
           />
+          {windowsMix !== null && ratioVal !== null && (
+            <span className="hint">
+              Windows mixes shared apps at {khz(windowsMix)}. At ×{ratioVal}, a compatible DAC receives {khz(windowsMix * ratioVal)}.
+              {playerOutputs && ` A player sending ${khz(windowsMix % 44100 === 0 ? 48000 : 44100)} to Audivane DSP gives ${khz((windowsMix % 44100 === 0 ? 48000 : 44100) * ratioVal)}.`}
+            </span>
+          )}
         </Row>
       )}
       {kind === "max" && (
@@ -300,8 +315,6 @@ export function RateControls({ u, set, live, notes, allowedRates, pipelines }: {
   );
 }
 
-// ------------------------------------------------------------ filter
-
 export interface FilterProps {
   u: UpsamplerConfig;
   set: Set;
@@ -314,6 +327,8 @@ export interface FilterProps {
   readoutAssumed: boolean;
   /** Filter pipelines the engine runs (2, or 4 with A/B on): the fractional cost scales with it. */
   pipelines: number;
+  /** The preview's refusal of a tunable cascade draft, as the engine worded it. */
+  previewError?: string | null;
 }
 
 export function FilterControls(props: FilterProps) {
@@ -341,7 +356,8 @@ export function FilterControls(props: FilterProps) {
     saveAdvancedOpen(next);
   };
   const edit = (d: FilterDesign, ok?: string) => void st.editCustomDesign(d, ok);
-  const liveDraft = draft !== null && !check.pending && (errors.length > 0 || !!err);
+  // A tunable cascade's draft has its own Apply and Revert.
+  const liveDraft = draft !== null && design?.kind !== "tunable_cascade" && !check.pending && (errors.length > 0 || !!err);
   const measured = draft ? null : props.measured;
   return (
     <>
@@ -374,7 +390,7 @@ export function FilterControls(props: FilterProps) {
       {mode === "preset" ? (
         <PresetControls u={u} set={set} blocked={blocked} />
       ) : design ? (
-        <CustomDesignControls design={design} onEdit={edit} errors={errors} check={check} target={u.target} off={false} measured={measured} readoutRate={props.readoutRate} advancedOpen={advancedOpen} />
+        <CustomDesignControls design={design} onEdit={edit} errors={errors} check={check} target={u.target} off={false} measured={measured} readoutRate={props.readoutRate} advancedOpen={advancedOpen} applied={props.u.design} previewError={props.previewError} />
       ) : null}
       {mode === "custom" && <div className="ups-adv">
         <button type="button" className="ups-adv-toggle" aria-expanded={advancedOpen} aria-controls="ups-adv-body" onClick={toggleAdvanced}>
@@ -441,8 +457,6 @@ function saveAdvancedOpen(open: boolean): void {
     /* storage unavailable */
   }
 }
-
-// ------------------------------------------------------------ presets
 
 /** "Edit as custom": copy a preset's exact values into the Custom editor. */
 function EditAsCustom({ name, off }: { name: string; off: boolean }) {

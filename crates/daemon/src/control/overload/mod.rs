@@ -49,6 +49,10 @@
 //! Pure: the caller feeds samples and applies what it returns, serialized with
 //! config edits.
 
+/// Render-ahead lead the browser overload step raises to, milliseconds.
+#[cfg(target_os = "wasi")]
+pub const LEAD_RENDER_AHEAD_MS: u32 = 10_000;
+
 mod circuit;
 pub mod class_ab;
 mod ladder;

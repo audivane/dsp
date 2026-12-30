@@ -1,5 +1,5 @@
 // In-memory stand-in for the daemon, used when the app runs in a plain
-// browser (`npm run dev`, Playwright, vitest). It implements the protocol
+// browser (the Vite dev server, the scripted captures, the tests). It implements the protocol
 // with the daemon's semantics (docs/control-plane.md): presets, devices,
 // volume, split EQ, the IR chain and config/presets events. It echoes state
 // like the daemon does and simulates meters at 30 Hz.
@@ -16,4 +16,4 @@
 
 export { MOCK_APP_VERSION, MOCK_LIMITS } from "./fixtures";
 export { MockDaemon } from "./daemon";
-export { type MockLatency, MockTransport } from "./transport";
+export { MockTransport } from "./transport";

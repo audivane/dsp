@@ -14,7 +14,7 @@ import { materializeB, patchError, chainB as rawChainB } from "../../lib/ab/abPa
 import { normalizeTilt } from "../../lib/eq/tilt";
 import { presetRatioNeed } from "../../lib/upsampling/filterPresets";
 import { sameDesign } from "../../lib/upsampling/filterDesign";
-import type { AbB, AbConfig, Band, ChainConfig, DcBlockConfig, DeviceCapabilities, DeviceInfo, FilterDesign, FilterPreset, Preset, PresetPart, RateRatio, SampleFormat } from "../types";
+import type { AbB, AbConfig, Band, ChainConfig, DeviceCapabilities, DeviceInfo, FilterDesign, FilterPreset, Preset, PresetPart, RateRatio, SampleFormat } from "../types";
 
 export function eqProfile(name: string, bands: Band[]) {
   return { name, version: 2, preamp_db: Math.floor(autoPreampDb(bands, 48000) * 10) / 10 || 0, linked_enabled: true, bands: clone(bands) };
@@ -23,6 +23,11 @@ export function eqProfile(name: string, bands: Band[]) {
 /** The preset a design is the expansion of (runtime kinds, unchanged copies), for the mock's model. */
 export function modelPreset(d: FilterDesign | null): string | null {
   if (!d) return null;
+  if (d.kind === "tunable_cascade") {
+    // Rows that are all one fixed recipe are its cascade preset.
+    const first = d.stages[0];
+    return first?.type === "fixed" && d.stages.every((s) => s.type === "fixed" && s.stage === first.stage) ? modelPreset({ kind: "cascade", stage: first.stage }) : null;
+  }
   if (d.kind === "cascade") return ({ fir: "cascade_fir", fir_minimum: "cascade_fir_mp", fir_asymmetric: "cascade_fir_asym", frequency_sampled: "cascade_fft", elliptic: "cascade_elliptic", inverse_chebyshev: "cascade_inverse_chebyshev" } as const)[d.stage];
   if (d.kind === "interpolator") return d.method;
   if (d.kind === "block_fft") return "input" in d.block ? (d.overlap === "half" ? "block_fft_fast" : "block_fft") : "block_fft_large";
@@ -43,7 +48,7 @@ export function baseChain(): ChainConfig {
       { enabled: true, ir_path: IR_DIR + "Living room correction.wav", gain_db: 0, name: null },
       { enabled: false, ir_path: IR_DIR + "HD650 crossfeed.wav", gain_db: -1, name: null },
     ],
-    pitch: { enabled: true, cents: 0, quality: "high" },
+    pitch: { enabled: true, cents: 0, quality: "high", preserve_formants: false },
     upsampler: {
       target: { ratio: 4 },
       preset: null,
@@ -59,7 +64,7 @@ export function defaultChain(eq: ChainConfig["eq"]): ChainConfig {
     eq,
     limiter: { mode: "auto_headroom", ceiling_dbfs: -0.5, lookahead_ms: 5, release_ms: 100 },
     convolution: [],
-    pitch: { enabled: true, cents: 0, quality: "high" },
+    pitch: { enabled: true, cents: 0, quality: "high", preserve_formants: false },
     upsampler: {
       target: "off",
       preset: null,
@@ -202,61 +207,22 @@ export function ditherEnablesProcessing(d: ChainConfig["output"]["dither"]): boo
   return d !== "none" && d !== "tpdf" && d !== "shaped";
 }
 
-/** Mirrors `DcBlockConfig` serde decoding (object, sequence/array, or null/omitted). */
-export function normalizeDcBlock(raw: unknown): DcBlockConfig | null {
-  if (raw === null || raw === undefined) return null;
-  if (Array.isArray(raw)) {
-    if (raw.length > 2) {
-      throw new DaemonError(ErrorCode.INVALID_PARAMS, "dc_block array must have at most 2 elements");
-    }
-    let enabled = true;
-    if (raw.length >= 1) {
-      if (typeof raw[0] !== "boolean") {
-        throw new DaemonError(ErrorCode.INVALID_PARAMS, "dc_block.enabled must be a boolean");
-      }
-      enabled = raw[0];
-    }
-    let cutoff_hz = 5.0;
-    if (raw.length >= 2) {
-      if (typeof raw[1] !== "number") {
-        throw new DaemonError(ErrorCode.INVALID_PARAMS, "dc_block.cutoff_hz must be a number");
-      }
-      cutoff_hz = raw[1];
-    }
-    return { enabled, cutoff_hz };
-  }
-  if (typeof raw !== "object") {
-    throw new DaemonError(ErrorCode.INVALID_PARAMS, "dc_block must be an object or null");
-  }
-  const r = raw as Record<string, unknown>;
-  let enabled = true;
-  if (r.enabled !== undefined) {
-    if (typeof r.enabled !== "boolean") {
-      throw new DaemonError(ErrorCode.INVALID_PARAMS, "dc_block.enabled must be a boolean");
-    }
-    enabled = r.enabled;
-  }
-  let cutoff_hz = 5.0;
-  if (r.cutoff_hz !== undefined) {
-    if (typeof r.cutoff_hz !== "number") {
-      throw new DaemonError(ErrorCode.INVALID_PARAMS, "dc_block.cutoff_hz must be a number");
-    }
-    cutoff_hz = r.cutoff_hz;
-  }
-  return { enabled, cutoff_hz };
+/** Drop the retired chain field on cloned data, preserving harmonics.dc_block. */
+export function stripLegacyDcBlock(chain: unknown): void {
+  if (chain && typeof chain === "object") Reflect.deleteProperty(chain, "dc_block");
 }
 
 /** Serde defaults and the daemon's `normalize` of one stored chain. */
 export function normalizeChainFields(raw: Partial<ChainConfig>): ChainConfig {
   const chain: ChainConfig = { ...defaultChain(null), ...raw };
-  if (chain.dc_block !== undefined) chain.dc_block = normalizeDcBlock(chain.dc_block);
+  stripLegacyDcBlock(chain);
   // Serde field defaults: a patch like `{"crossfeed": {"enabled": true}}` on a
   // chain without the stage fills the rest in.
   if (chain.crossfeed) chain.crossfeed = { ...defaultCrossfeed(), ...(chain.crossfeed as Partial<NonNullable<ChainConfig["crossfeed"]>>) };
   if (chain.harmonics) chain.harmonics = { ...defaultHarmonics(), ...(chain.harmonics as Partial<NonNullable<ChainConfig["harmonics"]>>) };
   // A removed `Option` field (`{"design": null}` in a merge patch) reads back as None.
   if (chain.upsampler) chain.upsampler = { ...chain.upsampler, preset: chain.upsampler.preset ?? null, design: chain.upsampler.design ?? null };
-  if (chain.pitch) chain.pitch = { enabled: true, cents: 0, quality: "high", ...(chain.pitch as Partial<NonNullable<ChainConfig["pitch"]>>) };
+  if (chain.pitch) chain.pitch = { enabled: true, cents: 0, quality: "high", preserve_formants: false, ...(chain.pitch as Partial<NonNullable<ChainConfig["pitch"]>>) };
   if (chain.eq) chain.eq = normalizeEq(chain.eq);
   if (chain.eq?.tilt) chain.eq.tilt = normalizeTilt(chain.eq.tilt);
   if (chain.eq?.tilt_high) chain.eq.tilt_high = normalizeTilt(chain.eq.tilt_high);
@@ -290,12 +256,16 @@ export function normalizeAbWithChainA(raw: unknown, chainA: ChainConfig): { ab: 
     if (changed.length) notes.push(`side B's ${changed.join(" and ")} now follow chain A`);
     b = { chain: materializeB(chainA, { chain }) };
   } else {
-    const patch = (rawB as { patch: unknown }).patch;
+    const patch = structuredClone(rawB.patch);
+    stripLegacyDcBlock(patch);
     const err = patchError(patch);
     if (err) throw new DaemonError(ErrorCode.INVALID_PARAMS, err);
-    b = { patch: clone(patch) as AbB extends { patch: infer P } ? P : never };
+    b = { patch: patch as Extract<AbB, { patch: unknown }>["patch"] };
   }
   const chain_b = normalizeChainFields(materializeB(chainA, b));
+  if (chain_b.speaker && "patch" in b && (b.patch as { speaker?: { path?: string } }).speaker?.path) {
+    chain_b.speaker.compensated = chain_b.speaker.path === "/examples/speaker/neutral.json";
+  }
   const level: AbConfig["level"] =
     rawAb.level === undefined
       ? { mode: "analytic", weighting: "k" }
@@ -310,16 +280,18 @@ export function normalizeAbWithChainA(raw: unknown, chainA: ChainConfig): { ab: 
 
 /** Chain B as the daemon deserialises it: materialised, then Serde's field defaults. */
 export function chainB(ab: AbConfig, a: ChainConfig): ChainConfig {
-  return normalizeChainFields(rawChainB(ab, a));
+  const chain = normalizeChainFields(rawChainB(ab, a));
+  if (chain.speaker && chain.speaker.path === ab.chain_b?.speaker?.path) chain.speaker.compensated = ab.chain_b.speaker.compensated;
+  return chain;
 }
 
 /** Mirrors `ChainConfig::is_passthrough` in the daemon. */
 export function chainIsPassthrough(chain: ChainConfig): boolean {
   const eqActive = eqIsActive(chain.eq);
   const conv = convList(chain).some((c) => c.enabled);
-  const dcBlockActive = chain.dc_block != null && (chain.dc_block.enabled ?? true);
   return (
-    !dcBlockActive &&
+    !chain.codec?.enabled &&
+    !chain.speaker?.enabled &&
     !crossfeedActive(chain.crossfeed) &&
     !eqActive &&
     !conv &&

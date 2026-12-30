@@ -1,0 +1,127 @@
+/* Files view controls (Controls.tsx): the waveform passage picker and the
+   per-side codec chain. Scoped under .files-*, built on the app tokens. */
+
+/* Waveform */
+.files-waveform {
+  display: flex; flex-direction: column; gap: 4px; min-width: 0;
+  padding: 10px 12px 8px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--panel-2);
+}
+.files-waveform.is-disabled { opacity: .55; }
+.files-waveform__wrap { position: relative; min-width: 0; }
+.files-waveform__track {
+  position: relative; height: 64px; border-radius: 6px; overflow: hidden;
+  background: var(--graph-bg); border: 1px solid var(--line);
+  cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none;
+}
+.files-waveform:not(.is-disabled) .files-waveform__track:active { cursor: ew-resize; }
+.files-waveform__track:focus-visible { outline-offset: 0; }
+.files-waveform__svg { display: block; width: 100%; height: 100%; }
+.files-waveform__centre { stroke: var(--grid-strong); stroke-width: 1; }
+.files-waveform__bar { fill: var(--spec-pre); }
+.files-waveform__bar.in { fill: var(--accent); }
+
+.files-waveform__selection {
+  position: absolute; top: 0; bottom: 0; border-radius: 6px;
+  border: 1px solid var(--accent); background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 25%, transparent);
+  cursor: grab; touch-action: none; container-type: inline-size;
+}
+.files-waveform__selection:active { cursor: grabbing; }
+.files-waveform__handle {
+  position: absolute; top: 0; bottom: 0; width: 16px; z-index: 2;
+  cursor: ew-resize; touch-action: none;
+  background: var(--accent);
+}
+.files-waveform__handle::before {
+  content: ""; position: absolute; inset: 0; margin: auto; width: 4px; height: 18px;
+  border-radius: 2px; background: var(--accent-fg); opacity: .85;
+}
+.files-waveform__handle--start { left: 0; border-radius: 6px 2px 2px 6px; transform: translateX(-1px); }
+.files-waveform__handle--end { right: 0; border-radius: 2px 6px 6px 2px; transform: translateX(1px); }
+/* Keep both edges reachable and leave a strip for dragging tiny passages. */
+@container (width < 40px) {
+  .files-waveform__handle--start { bottom: 60%; }
+  .files-waveform__handle--end { top: 60%; }
+}
+.files-waveform__handle:focus-visible { outline: 2px solid var(--fg); outline-offset: -2px; }
+.files-waveform.is-disabled .files-waveform__handle { cursor: default; }
+
+.files-waveform__playhead {
+  position: absolute; top: 0; bottom: 0; width: 0; z-index: 3; pointer-events: none;
+}
+.files-waveform__playhead::before {
+  content: ""; position: absolute; top: 0; bottom: 0; left: -1px; width: 2px;
+  background: var(--fg); opacity: .9;
+}
+.files-waveform__playhead i {
+  position: absolute; top: 0; left: -4px; width: 8px; height: 8px; border-radius: 50%;
+  background: var(--fg);
+}
+.files-waveform__meta {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+  font-size: 12px; color: var(--muted);
+}
+.files-waveform__range { color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Codec chain */
+.files-codec {
+  display: flex; flex-direction: column; gap: 8px; min-width: 0;
+  padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--panel-2);
+}
+.files-codec__head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; min-height: 28px; }
+.files-codec__side {
+  flex: none; display: grid; place-items: center; width: 24px; height: 24px;
+  border-radius: 6px; background: var(--accent); color: var(--accent-fg);
+  font-size: 12px; font-weight: 600;
+}
+.files-codec__title { font-weight: 500; }
+.files-codec__state { color: var(--muted); font-size: 12px; }
+.files-codec__summary {
+  color: var(--muted); font-size: 12px; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.files-codec__btn { flex: none; }
+.files-codec__row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; }
+.files-codec__step {
+  flex: none; display: grid; place-items: center; width: 22px; height: 22px;
+  border-radius: 50%; border: 1px solid var(--line-strong); color: var(--muted); font-size: 11px;
+}
+.files-codec__field { flex: 1 1 130px; min-width: 0; display: flex; }
+.files-codec__field--rate { flex: 0 1 118px; }
+.files-codec__select {
+  width: 100%; min-width: 0; height: 32px; padding: 0 8px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--panel-2); color: var(--fg);
+  text-overflow: ellipsis;
+}
+.files-codec__select:focus { border-color: var(--accent); outline: none; }
+.files-codec__remove { color: var(--muted); }
+.files-codec__remove:hover:not(:disabled) { color: var(--bad); border-color: var(--bad); }
+.files-codec__add { align-self: flex-start; }
+.files-codec__link { display: flex; align-items: center; gap: 8px; padding: 2px 0 2px 6px; color: var(--faint); font-size: 12px; }
+.files-codec__link::before, .files-codec__link::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
+.files-codec__swap {
+  flex: none; width: 28px; height: 22px; display: grid; place-items: center;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--panel-2);
+  color: var(--muted); font-size: 13px; line-height: 1;
+}
+.files-codec__swap:hover { color: var(--fg); border-color: var(--line-strong); }
+
+/* Narrow panels and phones: the waveform keeps its height, the codec rows
+   give the codec select the full first line and rate + remove the second. */
+@media (max-width: 560px) {
+  .files-waveform { padding: 8px 10px 6px; }
+  .files-waveform__track { height: 56px; }
+  .files-codec__field { flex-basis: 100%; }
+  .files-codec__field--rate { flex: 1 1 110px; }
+  .files-codec__remove { flex: 1 1 auto; }
+}
+@media (pointer: coarse) {
+  .app:is(.compact, .medium) .files-codec__select,
+  .app:is(.compact, .medium) .files-codec__btn { min-height: 40px; }
+  .files-waveform__handle { width: 22px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .files-waveform__selection, .files-waveform__playhead { transition: none; }
+}

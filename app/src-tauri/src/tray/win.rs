@@ -97,6 +97,9 @@ fn menu(app: &AppHandle, m: &TrayModel) -> tauri::Result<Menu<Wry>> {
     }
     items.push(Box::new(item("show", "Show Audivane DSP", true)?));
     items.push(Box::new(item("popup", "Volume…", m.up)?));
+    if m.pair_phone {
+        items.push(Box::new(item("pair", "Pair a phone…", true)?));
+    }
     items.push(Box::new(sep()?));
     items.push(Box::new(item("line", &label(&line), false)?));
     items.push(Box::new(check(

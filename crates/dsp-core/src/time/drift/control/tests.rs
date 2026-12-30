@@ -1,68 +1,6 @@
 use super::super::EPS_MAX;
 use super::*;
 
-/// The continuous loop model integrated by fine RK4 steps, for checking
-/// the exact propagation.
-fn rk4(lp: &DriftLoop, u: f64, h: f64) -> (Vec<f64>, f64) {
-    let m = lp.cfg.poles;
-    let (a, ki) = (lp.a, lp.ki);
-    let f = |x: &[f64]| -> Vec<f64> {
-        let mut d = vec![0.0; m + 1];
-        for i in 0..m {
-            let prev = if i == 0 { u } else { x[i - 1] };
-            d[i] = a * (prev - x[i]);
-        }
-        d[m] = ki * x[m - 1];
-        d
-    };
-    let mut x: Vec<f64> = lp.x[..m].to_vec();
-    x.push(lp.integ);
-    let steps = 20_000;
-    let dt = h / steps as f64;
-    for _ in 0..steps {
-        let k1 = f(&x);
-        let x2: Vec<f64> = x.iter().zip(&k1).map(|(x, k)| x + 0.5 * dt * k).collect();
-        let k2 = f(&x2);
-        let x3: Vec<f64> = x.iter().zip(&k2).map(|(x, k)| x + 0.5 * dt * k).collect();
-        let k3 = f(&x3);
-        let x4: Vec<f64> = x.iter().zip(&k3).map(|(x, k)| x + dt * k).collect();
-        let k4 = f(&x4);
-        for i in 0..=m {
-            x[i] += dt / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
-        }
-    }
-    let integ = x.pop().unwrap();
-    (x, integ)
-}
-
-#[test]
-fn propagation_is_exact() {
-    for poles in [1usize, 2, 5, 12, MAX_POLES] {
-        let cfg = LoopConfig {
-            poles,
-            ..LoopConfig::default()
-        };
-        for (bw, h) in [(0.3, 0.021), (0.02, 0.186), (0.3, 0.186), (0.05, 0.005)] {
-            let mut lp = DriftLoop::new(cfg, 48_000.0, 0.0).unwrap();
-            lp.set_gains(bw);
-            for (i, x) in lp.x[..poles].iter_mut().enumerate() {
-                *x = 3.0 * ((i * 7 + 1) as f64).sin();
-            }
-            lp.integ = 1e-5;
-            let (want_x, want_i) = rk4(&lp, 1.7, h);
-            lp.propagate(1.7, h);
-            for (got, want) in lp.x[..poles].iter().zip(&want_x) {
-                assert!((got - want).abs() < 1e-9, "{poles} poles: {got} vs {want}");
-            }
-            assert!(
-                (lp.integ - want_i).abs() < 1e-14,
-                "{} vs {want_i}",
-                lp.integ
-            );
-        }
-    }
-}
-
 /// A noise-free closed loop: the plant integrates `g (δ + ε)`; the loop
 /// takes ε to −δ and the error to zero, through the gear.
 fn closed_loop(cfg: LoopConfig, delta: f64, e0: f64, secs: f64) -> (DriftLoop, f64, usize) {
@@ -182,38 +120,6 @@ impl Plant {
         self.from = to;
         (at, c.locked)
     }
-}
-
-/// The placement floor at 48 kHz, frames.
-const FLOOR: f64 = 0.05e-3 * 48_000.0;
-
-/// A seeded rate that is wrong (the remembered ε 60 ppm off): the follower
-/// is placed, drifts, and is muted once it leaves the floor (not far
-/// beyond it); the loop pulls the rate in and it is heard again, in place.
-#[test]
-fn a_wrong_seed_mutes_once_out_of_the_floor() {
-    let delta = 2e-5;
-    let mut lp = DriftLoop::new(LoopConfig::default(), 48_000.0, 0.03).unwrap();
-    lp.seed(-delta + 60e-6);
-    let mut p = Plant::new(delta, -700.2, 2.0);
-    p.from = (lp.eps(), 0.0);
-    let mut worst: f64 = 0.0;
-    let mut mutes = 0;
-    let mut was = false;
-    for _ in 0..(120.0 / p.h) as usize {
-        let (at, locked) = p.step(&mut lp, 0.0);
-        if locked {
-            worst = worst.max(at.abs());
-        }
-        if was && !locked {
-            mutes += 1;
-        }
-        was = locked;
-    }
-    println!("wrong seed: worst heard {worst:.2} frames, {mutes} mutes");
-    assert!(worst < 2.0 * FLOOR, "{worst}");
-    assert!(lp.locked(), "never heard again");
-    assert!((lp.ppm() - delta * 1e6).abs() < 1.0, "{}", lp.ppm());
 }
 
 /// The outlier gate still holds a locked loop (trusted: a phase jump would

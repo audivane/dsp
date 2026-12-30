@@ -1,0 +1,40 @@
+* Complementary Class A study with current limiting. Generic devices and fixed thermistor resistances.
+.in in 47.5k 1
+.out out speaker 6.5
+Vpos pos 0 dc 23
+Vneg neg 0 dc -23
+R1 in g 4.75k
+R2 in 0 47.5k
+J1 dn g sn jfet_n idss=8m vp=0.6 lambda=0.004
+J2 dp g sp jfet_p idss=8m vp=0.6 lambda=0.004
+R3 sn 0 10
+R4 sp 0 10
+Rp3a sn 0 100
+Rp3b sp 0 100
+R5 pos dn 2.21k
+R6 neg dp 2.21k
+Rp1 pos dn 1126
+Rp2 neg dp 1126
+R9 sn out 100
+R10 sn out 100
+R11 sp out 100
+R12 sp out 100
+R13 dn gp 100
+R14 dp gn 100
+M3 out gp ps class_a_p k=1.15 vt=3 lambda=0.005
+M4 out gn ns class_a_n k=1.15 vt=3 lambda=0.005
+R7 pos ps 0.47
+R8 neg ns 0.47
+R21 dn thp 2.21k
+R22 dp thn 2.21k
+Rth1 thp ps 4.7k
+Rth2 thn ns 4.7k
+Q5 dn bp pos small_p
+Q6 dp bn neg small_n
+R15 bp ps 1k
+R16 bn ns 1k
+R17 pos bp 100
+R18 neg bn 100
+R19 bp out 10k
+R20 bn out 10k
+.end

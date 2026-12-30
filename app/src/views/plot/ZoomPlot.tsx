@@ -3,8 +3,16 @@
 // controls (the crossings list) can zoom it and so it can fetch denser data.
 // Over an axis gutter the wheel zooms that axis alone and a drag pans it;
 // clicking an axis end (its top/bottom or left/right limit) types a limit.
+//
+// Touch in the compact and medium layouts follows lib/touch/plotPointer.ts:
+// the page scrolls over the plot, a tap or a held press shows the readout,
+// and zoom in, zoom out and reset buttons replace the drags. They sit in the
+// plot's corner, or in a `ZoomToolsSlot` (lib/touch/zoomTools.ts) the caller
+// provides. Mouse, pen, wheel and keyboard keep the behaviour above at every
+// width.
 
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   axisFrac,
   axisValue,
@@ -17,6 +25,7 @@ import {
   linearTicks,
   logTicks,
   panBy,
+  sameView,
   zoomAt,
   type ViewLimits,
   type ViewRange,
@@ -25,6 +34,10 @@ import {
 import { cssVar, useSkin } from "../../theme";
 import { canvasScale, onCanvasScaleChange } from "../../lib/plot/canvasScale";
 import { liveFrameDue } from "../../lib/plot/frameCap";
+import { useLayoutClass } from "../../lib/layoutClass";
+import { usesTouchRules } from "../../lib/touch/sliderPointer";
+import { useCoarsePointer, ZoomToolsSlot } from "../../lib/touch/zoomTools";
+import { PLOT_HOLD_MS, PlotTouch, canZoomStep, tapReadout, zoomStep, type StepDir } from "../../lib/touch/plotPointer";
 
 export type DragMode = "box" | "pan";
 export type BoxAxis = "x" | "xy";
@@ -127,6 +140,17 @@ export function ZoomPlot(props: ZoomPlotProps) {
   const size = useRef({ w: 0, h: 0 });
   const raf = useRef(0);
   const skin = useSkin();
+  const layout = useLayoutClass();
+  const layoutRef = useRef(layout);
+  layoutRef.current = layout;
+  // Zoom buttons for a touch screen in the compact and medium layouts.
+  const coarse = useCoarsePointer();
+  const touchTools = layout !== "wide" && coarse;
+  const toolsSlot = useContext(ZoomToolsSlot);
+  const touch = useRef(new PlotTouch());
+  const holdTimer = useRef(0);
+  // The last press was a touch under the touch rules (its dblclick does not reset).
+  const lastTouch = useRef(false);
   const [editing, setEditing] = useState<{ end: End; text: string; x: number; y: number } | null>(null);
   // The edit still open (the blur after Enter or Escape unmounts the input must not apply it again).
   const editingRef = useRef(editing);
@@ -352,7 +376,9 @@ export function ZoomPlot(props: ZoomPlotProps) {
       }
       ctx.font = "500 11.5px " + mono;
       const tw = ctx.measureText(text).width;
-      const bx = Math.min(g.left + g.w - tw - 12, Math.max(g.left + 4, hv.x + 10));
+      const bx0 = Math.min(g.left + g.w - tw - 12, Math.max(g.left + 4, hv.x + 10));
+      // Narrow: a readout wider than the plot starts at the canvas's left edge.
+      const bx = layoutRef.current === "wide" ? bx0 : Math.max(2, bx0);
       const by = Math.max(g.top + 4, Math.min(g.top + g.h - 22, hv.y - 26));
       ctx.fillStyle = gbg;
       ctx.globalAlpha = 0.92;
@@ -460,8 +486,29 @@ export function ZoomPlot(props: ZoomPlotProps) {
       const axis = zone === "y" ? "y" : zone === "x" ? "x" : e.shiftKey ? "y" : "x";
       p.onView(zoomAt(p.view, factor, clamp01(fx), clamp01(fy), axis, p.limits, p.scale));
     };
+    const touchRules = (e: PointerEvent) => usesTouchRules(e.pointerType, layoutRef.current);
+    const stopHold = () => {
+      window.clearTimeout(holdTimer.current);
+      holdTimer.current = 0;
+    };
     const onDown = (e: PointerEvent) => {
       const p = propsRef.current;
+      lastTouch.current = touchRules(e);
+      if (lastTouch.current) {
+        // No capture and no preventDefault: the page may scroll.
+        if (!touch.current.press(e.pointerId, local(e))) return;
+        stopHold();
+        const id = e.pointerId;
+        holdTimer.current = window.setTimeout(() => {
+          holdTimer.current = 0;
+          const at = touch.current.hold(id);
+          if (at && zoneOf(at) === "plot") {
+            hover.current = at;
+            schedule();
+          }
+        }, PLOT_HOLD_MS);
+        return;
+      }
       if (e.button !== 0 && e.button !== 1) return;
       const pt = local(e);
       const zone = zoneOf(pt);
@@ -482,6 +529,14 @@ export function ZoomPlot(props: ZoomPlotProps) {
     };
     const onMove = (e: PointerEvent) => {
       const pt = local(e);
+      if (touchRules(e)) {
+        const at = touch.current.move(e.pointerId, pt);
+        if (at) {
+          hover.current = at;
+          schedule();
+        }
+        return;
+      }
       hover.current = pt;
       const d = drag.current;
       if (d && d.pointer === e.pointerId) {
@@ -501,6 +556,24 @@ export function ZoomPlot(props: ZoomPlotProps) {
       schedule();
     };
     const onUp = (e: PointerEvent) => {
+      if (touchRules(e)) {
+        stopHold();
+        const end = touch.current.release(e.pointerId);
+        if (end?.kind === "tap") {
+          const zone = zoneOf(end.at);
+          const limit = endOf(end.at, zone);
+          if (zone === "plot") {
+            hover.current = tapReadout(hover.current, end.at);
+          } else if (limit) {
+            const at = endAt(limit);
+            setEditing({ end: limit, text: endText(limit).replace(/[−–]/g, "-"), x: at.x, y: at.y });
+          } else {
+            hover.current = null;
+          }
+          schedule();
+        }
+        return;
+      }
       const d = drag.current;
       if (!d || d.pointer !== e.pointerId) return;
       drag.current = null;
@@ -525,12 +598,22 @@ export function ZoomPlot(props: ZoomPlotProps) {
       }
       schedule();
     };
-    const onLeave = () => {
+    const onCancel = (e: PointerEvent) => {
+      if (!touchRules(e)) return onUp(e);
+      // A scroll took the touch: a held readout stays where it was.
+      stopHold();
+      touch.current.cancel(e.pointerId);
+    };
+    const onLeave = (e: PointerEvent) => {
+      // A touch's readout stays after the finger lifts.
+      if (touchRules(e)) return;
       hover.current = null;
       schedule();
     };
     const onDbl = (e: MouseEvent) => {
       e.preventDefault();
+      // A double tap is two readout taps, not a reset (the Reset button is).
+      if (lastTouch.current) return;
       const p = propsRef.current;
       p.onView(p.home);
     };
@@ -538,7 +621,7 @@ export function ZoomPlot(props: ZoomPlotProps) {
     cv.addEventListener("pointerdown", onDown);
     cv.addEventListener("pointermove", onMove);
     cv.addEventListener("pointerup", onUp);
-    cv.addEventListener("pointercancel", onUp);
+    cv.addEventListener("pointercancel", onCancel);
     cv.addEventListener("pointerleave", onLeave);
     cv.addEventListener("dblclick", onDbl);
     return () => {
@@ -546,11 +629,12 @@ export function ZoomPlot(props: ZoomPlotProps) {
       offScale();
       cancelAnimationFrame(raf.current);
       raf.current = 0;
+      stopHold();
       cv.removeEventListener("wheel", onWheel);
       cv.removeEventListener("pointerdown", onDown);
       cv.removeEventListener("pointermove", onMove);
       cv.removeEventListener("pointerup", onUp);
-      cv.removeEventListener("pointercancel", onUp);
+      cv.removeEventListener("pointercancel", onCancel);
       cv.removeEventListener("pointerleave", onLeave);
       cv.removeEventListener("dblclick", onDbl);
     };
@@ -569,10 +653,37 @@ export function ZoomPlot(props: ZoomPlotProps) {
   };
   const endLabel: Record<End, string> = { x0: "Left limit", x1: "Right limit", y0: "Bottom limit", y1: "Top limit" };
 
+  const stepAxis = props.boxAxis;
+  const step = (dir: StepDir) => {
+    const p = propsRef.current;
+    const g = geom();
+    // Around a shown readout, else the middle of the view.
+    const hv = hover.current;
+    const fx = hv && g.w > 0 ? (hv.x - g.left) / g.w : 0.5;
+    const fy = hv && g.h > 0 ? 1 - (hv.y - g.top) / g.h : 0.5;
+    p.onView(zoomStep(p.view, dir, fx, fy, p.boxAxis, p.limits, p.scale));
+  };
+  const tools = touchTools && (
+    <span className={"zoom-touch-tools" + (toolsSlot ? "" : " corner")} role="group" aria-label="Zoom">
+      <button type="button" className="btn small zoom-step" aria-label="Zoom in" disabled={!canZoomStep(props.view, "in", stepAxis, props.limits, props.scale)} onClick={() => step("in")}>
+        +
+      </button>
+      <button type="button" className="btn small zoom-step" aria-label="Zoom out" disabled={!canZoomStep(props.view, "out", stepAxis, props.limits, props.scale)} onClick={() => step("out")}>
+        −
+      </button>
+      {!toolsSlot?.reset && (
+        <button type="button" className="btn small" disabled={sameView(props.view, props.home)} onClick={() => props.onView(props.home)}>
+          Reset
+        </button>
+      )}
+    </span>
+  );
+
   return (
     <div className={props.className ?? "ups-canvas-wrap"} style={props.style}>
       <canvas ref={canvasRef} role="img" aria-label={props.ariaLabel} className="zoom-canvas" />
       {props.children}
+      {tools && (toolsSlot ? toolsSlot.el && createPortal(tools, toolsSlot.el) : tools)}
       {editing && (
         <input
           className="zoom-limit-input"

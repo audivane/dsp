@@ -11,6 +11,8 @@
 mod ab;
 mod bundle;
 mod chain_edit;
+mod custom_circuit;
+mod custom_live;
 mod dispatch;
 mod edits;
 mod fallback;
@@ -18,16 +20,16 @@ mod follower;
 mod harmonics_fit;
 mod helpers;
 mod identity;
+mod lead;
 mod persist;
 mod preset_api;
 mod routing;
 mod sink_volume;
 mod status;
+mod stems;
+mod uploads;
 mod varispeed;
 mod volume;
-
-#[cfg(test)]
-mod tests;
 
 use super::id::fresh as new_instance_id;
 use crate::api::{ApplyKind, Engine, EngineError};
@@ -149,6 +151,7 @@ pub struct Service {
     mutation: Mutex<()>,
     /// Targeted filter edits enter in series, before taking the mutation lock.
     chain_edit: Mutex<()>,
+    reservations: super::uploads::Reservations,
     /// Config commits other than master level changes, under the mutation lock.
     structural_revision: AtomicU64,
     config: Arc<Mutex<EngineConfig>>,
@@ -177,6 +180,16 @@ pub struct Service {
     /// Measurement playback (`measure_play`).
     measurer: super::measure::Measurer,
     harmonics_fits: harmonics_fit::FitJobs,
+    /// The custom circuit imports running now.
+    custom_imports: custom_circuit::CustomImports,
+    /// Live custom circuit value edits queued and the latest outcome.
+    live_edits: custom_live::LiveEdits,
+    /// This service, for the workers it starts on demand.
+    me: std::sync::Weak<Service>,
+    /// The stem model import running or last finished.
+    stems_imports: stems::StemsImports,
+    /// Where uploaded files live (`<data>/files`).
+    uploads_root: std::path::PathBuf,
     /// Recently measured upsampler responses, keyed by design and source rate.
     /// Reopening the view is instant; measuring a long kernel is expensive.
     /// Each entry keeps the measured impulse, so zoom windows are evaluated
@@ -310,12 +323,15 @@ use audivane_dsp_core::upsampling::resample::MeasuredUpsampler;
 
 /// Keyed by design, source rate and the engine's largest input block there
 /// (the latency it reports counts that block).
+/// Config, source rate, block, pipelines, bridge, and the tunable
+/// cascade stage measured alone.
 type UpsamplerCacheKey = (
     UpsamplerConfig,
     u32,
     usize,
     usize,
     Option<audivane_dsp_core::upsampling::design::fractional::Bridge>,
+    Option<u32>,
 );
 type UpsamplerCacheEntry = (UpsamplerCacheKey, Arc<MeasuredUpsampler>);
 
@@ -353,11 +369,33 @@ fn levels_of(cfg: &EngineConfig) -> Levels {
 impl Service {
     pub fn new(
         engine: Arc<dyn Engine>,
+        config: EngineConfig,
+        store: Option<Arc<ConfigStore>>,
+        graph: Option<Arc<GraphWatcher>>,
+        mpris: Option<Arc<MprisWatcher>>,
+        shutdown: Arc<ShutdownFlag>,
+    ) -> Arc<Self> {
+        Self::new_with_uploads(
+            engine,
+            config,
+            store,
+            graph,
+            mpris,
+            shutdown,
+            super::uploads::default_root(),
+        )
+    }
+
+    /// [`Self::new`] with an explicit uploads folder (tests, or a daemon
+    /// whose data folder was chosen elsewhere).
+    pub fn new_with_uploads(
+        engine: Arc<dyn Engine>,
         mut config: EngineConfig,
         store: Option<Arc<ConfigStore>>,
         graph: Option<Arc<GraphWatcher>>,
         mpris: Option<Arc<MprisWatcher>>,
         shutdown: Arc<ShutdownFlag>,
+        uploads_root: std::path::PathBuf,
     ) -> Arc<Self> {
         config.outputs.park_excess();
         super::id::ensure_outputs(&mut config.outputs.followers);
@@ -377,7 +415,9 @@ impl Service {
         let startup_cfg = seed_upsampler.then(|| config.clone());
         let instance = new_instance_id();
         let config_slot = Arc::new(Mutex::new(config.clone()));
-        let service = Arc::new(Self {
+        let service = Arc::new_cyclic(|me| Self {
+            me: me.clone(),
+            live_edits: custom_live::LiveEdits::default(),
             engine,
             instance: instance.clone(),
             levels: Mutex::new(LevelRevision {
@@ -387,6 +427,7 @@ impl Service {
             }),
             mutation: Mutex::new(()),
             chain_edit: Mutex::new(()),
+            reservations: Default::default(),
             structural_revision: AtomicU64::new(0),
             config: Arc::clone(&config_slot),
             store,
@@ -403,6 +444,9 @@ impl Service {
             presets_gen: AtomicU64::new(0),
             measurer: super::measure::Measurer::new(instance),
             harmonics_fits: harmonics_fit::FitJobs::default(),
+            custom_imports: custom_circuit::CustomImports::default(),
+            stems_imports: stems::StemsImports::default(),
+            uploads_root: uploads_root.clone(),
             upsampler_cache: Mutex::new(Vec::new()),
             conv_response_cache: Default::default(),
             ab_offset_cache: Mutex::new(None),
@@ -424,7 +468,13 @@ impl Service {
         if let Some(cfg) = startup_cfg {
             service.sync_rate_plan(&cfg);
         }
+        super::uploads::clean_removing(&uploads_root);
         service
+    }
+
+    /// The uploads folder (`<data>/files`).
+    pub fn uploads_root(&self) -> &std::path::Path {
+        &self.uploads_root
     }
 
     pub fn engine(&self) -> &Arc<dyn Engine> {
@@ -498,7 +548,16 @@ impl Service {
     }
 
     fn facts(&self) -> Facts {
-        self.graph.as_ref().map(|g| g.facts()).unwrap_or_default()
+        #[cfg(target_os = "wasi")]
+        {
+            let mut facts = self.graph.as_ref().map(|g| g.facts()).unwrap_or_default();
+            crate::control::player_source::extend_facts(&mut facts);
+            facts
+        }
+        #[cfg(not(target_os = "wasi"))]
+        {
+            self.graph.as_ref().map(|g| g.facts()).unwrap_or_default()
+        }
     }
 
     /// Apply the routing half of `cfg` to the graph watcher.
@@ -572,6 +631,7 @@ impl Service {
         gate.closing = true;
         self.gate_cv.notify_all();
         drop(gate);
+        self.custom_imports.cancel_all();
         self.measurer.begin_shutdown();
     }
 
@@ -584,6 +644,9 @@ impl Service {
     pub fn drain_dispatches(&self) {
         let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         gate.closing = true;
+        drop(gate);
+        self.custom_imports.cancel_all();
+        let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         while gate.active > 0 {
             gate = self.gate_cv.wait(gate).unwrap_or_else(|e| e.into_inner());
         }

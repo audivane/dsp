@@ -190,7 +190,7 @@ done
 | Section 9 recovery (S12) | `render --arm base --solver-rate highest --trace` on the release bursts; the identical-mask replay of the three fallback renderers runs on the trace in the analysis scripts. |
 | Table 5, Section 7.3 | The lockstep columns are archived measurements of the paired-SIMD lockstep engine at revision `4d0a88aa` with the injected driver kept in the reproduction archive; this tool cannot run that engine (`--classab-exchange 1` gives scalar per-channel lockstep coupling, not the paired solve). The per-channel columns are current-engine measurements: with the timing build, `time --channels 2 --cap base|extended --thread worker|inline` at `--rate 44100 --frames 1024` and `--rate 48000 --frames 128`, clip, +1 dB and program stimuli, three repeats; report `class_ab` p50 and p99 in periods. |
 | Section 7.2 exchange length | `render` and `time` with `--classab-exchange 1|8|16`. |
-| Laptop solver-rate headroom | `time --solver-rate standard|high|highest`; report `circuit` (the whole stage, including its rate conversion). |
+| Solver-rate headroom | `time --solver-rate standard|high|highest`; report `circuit` (the whole stage, including its rate conversion). |
 | Table 3 timing columns | Archived: measured on the lockstep engine (revisions `3c907778` and `4d0a88aa`) with the deadline harness in the reproduction archive. For the current engine, `time` reports the same quantities (`overruns`, `misses`, `--per-callback` for distributions), labelled as current-engine measurements. |
 | Table 6, Section 8 | The adaptive cap controller: the daemon's `classab-measure` example, `--matrix table6`, [below](#adaptive-controller-measurement-section-8). |
 | Table 7, Section 8.3 live device | The same example on a spare DAC, `--matrix live-release --device hw:CARD=USB,DEV=0`, at real-time and normal priority, [below](#live-device-and-real-time-priority). |
@@ -311,7 +311,7 @@ stopped, and only after `--probe-rt` reports real-time priority:
 The research record's live-release round has the analysis script (Table 7
 by priority beside the first design's archived live runs, and the Table 6
 split of the scheduled cells at each priority) and the package that runs this
-on the laptop.
+on the target machine.
 
 ### Output
 

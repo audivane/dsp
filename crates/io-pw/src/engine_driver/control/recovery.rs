@@ -110,6 +110,21 @@ impl LostDevice {
     }
 }
 
+/// Whether a failed reopen enters the lost-device wait/retry: a device
+/// that went (or is not there) is waited for, one that failed and keeps
+/// failing is retried, and a present device whose failure was transient
+/// (see [`DeviceBackend::last_open_transient`]) is retried the same way.
+/// A present device with a capability/permanent failure is not: it stays
+/// in `Error` until something else changes.
+fn reopen_failure_waits(
+    device_failed: bool,
+    already_lost: bool,
+    present: bool,
+    transient: bool,
+) -> bool {
+    device_failed || already_lost || !present || (transient && present)
+}
+
 struct PendingPipeWireStream {
     reply: mpsc::Receiver<Result<SendRawStream>>,
     dsp_cons: rtrb::Consumer<f32>,
@@ -508,6 +523,10 @@ impl ControlThread {
                 });
             }
             Err(msg) => {
+                // Capture before the reprobe: it probes again (and may
+                // fail itself), which must not change the classification
+                // of the failure being handled.
+                let transient = self.backend.last_open_transient();
                 run_release_hook(&self.shared, ReleaseKind::Lost, &self.config.device);
                 self.backend.reprobe_after_failure(&self.config.device);
                 self.shared.clear_negotiation(&self.config.device);
@@ -516,7 +535,7 @@ impl ControlThread {
                 // failing is retried; the sinks stay up on the
                 // engine's own clock meanwhile.
                 let present = self.shared.output_device_present(&self.config.device);
-                if device_failed || self.lost.is_some() || !present {
+                if reopen_failure_waits(device_failed, self.lost.is_some(), present, transient) {
                     match self.lost.as_mut() {
                         Some(l) => l.present = present,
                         None => {
@@ -877,6 +896,19 @@ mod pipewire_recovery_tests {
         assert!(rt_events.push(RtEvent::PipeWireParked).is_ok());
         control.drain_rt_events();
         (control, read_cmds, pw_rx)
+    }
+
+    #[test]
+    fn transient_present_reopen_failure_waits_but_capability_does_not() {
+        // Present device, not already lost, not a device failure: only
+        // the transient classification admits it to the retrying wait.
+        assert!(reopen_failure_waits(false, false, true, true));
+        assert!(!reopen_failure_waits(false, false, true, false));
+        // The pre-existing admissions are unchanged.
+        assert!(reopen_failure_waits(true, false, true, false));
+        assert!(reopen_failure_waits(false, true, true, false));
+        assert!(reopen_failure_waits(false, false, false, false));
+        assert!(reopen_failure_waits(false, false, false, true));
     }
 
     #[test]

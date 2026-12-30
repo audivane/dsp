@@ -62,7 +62,7 @@ export function HysteresisEditor({ index, layer, disabled, edit, end }: { index:
         />
       </div>
       <div className="row">
-        <label className="k" htmlFor={id("amount")} title="Scales the approximation’s distortion residual: 100 % is the calibrated level, 0 % none.">
+        <label className="k" htmlFor={id("amount")} title="Scales the model’s distortion residual: 100 % is the calibrated level, 0 % none.">
           Amount
         </label>
         <ValueSlider

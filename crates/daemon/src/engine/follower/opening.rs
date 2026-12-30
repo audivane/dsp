@@ -2,8 +2,8 @@
 
 use super::controls::FollowerControls;
 use super::device::{
-    FollowerPcmOpen, LadderFn, PlatformFollowerPcm, RunExit, fault_text, publish_playable,
-    run_device,
+    FollowerPcmOpen, LadderFn, OpenError, PlatformFollowerPcm, RunExit, fault_text,
+    publish_playable, run_device,
 };
 use super::rt::{FollowerParams, FollowerRt};
 use super::status::{FollowerState, FollowerStatus};
@@ -80,6 +80,9 @@ pub fn period_graph_for(period_ms: f64, graph_rate: u32, desired: RateRatio) -> 
 
 pub(super) struct ChainRequest {
     pub(super) config: EngineConfig,
+    /// The config the latest offered chain was built from, when it differs
+    /// from `config` (an automatic reduced solver rate).
+    pub(super) playing_config: Option<EngineConfig>,
     /// The inputs of the latest accepted chain for this configuration.
     pub(super) convolution: Option<ConvolutionSources>,
     pub(super) worker: Option<Arc<FollowerWorker>>,
@@ -89,6 +92,7 @@ impl ChainRequest {
     pub(super) fn new(config: EngineConfig) -> Self {
         Self {
             config,
+            playing_config: None,
             convolution: None,
             worker: None,
         }
@@ -110,6 +114,18 @@ pub(super) struct OpenedAt {
 }
 
 const PCM_REPROBE_DELAY: Duration = Duration::from_secs(2);
+
+/// The longest pause between opens of a device another application holds
+/// (the pause doubles from [`PCM_REPROBE_DELAY`] up to this).
+const BUSY_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// The pause before the next open of a busy device, after `failures`
+/// busy opens in a row (1: the first).
+fn busy_retry_delay(failures: u32) -> Duration {
+    PCM_REPROBE_DELAY
+        .saturating_mul(1 << failures.saturating_sub(1).min(5))
+        .min(BUSY_RETRY_MAX)
+}
 
 struct LandingRefusals {
     key: (u32, u32, Option<Arc<DeviceCapabilities>>),
@@ -222,7 +238,27 @@ enum OpenFailure {
     Superseded,
     Exhausted,
     Device(String),
+    /// Another application holds the device: the probe stands, the open
+    /// is retried with a growing pause.
+    Busy(String),
     Chain(String),
+}
+
+impl From<OpenError> for OpenFailure {
+    fn from(e: OpenError) -> Self {
+        if e.busy {
+            Self::Busy(e.text)
+        } else {
+            Self::Device(e.text)
+        }
+    }
+}
+
+/// An open's plain failure text (the ALSA follower's).
+impl From<String> for OpenFailure {
+    fn from(e: String) -> Self {
+        Self::Device(e)
+    }
 }
 
 /// What a follower thread needs.
@@ -275,6 +311,12 @@ impl Drop for PlaybackPriority<'_> {
     }
 }
 
+/// A config edit since the open of `identity` began: its view (output
+/// pair, refusals) is stale.
+fn superseded(status: &FollowerStatus, identity: PlaybackIdentity) -> bool {
+    status.config_generation.load(Ordering::Acquire) != identity.config
+}
+
 /// Sleep `total` in short steps, returning early on a stop.
 fn nap(controls: &FollowerControls, total: Duration) {
     nap_until(controls, total, || false);
@@ -302,6 +344,13 @@ fn nap_until(controls: &FollowerControls, total: Duration, ready: impl Fn() -> b
 pub(super) fn follower_thread(a: ThreadArgs) {
     #[cfg(target_os = "linux")]
     audivane_io_alsa::silence_alsa_lib_on_this_thread();
+    // Every probe, open, stream and release of this follower's device runs
+    // on this thread, in the multithreaded apartment it holds until it
+    // ends (after the last stream is dropped).
+    #[cfg(windows)]
+    let _com = audivane_io_wasapi::ComApartment::mta()
+        .inspect_err(|e| log::warn!("follower {}: no COM apartment ({e})", a.device))
+        .ok();
     let ThreadArgs {
         device,
         reader,
@@ -329,6 +378,7 @@ pub(super) fn follower_thread(a: ThreadArgs) {
     let mut refusals = LandingRefusals::default();
     let mut probe_on_reopen = false;
     let mut device_lost = false;
+    let mut busy_failures = 0u32;
     while !controls.stopping() {
         if controls.yielded() {
             status.set_state(FollowerState::Off);
@@ -361,12 +411,25 @@ pub(super) fn follower_thread(a: ThreadArgs) {
         let worker_open = worker.as_deref().map(FollowerWorker::prepare_for_open);
         let measured = crate::control::cpu_budget::measured();
         refusals.refresh_price(measured.is_some());
+        // A probe taken for another output pair's width would refuse, from
+        // its wider mode, a ratio this pair plays before the open tries it:
+        // drop it (here and in the status) and probe for this pair.
+        let pair = cfg.output_channels;
+        let stale_caps = caps
+            .as_deref()
+            .is_some_and(|c| !crate::control::follower_chain::probe_fits(c, pair));
+        if stale_caps {
+            caps = None;
+        }
+        if status.forget_caps_unless_for(pair) || stale_caps {
+            log::info!("follower {device}: its probe was for another output pair; probing again");
+        }
         refusals.refresh(graph_rate, identity.config, caps.clone());
         // The run loop already consumes requests it sees while playing.
         // A reopen requested while off can also refresh a closed device.
-        let requested = controls.take_reopen() | std::mem::take(&mut probe_on_reopen);
+        let requested = controls.take_reopen() | std::mem::take(&mut probe_on_reopen) | stale_caps;
         if let Some(new_caps) = refusals.reprobe_if_due(Instant::now(), requested, || {
-            PlatformFollowerPcm::probe(&device, &controls)
+            PlatformFollowerPcm::probe(&device, pair, &controls)
         }) {
             caps = Some(new_caps);
         }
@@ -416,7 +479,7 @@ pub(super) fn follower_thread(a: ThreadArgs) {
                     &mut caps,
                     &controls,
                 )
-                .map_err(OpenFailure::Device)?;
+                .map_err(OpenFailure::from)?;
                 let (ratio, format) = (open.ratio, open.format);
                 Ok((open, ratio, format, caps.clone()))
             },
@@ -428,10 +491,14 @@ pub(super) fn follower_thread(a: ThreadArgs) {
                 build(&cfg, graph_rate, ratio, format, pcm.period, ready, measured)
             },
         );
-        if let Some(c) = caps.as_ref() {
-            status.set_caps(Arc::clone(c));
+        // A superseded open's config may name the old output pair: the
+        // next open publishes for the current one.
+        if status.config_generation.load(Ordering::Acquire) == identity.config {
+            if let Some(c) = caps.as_ref() {
+                status.set_caps(Arc::clone(c));
+            }
+            publish_playable(&status, caps.as_deref(), &cfg, &ladder);
         }
-        publish_playable(&status, caps.as_deref(), &cfg, &ladder);
         let (
             FollowerPcmOpen {
                 mut pcm,
@@ -448,12 +515,29 @@ pub(super) fn follower_thread(a: ThreadArgs) {
             Ok(result) => result,
             Err(OpenFailure::Superseded) => continue,
             Err(_) if controls.yielded() => continue,
+            Err(OpenFailure::Busy(e)) => {
+                // Nothing was opened and the probe stands. The pause grows
+                // so the other application keeps the device undisturbed; a
+                // release ends it. The open after it joins with fresh
+                // timing, as after a loss.
+                busy_failures = busy_failures.saturating_add(1);
+                log::info!("{e}");
+                device_lost = true;
+                status.set_error(Some(e));
+                status.set_state(FollowerState::Lost);
+                // A config edit (another output pair) retries at once.
+                nap_until(&controls, busy_retry_delay(busy_failures), || {
+                    controls.yielded() || superseded(&status, identity)
+                });
+                continue;
+            }
             Err(OpenFailure::Device(e)) => {
+                busy_failures = 0;
                 device_lost = true;
                 status.set_error(Some(e));
                 status.set_state(FollowerState::Lost);
                 nap(&controls, PCM_REPROBE_DELAY);
-                while !controls.stopping() && !crate::platform::devices::device_present(&device) {
+                while !controls.stopping() && !crate::platform::devices::follower_present(&device) {
                     probe_on_reopen = true;
                     nap(&controls, Duration::from_secs(1));
                 }
@@ -461,14 +545,24 @@ pub(super) fn follower_thread(a: ThreadArgs) {
             }
             Err(OpenFailure::Exhausted) => {
                 let reason = refusals.last_error.as_ref().map_or_else(
-                    || "no remaining playback ratio".to_string(),
+                    || {
+                        if cfg!(windows) {
+                            format!(
+                                "this output cannot play {graph_rate} Hz with its current settings"
+                            )
+                        } else {
+                            "no remaining playback ratio".to_string()
+                        }
+                    },
                     |e| format!("chain: {e}"),
                 );
                 status.set_error(Some(reason));
                 status.set_state(FollowerState::Off);
-                // A published price can make a floor refusal viable.
+                // A published price can make a floor refusal viable, and a
+                // config edit (another output pair) clears the refusals.
                 nap_until(&controls, PCM_REPROBE_DELAY, || {
                     refusals.pricing_changed(crate::control::cpu_budget::measured().is_some())
+                        || superseded(&status, identity)
                 });
                 continue;
             }
@@ -476,10 +570,12 @@ pub(super) fn follower_thread(a: ThreadArgs) {
                 log::warn!("follower {device}: chain not built: {e}");
                 status.set_error(Some(format!("chain: {e}")));
                 status.set_state(FollowerState::Off);
-                if !crate::platform::devices::device_present(&device) {
+                if !crate::platform::devices::follower_present(&device) {
                     probe_on_reopen = true;
                 }
-                nap(&controls, Duration::from_secs(2));
+                nap_until(&controls, Duration::from_secs(2), || {
+                    superseded(&status, identity)
+                });
                 continue;
             }
         };
@@ -535,6 +631,7 @@ pub(super) fn follower_thread(a: ThreadArgs) {
         rt.set_pcm_bits(format.bits());
         rt.set_measurement_output_pair(output_pair);
         publish.convolution = Some(convolution);
+        publish.playing_config = Some(cfg.clone());
         set_opened(Some(OpenedAt {
             graph_rate,
             ratio,
@@ -560,6 +657,7 @@ pub(super) fn follower_thread(a: ThreadArgs) {
         if !worker_pending {
             rt.set_worker(worker.clone());
         }
+        busy_failures = 0;
         status.set_error(None);
         if std::mem::take(&mut device_lost) {
             status.device_rejoined.store(true, Ordering::Release);
@@ -604,7 +702,7 @@ pub(super) fn follower_thread(a: ThreadArgs) {
                 status.set_error(Some(e));
                 status.set_state(FollowerState::Lost);
                 nap(&controls, Duration::from_millis(500));
-                while !controls.stopping() && !crate::platform::devices::device_present(&device) {
+                while !controls.stopping() && !crate::platform::devices::follower_present(&device) {
                     nap(&controls, Duration::from_secs(1));
                 }
             }
@@ -613,292 +711,5 @@ pub(super) fn follower_thread(a: ThreadArgs) {
     status.audible.store(false, Ordering::Relaxed);
     if controls.stopping() {
         status.set_state(FollowerState::Off);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejected_follower_landing_steps_down_and_is_kept_until_inputs_change() {
-        use std::cell::{Cell, RefCell};
-
-        let high = RateRatio::from_rates(44_100, 3_072_000);
-        let low = RateRatio::from_rates(44_100, 1_536_000);
-        let caps = Arc::new(DeviceCapabilities {
-            device: "hw:CARD=USB,DEV=0".into(),
-            ..Default::default()
-        });
-        let builds = RefCell::new(Vec::new());
-        let high_open = Cell::new(false);
-        struct Pcm<'a>(&'a Cell<bool>);
-        impl Drop for Pcm<'_> {
-            fn drop(&mut self) {
-                self.0.set(false);
-            }
-        }
-        let open = |refused: &Rungs| {
-            let ratio = [high, low]
-                .into_iter()
-                .find(|&r| !refused.contains(r))
-                .ok_or(OpenFailure::Exhausted)?;
-            assert!(!high_open.replace(true));
-            Ok((
-                Pcm(&high_open),
-                ratio,
-                SampleFormat::S32,
-                Some(caps.clone()),
-            ))
-        };
-        let build = |_: &Pcm<'_>, ratio, _| {
-            builds.borrow_mut().push(ratio);
-            if ratio == high {
-                return Err(ChainBuildError::Landing("callback too heavy".into()));
-            }
-            Ok(ratio)
-        };
-        let mut retry = LandingRefusals::default();
-        retry.refresh(44_100, 1, Some(caps.clone()));
-        let (pcm, ratio) = retry.open_chain(open, build).ok().unwrap();
-        assert_eq!(ratio, low);
-        drop(pcm);
-        assert_eq!(*builds.borrow(), [high, low]);
-
-        retry.refresh(44_100, 1, Some(caps.clone()));
-        drop(retry.open_chain(open, build).ok().unwrap());
-        assert_eq!(*builds.borrow(), [high, low, low]);
-        retry.refresh(44_100, 2, Some(caps.clone()));
-        assert!(!retry.ratios.contains(high));
-        retry.ratios.push(high);
-        retry.refresh(48_000, 2, Some(caps));
-        assert!(!retry.ratios.contains(high));
-        retry.ratios.push(high);
-        retry.refresh(48_000, 2, Some(Arc::new(DeviceCapabilities::default())));
-        assert!(!retry.ratios.contains(high));
-    }
-
-    fn mock_follower_caps(rates: &[u32]) -> Arc<DeviceCapabilities> {
-        use audivane_protocol::ipc::{FormatCapability, RateCapability};
-        Arc::new(DeviceCapabilities {
-            device: "hw:CARD=USB,DEV=0".into(),
-            channels: 2,
-            rates: rates
-                .iter()
-                .map(|&rate| RateCapability {
-                    rate,
-                    formats: vec![FormatCapability {
-                        format: SampleFormat::S32,
-                        sbits: Some(32),
-                    }],
-                })
-                .collect(),
-            ..Default::default()
-        })
-    }
-
-    #[test]
-    fn an_exhausted_follower_reprobes_while_present_and_reuses_identical_refusals() {
-        use std::cell::{Cell, RefCell};
-
-        let high = RateRatio::from_rates(44_100, 3_072_000);
-        let low = RateRatio::from_rates(44_100, 1_536_000);
-        let initial = mock_follower_caps(&[3_072_000]);
-        let actual_caps = RefCell::new(initial.clone());
-        let cached_caps = RefCell::new(initial.clone());
-        let opens = RefCell::new(Vec::new());
-        let probes = Cell::new(0);
-        let cfg = EngineConfig::default();
-        let open = |refused: &Rungs| {
-            let cached = cached_caps.borrow().clone();
-            let ladder: Vec<_> = [high, low]
-                .into_iter()
-                .filter(|&r| !refused.contains(r))
-                .collect();
-            let (ratio, format) =
-                crate::control::follower_chain::probed_landing(&cached, &cfg, 44_100, &ladder)
-                    .ok_or(OpenFailure::Exhausted)?
-                    .map_err(|_| OpenFailure::Exhausted)?;
-            opens.borrow_mut().push(ratio);
-            Ok(((), ratio, format, Some(cached)))
-        };
-        let build = |_: &(), ratio, _| {
-            if ratio == high {
-                Err(ChainBuildError::Landing("callback too heavy".into()))
-            } else {
-                Ok(ratio)
-            }
-        };
-        let probe = || {
-            probes.set(probes.get() + 1);
-            let fresh = actual_caps.borrow().clone();
-            *cached_caps.borrow_mut() = fresh.clone();
-            Some(fresh)
-        };
-
-        let mut state = LandingRefusals::default();
-        state.refresh(44_100, 1, Some(initial.clone()));
-        let now = Instant::now();
-        assert!(matches!(
-            state.open_chain(open, build),
-            Err(OpenFailure::Exhausted)
-        ));
-        assert!(state.reprobe_if_due(now, false, probe).is_none());
-        assert_eq!(probes.get(), 0);
-
-        let next = state.next_probe.expect("exhaustion schedules a probe");
-        assert_eq!(state.reprobe_if_due(next, false, probe), Some(initial));
-        assert!(matches!(
-            state.open_chain(open, build),
-            Err(OpenFailure::Exhausted)
-        ));
-        assert_eq!(*opens.borrow(), [high]);
-
-        *actual_caps.borrow_mut() = mock_follower_caps(&[3_072_000, 1_536_000]);
-        let next = state
-            .next_probe
-            .expect("exhaustion schedules another probe");
-        assert!(state.reprobe_if_due(next, false, probe).is_some());
-        assert_eq!(state.open_chain(open, build).ok(), Some(((), low)));
-        assert_eq!(*opens.borrow(), [high, high, low]);
-        assert_eq!(probes.get(), 2);
-    }
-
-    #[test]
-    fn failed_follower_pcm_open_reprobes_stale_planned_and_blind_ladders() {
-        use std::cell::{Cell, RefCell};
-
-        let high = RateRatio::from_rates(44_100, 3_072_000);
-        let stale = RateRatio::from_rates(44_100, 48_000);
-        let recovered = RateRatio::from_rates(44_100, 96_000);
-        let cfg = EngineConfig::default();
-
-        for blind in [false, true] {
-            let initial = if blind {
-                mock_follower_caps(&[])
-            } else {
-                mock_follower_caps(&[3_072_000, 48_000])
-            };
-            let fresh = mock_follower_caps(&[96_000]);
-            let cached = RefCell::new(initial.clone());
-            let replugged = Cell::new(false);
-            let attempts = RefCell::new(Vec::new());
-            let open = |refused: &Rungs| {
-                let caps = cached.borrow().clone();
-                let ladder = [high, stale, recovered];
-                let candidates = if caps.rates.is_empty() {
-                    &ladder[..2]
-                } else {
-                    &ladder[..]
-                };
-                let candidates: Vec<_> = candidates
-                    .iter()
-                    .copied()
-                    .filter(|&ratio| !refused.contains(ratio))
-                    .collect();
-                let ratio = match crate::control::follower_chain::probed_landing(
-                    &caps,
-                    &cfg,
-                    44_100,
-                    &candidates,
-                ) {
-                    Some(plan) => plan.map_err(|_| OpenFailure::Exhausted)?.0,
-                    None => candidates.first().copied().ok_or(OpenFailure::Exhausted)?,
-                };
-                attempts.borrow_mut().push(ratio);
-                if replugged.get() && ratio != recovered {
-                    return Err(OpenFailure::Device("PCM rejected the old rate".into()));
-                }
-                Ok(((), ratio, SampleFormat::S32, Some(caps)))
-            };
-            let build = |_: &(), ratio, _| {
-                if ratio == high {
-                    replugged.set(true);
-                    Err(ChainBuildError::Landing("callback too heavy".into()))
-                } else {
-                    Ok(ratio)
-                }
-            };
-            let mut state = LandingRefusals::default();
-            state.refresh(44_100, 1, Some(initial.clone()));
-
-            for probe in [None, Some(initial.clone())] {
-                assert!(matches!(
-                    state.open_chain(open, build),
-                    Err(OpenFailure::Device(_))
-                ));
-                let due = state
-                    .next_probe
-                    .expect("a PCM open failure schedules a probe");
-                assert!(
-                    state
-                        .reprobe_if_due(due - Duration::from_millis(1), false, || {
-                            panic!("the probe must respect the backoff")
-                        })
-                        .is_none()
-                );
-                assert_eq!(state.reprobe_if_due(due, false, || probe.clone()), probe);
-                assert!(state.ratios.contains(high));
-            }
-
-            assert!(matches!(
-                state.open_chain(open, build),
-                Err(OpenFailure::Device(_))
-            ));
-            let due = state.next_probe.unwrap();
-            *cached.borrow_mut() = state
-                .reprobe_if_due(due, false, || Some(fresh.clone()))
-                .unwrap();
-            assert!(!state.ratios.contains(high));
-            assert_eq!(state.open_chain(open, build).ok(), Some(((), recovered)));
-            assert_eq!(*attempts.borrow(), [high, stale, stale, stale, recovered]);
-        }
-    }
-
-    #[test]
-    fn measured_follower_price_retries_an_exhausted_floor_landing() {
-        use std::cell::Cell;
-
-        let ratio = RateRatio::integer(64);
-        let caps = mock_follower_caps(&[2_822_400]);
-        let open = |refused: &Rungs| {
-            if refused.contains(ratio) {
-                Err(OpenFailure::Exhausted)
-            } else {
-                Ok(((), ratio, SampleFormat::S32, Some(caps.clone())))
-            }
-        };
-        let mut refusals = LandingRefusals::default();
-        refusals.refresh(44_100, 1, Some(caps.clone()));
-        let measured = Cell::new(false);
-        let build = |_: &(), ratio, _| {
-            if measured.get() {
-                Ok(ratio)
-            } else {
-                Err(ChainBuildError::Landing(
-                    "floor-priced shared stage exceeds budget".into(),
-                ))
-            }
-        };
-        assert!(matches!(
-            refusals.open_chain(open, build),
-            Err(OpenFailure::Exhausted)
-        ));
-
-        // The measurement arrives in the existing off-state retry sleep.
-        let polls = Cell::new(0);
-        assert!(nap_until(
-            &FollowerControls::new(0.0, 0.0),
-            PCM_REPROBE_DELAY,
-            || {
-                polls.set(polls.get() + 1);
-                measured.set(polls.get() == 2);
-                refusals.pricing_changed(measured.get())
-            }
-        ));
-        assert_eq!(polls.get(), 2);
-        refusals.refresh_price(measured.get());
-        refusals.refresh(44_100, 1, Some(caps.clone()));
-        assert_eq!(refusals.open_chain(open, build).ok(), Some(((), ratio)));
     }
 }

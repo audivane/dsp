@@ -1,0 +1,20 @@
+* Single-ended Class A MOSFET line preamp. Generic device parameters.
+.in in 50k 0.5
+.out out line 3
+Vreg supply 0 dc 60
+R102 supply rail 22.1
+C101 rail 0 1000u
+R101 rail top 33.2k
+P102 top tap 0 10k 0.548
+R103 tap bias 10k
+C102 bias 0 100u
+R105 bias ac 100k
+R107 in 0 100k
+C104 in ac 1u
+R106 ac gate 100
+M101 drain gate source class_a_n k=0.058 vt=2.7 lambda=0.005
+R108 source 0 100
+R104 rail drain 1k
+C103 drain volume 10u
+P101 volume out 0 5k 0.98
+.end

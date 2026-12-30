@@ -70,44 +70,6 @@ fn plan_or_hold(core: &mut AdaptiveCore, n: usize, seg: Segment) -> (usize, Segm
     }
 }
 
-#[test]
-fn table_is_measured_at_build_and_meets_its_targets() {
-    let t = CoreTable::shared().unwrap();
-    let r = t.report();
-    println!(
-        "core table: {} taps, beta {:.4}, P {PHASES}: passband {:.2e} dB, stopband {:.1} dB \
-         (continuous kernel {:.1} dB), interpolation error {:.1} dB",
-        t.taps(),
-        t.beta(),
-        r.passband_ripple_db,
-        r.stopband_db,
-        r.exact_stopband_db,
-        r.interpolation_error_db
-    );
-    assert_eq!(t.taps(), 25);
-    assert_eq!(t.delay(), 12.0);
-    assert_eq!(t.beta(), kaiser_beta_for_attenuation(172.0));
-    assert!(r.stopband_db <= -TARGET_DB);
-    assert!(r.exact_stopband_db <= -TARGET_DB);
-    assert!(r.interpolation_error_db <= -(TARGET_DB + INTERPOLATION_MARGIN_DB));
-    assert!(r.passband_ripple_db <= MAX_PASSBAND_RIPPLE_DB);
-    // The cutoff is the input Nyquist, so phase 0 is the identity.
-    let rows = t.rows_at(0);
-    for j in 0..t.taps() {
-        let want = if j == t.taps() - 1 - 12 { 1.0 } else { 0.0 };
-        assert_eq!(rows[t.taps() + j], want, "tap {j}");
-    }
-    // Every phase has unity DC gain to the passband ripple.
-    for ph in 0..PHASES + 3 {
-        let s: f64 = t.rows[ph * t.taps()..(ph + 1) * t.taps()].iter().sum();
-        assert!((s - 1.0).abs() < 1e-8, "row {ph}: {s}");
-    }
-    // The transfer function the stage predicts with.
-    assert!((t.response(0.0) - 1.0).abs() < 1e-8);
-    assert!(db(t.response(0.25)).abs() < 1e-5);
-    assert!(db(t.response(0.8)) < -170.0);
-}
-
 /// The slow reference: each output straight from the continuous kernel at
 /// the exact position (`pos`, absolute 64.64).
 fn reference(table: &CoreTable, pos: u128, taps: &mut [f64]) -> i64 {

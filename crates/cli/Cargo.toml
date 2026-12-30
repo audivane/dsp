@@ -7,6 +7,10 @@ license.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+stems = []
+
 [dependencies]
 audivane-dsp-core.workspace = true
 audivane-dsp-brir.workspace = true
@@ -19,6 +23,10 @@ serde_json.workspace = true
 # SHA-256 of downloaded release packages (`avdsp upgrade`); already in the
 # lockfile through Tauri.
 sha2 = "0.10"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The firewall's argument lists, shared with the root helper.
+audivane-web-firewall.workspace = true
 
 [[bin]]
 name = "avdsp"

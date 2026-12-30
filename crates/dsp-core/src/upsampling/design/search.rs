@@ -353,29 +353,34 @@ fn uncached(k: &KernelDesign, cx: &BuildContext, grid: &Grid) -> Found {
     )))
 }
 
-#[test]
-fn ab_and_plot_share_only_integer_searches() {
-    use super::{BandSpec, Cutoff, FilterErrorBudget, Length, Sampling};
-    let k = general::tests::sinc(
-        Window::Dpss {
-            nw: None,
-            sampling: Sampling::Symmetric,
-        },
-        Length::Auto(FilterErrorBudget::Db(90.0)),
-        Cutoff::Band(BandSpec {
-            passband_end: 0.94,
-            stopband_start: 1.0,
-            passband_end_hz: None,
-            attenuation_db: 90.0,
-        }),
-        Phase::Linear,
-    );
-    let shared = |ratio| {
-        let mut cx = limits(44_100, ratio);
-        let plot = cache_key(&k, &cx, cx.grid());
-        cx.pipelines *= 2;
-        plot == cache_key(&k, &cx, cx.grid())
-    };
-    assert!(shared(RateRatio::integer(4)));
-    assert!(!shared(RateRatio::new(160, 147)));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::upsampling::design::{BandSpec, Cutoff, FilterErrorBudget, Length, Sampling};
+
+    #[test]
+    fn ab_and_plot_share_only_integer_searches() {
+        let k = general::tests::sinc(
+            Window::Dpss {
+                nw: None,
+                sampling: Sampling::Symmetric,
+            },
+            Length::Auto(FilterErrorBudget::Db(90.0)),
+            Cutoff::Band(BandSpec {
+                passband_end: 0.94,
+                stopband_start: 1.0,
+                passband_end_hz: None,
+                attenuation_db: 90.0,
+            }),
+            Phase::Linear,
+        );
+        let shared = |ratio| {
+            let mut cx = limits(44_100, ratio);
+            let plot = cache_key(&k, &cx, cx.grid());
+            cx.pipelines *= 2;
+            plot == cache_key(&k, &cx, cx.grid())
+        };
+        assert!(shared(RateRatio::integer(4)));
+        assert!(!shared(RateRatio::new(160, 147)));
+    }
 }

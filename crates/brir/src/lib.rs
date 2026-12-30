@@ -11,7 +11,8 @@
 //!   measurement is the listener facing front). The measurement nearest each
 //!   requested speaker angle is used; the positions used and their angular
 //!   distance are reported.
-//! - **HeSuVi / Impulcifer WAV**: a 14-channel HeSuVi `hesuvi.wav` (the order
+//! - **WAV**: a four-channel BRIR or HRIR pair in LL, LR, RL, RR order
+//!   (source first, ear second), a 14-channel HeSuVi `hesuvi.wav` (the order
 //!   HeSuVi documents: FL-L, FL-R, SL-L, SL-R, BL-L, BL-R, FC-L, FR-R, FR-L,
 //!   SR-R, SR-L, BR-R, BR-L, FC-R) or Impulcifer's 16-channel `hrir.wav`
 //!   (FL-L, FL-R, FR-L, FR-R, FC-L, FC-R, LFE-L, LFE-R, BL-L, BL-R, BR-L,
@@ -82,8 +83,8 @@ impl std::error::Error for BrirError {}
 
 pub type Result<T> = std::result::Result<T, BrirError>;
 
-/// Load the four responses at `angles` from a SOFA file or a HeSuVi /
-/// Impulcifer WAV. Off the audio thread.
+/// Load the four responses at `angles` from a SOFA or binaural WAV file.
+/// Off the audio thread.
 pub fn load(path: &Path, angles: Angles) -> Result<BinauralSet> {
     if !angles.azimuth_deg.is_finite() || angles.azimuth_deg <= 0.0 {
         return Err(BrirError::new(
@@ -93,6 +94,12 @@ pub fn load(path: &Path, angles: Angles) -> Result<BinauralSet> {
     }
     if !angles.elevation_deg.is_finite() {
         return Err(BrirError::new(path, "the speaker elevation must be finite"));
+    }
+    if !std::fs::metadata(path)
+        .map_err(|e| BrirError::new(path, format!("could not open the file: {e}")))?
+        .is_file()
+    {
+        return Err(BrirError::new(path, "expected a regular file"));
     }
     let mut head = [0u8; 8];
     let file = std::fs::File::open(path)

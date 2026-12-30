@@ -78,3 +78,14 @@ export function parseNumber(text: string): number | null {
 export function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
 }
+
+const SI_PREFIXES: [number, string][] = [[1e9, "G"], [1e6, "M"], [1e3, "k"], [1, ""], [1e-3, "m"], [1e-6, "µ"], [1e-9, "n"], [1e-12, "p"]];
+
+/** An SI value with a prefix: `0.00022, "F"` to "220 µF". */
+export function formatSi(value: number, unit: string): string {
+  if (!unit) return String(Number(value.toPrecision(4))).replace("-", "−");
+  if (value === 0) return `0 ${unit}`;
+  const magnitude = Math.abs(value);
+  const [scale, prefix] = SI_PREFIXES.find(([scale]) => magnitude >= scale * 0.9995) ?? SI_PREFIXES[SI_PREFIXES.length - 1];
+  return `${String(Number((value / scale).toPrecision(4))).replace("-", "−")} ${prefix}${unit}`;
+}

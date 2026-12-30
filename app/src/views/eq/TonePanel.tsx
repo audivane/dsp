@@ -8,6 +8,7 @@ import { EQ_PROFILE_VERSION } from "../../lib/chain";
 import { TONE_MAX_DB, TONE_STEP_DB, toneOn, withTone } from "../../lib/eq/tone";
 import { store, useApp } from "../../store/store";
 import { ValueSlider } from "../../components/ValueSlider";
+import { Hint } from "../../components/Hint";
 
 type Mode = "drag" | "commit";
 type Knob = "bass_db" | "treble_db";
@@ -56,9 +57,9 @@ export function TonePanel() {
 
   return (
     <div className={"panel tone-panel" + (on ? "" : " off")} aria-labelledby="tone-title">
-      <h2 id="tone-title" title="Two fixed shelves for every channel, outside the band list; they count toward the auto preamp">
+      <Hint as="h2" id="tone-title" text="Two fixed shelves for every channel, outside the band list; they count toward the auto preamp">
         Tone
-      </h2>
+      </Hint>
       {KNOBS.map(({ knob, label, hint, title }) => {
         const v = eq?.tone?.[knob] ?? 0;
         return (

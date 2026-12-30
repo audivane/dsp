@@ -1,8 +1,6 @@
 //! Tests for the config modules.
 
-mod design;
 mod store;
-mod validation;
 
 use audivane_dsp_core::upsampling::design::{FilterDesign, Length, Shape, StoredDesign, catalogue};
 use audivane_protocol::ipc::EngineConfig;

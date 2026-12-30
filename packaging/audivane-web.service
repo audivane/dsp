@@ -1,0 +1,54 @@
+[Unit]
+Description=Audivane DSP web gateway (control from a paired browser)
+Documentation=file:///usr/share/doc/audivane-dsp/web-gateway.md
+# A client of the engine, like the desktop app. Wants=, not BindsTo=: the
+# gateway keeps running while the engine is down or restarts, so a phone can
+# show the engine's state and start it again.
+Wants=audivane-dsp.service
+After=audivane-dsp.service network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/audivane-web
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+
+# --- Hardening ---------------------------------------------------------------
+# The gateway listens on TCP (both IP stacks), lists the box's addresses
+# (netlink), and talks to the engine, its admin socket and the user manager
+# over Unix sockets. It writes only the files below and reads the UI from
+# /usr/share/audivane-dsp/web.
+NoNewPrivileges=yes
+# Its files are the user's alone (the engine runs as the same user).
+UMask=0077
+ProtectSystem=strict
+ProtectHome=read-only
+# Settings (web.json), paired devices (web-devices.json) and overlays live in
+# $XDG_CONFIG_HOME/audivane-dsp. ConfigurationDirectory= creates it before
+# the sandbox is set up and mounts it writable, as in the engine's unit.
+ConfigurationDirectory=audivane-dsp
+ReadWritePaths=-%h/.config/audivane-dsp
+# Uploaded impulse responses and binaural files: $XDG_DATA_HOME/audivane-dsp/files.
+# systemd has no directory setting for it, so the `+` (outside the sandbox)
+# command creates it first; `-`: a failure only leaves it read-only.
+ExecStartPre=-+mkdir -p %h/.local/share/audivane-dsp/files
+ReadWritePaths=-%h/.local/share/audivane-dsp/files
+# The admin socket: $XDG_RUNTIME_DIR/audivane-dsp/audivane-web.sock.
+ExecStartPre=-+mkdir -p -m 0700 %t/audivane-dsp
+ReadWritePaths=-%t/audivane-dsp
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+LockPersonality=yes
+
+[Install]
+WantedBy=default.target

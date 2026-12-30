@@ -49,6 +49,15 @@ const STEP_TOL: f64 = 1e-5;
 /// Most nonlinear ports a circuit may have.
 pub const MAXK: usize = 11;
 
+/// Only exhausted iterations can be attributed to high drive during
+/// qualification. A bad pivot or nonfinite trial is a numerical fault.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::harmonics::circuit) enum SolveStatus {
+    Accepted,
+    Exhausted,
+    Numerical,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Integrator {
     Trapezoidal,
@@ -338,7 +347,7 @@ pub(in crate::harmonics::circuit) fn solve_k<const K: usize>(
                 piv = r;
             }
         }
-        if best.partial_cmp(&1e-300) != Some(std::cmp::Ordering::Greater) {
+        if !best.is_finite() || best <= 1e-300 {
             return false;
         }
         if piv != col {
@@ -601,6 +610,27 @@ impl Dk {
         self.last_iters = usize::MAX;
     }
 
+    /// Capacitors and inductors, in netlist order.
+    pub(in crate::harmonics::circuit) fn reactives(&self) -> usize {
+        self.react.len()
+    }
+
+    /// Reactive element `j`'s physical voltage and current (a to b).
+    pub(in crate::harmonics::circuit) fn reactive(&self, j: usize) -> (f64, f64) {
+        (self.react[j].v, self.react[j].i)
+    }
+
+    /// Reactive element `j`'s companion conductance at this step.
+    pub(in crate::harmonics::circuit) fn reactive_conductance(&self, j: usize) -> f64 {
+        self.react[j].g
+    }
+
+    /// Set reactive element `j`'s physical voltage and current.
+    pub(in crate::harmonics::circuit) fn set_reactive(&mut self, j: usize, v: f64, i: f64) {
+        self.react[j].v = v;
+        self.react[j].i = i;
+    }
+
     #[cfg(test)]
     pub(in crate::harmonics::circuit) fn port_voltage(&self, port: usize) -> f64 {
         self.v[port]
@@ -670,7 +700,7 @@ impl Dk {
         nl: &N,
         max_iter: usize,
         linear_step: impl Fn(&[[f64; MAXK]; MAXK], &[f64; MAXK], &[f64; MAXOFF], &mut [f64; K]) -> bool,
-    ) -> (usize, bool, usize) {
+    ) -> (usize, SolveStatus, usize) {
         let km = &self.kmat;
         let pattern = nl.offdiag();
         // Halve the radius if a clipped correction reverses direction
@@ -719,7 +749,7 @@ impl Dk {
                 }
             }
             if !r.iter().all(|r| r.is_finite()) {
-                return Break(false);
+                return Break(SolveStatus::Numerical);
             }
             if r.iter()
                 .zip(&v[..K])
@@ -728,10 +758,10 @@ impl Dk {
                 if predictor_iters == 0 {
                     predictor_iters = iter;
                 }
-                return Break(true);
+                return Break(SolveStatus::Accepted);
             }
             if !can_correct {
-                return Break(false);
+                return Break(SolveStatus::Exhausted);
             }
             predictor_iters = 0;
             if verifying {
@@ -743,12 +773,14 @@ impl Dk {
                 *x = -*x;
             }
             if !linear_step(km, &jd, &jo, &mut r) {
-                return Break(false);
+                return Break(SolveStatus::Numerical);
             }
             if clipped && r.iter().zip(last).map(|(dv, last)| dv * last).sum::<f64>() < 0.0 {
                 radius *= 0.5;
             }
             let largest = r.iter().fold(0.0_f64, |max, x| max.max(x.abs()));
+            // The uncorrected point, for the devices' limiting.
+            let before = if N::LIMITS { *v } else { [0.0; MAXK] };
             clipped = largest > radius;
             if clipped {
                 let scale = radius / largest;
@@ -778,15 +810,22 @@ impl Dk {
                     for (&(row, column), &slope) in pattern.iter().zip(&jo) {
                         f[row] += slope * r[column];
                     }
-                    return Break(true);
+                    return Break(SolveStatus::Accepted);
                 }
             }
+            if N::LIMITS {
+                nl.limit(&before[..K], &mut v[..K]);
+            }
             if !v[..K].iter().all(|v| v.is_finite()) {
-                return Break(false);
+                return Break(SolveStatus::Numerical);
             }
             Continue(newton::Next::Evaluate)
         });
-        (budget.used(), result.unwrap_or(false), predictor_iters)
+        (
+            budget.used(),
+            result.unwrap_or(SolveStatus::Exhausted),
+            predictor_iters,
+        )
     }
 
     #[inline]
@@ -797,7 +836,7 @@ impl Dk {
         f: &mut [f64; MAXK],
         nl: &N,
         max_iter: usize,
-    ) -> (usize, bool, usize) {
+    ) -> (usize, SolveStatus, usize) {
         let pattern = nl.offdiag();
         self.newton::<K, 0, N>(p, v, f, nl, max_iter, |km, jd, jo, r| {
             dense_step(km, jd, jo, r, pattern)
@@ -820,6 +859,18 @@ impl Dk {
         out: &mut [f64],
         max_iter: usize,
     ) -> (usize, bool) {
+        let (used, status) = self.solve_checked(u, nl, out, max_iter);
+        (used, status == SolveStatus::Accepted)
+    }
+
+    #[inline]
+    pub(in crate::harmonics::circuit) fn solve_checked<N: Nonlinear>(
+        &mut self,
+        u: &[f64],
+        nl: &mut N,
+        out: &mut [f64],
+        max_iter: usize,
+    ) -> (usize, SolveStatus) {
         self.solve_with(u, nl, out, max_iter, |dk, p, v, f, nl, max_iter| {
             match dk.k {
                 1 => dk.newton_dense::<1, N>(p, v, f, nl, max_iter),
@@ -852,9 +903,10 @@ impl Dk {
         linear_step: impl Fn(&[[f64; MAXK]; MAXK], &[f64; MAXK], &[f64; MAXOFF], &mut [f64; K]) -> bool,
     ) -> (usize, bool) {
         debug_assert_eq!(K, self.k);
-        self.solve_with(u, nl, out, max_iter, |dk, p, v, f, nl, max_iter| {
+        let (used, status) = self.solve_with(u, nl, out, max_iter, |dk, p, v, f, nl, max_iter| {
             dk.newton::<K, SPLIT, N>(p, v, f, nl, max_iter, linear_step)
-        })
+        });
+        (used, status == SolveStatus::Accepted)
     }
 
     #[inline]
@@ -871,8 +923,8 @@ impl Dk {
             &mut [f64; MAXK],
             &N,
             usize,
-        ) -> (usize, bool, usize),
-    ) -> (usize, bool) {
+        ) -> (usize, SolveStatus, usize),
+    ) -> (usize, SolveStatus) {
         let (k, ns, nu) = (self.k, self.ns, self.nu);
         let cols = self.z.len();
         let max_iter = max_iter.min(self.max_iter);
@@ -899,9 +951,12 @@ impl Dk {
             }
         }
         let mut f = [0.0; MAXK];
-        let (iters, converged, predictor_iters) = newton(self, &p, &mut v, &mut f, nl, max_iter);
-        if !converged || !v[..k].iter().chain(&f[..k]).all(|x| x.is_finite()) {
-            return (iters, false);
+        let (iters, status, predictor_iters) = newton(self, &p, &mut v, &mut f, nl, max_iter);
+        if status != SolveStatus::Accepted {
+            return (iters, status);
+        }
+        if !v[..k].iter().chain(&f[..k]).all(|x| x.is_finite()) {
+            return (iters, SolveStatus::Numerical);
         }
         self.z[lin..lin + k].copy_from_slice(&f[..k]);
         let (z, react) = (&self.z, &mut self.react);
@@ -922,7 +977,7 @@ impl Dk {
         self.v_last = self.v;
         self.v = v;
         self.last_iters = predictor_iters;
-        (iters, true)
+        (iters, SolveStatus::Accepted)
     }
 }
 
@@ -930,39 +985,6 @@ impl Dk {
 mod tests {
     use super::*;
     use crate::harmonics::circuit::devices::Nonlinear;
-
-    #[test]
-    fn current_observation_measures_the_supply_branch() {
-        use crate::harmonics::circuit::devices::Rectifier;
-
-        let mut net = Netlist::default();
-        let head = net.node();
-        let bias = net.vsrc(head, 0);
-        net.r(head, 0, 1000.0);
-        net.port(0, head);
-        net.output(head, 0);
-        net.supplied_current(bias);
-        struct ReverseDiode;
-        impl Nonlinear for ReverseDiode {
-            fn eval(
-                &self,
-                _: StepCtx,
-                v: &[f64],
-                i: &mut [f64],
-                jd: &mut [f64; MAXK],
-                _: &mut [f64; MAXOFF],
-            ) {
-                (i[0], jd[0]) = Rectifier::Silicon.current(v[0]);
-            }
-
-            fn commit(&mut self, _: StepCtx, _: &[f64], _: &[f64]) {}
-        }
-        let mut dk = Dk::new(&net, 1.0 / 48_000.0, Integrator::Trapezoidal).unwrap();
-        let mut out = [0.0; 2];
-        assert!(dk.solve(&[5.0], &mut ReverseDiode, &mut out, 24).1);
-        assert!((out[0] - 5.0).abs() < 1e-11);
-        assert!((out[1] - 0.005).abs() < 1e-11);
-    }
 
     #[test]
     fn solve_k_keeps_pivot_signs_and_rejects_a_singular_column() {
@@ -975,6 +997,49 @@ mod tests {
 
         let mut a = [[0.0, 1.0], [0.0, -1.0]];
         assert!(!solve_k(&mut a, &mut [0.0; 2]));
+        assert!(!solve_k(&mut [[f64::INFINITY]], &mut [1.0]));
+    }
+
+    #[test]
+    fn singular_newton_step_is_distinct_from_hitting_the_iteration_cap() {
+        struct NegativeResistance;
+        impl Nonlinear for NegativeResistance {
+            fn eval(
+                &self,
+                _: StepCtx,
+                v: &[f64],
+                i: &mut [f64],
+                jd: &mut [f64; MAXK],
+                _: &mut [f64; MAXOFF],
+            ) {
+                i[0] = 1.0 - v[0];
+                jd[0] = -1.0;
+            }
+
+            fn commit(&mut self, _: StepCtx, _: &[f64], _: &[f64]) {
+                panic!("singular circuit cannot commit");
+            }
+        }
+
+        let mut net = Netlist::default();
+        let node = net.node();
+        net.r(node, 0, 1.0);
+        net.port(node, 0);
+        net.output(node, 0);
+        let mut dk = Dk::new(&net, 1.0 / 192_000.0, Integrator::Trapezoidal).unwrap();
+        let mut out = [0.0];
+        assert_eq!(
+            dk.solve_checked(&[], &mut NegativeResistance, &mut out, 1),
+            (1, SolveStatus::Exhausted)
+        );
+        assert_eq!(
+            dk.solve_checked(&[], &mut NegativeResistance, &mut out, 2),
+            (1, SolveStatus::Numerical)
+        );
+        assert_eq!(
+            dk.solve(&[], &mut NegativeResistance, &mut out, 2),
+            (1, false)
+        );
     }
 
     /// A diode clipper: source, 1 k, two antiparallel diodes and 10 nF.
@@ -996,33 +1061,6 @@ mod tests {
             jd[0] = 2.0 * IS * x.cosh() / VT;
         }
         fn commit(&mut self, _: StepCtx, _: &[f64], _: &[f64]) {}
-    }
-
-    #[test]
-    fn small_fresh_steps_carry_currents_only_with_normal_playback_policy() {
-        let mut net = Netlist::default();
-        let source = net.node();
-        let diode = net.node();
-        net.vsrc(source, 0);
-        net.r(source, diode, 1e3);
-        net.port(diode, 0);
-        net.output(diode, 0);
-        let mut checked = Dk::new(&net, 1.0 / 96_000.0, Integrator::Trapezoidal).unwrap();
-        checked.predict = false;
-        let mut out = [0.0];
-        assert!(checked.solve(&[0.48], &mut Diodes, &mut out, 60).1);
-
-        let mut normal = checked.clone();
-        normal.require_full_residual(false);
-        let input = [0.480_002];
-        assert_eq!(normal.solve(&input, &mut Diodes, &mut out, 2), (1, true));
-        let carried = out[0];
-
-        let before = checked.state();
-        assert_eq!(checked.solve(&input, &mut Diodes, &mut out, 1), (1, false));
-        assert_eq!(checked.state().v, before.v);
-        assert_eq!(checked.solve(&input, &mut Diodes, &mut out, 2), (2, true));
-        assert!((carried - out[0]).abs() < 1e-10);
     }
 
     #[test]

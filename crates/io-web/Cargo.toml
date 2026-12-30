@@ -1,0 +1,19 @@
+[package]
+name = "audivane-io-web"
+description = "Browser audio output for the Audivane engine: AudioWorklet ring, WebSystem and WebDac"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# The driver loop and the software endpoints come from audivane-io-win; only
+# the DAC (an AudioWorklet ring in shared wasm memory) and the host calls are
+# new. Native tests run the same driver against a fake host and a simulated
+# worklet, with no browser.
+[dependencies]
+audivane-dsp-core.workspace = true
+audivane-io-core.workspace = true
+audivane-io-win.workspace = true
+audivane-protocol.workspace = true
+log.workspace = true

@@ -57,7 +57,7 @@ pub fn default_supervisor() -> Result<PathBuf, String> {
     })
 }
 
-fn schtasks(args: &[&OsStr]) -> Result<String, String> {
+pub(super) fn schtasks(args: &[&OsStr]) -> Result<String, String> {
     let out = Command::new("schtasks.exe")
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
@@ -77,7 +77,7 @@ fn schtasks(args: &[&OsStr]) -> Result<String, String> {
     }
 }
 
-fn os(s: &str) -> &OsStr {
+pub(super) fn os(s: &str) -> &OsStr {
     OsStr::new(s)
 }
 
@@ -93,7 +93,7 @@ pub fn query() -> Result<Option<TaskInfo>, String> {
     }
 }
 
-fn exists(name: &str) -> bool {
+pub(super) fn exists(name: &str) -> bool {
     schtasks(&[os("/Query"), os("/TN"), os(name)]).is_ok()
 }
 
@@ -101,25 +101,7 @@ fn exists(name: &str) -> bool {
 fn register(supervisor: &Path, at_logon: bool) -> Result<(), String> {
     let name = name()?;
     let xml = task_xml(&name, &user_id()?, supervisor, at_logon);
-    // schtasks reads the file as UTF-16 (it says so in the XML header).
-    let mut bytes = vec![0xFF, 0xFE];
-    for unit in xml.encode_utf16() {
-        bytes.extend_from_slice(&unit.to_le_bytes());
-    }
-    let dir = paths::state_dir().ok_or("there is no local app data folder")?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let file = tempfile_in(&dir)?;
-    std::fs::write(&file, &bytes).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
-    let r = schtasks(&[
-        os("/Create"),
-        os("/TN"),
-        os(&name),
-        os("/XML"),
-        file.as_os_str(),
-        os("/F"),
-    ]);
-    let _ = std::fs::remove_file(&file);
-    r.map(|_| ()).map_err(|e| {
+    create(&name, &xml).map_err(|e| {
         // A task registered from an elevated prompt cannot be changed
         // from a normal one (the error text is in the system language).
         let hint = if exists(&name) {
@@ -132,6 +114,29 @@ fn register(supervisor: &Path, at_logon: bool) -> Result<(), String> {
             e.trim_end_matches('.')
         )
     })
+}
+
+/// Register (or replace) the task `name` from its XML definition.
+pub(super) fn create(name: &str, xml: &str) -> Result<(), String> {
+    // schtasks reads the file as UTF-16 (it says so in the XML header).
+    let mut bytes = vec![0xFF, 0xFE];
+    for unit in xml.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let dir = paths::state_dir().ok_or("there is no local app data folder")?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let file = tempfile_in(&dir)?;
+    std::fs::write(&file, &bytes).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+    let r = schtasks(&[
+        os("/Create"),
+        os("/TN"),
+        os(name),
+        os("/XML"),
+        file.as_os_str(),
+        os("/F"),
+    ]);
+    let _ = std::fs::remove_file(&file);
+    r.map(|_| ())
 }
 
 fn tempfile_in(dir: &Path) -> Result<PathBuf, String> {
@@ -167,6 +172,7 @@ fn ensure(supervisor: &Path, default_at_logon: bool) -> Result<TaskInfo, String>
             Ok(TaskInfo {
                 at_logon: default_at_logon,
                 command: Some(want),
+                arguments: None,
             })
         }
     }
@@ -247,7 +253,7 @@ fn request(line: &str, timeout: Duration) -> Option<String> {
     (!reply.is_empty()).then_some(reply)
 }
 
-fn wait_until(limit: Duration, done: impl Fn() -> bool) -> bool {
+pub(super) fn wait_until(limit: Duration, done: impl Fn() -> bool) -> bool {
     let until = Instant::now() + limit;
     loop {
         if done() {

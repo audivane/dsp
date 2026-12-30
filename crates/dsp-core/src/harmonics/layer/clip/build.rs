@@ -186,12 +186,18 @@ impl ClipCore {
             family: None,
             front: None,
             tilt: Vec::new(),
+            #[cfg(target_arch = "x86_64")]
+            tilt_lanes: None,
             crossover_only: d <= 1.0 && !wired,
             pair: false,
         };
         core.pair = core.blocking.is_some() && pos.conduct < 1.0 && neg.conduct < 1.0;
         if !core.crossover_only {
             core.tilt = core.tilt_filters(l, os_rate);
+            #[cfg(target_arch = "x86_64")]
+            {
+                core.tilt_lanes = super::lanes::TiltLanes::select(&core.tilt);
+            }
         }
         if !core.pair && core.blocking.is_some() {
             core.family = clip

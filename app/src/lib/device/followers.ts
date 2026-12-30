@@ -4,7 +4,7 @@
 // what to offer and how to say it.
 
 import type { DeviceInfo, EngineConfig, FollowerConfig, FollowerStatus, OutputEqMode, OutputsConfig } from "../../api/types";
-import { isSameDevice, sameDeviceId } from "./devices";
+import { isSameDevice, sameDeviceId, sameListedDevice } from "./devices";
 
 /** Also the fixed limit on engines without a max_followers field. */
 export const DEFAULT_MAX_FOLLOWERS = 3;
@@ -57,7 +57,6 @@ export const FOLLOWER_MIN_DB = -120;
 /** An enabled varispeed's top speed while any follower is configured. */
 export const FOLLOWED_MAX_SPEED = 1.996;
 
-/** One editable follower field set (`set_follower`'s optional fields). */
 export type FollowerPatch = Partial<Pick<FollowerConfig, "enabled" | "trim_ms" | "volume_db" | "output_channels" | "follow_volume">>;
 
 /**
@@ -90,7 +89,6 @@ export function mergeFollowerJobs(older: FollowerJob, newer: FollowerJob): Follo
   return { ...older, ...newer };
 }
 
-/** The first-enable note of a follower this window added that is still muted, or null. */
 export function freshFollowerNote(config: FollowerConfig): string | null {
   if (config.enabled) return null;
   if (config.output_id && config.follow_volume) return "Added muted, following the main volume at the main output's level. Turn it on to hear it.";
@@ -132,22 +130,18 @@ export function followerAmpNote(follows: boolean | null, followerHarmonics: bool
   return "Follows the main volume plus its offset, with no amp of its own: it tracks the mains below the amp's clip point. Above it the mains compress and this output does not, as with a separate sub amp.";
 }
 
-/** Whether a configured device string names this list entry, in any spelling the engine resolves. */
-function isDevice(d: DeviceInfo, id: string): boolean {
-  return isSameDevice(d, id);
-}
-
 /**
  * Devices that can be added as a follower: every listed device except the
- * main one (by id, or marked `active`) and the ones already following.
- * Empty when the list is full.
+ * main one (by id in any spelling, its unique Windows friendly name, or
+ * marked `active`) and the ones already following, however they are
+ * saved. Empty when the list is full.
  */
 export function followerCandidates(devices: readonly DeviceInfo[], mainDevice: string, followers: readonly FollowerConfig[], limit = DEFAULT_MAX_FOLLOWERS): DeviceInfo[] {
   if (followers.length >= limit) return [];
+  const isDevice = (d: DeviceInfo, id: string) => isSameDevice(d, id, devices);
   return devices.filter((d) => !d.active && !isDevice(d, mainDevice) && !followers.some((f) => isDevice(d, f.device)));
 }
 
-/** Why nothing can be added, or null when something can. */
 export function addBlockedReason(candidates: readonly DeviceInfo[], followers: readonly FollowerConfig[], limit = DEFAULT_MAX_FOLLOWERS): string | null {
   if (limit === 0) return "Main output only.";
   if (followers.length >= limit) return "Extra output limit reached.";
@@ -155,21 +149,20 @@ export function addBlockedReason(candidates: readonly DeviceInfo[], followers: r
   return null;
 }
 
-/** The follower whose device the main output would move to, or null. */
-export function followerOn(device: string, followers: readonly FollowerConfig[]): FollowerConfig | null {
-  return followers.find((f) => sameDeviceId(f.device, device)) ?? null;
+/**
+ * The follower whose device the main output would move to, or null. With
+ * `devices`, also one saved under another name of the same listed device
+ * (a Windows output saved by friendly name).
+ */
+export function followerOn(device: string, followers: readonly FollowerConfig[], devices?: readonly DeviceInfo[]): FollowerConfig | null {
+  return followers.find((f) => (devices ? sameListedDevice(devices, f.device, device) : sameDeviceId(f.device, device))) ?? null;
 }
 
-/** A row of the list: the config entry (with any draft) and its status, matched by device. */
 export interface FollowerRow {
   config: FollowerConfig;
   status: FollowerStatus | null;
   parked: boolean;
-  /**
-   * The level its volume slider shows: a draft while one is pending, else
-   * the level it plays at (`level_db`: following, the main volume's changes
-   * move it), else its `volume_db`.
-   */
+  /** Draft while pending, else live `level_db` when following main volume, else `volume_db`. */
   level: number;
 }
 
@@ -184,7 +177,8 @@ export function followerRows(
     // Config and status can arrive in either order. Never show stale live readings.
     if (index >= limit) return { config: { ...f, enabled: false }, parked: true, status: null, level: f.volume_db };
     const draft = drafts[f.device] ?? {};
-    const current = byDevice.get(f.device);
+    // Windows endpoint IDs may differ in case between config and status.
+    const current = byDevice.get(f.device) ?? status?.find((s) => sameDeviceId(s.device, f.device));
     const st = current?.state === "parked" ? null : current ?? null;
     const config = { ...f, ...draft };
     const playing = config.follow_volume && typeof st?.level_db === "number" && Number.isFinite(st.level_db) ? st.level_db : config.volume_db;
@@ -200,7 +194,6 @@ export interface FollowerChip {
   title: string;
 }
 
-/** The status chip of one follower. */
 export function followerChip(s: FollowerStatus | null, parked = false): FollowerChip {
   if (parked || s?.state === "parked") return { text: "Parked", tone: "idle", title: "Outside the extra output limit. Its settings are saved and it returns muted when a slot opens." };
   if (!s) return { text: "Starting", tone: "idle", title: "Waiting for the engine to report this device." };
@@ -254,14 +247,12 @@ export function followerEndToEndMs(s: FollowerStatus | null, mainLatencyMs: numb
   return mainLatencyMs + s.trim_ms + s.offset_ms;
 }
 
-/** The tooltip of a follower's detail line: what its latency figure means, and its own path. */
 export function followerLatencyTitle(s: FollowerStatus | null, mainLatencyMs: number | null | undefined): string | undefined {
   if (!s || followerEndToEndMs(s, mainLatencyMs) === null) return undefined;
   const path = s.latency_ms > 0 ? ` Its own path, from where it picks the source up to its DAC: ${fmtMs(s.latency_ms, 1)} ms.` : "";
   return `From the player to this DAC, the same measure as the main device's latency in the status bar (that plus this device's delay${s.offset_ms > 0 ? " and how late it is" : ""}).${path}`;
 }
 
-/** The short detail line under a follower: clock, offset, latency, counters. Null before it plays. */
 export function followerDetail(s: FollowerStatus | null, mainLatencyMs?: number | null): string | null {
   if (!s || s.state === "parked" || s.state === "off" || s.state === "opening" || s.state === "lost") return s?.state === "lost" && s.error ? s.error : null;
   const parts = [`clock ${fmtPpm(s.ppm)} ppm`];
@@ -272,10 +263,9 @@ export function followerDetail(s: FollowerStatus | null, mainLatencyMs?: number 
   parts.push(`${s.xruns} ${s.xruns === 1 ? "xrun" : "xruns"}`);
   if (s.skips > 0) parts.push(`${s.skips} ${s.skips === 1 ? "skip" : "skips"}`);
   if (s.class_ab_work_cap === "reduced") parts.push("Class AB solver work reduced");
-  return parts.join(" · ");
+  return parts.join(" / ");
 }
 
-/** The chain fields a follower's own chain changes, in words. */
 const CHAIN_FIELD: Record<string, string> = {
   convolution: "convolution",
   eq: "EQ",
@@ -284,7 +274,6 @@ const CHAIN_FIELD: Record<string, string> = {
   output: "output",
   crossfeed: "crossfeed",
   harmonics: "harmonics",
-  dc_block: "DC blocker",
   pitch: "pitch",
 };
 
@@ -305,24 +294,20 @@ function fmtMs(v: number, digits: number): string {
   return v.toFixed(digits);
 }
 
-/** +12.3 / −4.0 */
 export function fmtPpm(ppm: number): string {
   const v = Math.round(ppm * 10) / 10;
   return (v > 0 ? "+" : v < 0 ? "−" : "±") + Math.abs(v).toFixed(1);
 }
 
-/** 1.5 → "+1.5 ms", −2 → "−2.0 ms". */
 export function fmtTrim(ms: number): string {
   return `${ms > 0 ? "+" : ms < 0 ? "−" : ""}${Math.abs(ms).toFixed(1)} ms`;
 }
 
-/** The speed-cap note, when followers are configured and varispeed is on. */
 export function speedCapNote(followers: number, varispeedOn: boolean): string | null {
   if (followers === 0) return null;
   return `Varispeed tops out at ${FOLLOWED_MAX_SPEED}× while other devices play${varispeedOn ? " (it is on now)" : ""}: each one corrects its clock on top of the speed.`;
 }
 
-/** How a follower's EQ mode reads on its card and in the EQ page. */
 export const OUTPUT_EQ_MODE_LABEL: Record<OutputEqMode, string> = {
   inherit: "Main EQ",
   off: "Off",

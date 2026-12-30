@@ -12,7 +12,6 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-/// Output WAV container.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 #[value(rename_all = "lower")]
 pub enum Container {
@@ -48,7 +47,6 @@ impl std::fmt::Display for Container {
     }
 }
 
-/// A decoded WAV file.
 pub struct WavData {
     pub rate: u32,
     pub channels: usize,

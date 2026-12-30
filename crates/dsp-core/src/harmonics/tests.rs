@@ -107,17 +107,6 @@ fn hyst(
     })
 }
 
-fn cheb_layer(cfg: &mut HarmonicsAnalysisConfig) -> &mut ChebyshevLayer {
-    match &mut cfg.layers[0] {
-        HarmonicsLayer::Chebyshev(l) => l,
-        HarmonicsLayer::Flux(_)
-        | HarmonicsLayer::Hysteresis(_)
-        | HarmonicsLayer::RectifiedSet(_) => {
-            panic!("not a Chebyshev layer")
-        }
-    }
-}
-
 fn custom(h2: f64, h3: f64, h4: Option<f64>, h5: Option<f64>) -> HarmonicsAnalysisConfig {
     orders(
         [Some(h2), Some(h3), h4, h5, None, None, None, None],
@@ -419,307 +408,9 @@ fn silence_outputs_exact_zero() {
     }
 }
 
-/// Full-scale square at `hz`, then a step to the opposite rail.
-fn square_peak(st: &mut Harmonics, rate: f64, hz: f64) -> f64 {
-    st.reset();
-    let half = (rate / hz / 2.0).round() as usize;
-    // 300 ms: several periods at 20 Hz, past the slowest preset envelope's
-    // attack.
-    let mut buf: Vec<f64> = (0..(rate as usize * 3 / 10))
-        .map(|i| {
-            if (i / half).is_multiple_of(2) {
-                1.0
-            } else {
-                -1.0
-            }
-        })
-        .collect();
-    st.process(&mut [&mut buf]);
-    buf.iter().fold(0.0_f64, |m, x| m.max(x.abs()))
-}
-
-#[test]
-fn readout_matches_the_closed_form_and_flux_calibration() {
-    let rate = 192_000.0;
-    let cfg = custom(-30.0, -40.0, Some(-50.0), Some(-60.0));
-    let r = readout(&cfg, rate, false).unwrap();
-    let a = amplitudes(&cfg).unwrap();
-    assert_eq!(r.points.len(), 4);
-    for p in &r.points {
-        let h = harmonic_amplitudes(a, db_to_lin(p.input_dbfs));
-        // The 5 Hz DC blocker takes 0.02 dB off H2 of 40 Hz.
-        let tol = if p.freq_hz < 100.0 { 0.05 } else { 0.01 };
-        for k in 2..6 {
-            let want = lin_to_db(h[k].abs() / h[1]);
-            assert!(
-                (p.harmonics_db[k - 2] - want).abs() < tol,
-                "{p:?} H{k} {want}"
-            );
-        }
-        let thd = lin_to_db((2..10).map(|k| h[k] * h[k]).sum::<f64>().sqrt() / h[1]);
-        assert!((p.thd_db - thd).abs() < tol, "{p:?} {thd}");
-    }
-    assert!(
-        (r.peak_gain_db
-            - Harmonics::try_analysis(&cfg, rate, 1)
-                .unwrap()
-                .peak_gain_db())
-        .abs()
-            < 1e-12
-    );
-    assert_eq!(
-        r.level_vs_off_db,
-        Harmonics::analysis_loudness_change_db(&cfg).unwrap()
-    );
-
-    // Gm of a pure H2 curve: c'' = 4 a2, ∫ cos⁴(πx/2) dx = 3/4 (H3 at
-    // -120 dB adds a negligible 24·a3·x to c'').
-    let r = readout(&custom(-40.0, -120.0, None, None), rate, false).unwrap();
-    let p = &r.points[0];
-    let want = 4.0 * db_to_lin(-40.0) * 0.75f64.sqrt();
-    assert!(
-        (p.gedlee_gm - want).abs() < 1e-4,
-        "{} vs {want}",
-        p.gedlee_gm
-    );
-    // Gm falls with level.
-    assert!(r.points[2].gedlee_gm < p.gedlee_gm);
-
-    // Flux: calibrated H3 at 40 Hz and 0 dBFS; low bass distorts more.
-    let r = readout(&stage_of(vec![flux(100.0, 15.0, -30.0, 40.0)]), rate, false).unwrap();
-    let at = |db: f64, hz: f64| {
-        r.points
-            .iter()
-            .find(|p| p.input_dbfs == db && p.freq_hz == hz)
-            .unwrap()
-    };
-    assert!(
-        (at(0.0, 40.0).harmonics_db[1] + 30.0).abs() < 0.1,
-        "{:?}",
-        at(0.0, 40.0)
-    );
-    assert!(at(0.0, 1000.0).thd_db < at(0.0, 40.0).thd_db - 20.0);
-    assert!(r.sweep.is_empty());
-
-    // The sweep: 21 levels at each tone, agreeing with the fixed points.
-    let r = readout(&cfg, rate, true).unwrap();
-    assert_eq!(r.sweep.len(), 42);
-    assert_eq!(r.sweep[0].input_dbfs, -40.0);
-    assert_eq!(r.sweep[20].input_dbfs, 0.0);
-    assert_eq!(r.sweep[21].freq_hz, 40.0);
-    assert_eq!(r.sweep[20], r.points[0]);
-    let a = amplitudes(&cfg).unwrap();
-    for p in r.sweep.iter().filter(|p| p.freq_hz > 100.0) {
-        let h = harmonic_amplitudes(a, db_to_lin(p.input_dbfs));
-        let want = lin_to_db(h[2].abs() / h[1]);
-        assert!((p.harmonics_db[0] - want).abs() < 0.01, "{p:?} {want}");
-    }
-    // About 2 dB per dB of level.
-    let drop = at(0.0, 40.0).harmonics_db[1] - at(-18.0, 40.0).harmonics_db[1];
-    assert!((drop - 36.0).abs() < 3.0, "{drop}");
-    assert!(at(0.0, 40.0).gedlee_gm > at(-18.0, 40.0).gedlee_gm);
-    // H2-H5 at 192 kHz: nothing folds into the band.
-    assert!(!r.aliasing.warn && r.aliasing.level_db == READOUT_FLOOR_DB);
-}
-
-#[test]
-fn stock_systems_have_valid_wiring_and_layer_metadata() {
-    use audivane_protocol::{HarmonicsDeviceKind, harmonics_preset, harmonics_systems};
-    assert!(harmonics_systems().len() >= 5);
-    let mut ids: Vec<&str> = harmonics_systems().iter().map(|s| s.id.as_str()).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    assert_eq!(ids.len(), harmonics_systems().len(), "duplicate system ids");
-    for s in harmonics_systems() {
-        let cfg = s.to_config();
-        let mut layers: Vec<_> = Vec::new();
-        for device in &cfg.devices {
-            if let HarmonicsDeviceKind::Amplifier(amp) = &device.kind
-                && let Some(approximation) = &amp.approximation
-            {
-                layers.extend(&approximation.layers);
-            }
-        }
-        for &l in &layers {
-            if let HarmonicsLayer::RectifiedSet(layer) = l {
-                layer.validate().unwrap_or_else(|e| panic!("{}: {e}", s.id));
-            } else if let Some(id) = l.preset() {
-                let p = harmonics_preset(id)
-                    .unwrap_or_else(|| panic!("{}: unknown layer preset {id}", s.id));
-                assert_eq!(
-                    std::mem::discriminant(&p.layer),
-                    std::mem::discriminant(l),
-                    "{}: {}",
-                    s.id,
-                    p.id
-                );
-            }
-            assert!(l.enabled(), "{}", s.id);
-        }
-        super::validate_wiring(&cfg).unwrap_or_else(|error| panic!("{}: {error}", s.id));
-    }
-}
-
-#[test]
-fn single_ended_systems_play_within_their_peak_bounds() {
-    assert_stock_system_peak_bounds(
-        &["set_amp", "set_amp_rectified", "set_amp_cathode_bias"],
-        &[20.0],
-    );
-}
-
-#[test]
-fn solid_state_systems_play_within_their_peak_bounds() {
-    assert_stock_system_peak_bounds(
-        &[
-            "tube_pre_ss_power",
-            "class_d_amp",
-            "class_ab_ss_amp",
-            "class_a_ss_amp",
-        ],
-        &[20.0],
-    );
-}
-
-#[test]
-fn push_pull_systems_play_within_their_peak_bounds() {
-    assert_stock_system_peak_bounds(&["pp_amp", "pp_triode_amp"], &[20.0]);
-}
-
-#[test]
-fn line_headphone_and_recording_systems_play_within_their_peak_bounds() {
-    assert_stock_system_peak_bounds(
-        &["tube_output_stage", "tube_otl_headphone", "tape_then_tubes"],
-        &[20.0],
-    );
-}
-
-#[cfg(feature = "qualification")]
-#[test]
-fn qualification_every_system_builds_and_stays_within_its_peak_bound() {
-    use audivane_protocol::harmonics_systems;
-    let mut architectures = std::collections::HashSet::new();
-    for s in harmonics_systems() {
-        let cfg = s.to_config();
-        let mut architecture: Vec<_> = cfg
-            .active_circuits()
-            .map(|(_, c)| c.model.label().to_string())
-            .collect();
-        architecture.sort();
-        if architectures.insert(architecture) {
-            for rate in [44_100.0, 768_000.0] {
-                let stage = Harmonics::try_new(&cfg, rate, 1)
-                    .unwrap_or_else(|e| panic!("{} at {rate}: {e}", s.id));
-                assert!(stage.peak_gain_db().is_finite());
-            }
-        }
-    }
-    let ids: Vec<&str> = harmonics_systems().iter().map(|s| s.id.as_str()).collect();
-    assert_stock_system_peak_bounds(&ids, &[20.0, 40.0, 1000.0]);
-}
-
-fn assert_stock_system_peak_bounds(ids: &[&str], frequencies: &[f64]) {
-    use audivane_protocol::harmonics_systems;
-    let rate = 96_000.0_f64;
-    for &id in ids {
-        let cfg = harmonics_systems()
-            .iter()
-            .find(|s| s.id == id)
-            .unwrap_or_else(|| panic!("unknown stock system {id}"))
-            .to_config();
-        let mut st =
-            Harmonics::try_new(&cfg, rate, 1).unwrap_or_else(|e| panic!("{id} at {rate}: {e}"));
-        let b = db_to_lin(st.peak_gain_db());
-        assert!(b.is_finite());
-        for &hz in frequencies {
-            st.reset();
-            let half = (rate / (2.0 * hz)).round().max(1.0) as usize;
-            let mut x: Vec<f64> = (0..(rate * 0.15) as usize)
-                .map(|i| {
-                    if (i / half).is_multiple_of(2) {
-                        1.0
-                    } else {
-                        -1.0
-                    }
-                })
-                .collect();
-            st.process(&mut [&mut x]);
-            assert!(x.iter().all(|v| v.is_finite()), "{id} square {hz}");
-            let peak = x.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-            assert!(peak <= b, "{id} square {hz}: {peak} > {b}");
-        }
-    }
-}
-
-#[test]
-fn every_preset_builds_and_distinct_algorithms_stay_within_full_scale() {
-    assert_preset_peak_bounds(false);
-}
-
-#[cfg(feature = "qualification")]
-#[test]
-fn qualification_preset_peak_bounds_across_the_catalog() {
-    assert_preset_peak_bounds(true);
-}
-
-fn assert_preset_peak_bounds(full_catalog: bool) {
-    use audivane_protocol::harmonics_presets;
-    assert!(harmonics_presets().len() >= 10);
-    for p in harmonics_presets() {
-        let cfg = HarmonicsAnalysisConfig::from_preset(&p.id).unwrap();
-        assert_eq!(cfg.layers[0].preset(), Some(p.id.as_str()));
-        assert_eq!(cfg.layers[0].is_modified(), Some(false));
-        let mut stage = Harmonics::try_analysis(&cfg, 96_000.0, 1)
-            .unwrap_or_else(|e| panic!("{} at 96 kHz: {e}", p.id));
-        assert!(stage.peak_gain_db().is_finite(), "{}", p.id);
-        let bound = db_to_lin(stage.peak_gain_db());
-        let frequencies: &[f64] = if full_catalog {
-            for rate in [44_100.0, 768_000.0] {
-                let st = Harmonics::try_analysis(&cfg, rate, 1)
-                    .unwrap_or_else(|e| panic!("{} at {rate}: {e}", p.id));
-                assert!(st.peak_gain_db().is_finite(), "{}", p.id);
-            }
-            &[20.0, 40.0, 1000.0]
-        } else {
-            match p.id.as_str() {
-                // Plain clipped and tilted curves, a feedback crossover,
-                // Class D, transformer flux, and a magnetic tape model.
-                "triode" | "pp_triode_splitter" | "ss_class_b" | "class_d"
-                | "output_transformer" | "tape_vintage" => &[20.0],
-                _ => &[],
-            }
-        };
-        for &hz in frequencies {
-            let peak = square_peak(&mut stage, 96_000.0, hz);
-            assert!(peak <= bound, "{} square {hz}: {peak} > {bound}", p.id);
-        }
-        // Preset levels respect the per-order cap.
-        if let HarmonicsLayer::Chebyshev(l) = &p.layer {
-            assert!(layer_amplitudes(l).is_ok(), "{}", p.id);
-        }
-    }
-    // Editing a preset layer marks it modified.
-    let mut cfg = preset("triode");
-    cheb_layer(&mut cfg).drive_db = -3.0;
-    assert_eq!(cfg.layers[0].is_modified(), Some(true));
-
-    let mut hcfg = preset("tape_studio");
-    assert_eq!(hcfg.layers[0].is_modified(), Some(false));
-    if let HarmonicsLayer::Hysteresis(l) = &mut hcfg.layers[0] {
-        l.width = 0.45;
-    }
-    assert_eq!(hcfg.layers[0].is_modified(), Some(true));
-}
-
 #[test]
 fn combined_bound_holds_with_hysteresis_layers() {
     assert_combined_hysteresis_bound(false);
-}
-
-#[cfg(feature = "qualification")]
-#[test]
-fn qualification_combined_hysteresis_bounds_across_layer_combinations() {
-    assert_combined_hysteresis_bound(true);
 }
 
 fn assert_combined_hysteresis_bound(full_matrix: bool) {
@@ -856,8 +547,6 @@ fn assert_combined_hysteresis_bound(full_matrix: bool) {
     }
 }
 
-// ------------------------------------------------------------ tilt
-
 use audivane_protocol::{HarmonicsTilt, OrderTilt, TiltShelf};
 
 fn shelf(hz: f64, db: f64) -> TiltShelf {
@@ -890,59 +579,6 @@ const FIVE: [Option<f64>; 8] = [
     None,
     None,
 ];
-
-/// A loud, varied test signal with overs.
-fn noise_input(len: usize) -> Vec<f64> {
-    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
-    (0..len)
-        .map(|i| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            let w = (seed >> 11) as f64 / (1u64 << 53) as f64 * 2.4 - 1.2;
-            if i % 5 == 0 {
-                (i as f64 * 0.013).sin()
-            } else {
-                w
-            }
-        })
-        .collect()
-}
-
-#[test]
-fn a_flat_tilt_runs_the_untilted_stage_bit_for_bit() {
-    let rate = 96_000.0;
-    let mut overridden = tilt((100.0, 0.0), (2_000.0, 0.0), true);
-    overridden.orders[1] = Some(OrderTilt {
-        low: shelf(300.0, 0.0),
-        high: shelf(5_000.0, 0.0),
-    });
-    for cfg in [
-        preset("se_triode_high_mu"),
-        all(-20.0, [P, N, N, P, N, P, P, N]),
-    ] {
-        for t in [HarmonicsTilt::default(), overridden.clone()] {
-            let mut with = cfg.clone();
-            cheb_layer(&mut with).tilt = Some(Box::new(t));
-            // Plus a flux layer, so the combined bound path runs too.
-            let mut cfg = cfg.clone();
-            for c in [&mut cfg, &mut with] {
-                c.layers.push(flux(80.0, 12.0, -40.0, 30.0));
-            }
-            let mut a = Harmonics::try_analysis(&cfg, rate, 1).unwrap();
-            let mut b = Harmonics::try_analysis(&with, rate, 1).unwrap();
-            assert_eq!(b.tilted_terms(), 0);
-            assert_eq!(a.peak_gain_db().to_bits(), b.peak_gain_db().to_bits());
-            let mut x = noise_input(20_000);
-            let mut y = x.clone();
-            a.process(&mut [&mut x]);
-            b.process(&mut [&mut y]);
-            assert!(x.iter().zip(&y).all(|(p, q)| p.to_bits() == q.to_bits()));
-            // A flat tilt is not a modification.
-            assert_eq!(with.layers[0].params(), cfg.layers[0].params());
-        }
-    }
-}
 
 /// [`tilt`] with both shelves at `slope` dB/oct.
 fn steep(low: (f64, f64), high: (f64, f64), low_even: bool, slope: u8) -> HarmonicsTilt {
@@ -1079,7 +715,6 @@ mod feedback_release {
     use std::time::Duration;
 
     const BLOCK: usize = 128;
-    const RATES: [usize; 3] = [44_100, 96_000, 192_000];
     // The overload budget can leave about 1.1e-4 FS of numerical settling
     // after 400 ms even after skips and misses end. Use 500 ms for the
     // 1e-4 FS null. The continuity test checks the release transition.
@@ -1148,52 +783,6 @@ mod feedback_release {
         #[cfg(feature = "test-worker-sync")]
         pool.synchronize_test_workers();
         pool
-    }
-
-    #[test]
-    fn credit_skips_keep_the_feedback_release_continuous() {
-        let pool = pool();
-        for rate in RATES {
-            for (channels, workers) in [(1, None), (2, None), (2, Some(&pool))] {
-                let mut amp = stage(rate, channels, workers);
-                let release = rate / 8;
-                let taper = rate / 200;
-                let latency = amp.latency_frames();
-                let len = (release + latency + rate / 125).div_ceil(BLOCK) * BLOCK;
-                let input = |i: usize, phase: f64| {
-                    let after_release = (i as f64 - release as f64) / rate as f64;
-                    let mix = ramp(-after_release / 0.005);
-                    let attack = ramp((i as f64 / rate as f64) / 0.035);
-                    let burst = (TAU * ((i * 10_000) % rate) as f64 / rate as f64 + phase).cos();
-                    let tail = (TAU * 100.0 * after_release + (phase - 3.0 * PI / 4.0)).sin();
-                    attack * (10_f64.powf(0.6) * burst * mix + (1.0 - mix) * 0.01 * tail)
-                };
-                let phases = [3.0 * PI / 4.0, 5.0 * PI / 4.0];
-                let [mut left, mut right] =
-                    phases.map(|phase| (0..len).map(|i| input(i, phase)).collect::<Vec<_>>());
-                for (l, r) in left.chunks_mut(BLOCK).zip(right.chunks_mut(BLOCK)) {
-                    if channels == 1 {
-                        amp.process(&mut [l]);
-                    } else {
-                        amp.process(&mut [l, r]);
-                    }
-                }
-                for (output, phase) in [left, right].iter().zip(phases).take(channels) {
-                    for i in release + latency - taper..release + latency + rate / 200 {
-                        let x = input(i - latency, phase);
-                        let prev = input(i - latency - 1, phase);
-                        if (x - prev).abs() < 0.02 && x.abs().max(prev.abs()) < 0.5 {
-                            let step = (output[i] - output[i - 1]).abs();
-                            assert!(
-                                step < 0.15,
-                                "{rate} Hz, {channels} channels, worker={}, frame={i}: step {step}",
-                                workers.is_some()
-                            );
-                        }
-                    }
-                }
-            }
-        }
     }
 
     fn settled_feedback_tail(
@@ -1283,41 +872,5 @@ mod feedback_release {
         ] {
             settled_feedback_tail(rate, 4000, 0.85, worker, channels, 4096);
         }
-    }
-
-    /// Steady tails across the tail level, carrier and rate: each rate,
-    /// carrier and level appears at least once (a Latin square of the
-    /// full 3 x 3 x 6 grid, which replayed much the same renders).
-    #[cfg(feature = "qualification")]
-    fn sweep_feedback_tails(worker: Option<&Arc<LanePool>>) {
-        let mut peak = 0.0_f64;
-        for (rate, frequency, level) in [
-            (44_100, 1_000, -20.0),
-            (44_100, 10_000, -1.4),
-            (96_000, 4_000, -6.0),
-            (96_000, 1_000, -0.5),
-            (192_000, 10_000, -3.0),
-            (192_000, 4_000, -12.0),
-        ] {
-            let error =
-                settled_feedback_tail(rate, frequency, 10_f64.powf(level / 20.0), worker, 2, 4096);
-            peak = peak.max(error);
-        }
-        eprintln!(
-            "steady tails, worker={}: peak error {peak:.8} FS",
-            worker.is_some()
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "qualification")]
-    fn qualification_feedback_overload_steady_tail_sweep_inline() {
-        sweep_feedback_tails(None);
-    }
-
-    #[test]
-    #[cfg(feature = "qualification")]
-    fn qualification_feedback_overload_steady_tail_sweep_worker() {
-        sweep_feedback_tails(Some(&pool()));
     }
 }

@@ -110,7 +110,7 @@ pub enum ReleaseKind {
     /// The card was already let go (a failed open or reopen released the
     /// reservation): the hook must not write it.
     Lost,
-    /// The Linux driver is yielding the configured output group on request.
+    /// The driver is yielding the configured output group on request.
     YieldGroup,
     /// An explicit acquire succeeded and the output group can run again.
     RearmGroup,
@@ -329,8 +329,8 @@ impl Default for EngineDriverConfig {
             ],
             channels: 2,
             output_channels: None,
-            quantum: 1024,
-            buffer_periods: 3,
+            quantum: audivane_protocol::ipc::DEFAULT_QUANTUM,
+            buffer_periods: audivane_protocol::ipc::DEFAULT_ALSA_PERIODS,
             keep_dac_awake: false,
             dsp_enabled: true,
             dsp_rate_target: RateTarget::Off,

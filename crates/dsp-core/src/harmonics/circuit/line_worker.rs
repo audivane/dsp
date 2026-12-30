@@ -4,11 +4,13 @@
 //! may go to the worker, how long the callback waits for it and how a
 //! stall backs off is the shared admission policy's ([`super::admission`]).
 //! A late or poisoned job's channel renders inline from the callback's own
-//! history and counts as an inline run.
+//! history and counts as an inline run. Custom circuits use the same lane
+//! with their player copied in and out ([`custom::play::Player`]); during a
+//! live swap the copy is refused and the channel renders inline.
 
-use super::admission::Admission;
+use super::admission::{Admission, FeedbackWork};
 use super::channel::Channel;
-use super::{Amp, Built, Calibration};
+use super::{Amp, Built, Calibration, custom};
 use crate::chain::workers::{Lane, LanePool, LaneWork};
 use std::fmt;
 use std::sync::Arc;
@@ -61,6 +63,52 @@ impl fmt::Debug for Worker {
 }
 
 impl Worker {
+    pub(super) fn take_outcome(&mut self) -> FeedbackWork {
+        self.0
+            .as_deref_mut()
+            .map_or(FeedbackWork::Normal, |worker| {
+                worker.admission.take_outcome()
+            })
+    }
+
+    /// A job lane is configured.
+    pub(super) fn attached(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Hand a finished custom live swap's job copy (`player`'s spare) to
+    /// the job, whose old player goes back in its place to retire. False
+    /// while the job is out (a stalled lane): try again next block.
+    /// Real-time safe.
+    pub(super) fn adopt_custom_spare(&mut self, player: &mut custom::play::Player) -> bool {
+        let Some(worker) = self.0.as_deref_mut() else {
+            return false;
+        };
+        let Some(job) = worker.lane.get_mut() else {
+            return false;
+        };
+        let Amp::Custom(job_player) = &mut job.channel.solver.amp else {
+            return false;
+        };
+        let latch = std::sync::Arc::clone(player.latch());
+        let Some(spare) = player.spare_waiting() else {
+            return false;
+        };
+        job_player.adopt_spare(spare, &latch);
+        true
+    }
+
+    /// Tests: the live revision the job's custom player plays (`None`:
+    /// no job, out, or not custom).
+    #[cfg(test)]
+    pub(super) fn job_custom_revision(&mut self) -> Option<u64> {
+        let job = self.0.as_deref_mut()?.lane.get_mut()?;
+        match &job.channel.solver.amp {
+            Amp::Custom(p) => Some(p.revision()),
+            _ => None,
+        }
+    }
+
     pub(super) fn configure(
         &mut self,
         pool: &Arc<LanePool>,
@@ -142,11 +190,12 @@ fn copy_state(to: &mut Channel, from: &Channel) -> bool {
     if !to.copy_line_history(from) {
         return false;
     }
-    let (Amp::LineStage(to_amp), Amp::LineStage(from_amp)) = (&mut to.solver.amp, &from.solver.amp)
-    else {
-        unreachable!("line worker");
-    };
-    to_amp.stats = from_amp.stats;
+    match (&mut to.solver.amp, &from.solver.amp) {
+        (Amp::LineStage(to_amp), Amp::LineStage(from_amp)) => to_amp.stats = from_amp.stats,
+        // The player copy carried its counters.
+        (Amp::Custom(_), Amp::Custom(_)) => {}
+        _ => unreachable!("line worker"),
+    }
     to.solver.failed = from.solver.failed;
     to.solver.skipped = from.solver.skipped;
     to.solver.resets = from.solver.resets;

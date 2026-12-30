@@ -47,15 +47,18 @@ fn cfg() -> EngineConfig {
 #[test]
 fn bad_requests_are_refused() {
     let c = cfg();
-    let err =
-        |r: MeasurePlayRequest, w: Wav| check_request(&r, &c, None, 2, &w).unwrap_err().message;
+    let err = |r: MeasurePlayRequest, w: Wav| {
+        check_request(&r, &c, None, 2, false, &w)
+            .unwrap_err()
+            .message
+    };
     assert!(err(req(&[("master", 0)]), wav(1, 0.95)).contains("peaks at -0.45 dBFS"));
     // Bypass leaves 3 dB; active 1 dB.
     let x = 10f64.powf(-2.5 / 20.0);
     assert!(err(req(&[("master", 0)]), wav(1, x)).contains("above -3 dBFS"));
     let mut r = req(&[("master", 0)]);
     r.chain = MeasureChain::Active;
-    assert!(check_request(&r, &c, None, 2, &wav(1, x)).is_ok());
+    assert!(check_request(&r, &c, None, 2, false, &wav(1, x)).is_ok());
     assert!(err(req(&[("master", 2)]), wav(1, 0.5)).contains("channel 2"));
     assert!(err(req(&[("hw:CARD=X,DEV=0", 0)]), wav(1, 0.5)).contains("neither"));
     assert!(err(req(&[("master", 0), ("master", 0)]), wav(1, 0.5)).contains("twice"));
@@ -75,6 +78,7 @@ fn bad_requests_are_refused() {
             &c2,
             None,
             2,
+            false,
             &wav(1, 0.5)
         )
         .unwrap_err()
@@ -89,13 +93,13 @@ fn a_parked_follower_cannot_be_measured_or_hold_up_the_main_output() {
     c.outputs.max_followers = 0;
     let file = wav(1, 0.5);
     let r = req(&[(FOLLOWER, 0)]);
-    let error = check_request(&r, &c, None, 2, &file).unwrap_err();
+    let error = check_request(&r, &c, None, 2, false, &file).unwrap_err();
     assert_eq!(
         error.code,
         audivane_protocol::ipc::MeasureErrorCode::RouteInvalid
     );
     assert!(error.message.contains("parked"));
-    assert!(check_request(&req(&[("master", 0)]), &c, None, 2, &file).is_ok());
+    assert!(check_request(&req(&[("master", 0)]), &c, None, 2, false, &file).is_ok());
 
     // The limit can change between request validation and arming.
     let status = audivane_protocol::ipc::OutputsStatus::from_config(&c.outputs);
@@ -113,6 +117,7 @@ fn output_expectations_cover_every_resolved_device() {
         &c,
         None,
         2,
+        false,
         &wav(1, 0.5),
     )
     .unwrap();
@@ -151,7 +156,7 @@ fn confirmed_endpoint_id_is_distinct_from_the_configured_selector() {
     c.device = "USB Audio".into();
     let endpoint = "{endpoint-a}";
     let req = req(&[(endpoint, 0)]);
-    let routes = check_request(&req, &c, Some(endpoint), 2, &wav(1, 0.5)).unwrap();
+    let routes = check_request(&req, &c, Some(endpoint), 2, true, &wav(1, 0.5)).unwrap();
     let guard = output_pair_guard(
         [(endpoint.to_owned(), OutputChannels::DEFAULT)].into(),
         endpoint,
@@ -168,6 +173,28 @@ fn confirmed_endpoint_id_is_distinct_from_the_configured_selector() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn a_stale_explicit_route_is_an_output_pair_precondition_when_guarded() {
+    const STALE: &str = "{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}";
+    const OPEN: &str = "{0.0.0.00000000}.{22222222-2222-2222-2222-222222222222}";
+    let mut c = cfg();
+    c.device = "Speakers (USB Audio)".into();
+    let file = wav(1, 0.5);
+    let stale = req(&[(STALE, 0)]);
+    let error = check_request(&stale, &c, Some(OPEN), 2, true, &file).unwrap_err();
+    assert_eq!(
+        error.code,
+        audivane_protocol::ipc::MeasureErrorCode::PreconditionFailed
+    );
+    assert!(error.message.contains(STALE) && error.message.contains(OPEN));
+    let error = check_request(&stale, &c, Some(OPEN), 2, false, &file).unwrap_err();
+    assert_eq!(
+        error.code,
+        audivane_protocol::ipc::MeasureErrorCode::RouteInvalid
+    );
+    assert!(check_request(&req(&[(OPEN, 0)]), &c, Some(OPEN), 2, true, &file).is_ok());
 }
 
 #[test]
@@ -225,6 +252,7 @@ fn snap() -> crate::api::EngineSnapshot {
         quantum: 1024,
         latency_ms: 5.0,
         filter_latency_ms: 0.0,
+        alsa_buffer: None,
         fractional_bridges: [None; 2],
         conv_latency_ms: 0.0,
         xruns: 0,
@@ -247,6 +275,7 @@ fn snap() -> crate::api::EngineSnapshot {
         playable_rates: Vec::new(),
         effective_default_rate: None,
         dither_bits: None,
+        dither_bits_b: None,
         bypass_resampler: None,
         rt_load_max: 0.0,
         varispeed: None,

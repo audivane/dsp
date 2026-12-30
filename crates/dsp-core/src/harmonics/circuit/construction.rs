@@ -3,8 +3,8 @@
 use super::policy::CircuitPolicy;
 use super::{
     Amp, BOUND_MARGIN, HUM_TABLE, HarmonicsCircuit, Hum, Snapshot, channel::Channel,
-    connected_pair, line_stage, mosfet, par_map, pp_pentode, pp_triode, resample, se_triode,
-    source::LIMIT_KNEE, ss_feedback,
+    connected_pair, custom, line_stage, mosfet, par_map, pp_pentode, pp_triode, resample,
+    se_triode, source::LIMIT_KNEE, ss_feedback,
 };
 use crate::harmonics::output_stage::Load;
 use audivane_protocol::circuit::SeTriodeCircuit;
@@ -52,11 +52,12 @@ fn built(
     load: &LoadRef,
     rate: f64,
     gains: (f64, f64),
+    jack_tap: bool,
 ) -> Result<Arc<Built>, String> {
     circuit.validate()?;
     if let Some(line) = &circuit.line_input {
         let key = format!(
-            "connected|{line:?}|{:?}|{:?}",
+            "connected|{line:?}|{:?}|{:?}|jack_tap={jack_tap}",
             circuit.model, circuit.input_network
         );
         return built_with(
@@ -66,6 +67,7 @@ fn built(
             rate_of(policy)?,
             gains,
             false,
+            None,
             |load, rate| {
                 let amp = match &circuit.model {
                     CircuitModel::MosfetFollower(power) => {
@@ -81,9 +83,12 @@ fn built(
                     }
                     _ => unreachable!("validated line_input"),
                 };
-                Ok(Amp::ConnectedPair(Box::new(amp)))
+                Ok(Amp::ConnectedPair(Box::new(tapped(amp, jack_tap))))
             },
         );
+    }
+    if jack_tap {
+        return Err("only a connected line stage has a jack to tap".into());
     }
     let key = format!("{:?}", circuit.model);
     let selected = rate_of(policy)?;
@@ -102,6 +107,7 @@ fn built(
         selected,
         gains,
         ordered_fir,
+        None,
         |load, rate| Amp::build(&circuit.model, load, rate),
     )
 }
@@ -117,8 +123,19 @@ fn rate_of(policy: &Resolved) -> Result<(f64, resample::Ratio), String> {
         .map_err(Clone::clone)
 }
 
+/// `amp`, its output at the jack between the stages with `jack_tap`
+/// ([`connected_pair::Amp::tap_jack`]).
+fn tapped(mut amp: connected_pair::Amp, jack_tap: bool) -> connected_pair::Amp {
+    if jack_tap {
+        amp.tap_jack();
+    }
+    amp
+}
+
 /// Build a wired amp, including a shared chassis or a connected line stage
-/// with a downstream load on its input, at its `policy`'s rate.
+/// with a downstream load on its input, at its `policy`'s rate. With
+/// `jack_tap` a connected pair outputs its line stage's jack.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn built_wired(
     circuit: &HarmonicsCircuit,
     policy: &Resolved,
@@ -127,7 +144,11 @@ pub(super) fn built_wired(
     rate: f64,
     gains: (f64, f64),
     shared_chassis_channels: Option<usize>,
+    jack_tap: bool,
 ) -> Result<Arc<Built>, String> {
+    if jack_tap && shared_chassis_channels.is_some() {
+        return Err("only a connected line stage has a jack to tap".into());
+    }
     if let Some(chassis_channels) = shared_chassis_channels {
         circuit.validate()?;
         let key = format!("chassis:{chassis_channels}|{:?}", circuit.model);
@@ -138,6 +159,7 @@ pub(super) fn built_wired(
             rate_of(policy)?,
             gains,
             false,
+            None,
             |load, rate| match &circuit.model {
                 CircuitModel::SeTriode(model) => {
                     se_triode::Amp::new_for_chassis(model, load, rate, chassis_channels)
@@ -157,12 +179,14 @@ pub(super) fn built_wired(
                 }
                 CircuitModel::SsFeedback(model) => {
                     ss_feedback::FeedbackAmp::new_for_chassis(*model, load, rate, chassis_channels)
-                        .map(|amp| Amp::SsFeedback(Box::new(amp)))
+                        .map(Amp::SsFeedback)
                 }
                 CircuitModel::MosfetFollower(model) => {
                     mosfet::Amp::new_for_chassis(model, load, rate, chassis_channels)
                         .map(|amp| Amp::Mosfet(Box::new(amp)))
                 }
+                // Custom supplies are independent: never a chassis.
+                CircuitModel::Custom(_) => Err("a custom circuit has no shared chassis".into()),
             },
         )
     } else if let (
@@ -171,7 +195,7 @@ pub(super) fn built_wired(
         Some(LoadRef::Resistor { ohm }),
     ) = (&circuit.line_input, &circuit.model, downstream_input)
     {
-        let key = format!("connected|{line:?}|{power:?}|input_ohm={ohm}");
+        let key = format!("connected|{line:?}|{power:?}|input_ohm={ohm}|jack_tap={jack_tap}");
         built_with(
             &key,
             load,
@@ -179,15 +203,44 @@ pub(super) fn built_wired(
             rate_of(policy)?,
             gains,
             false,
+            None,
             |load, rate| {
-                Ok(Amp::ConnectedPair(Box::new(
+                Ok(Amp::ConnectedPair(Box::new(tapped(
                     connected_pair::Amp::new_with_input(line, power, load, rate, Some(*ohm))?,
-                )))
+                    jack_tap,
+                ))))
             },
         )
     } else {
-        built(circuit, policy, load, rate, gains)
+        built(circuit, policy, load, rate, gains, jack_tap)
     }
+}
+
+/// How long a custom circuit's readout tone settles, s.
+const CUSTOM_SETTLE_S: f64 = 0.5;
+
+/// The settled custom deck `deck`, admitted and ready (`ready`) at the
+/// policy's solver rate into `load`, for output rate `rate`. The bound is
+/// the deck's fixed ceiling ([`custom::play`]), not a probe.
+pub(super) fn built_custom(
+    deck: &custom::Deck,
+    ready: &custom::play::Ready,
+    load: &LoadRef,
+    rate: f64,
+    selected: (f64, resample::Ratio),
+) -> Result<Arc<Built>, String> {
+    let player = custom::play::Player::new(ready);
+    let bound = player.bound();
+    built_with(
+        &format!("custom|{deck:?}|ceiling={bound}"),
+        load,
+        rate,
+        selected,
+        (1.0, 1.0),
+        false,
+        Some(bound),
+        |_, _| Ok(Amp::Custom(Box::new(player))),
+    )
 }
 
 pub(super) fn built_rectified_set(
@@ -203,6 +256,7 @@ pub(super) fn built_rectified_set(
         resample::circuit_rate(rate),
         gains,
         false,
+        None,
         |load, rate| {
             Ok(Amp::SeTriode(Box::new(se_triode::Amp::new_shared_rail(
                 model, load, rate,
@@ -211,6 +265,7 @@ pub(super) fn built_rectified_set(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn built_with(
     model: &str,
     load: &LoadRef,
@@ -218,6 +273,7 @@ fn built_with(
     (rate_c, ratio): (f64, resample::Ratio),
     (g_lo, g_top): (f64, f64),
     ordered_fir: bool,
+    fixed_bound: Option<f64>,
     build: impl FnOnce(&Load, f64) -> Result<Amp, String>,
 ) -> Result<Arc<Built>, String> {
     let key = format!("{model}|{load:?}|{rate}|{rate_c}|{g_lo}|{g_top}|{ordered_fir}");
@@ -283,7 +339,10 @@ fn built_with(
         b.rest_hum_pos = (warm as f64 * hum.step).rem_euclid(HUM_TABLE as f64);
         b.hum = Some(hum);
     }
-    b.bound = probe_bound(&b, rate, g_lo, g_top);
+    b.bound = match fixed_bound {
+        Some(bound) => bound,
+        None => probe_bound(&b, rate, g_lo, g_top),
+    };
     let b = Arc::new(b);
     let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
     if c.len() >= CACHE_ENTRIES {
@@ -401,6 +460,11 @@ fn probe_bound(b: &Built, rate: f64, g_lo: f64, g_top: f64) -> f64 {
 impl Amp {
     pub(super) fn build(model: &CircuitModel, load: &Load, rate: f64) -> Result<Self, String> {
         match model {
+            // Keep the rectified chassis solver, with no silent peer draw.
+            CircuitModel::SeTriode(c) if c.dual_mono => {
+                se_triode::Amp::new_for_chassis(c, load, rate, 1)
+                    .map(|amp| Amp::SeTriode(Box::new(amp)))
+            }
             CircuitModel::SeTriode(c) => {
                 Ok(Amp::SeTriode(Box::new(se_triode::Amp::new(c, load, rate)?)))
             }
@@ -411,8 +475,7 @@ impl Amp {
                 c, load, rate,
             )?))),
             CircuitModel::SsFeedback(c) => {
-                ss_feedback::FeedbackAmp::new_for_chassis(*c, load, rate, 1)
-                    .map(|amp| Amp::SsFeedback(Box::new(amp)))
+                ss_feedback::FeedbackAmp::new_for_chassis(*c, load, rate, 1).map(Amp::SsFeedback)
             }
             CircuitModel::MosfetFollower(c) => {
                 Ok(Amp::Mosfet(Box::new(mosfet::Amp::new(c, load, rate)?)))
@@ -420,6 +483,8 @@ impl Amp {
             CircuitModel::LineStage(c) => Ok(Amp::LineStage(Box::new(line_stage::Amp::new(
                 c, load, rate,
             )?))),
+            // Built from its deck and admission ([`built_custom`]).
+            CircuitModel::Custom(_) => Err("a custom circuit builds from its deck".into()),
         }
     }
 
@@ -434,6 +499,8 @@ impl Amp {
             Amp::SsFeedback(a) => Some(a.mains_hz()),
             Amp::Mosfet(a) => a.mains_hz(rate),
             Amp::LineStage(a) => a.mains_hz(rate),
+            // Custom supplies are DC rails: no mains.
+            Amp::Custom(_) => None,
         }
     }
 
@@ -447,6 +514,7 @@ impl Amp {
             Amp::SsFeedback(_) => 0.6,
             Amp::Mosfet(a) => a.settle_s,
             Amp::LineStage(a) => a.settle_s,
+            Amp::Custom(_) => CUSTOM_SETTLE_S,
         }
     }
 
@@ -461,9 +529,11 @@ impl Amp {
             Amp::ConnectedPair(_) => line_stage::PROBE_TOP,
             Amp::SeTriode(a) => a.probe_top,
             Amp::PpTriode(a) => a.probe_top,
-            Amp::PpPentode(_) | Amp::SsFeedback(_) | Amp::Mosfet(_) | Amp::LineStage(_) => {
-                line_stage::PROBE_TOP
-            }
+            Amp::PpPentode(_)
+            | Amp::SsFeedback(_)
+            | Amp::Mosfet(_)
+            | Amp::LineStage(_)
+            | Amp::Custom(_) => line_stage::PROBE_TOP,
         }
     }
 }

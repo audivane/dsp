@@ -33,7 +33,6 @@ svg.i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor;
 .held-devices .text { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; }
 .held-devices .held-row { display: inline-flex; align-items: center; gap: 6px; }
 
-/* ---------- shared controls ---------- */
 .chip {
   display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px;
   border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); min-width: 0;
@@ -69,7 +68,9 @@ select.plain { height: 32px; border-radius: 8px; border: 1px solid var(--line); 
 .seg { position: relative; display: inline-flex; padding: 2px; border-radius: 8px; background: var(--panel-2); border: 1px solid var(--line); flex-wrap: wrap; }
 .seg button {
   border: 0; background: transparent; padding: 0 11px; height: 26px; border-radius: 6px; color: var(--muted);
-  display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap;
+  /* A stretched track (a grid cell, a column) splits among its segments; otherwise it fits them. */
+  flex: 1 1 auto;
 }
 .seg button:hover:not(:disabled):not([aria-disabled="true"]) { color: var(--fg); }
 .seg button[aria-pressed="true"] { background: var(--accent); color: var(--accent-fg); }
@@ -114,8 +115,6 @@ select.plain { height: 32px; border-radius: 8px; border: 1px solid var(--line); 
 .sec-tab .sec-sel:hover:not(:disabled) { color: var(--fg); }
 .sec-tab.active .sec-sel { color: var(--accent-fg); }
 .sec-tab.off .sec-sel { opacity: .6; }
-.sec-tab .sec-add { font-size: 11px; color: var(--faint); font-weight: 400; }
-.sec-tab .sec-sel:hover:not(:disabled) .sec-add { color: var(--accent); }
 .sec-tab.absent .sec-sel:disabled { opacity: .45; }
 
 .pwr {

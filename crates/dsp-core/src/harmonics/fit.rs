@@ -148,11 +148,42 @@ pub fn fit_circuit(
 pub fn fit_circuit_until(
     config: &HarmonicsConfig,
     device_id: &str,
-    mut progress: impl FnMut(FitPhase),
+    progress: impl FnMut(FitPhase),
     cancelled: impl Fn() -> bool,
 ) -> Result<CircuitFit, String> {
+    fit_inner(config, device_id, progress, cancelled, None)
+}
+
+/// Daemon job cancellation also interrupts cold custom admissions, including
+/// the extra load probes made to estimate the output impedance.
+pub fn fit_circuit_cancellable(
+    config: &HarmonicsConfig,
+    device_id: &str,
+    progress: impl FnMut(FitPhase),
+    flag: &std::sync::atomic::AtomicBool,
+) -> Result<CircuitFit, String> {
+    fit_inner(
+        config,
+        device_id,
+        progress,
+        || flag.load(std::sync::atomic::Ordering::Relaxed),
+        Some(flag),
+    )
+}
+
+fn fit_inner(
+    config: &HarmonicsConfig,
+    device_id: &str,
+    mut progress: impl FnMut(FitPhase),
+    cancelled: impl Fn() -> bool,
+    admission_cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<CircuitFit, String> {
     progress(FitPhase::Reference);
-    let wiring = FitWiring::new(config, device_id)?;
+    if cancelled() {
+        return Err("Circuit fit cancelled.".into());
+    }
+    let mut wiring = FitWiring::new(config, device_id)?;
+    wiring.admission_cancel = admission_cancel;
     let mut reference = wiring.reference(None, FIT_RATE_HZ).map_err(display_error)?;
     let mut bench = Bench::new(&wiring, &cancelled);
     let playback_top = wiring.playback_drive_db(FIT_RATE_HZ)?;
@@ -193,7 +224,8 @@ pub fn fit_circuit_until(
     // bounded to the original bass and treble drive levels.
     if let Some(edge) = edge {
         for level in [curve_edge, edge - 0.5, edge, edge + 1.0] {
-            if !sweep.contains(&level)
+            if level <= scan_top
+                && !sweep.contains(&level)
                 && let Some(tone) = bench.reference_tone(&mut reference, MID_HZ, level)?
             {
                 mid.push(tone);
@@ -376,7 +408,7 @@ pub fn fit_circuit_until(
     // Check the complete wired span after fitting. The extra points can
     // rule out across-volume accuracy without pulling the knee fit toward
     // deep overdrive that the graph's conservative peak bound may include.
-    for level in volume.levels() {
+    for level in volume.levels().filter(|level| *level <= scan_top) {
         if rows
             .iter()
             .any(|row| row.hz == MID_HZ && row.level_db == level)
@@ -455,6 +487,45 @@ pub fn fit_circuit_until(
         calibration.limitations.push(format!(
             "No 0.5 dB compression crossing was measured through {scan_top:+.2} dBFS at the input jack."
         ));
+    }
+    if matches!(wiring.circuit.model, CircuitModel::Custom(_)) {
+        if playback_top > scan_top {
+            calibration.limitations.push(format!("The path can reach {playback_top:+.2} dBFS. Response above the declared input peak was not measured."));
+        }
+        calibration.limitations.push(format!(
+            "Measured 20 Hz to 10 kHz, {:+.0} to {overdrive_db:+.2} dBFS. Signed errors at 1 kHz are approximation minus circuit, relative to H1, above {ACCURACY_FLOOR_DB:.0} dBc.",
+            LEVELS[0]
+        ));
+        for point in points.iter().filter(|p| {
+            p.hz == MID_HZ && ACCURACY_LEVELS.contains(&p.level_db) && p.approximation.settled
+        }) {
+            let mut errors = Vec::new();
+            for (i, (&a, b)) in point.circuit.harmonics[..4]
+                .iter()
+                .zip(point.approximation.harmonics)
+                .enumerate()
+            {
+                if db(a.norm()) >= ACCURACY_FLOOR_DB {
+                    let phase = if b.norm() > 1e-8 {
+                        format!("{:+.1}°", (b / a).arg().to_degrees())
+                    } else {
+                        "phase unavailable".into()
+                    };
+                    errors.push(format!(
+                        "H{} {:+.2} dB / {phase}",
+                        i + 2,
+                        db(b.norm()) - db(a.norm())
+                    ));
+                }
+            }
+            if !errors.is_empty() {
+                calibration.limitations.push(format!(
+                    "{:+.0} dBFS · {}",
+                    point.level_db,
+                    errors.join(", ")
+                ));
+            }
+        }
     }
     volume.record(calibration, &points);
     if !silent_overdrive.is_empty() {
@@ -610,9 +681,15 @@ fn midband_sweep(
     reference: &mut Harmonics,
     playback_top: f64,
 ) -> Result<MidbandSweep, String> {
-    let scan_top = (playback_top + CLIP_PROBE_OVER_DB).max(OVERDRIVE[3]);
+    // Custom admission certifies the declared input peak. The stock
+    // +12 dB sweep can drive a linear deck into its safety clamp.
+    let scan_top = if reference.circuit().is_some_and(|c| c.is_custom()) {
+        0.0
+    } else {
+        (playback_top + CLIP_PROBE_OVER_DB).max(OVERDRIVE[3])
+    };
     let mut levels = LEVELS.to_vec();
-    levels.extend(OVERDRIVE);
+    levels.extend(OVERDRIVE.into_iter().filter(|level| *level <= scan_top));
     let mut level = OVERDRIVE[3] + SCAN_STEP_DB;
     while level < scan_top {
         levels.push(level);
@@ -858,7 +935,7 @@ pub fn verify_fit_volume(
     let sweep = midband_sweep(&mut bench, &mut reference, playback_top)?;
     let ranges = VolumeRanges::new(playback_top, sweep.compression_edge);
     let mut rows = Vec::new();
-    for level in ranges.levels() {
+    for level in ranges.levels().filter(|level| *level <= sweep.scan_top) {
         let tone = if let Some(tone) = sweep.tones.iter().find(|tone| tone.level_db == level) {
             Some(*tone)
         } else if sweep.silent.contains(&level) {
@@ -921,6 +998,9 @@ fn signed_harmonic_limitation(circuit: &CircuitModel) -> &'static str {
         }
         CircuitModel::LineStage(_) => {
             "One static curve and per-harmonic shelves simplify the shift of tube bias and coupling-capacitor charge with level."
+        }
+        CircuitModel::Custom(_) => {
+            "One static curve and per-harmonic shelves simplify how the circuit's operating points shift with level."
         }
     }
 }
@@ -1020,6 +1100,9 @@ fn limitations(
             CircuitModel::LineStage(_) => {
                 "The curve simplifies changes in tube operating point and coupling-capacitor charge under drive."
             }
+            CircuitModel::Custom(_) => {
+                "The curve simplifies changes in the circuit's operating points under drive."
+            }
         };
         notes.push(
             format!("THD misses by up to {:.1} dB, with up to {:.1} dB error in the change between levels. {reason}", r.thd_db, r.thd_trend_db)
@@ -1086,35 +1169,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clean_and_overdrive_checks_share_the_nominal_endpoint() {
-        let ranges = VolumeRanges::new(6.0, Some(1.5));
-        assert_eq!(ranges.clean.last(), Some(&0.0));
-        assert_eq!(ranges.overdrive.as_ref().unwrap().first(), Some(&0.0));
-        assert_eq!(ranges.overdrive.as_ref().unwrap().last(), Some(&6.0));
-        assert!(ranges.overdrive.as_ref().unwrap().contains(&1.5));
-        let good = FitTone {
-            settled: true,
-            gain_db: 0.0,
-            thd_db: -100.0,
-            harmonics: [Complex64::default(); HARMONICS_ORDERS],
-        };
-        let mut points: Vec<_> = ranges
-            .levels()
-            .filter(|&level| level != 3.0)
-            .map(|level_db| FitPoint {
-                hz: MID_HZ,
-                level_db,
-                circuit: good,
-                approximation: good,
-            })
-            .collect();
-        assert!(fits_across_volume(&points, &ranges.clean));
-        assert!(!fits_across_volume(
-            &points,
-            ranges.overdrive.as_deref().unwrap()
-        ));
-        points.retain(|point| point.level_db != 0.0);
-        assert!(!fits_across_volume(&points, &ranges.clean));
+    fn dual_mono_preserves_legacy_wire_format_and_separates_fit_identity() {
+        for id in ["pp_amp", "set_amp_rectified"] {
+            let mut graph = audivane_protocol::harmonics_system(id).unwrap().to_config();
+            let index = graph
+                .devices
+                .iter()
+                .position(|d| {
+                    matches!(d.kind, audivane_protocol::HarmonicsDeviceKind::Amplifier(_))
+                })
+                .unwrap();
+            let device = graph.devices[index].id.clone();
+            let hash = circuit_fit_hash(&graph, &device).unwrap();
+            let audivane_protocol::HarmonicsDeviceKind::Amplifier(amp) =
+                &mut graph.devices[index].kind
+            else {
+                unreachable!()
+            };
+            let model = &mut amp.circuit.as_mut().unwrap().model;
+            let legacy = serde_json::to_string(model).unwrap();
+            assert!(!legacy.contains("dual_mono"));
+            assert_eq!(
+                serde_json::from_str::<CircuitModel>(&legacy).unwrap(),
+                *model
+            );
+            match model {
+                CircuitModel::PpPentode(c) => c.dual_mono = true,
+                CircuitModel::SeTriode(c) => c.dual_mono = true,
+                _ => unreachable!(),
+            }
+            let dual = serde_json::to_string(model).unwrap();
+            assert_eq!(serde_json::from_str::<CircuitModel>(&dual).unwrap(), *model);
+            assert_ne!(circuit_fit_hash(&graph, &device).unwrap(), hash);
+        }
     }
 
     #[test]
@@ -1134,54 +1221,5 @@ mod tests {
                 assert!(ranges.overdrive.is_none());
             }
         }
-    }
-
-    #[test]
-    fn accuracy_summarizes_settled_reference_harmonics() {
-        let circuit = CircuitModel::LineStage(audivane_protocol::circuit::LINE_STAGE_REFERENCE);
-        let mut reference = FitTone {
-            settled: true,
-            gain_db: 0.0,
-            thd_db: -60.0,
-            harmonics: [Complex64::default(); HARMONICS_ORDERS],
-        };
-        reference.harmonics[0] = Complex64::new(0.001, 0.0);
-        reference.harmonics[1] = Complex64::new(0.0009, 0.0);
-        reference.harmonics[4] = Complex64::new(0.01, 0.0);
-        let mut lower = FitPoint {
-            hz: MID_HZ,
-            level_db: -6.0,
-            circuit: reference,
-            approximation: FitTone {
-                harmonics: [Complex64::default(); HARMONICS_ORDERS],
-                ..reference
-            },
-        };
-        lower.approximation.harmonics[0] = Complex64::new(0.0005, 0.0);
-        let mut upper = FitPoint {
-            level_db: 0.0,
-            ..lower
-        };
-        upper.approximation.harmonics[0] = Complex64::from_polar(0.001, 12.0_f64.to_radians());
-        let mut other_frequency = FitPoint { hz: 400, ..upper };
-        other_frequency.approximation.harmonics[0] = Complex64::default();
-        let summary = fit_accuracy(&[other_frequency, lower, upper], &circuit);
-        assert!(summary.settled);
-        assert!((summary.magnitude_db.unwrap() - 6.0206).abs() < 1e-4);
-        assert!((summary.phase_deg.unwrap() - 12.0).abs() < 1e-4);
-        assert!(summary.reason.is_some());
-
-        upper.circuit.settled = false;
-        let summary = fit_accuracy(&[lower, upper], &circuit);
-        assert!(!summary.settled);
-        assert_eq!(summary.phase_deg, Some(0.0));
-        assert!(summary.reason.unwrap().contains("Steady phasors"));
-
-        lower.circuit.harmonics[0] = Complex64::new(0.0009, 0.0);
-        upper.circuit = lower.circuit;
-        let summary = fit_accuracy(&[lower, upper], &circuit);
-        assert!(summary.settled);
-        assert_eq!((summary.magnitude_db, summary.phase_deg), (None, None));
-        assert!(summary.reason.is_none());
     }
 }

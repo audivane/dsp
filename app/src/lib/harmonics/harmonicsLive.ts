@@ -32,7 +32,7 @@ export const HISTORY_RANGES = [30_000, 120_000, 600_000] as const;
 export type HistoryRange = (typeof HISTORY_RANGES)[number];
 
 /** A frame as a history point (a gap unless it is music). */
-export function pointOf(f: HarmonicsLive, t: number): LivePoint {
+function pointOf(f: HarmonicsLive, t: number): LivePoint {
   if (f.state !== "playing") return { t, residual: null, sag: null, music: null };
   return {
     t,
@@ -149,22 +149,25 @@ export function musicWeights(music: readonly number[], freqs: readonly number[],
 /**
  * GedLee Gm at `levelDbfs` from a level sweep's points (sines every 2 dB,
  * −40..0 dBFS), interpolated linearly and clamped to the sweep's range;
- * null without a sweep. Gm weighs the curve over the swing the signal
+ * null without a sweep or across a gap in the readings.
+ * Gm weighs the curve over the swing the signal
  * uses, so for music the level to read it at is the music's peak.
  */
-export function gmAt(points: readonly { input_dbfs: number; gedlee_gm: number }[], levelDbfs: number): number | null {
+export function gmAt(points: readonly { input_dbfs: number; gedlee_gm: number | null; failure?: string }[], levelDbfs: number): number | null {
   if (points.length === 0 || !Number.isFinite(levelDbfs)) return null;
   const pts = [...points].sort((a, b) => a.input_dbfs - b.input_dbfs);
-  if (levelDbfs <= pts[0].input_dbfs) return pts[0].gedlee_gm;
-  const last = pts[pts.length - 1];
-  if (levelDbfs >= last.input_dbfs) return last.gedlee_gm;
+  const measured = (p: typeof pts[number]) => !p.failure && Number.isFinite(p.gedlee_gm) ? p.gedlee_gm : null;
+  if (levelDbfs <= pts[0].input_dbfs) return measured(pts[0]);
   for (let i = 1; i < pts.length; i++) {
     const a = pts[i - 1];
     const b = pts[i];
-    if (levelDbfs <= b.input_dbfs) {
-      const t = (levelDbfs - a.input_dbfs) / (b.input_dbfs - a.input_dbfs || 1);
-      return a.gedlee_gm + t * (b.gedlee_gm - a.gedlee_gm);
+    if (levelDbfs === b.input_dbfs) return measured(b);
+    if (levelDbfs < b.input_dbfs) {
+      const lo = measured(a), hi = measured(b);
+      if (lo === null || hi === null) return null;
+      const t = (levelDbfs - a.input_dbfs) / (b.input_dbfs - a.input_dbfs);
+      return lo + t * (hi - lo);
     }
   }
-  return last.gedlee_gm;
+  return measured(pts[pts.length - 1]);
 }

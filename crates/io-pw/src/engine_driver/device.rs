@@ -10,13 +10,15 @@ use crate::lifecycle::{
 };
 use crate::rate_caps::{GraphRate, MoveAttempts};
 use audivane_io_alsa::{
-    AlsaConfig, AlsaOutput, DeviceReservation, NegotiatedParams, OpenPcm, card_index_from_device,
+    AlsaConfig, AlsaError, AlsaOutput, DeviceReservation, NegotiatedParams, OpenPcm,
+    card_index_from_device,
 };
 use audivane_protocol::ipc::{DeviceCapabilities, EngineState, RatePolicy, SinkChoice};
 use audivane_protocol::{RateRatio, SampleFormat};
 use pipewire as pw;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 pub(crate) struct RealDeviceBackend {
     pub(crate) formats: Vec<SampleFormat>,
@@ -39,6 +41,62 @@ pub(crate) struct RealDeviceBackend {
     /// Back-to-back attempts to move the graph that PipeWire did not follow
     /// ([`MoveAttempts`]).
     pub(crate) moves: Option<MoveAttempts>,
+    /// Whether the last resolve/open failure was transient (see
+    /// [`DeviceBackend::last_open_transient`]). Reset at the start of
+    /// each `resolve_graph_rate` and `open_and_prepare` attempt.
+    pub(crate) open_failure_transient: bool,
+}
+
+/// Whether an open/configure failure may pass on a later attempt: every
+/// confirmed refusal ([`AlsaError::is_capability`]) is permanent, anything
+/// else (a sleeping USB DAC wedging at `hw_params`, a busy or vanishing
+/// device, an open error) is transient.
+fn open_error_is_transient(e: &AlsaError) -> bool {
+    !e.is_capability()
+}
+
+/// Waits between the fresh-handle retries of [`configure_and_prepare_with_retry`].
+const OPEN_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(300)];
+
+/// Run `attempt` (configure + prepare) on `first` if given, else on a
+/// freshly opened handle. A transient failure (see
+/// [`open_error_is_transient`]) sleeps briefly and retries on a fresh
+/// [`OpenPcm::open`] handle, three attempts in all: a sleeping USB DAC
+/// often accepts the retry once awake, where the wedged handle never
+/// recovers. Capability failures return at once, and a failed fresh open
+/// counts as that attempt's failure. The last failure is returned.
+fn configure_and_prepare_with_retry<F>(
+    device: &str,
+    mut first: Option<OpenPcm>,
+    mut attempt: F,
+) -> std::result::Result<(AlsaOutput, audivane_io_alsa::RatioOpen), AlsaError>
+where
+    F: FnMut(OpenPcm) -> std::result::Result<(AlsaOutput, audivane_io_alsa::RatioOpen), AlsaError>,
+{
+    for attempt_no in 0..=OPEN_RETRY_DELAYS.len() {
+        let retry_delay = OPEN_RETRY_DELAYS.get(attempt_no).copied();
+        let pcm = match first.take() {
+            Some(p) => Ok(p),
+            None => OpenPcm::open(device, true),
+        };
+        let result = match pcm {
+            Ok(p) => attempt(p),
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(v) => return Ok(v),
+            Err(e) if open_error_is_transient(&e) && retry_delay.is_some() => {
+                log::warn!(
+                    "Opening '{device}' failed (attempt {}/{}): {e}; retrying with a fresh handle",
+                    attempt_no + 1,
+                    OPEN_RETRY_DELAYS.len() + 1
+                );
+                std::thread::sleep(retry_delay.expect("checked above"));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("the last attempt always returns")
 }
 
 impl RealDeviceBackend {
@@ -132,7 +190,17 @@ impl DeviceBackend for RealDeviceBackend {
         self.shared.playback_session.load(Ordering::Acquire)
     }
 
+    fn last_open_transient(&self) -> bool {
+        self.open_failure_transient
+    }
+
     fn card_index(&mut self, device: &str) -> std::result::Result<u32, String> {
+        // First backend hook of a reserved handoff attempt: a stale
+        // transient classification from the last attempt must not leak
+        // into a card/reserve failure here (those keep today's
+        // permanent treatment). `resolve_graph_rate` resets again for
+        // the unreserved path.
+        self.open_failure_transient = false;
         #[cfg(feature = "pipewire-test-faults")]
         if self.shared.test_faults.unplugged() {
             return Err(super::test_faults::UNPLUGGED_MSG.into());
@@ -175,9 +243,12 @@ impl DeviceBackend for RealDeviceBackend {
         target_sink: SinkChoice,
         desired_dsp: DesiredDspConfig,
     ) -> std::result::Result<(u32, u32), String> {
+        self.open_failure_transient = false;
         if let Err(e) = self.ensure_caps(device) {
             // Not there (or not answering): no capabilities of an earlier
-            // probe stay in the status.
+            // probe stay in the status. A probe failure is transient: the
+            // device may answer on a later attempt.
+            self.open_failure_transient = true;
             self.shared.set_device_caps(None);
             return Err(e);
         }
@@ -185,7 +256,8 @@ impl DeviceBackend for RealDeviceBackend {
         let eff = match compute_effective_policy(&self.config, desired_dsp, caps.as_ref()) {
             Ok(p) => p,
             Err(msg) => {
-                // Unusable device: still report what it supports.
+                // Unusable device: still report what it supports. This is
+                // a permanent refusal, not a transient failure.
                 self.probe_handle = None;
                 self.shared.set_device_caps(caps);
                 self.shared.clear_policies();
@@ -277,6 +349,7 @@ impl DeviceBackend for RealDeviceBackend {
         ladder: &[RateRatio],
         quantum: u32,
     ) -> std::result::Result<OpenedDevice<Self::Output>, String> {
+        self.open_failure_transient = false;
         let desired_ratio = ladder.first().copied().unwrap_or(RateRatio::ONE);
         let alsa_cfg = AlsaConfig {
             device: device.to_string(),
@@ -289,22 +362,28 @@ impl DeviceBackend for RealDeviceBackend {
             strict_format: false,
             nonblock: true,
         };
-        let open = match self.probe_handle.take() {
-            Some(h) if h.device() == device => h,
-            _ => OpenPcm::open(device, true).map_err(|e| e.to_string())?,
+        let first = match self.probe_handle.take() {
+            Some(h) if h.device() == device => Some(h),
+            _ => None,
         };
         let caps = self.caps_for(device).cloned();
-        let (mut alsa, plan) = open
-            .configure_with_ratio_plan(
+        let formats = &self.formats;
+        let (alsa, plan) = configure_and_prepare_with_retry(device, first, |pcm| {
+            let (mut alsa, plan) = pcm.configure_with_ratio_plan(
                 &alsa_cfg,
                 graph_rate,
                 ladder,
                 quantum,
-                &self.formats,
+                formats,
                 caps.as_ref(),
-            )
-            .map_err(|e| e.to_string())?;
-        alsa.prepare().map_err(|e| e.to_string())?;
+            )?;
+            alsa.prepare()?;
+            Ok((alsa, plan))
+        })
+        .map_err(|e| {
+            self.open_failure_transient = open_error_is_transient(&e);
+            e.to_string()
+        })?;
         let output_rate = alsa.params().rate;
         Ok(OpenedDevice {
             output: Box::new(alsa),
@@ -679,7 +758,7 @@ impl crate::lifecycle::BypassOpen for DeviceOpen<'_> {
             &out.plan,
         )
         .with_session(out.session)
-        .with_period(params.period_frames);
+        .with_alsa_buffer(params.period_frames, params.buffer_frames);
         // Rebuild the chain for (graph rate, ratio) off-RT before Resume.
         let negotiated = self
             .on_negotiated
@@ -772,10 +851,7 @@ impl crate::lifecycle::BypassOpen for StartupOpen<'_> {
         desired: DesiredDspConfig,
     ) -> std::result::Result<Self::Output, String> {
         drop(previous);
-        let pcm = match self.pcm.take() {
-            Some(p) => p,
-            None => OpenPcm::open(&self.config.device, true).map_err(|e| self.fail(e.into()))?,
-        };
+        let first = self.pcm.take();
         // A fallback moves the graph to a native rate.
         if let crate::rate_caps::GraphRate::Move(r) =
             crate::rate_caps::plan_graph_rate(&self.policies, self.rate, SinkChoice::Dsp)
@@ -798,17 +874,19 @@ impl crate::lifecycle::BypassOpen for StartupOpen<'_> {
             strict_format: false,
             nonblock: true,
         };
-        let (mut alsa, plan) = pcm
-            .configure_with_ratio_plan(
+        let (alsa, plan) = configure_and_prepare_with_retry(&self.config.device, first, |pcm| {
+            let (mut alsa, plan) = pcm.configure_with_ratio_plan(
                 &alsa_cfg,
                 rate,
                 &ladder,
                 quantum,
                 &self.config.formats,
                 self.caps,
-            )
-            .map_err(|e| self.fail(e.into()))?;
-        alsa.prepare().map_err(|e| self.fail(e.into()))?;
+            )?;
+            alsa.prepare()?;
+            Ok((alsa, plan))
+        })
+        .map_err(|e| self.fail(e.into()))?;
         Ok(StartupOpened {
             alsa,
             plan,
@@ -830,7 +908,7 @@ impl crate::lifecycle::BypassOpen for StartupOpen<'_> {
             DeviceRates::playable(self.caps, &self.config.formats),
             &out.plan,
         )
-        .with_period(params.period_frames);
+        .with_alsa_buffer(params.period_frames, params.buffer_frames);
         self.negotiated |= self.on_negotiated.is_some();
         let negotiated = self
             .on_negotiated
@@ -859,5 +937,28 @@ impl crate::lifecycle::BypassOpen for StartupOpen<'_> {
                 crate::rate_caps::rate_policies(eff, self.caps, &self.config.formats, desired);
             self.shared.set_policies(&self.policies);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_error_classification_separates_transient_from_capability() {
+        // The wedged-DAC case: an I/O error at hw_params is not a
+        // confirmed refusal, so a fresh handle may get past it.
+        let transient = AlsaError::Io(std::io::Error::from_raw_os_error(libc::EPIPE));
+        assert!(open_error_is_transient(&transient));
+        assert!(open_error_is_transient(&AlsaError::WriteTimeout));
+        assert!(open_error_is_transient(&AlsaError::InvalidDeviceName(
+            "hw:CARD=Audio,DEV=0".into()
+        )));
+        let capability = AlsaError::Unsupported {
+            device: "hw:CARD=Audio,DEV=0".into(),
+            rejected: "rate 96000 Hz".into(),
+            supported: "48000 Hz".into(),
+        };
+        assert!(!open_error_is_transient(&capability));
     }
 }

@@ -32,6 +32,15 @@ impl Transition {
     pub fn same_dac_rate(&self) -> Option<(u32, u32)> {
         matches!(self.level, Level::SameRate { .. }).then_some((self.source_rate, self.output_rate))
     }
+
+    /// The browser output lead mode this step raises to (wasm only).
+    pub fn lead_mode(&self) -> Option<audivane_protocol::ipc::LeadMode> {
+        #[cfg(target_os = "wasi")]
+        if let Level::RaiseLead { to } = &self.level {
+            return Some(*to);
+        }
+        None
+    }
 }
 
 /// What made the window an overload.
@@ -95,6 +104,10 @@ impl Trip {
 #[allow(clippy::large_enum_variant)]
 pub enum Step {
     Nothing,
+    /// Fade and suspend only the main custom circuit if its revision still matches.
+    HoldCustom {
+        token: u64,
+    },
     /// Stage this step: apply [`super::Supervisor::config_for`] to the engine.
     Try(Transition),
     /// Update a live output's work cap at its next DSP period boundary.
@@ -149,6 +162,7 @@ pub(super) fn action_name(action: OverloadAction) -> &'static str {
         OverloadAction::UpsamplerOff => "upsampler off",
         OverloadAction::LightUpsampler => "lightest upsampler",
         OverloadAction::Bypass => "bypass",
+        OverloadAction::RaiseLead => "raise the browser output lead",
         OverloadAction::None => "none",
         OverloadAction::Recommended => "Recommended",
         OverloadAction::CircuitFloor => "circuit kept at its solver floor",

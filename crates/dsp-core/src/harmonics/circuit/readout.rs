@@ -131,13 +131,55 @@ pub(crate) fn tone(b: &Built, output_rate: f64, freq: f64, amp: f64, g: f64) -> 
     harmonics(&out[settle..], n, w, output_rate)
 }
 
-pub(crate) fn mixed_tone(stage: &Harmonics, rate: f64, freq: f64, amp: f64) -> ToneSpectrum {
+/// About how long a readout tone at `freq` runs past its settle, s: what
+/// orders a batch of tones longest first.
+pub(crate) fn tone_seconds(freq: f64) -> f64 {
+    (freq * MEASURE_S).round().max(4.0) / freq
+}
+
+pub(crate) struct MeasuredTone {
+    pub h: ToneSpectrum,
+    pub failure: Option<String>,
+}
+
+impl MeasuredTone {
+    pub fn new(h: ToneSpectrum, failure: Option<String>) -> Self {
+        let failure = failure.or_else(|| {
+            if h.iter().any(|x| !x.norm().is_finite()) {
+                Some("Non-finite measurement".into())
+            } else if h[1].norm() == 0.0 {
+                Some("No measurable fundamental".into())
+            } else {
+                None
+            }
+        });
+        Self {
+            h: if failure.is_some() {
+                Default::default()
+            } else {
+                h
+            },
+            failure,
+        }
+    }
+
+    pub fn point(self, level: f64, freq: f64, amp: f64, rate: f64) -> HarmonicsReadoutPoint {
+        let mut point = spectrum_point(level, freq, amp, &self.h, &[], rate);
+        point.failure = self.failure.or(point.failure);
+        point
+    }
+}
+
+pub(crate) fn mixed_tone(stage: &Harmonics, rate: f64, freq: f64, amp: f64) -> MeasuredTone {
     let (mut buf, settle, n, w, _) =
         tone_signal(rate, freq, amp, stage.readout_settle_s(), MEASURE_S);
-    let mut stage = stage.clone();
+    let mut stage = stage.measurement_clone();
+    let mut failure = None;
     let rest = stage.has_circuit_hum().then(|| {
         let mut quiet = vec![0.0; buf.len()];
-        stage.clone().process(&mut [&mut quiet]);
+        let mut hum = stage.measurement_clone();
+        hum.process(&mut [&mut quiet]);
+        failure = hum.measurement_failure(&quiet);
         quiet
     });
     stage.process(&mut [&mut buf]);
@@ -146,7 +188,55 @@ pub(crate) fn mixed_tone(stage: &Harmonics, rate: f64, freq: f64, amp: f64) -> T
             *y -= hum;
         }
     }
-    harmonics(&buf[settle..], n, w, rate)
+    MeasuredTone::new(
+        harmonics(&buf[settle..], n, w, rate),
+        failure.or_else(|| stage.measurement_failure(&buf)),
+    )
+}
+
+/// [`mixed_tone`] through a stage ending at a custom circuit, with the
+/// solver's counts over the tone (its last circuit's, from the build's
+/// rest).
+pub(crate) fn custom_tone(
+    stage: &Harmonics,
+    rate: f64,
+    freq: f64,
+    amp: f64,
+) -> (MeasuredTone, super::SolveStats, (u64, f64)) {
+    let (mut buf, settle, n, w, _) =
+        tone_signal(rate, freq, amp, stage.readout_settle_s(), MEASURE_S);
+    let mut stage = stage.measurement_clone();
+    let before = stage
+        .last_circuit()
+        .map(super::CircuitStage::solve_stats)
+        .unwrap_or_default();
+    stage.process(&mut [&mut buf]);
+    let after = stage
+        .last_circuit()
+        .map(super::CircuitStage::solve_stats)
+        .unwrap_or_default();
+    let stats = super::SolveStats {
+        full: after.full - before.full,
+        halves: after.halves - before.halves,
+        failed: after.failed - before.failed,
+        skipped: after.skipped - before.skipped,
+        resets: after.resets - before.resets,
+        iters: after.iters - before.iters,
+        max_iter: after.max_iter,
+        ..Default::default()
+    };
+    let drive = stage
+        .last_circuit()
+        .map(super::CircuitStage::custom_drive_stats)
+        .unwrap_or_default();
+    (
+        MeasuredTone::new(
+            harmonics(&buf[settle..], n, w, rate),
+            stage.measurement_failure(&buf),
+        ),
+        stats,
+        drive,
+    )
 }
 
 fn harmonics(out: &[f64], n: usize, w: f64, output_rate: f64) -> ToneSpectrum {
@@ -227,44 +317,49 @@ pub fn readout(
             }
         })
         .collect();
-    let (measured, (level_change_db, aliasing, small_signal_gain_db)) = std::thread::scope(|sc| {
-        let side = sc.spawn(|| -> Result<_, HarmonicsError> {
-            let stage = Harmonics::try_analysis(config, output_rate, 1)?;
-            let aliasing =
-                crate::harmonics::readouts::alias::measure_cached(config, &stage, output_rate);
-            let amp = db_to_lin(-60.0);
-            let quiet = mixed_tone(&stage, output_rate, 1_000.0, amp);
-            let gain = lin_to_db(quiet[1].norm() / amp);
-            Ok((
-                loudness_change_db(config).map_err(HarmonicsError::Circuit)?,
-                aliasing,
-                if gain.is_finite() {
-                    gain.max(READOUT_FLOOR_DB)
-                } else {
-                    READOUT_FLOOR_DB
-                },
-            ))
-        });
-        let points: Vec<HarmonicsReadoutPoint> = par_map(missing.len(), |i| {
-            let (freq, level) = missing[i];
-            let amp = db_to_lin(level);
-            let h = mixed.as_ref().map_or_else(
-                || {
-                    tone(
-                        b.as_ref().expect("standalone circuit"),
-                        output_rate,
-                        freq,
-                        amp,
-                        g,
-                    )
-                },
-                |stage| mixed_tone(stage, output_rate, freq, amp),
-            );
-            spectrum_point(level, freq, amp, &h, &[], output_rate)
-        });
-        let side = side.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
-        side.map(|s| (points, s))
-    })?;
+    let (measured, (level_change_db, aliasing, small_signal_gain_db, small_signal_failure)) =
+        std::thread::scope(|sc| {
+            let side = sc.spawn(|| -> Result<_, HarmonicsError> {
+                let stage = Harmonics::try_analysis(config, output_rate, 1)?;
+                let aliasing =
+                    crate::harmonics::readouts::alias::measure_cached(config, &stage, output_rate);
+                let amp = db_to_lin(-60.0);
+                let quiet = mixed_tone(&stage, output_rate, 1_000.0, amp);
+                let gain = lin_to_db(quiet.h[1].norm() / amp);
+                Ok((
+                    loudness_change_db(config).map_err(HarmonicsError::Circuit)?,
+                    aliasing,
+                    if gain.is_finite() {
+                        gain.max(READOUT_FLOOR_DB)
+                    } else {
+                        READOUT_FLOOR_DB
+                    },
+                    quiet.failure,
+                ))
+            });
+            let points: Vec<HarmonicsReadoutPoint> = par_map(missing.len(), |i| {
+                let (freq, level) = missing[i];
+                let amp = db_to_lin(level);
+                let h = mixed.as_ref().map_or_else(
+                    || {
+                        MeasuredTone::new(
+                            tone(
+                                b.as_ref().expect("standalone circuit"),
+                                output_rate,
+                                freq,
+                                amp,
+                                g,
+                            ),
+                            None,
+                        )
+                    },
+                    |stage| mixed_tone(stage, output_rate, freq, amp),
+                );
+                h.point(level, freq, amp, output_rate)
+            });
+            let side = side.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+            side.map(|s| (points, s))
+        })?;
     let mut grids = results.into_iter().map(|(k, grid)| match grid {
         Ok(points) => (*points).clone(),
         Err(range) => {
@@ -278,6 +373,8 @@ pub fn readout(
     let freq_sweep = grids.next().unwrap_or_default();
     let drive_follow = crate::harmonics::follow::drive_readout(config);
     let r = HarmonicsReadout {
+        small_signal_failure,
+        level_failure: None,
         rate_hz: output_rate,
         solver_rate_hz: mixed
             .as_ref()
@@ -315,6 +412,9 @@ pub fn readout(
         drive_follow,
         amp_protection_db: None,
         amp_clip_db: None,
+        clip_probe: None,
+        custom_circuits: Vec::new(),
+        stale: false,
     };
     put(&READOUTS, k, Arc::new(r.clone()));
     Ok(r)
@@ -346,5 +446,47 @@ impl super::CircuitStage {
     /// A readout tone's settle, s.
     pub(crate) fn settle_s(&self) -> f64 {
         self.built.settle_s
+    }
+}
+
+#[cfg(test)]
+mod measurement_tests {
+    use super::*;
+    use crate::harmonics::circuit::{Amp, custom};
+
+    #[test]
+    fn failed_tone_does_not_mute_sibling_or_original() {
+        let mut config = audivane_protocol::harmonics_system("tube_output_stage")
+            .unwrap()
+            .to_config();
+        let deck = custom::fixtures::trimmed_output_stage(22e3, 1e-9).unwrap();
+        let (stored, jacks) = custom::wire_from_deck(&deck).unwrap();
+        let device = config
+            .devices
+            .iter_mut()
+            .find(|d| d.id == "line_stage")
+            .unwrap();
+        custom::install(device, stored, &jacks).unwrap();
+        config.enabled = true;
+        let rate = 48_000.;
+        let mut stage = Harmonics::try_new(&config, rate, 1).unwrap();
+        let clean = mixed_tone(&stage, rate, 1000., 0.01);
+        assert_eq!(clean.failure, None);
+        // Deliberately leave this clone's latch shared until the probe starts.
+        let mut bad = stage.clone();
+        bad.for_each_circuit_mut(&mut |c| {
+            if let Amp::Custom(player) = &mut c.chans[0].solver.amp {
+                player.force_ticks(Some(custom::TickKind::Runaway));
+            }
+        });
+        let failed = mixed_tone(&bad, rate, 40., 1.);
+        assert!(failed.failure.is_some());
+        let point = failed.point(0., 40., 1., rate);
+        assert!(point.failure.is_some());
+        assert!(point.gedlee_gm.is_finite());
+        stage.for_each_circuit_mut(&mut |c| assert!(!c.custom_muted()));
+        let again = mixed_tone(&stage, rate, 1000., 0.01);
+        assert_eq!(again.failure, None);
+        assert_eq!(again.h, clean.h);
     }
 }

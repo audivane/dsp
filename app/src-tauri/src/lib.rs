@@ -7,14 +7,18 @@
 //! stand-ins in `win/` with the same functions.
 
 pub mod client;
+pub mod companions;
 pub mod eq;
+pub mod files;
 pub mod irinfo;
 pub mod overlays;
 pub mod paths;
+pub mod phone;
 pub mod placement;
 pub mod plasma_osd;
 pub mod relaunch;
 pub mod shortcuts;
+pub mod speaker_response;
 pub mod tray_text;
 pub mod ui_settings;
 pub mod volume_step;

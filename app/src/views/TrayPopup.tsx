@@ -14,12 +14,13 @@ import { useVolumeModel, VolumeModeTag } from "../components/TopBar";
 import { HeldHeadroomTag } from "../components/HeldHeadroom";
 import { FineSlider } from "../components/FineSlider";
 import { Speaker } from "../components/Icons";
-import { useApp, type VolumeGesture } from "../store/store";
+import { type VolumeGesture } from "../store/slices/volume";
+import { useApp } from "../store/store";
 import type { Transport } from "../api/transport";
 
 function nowPlayingText(np: { player: string; artist?: string | null; title?: string | null } | null): string | null {
   if (!np || !(np.title || np.artist)) return null;
-  return [np.artist, np.title].filter(Boolean).join(" · ");
+  return [np.artist, np.title].filter(Boolean).join(" / ");
 }
 
 export function TrayPopup({ transport }: { transport: Transport }) {
@@ -64,7 +65,7 @@ export function TrayPopup({ transport }: { transport: Transport }) {
       <div className="popup-head">
         <span className="popup-title">Volume</span>
         {up && (
-          <span className={"badge " + verdictNow.kind} title={[verdictNow.summary, ...verdictNow.reasons].join(" · ")}>
+          <span className={"badge " + verdictNow.kind} title={[verdictNow.summary, ...verdictNow.reasons].join(" / ")}>
             {verdictNow.label}
           </span>
         )}
@@ -101,7 +102,7 @@ export function TrayPopup({ transport }: { transport: Transport }) {
             </div>
           </div>
           <div className="popup-np" title={npText ?? undefined}>
-            {npText ?? (status.state === "playing" ? "Playing" : "Nothing playing")}
+            {npText ?? (status.state === "playing" ? "Playing" : "")}
           </div>
         </>
       ) : (

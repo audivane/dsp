@@ -106,3 +106,134 @@ export interface ShellTransport {
 }
 
 export const DEFAULT_UI_SETTINGS: UiSettings = { tray_click: "popup", volume_keys: false, volume_step_db: 1, osd: "keys", reverse_wheel: false, zoom: 1 };
+
+/** The slice of Web Storage `BrowserShell` needs. */
+export interface ShellStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+/**
+ * A shell with nothing behind it: one main window, no tray, volume keys,
+ * on-screen display or autostart. Settings are the defaults with volume
+ * keys forced off. Transports with no desktop shell (the in-page engine)
+ * delegate to this; `BrowserShell` adds this browser's storage.
+ */
+export class NoopShell implements ShellTransport {
+  protected shellHandlers = new Set<(e: ShellEvent) => void>();
+
+  /** Send a shell message to every subscribed page. */
+  emitShell(e: ShellEvent): void {
+    for (const h of this.shellHandlers) h(e);
+  }
+
+  protected viewOf(settings: UiSettings): ShellView {
+    return { settings: { ...settings, volume_keys: false }, autostart: false, keys: { state: "off" }, tray: false, kde: false };
+  }
+
+  windowLabel(): WindowLabel {
+    return "main";
+  }
+
+  async shellView(): Promise<ShellView> {
+    return this.viewOf({ ...DEFAULT_UI_SETTINGS });
+  }
+
+  async setUiSettings(s: UiSettings): Promise<ShellView> {
+    const view = this.viewOf(s);
+    this.emitShell({ kind: "ui-settings", view });
+    return view;
+  }
+
+  async setAutostart(): Promise<ShellView> {
+    return this.viewOf({ ...DEFAULT_UI_SETTINGS });
+  }
+
+  onShell(handler: (e: ShellEvent) => void): () => void {
+    this.shellHandlers.add(handler);
+    return () => this.shellHandlers.delete(handler);
+  }
+
+  showMainWindow(): void {}
+
+  hidePopup(): void {}
+
+  osdShow(_p: OsdPayload, _source: "keys" | "scroll"): void {}
+
+  async osdReady(): Promise<OsdPayload | null> {
+    return null;
+  }
+
+  saveMainView(_m: MainViewMemory): void {}
+
+  mainCloseReady(_m: MainViewMemory | null): void {}
+
+  async loadMainView(): Promise<MainViewMemory | null> {
+    return null;
+  }
+}
+
+const BROWSER_SETTINGS_KEY = "avdsp-web-ui-settings";
+const BROWSER_MAIN_VIEW_KEY = "avdsp-web-main-view";
+
+/**
+ * The browser shell: no tray, no volume keys, no on-screen display, one
+ * window. Zoom is the browser's own; the settings and the main view's
+ * place are kept in this browser's storage.
+ */
+export class BrowserShell extends NoopShell {
+  constructor(private storages: { local?: ShellStorage | null; session?: ShellStorage | null } = {}) {
+    super();
+  }
+
+  settings(): UiSettings {
+    try {
+      const raw = this.storages.local?.getItem(BROWSER_SETTINGS_KEY);
+      if (raw) return { ...DEFAULT_UI_SETTINGS, ...(JSON.parse(raw) as Partial<UiSettings>), volume_keys: false };
+    } catch {
+      /* unreadable: the defaults */
+    }
+    return { ...DEFAULT_UI_SETTINGS };
+  }
+
+  override async shellView(): Promise<ShellView> {
+    return this.viewOf(this.settings());
+  }
+
+  override async setUiSettings(s: UiSettings): Promise<ShellView> {
+    const settings = { ...s, volume_keys: false };
+    try {
+      this.storages.local?.setItem(BROWSER_SETTINGS_KEY, JSON.stringify(settings));
+    } catch {
+      /* not kept */
+    }
+    const view = this.viewOf(settings);
+    this.emitShell({ kind: "ui-settings", view });
+    return view;
+  }
+
+  override async setAutostart(): Promise<ShellView> {
+    return this.viewOf(this.settings());
+  }
+
+  override saveMainView(m: MainViewMemory): void {
+    try {
+      this.storages.session?.setItem(BROWSER_MAIN_VIEW_KEY, JSON.stringify(m));
+    } catch {
+      /* not kept */
+    }
+  }
+
+  override mainCloseReady(m: MainViewMemory | null): void {
+    if (m) this.saveMainView(m);
+  }
+
+  override async loadMainView(): Promise<MainViewMemory | null> {
+    try {
+      const raw = this.storages.session?.getItem(BROWSER_MAIN_VIEW_KEY);
+      return raw ? (JSON.parse(raw) as MainViewMemory) : null;
+    } catch {
+      return null;
+    }
+  }
+}

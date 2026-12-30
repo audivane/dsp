@@ -55,7 +55,7 @@ const TAIL_TOL: f64 = 1e-9;
 const MAX_HEAD: usize = 20_000_000;
 /// Filter states below this are flushed to zero (no subnormals after
 /// silence), as in `crate::harmonics::layer::flux`.
-const FLUSH_BELOW: f64 = 7.888_609_052_210_118e-31;
+const FLUSH_BELOW: f64 = crate::FLUSH_BELOW_2_POW_MINUS_100;
 /// Damping `2 cos θ` of the fourth-order Butterworth sections:
 /// `√(2 + √2)` and `√(2 − √2)` (θ = π/8, 3π/8).
 const BW4: [f64; 2] = [1.847_759_065_022_573_5, 0.765_366_864_730_179_6];
@@ -603,8 +603,6 @@ impl TiltFilter {
         y
     }
 }
-
-// ------------------------------------------------------------ joint bound
 
 /// Highest Chebyshev order of the joint bound.
 const KMAX: usize = audivane_protocol::HARMONICS_MAX_ORDER;

@@ -2,8 +2,6 @@
 
 use super::*;
 
-// ---------------------------------------------------------------- volume
-
 pub const VOLUME_MIN_DB: f64 = -120.0;
 pub const VOLUME_MAX_DB: f64 = 0.0;
 pub const BALANCE_MAX_DB: f64 = 24.0;
@@ -222,8 +220,6 @@ pub enum BlockReason {
     /// On Linux, `audivane_direct` stays at unity so it stays bit-perfect.
     DirectBitPerfect,
 }
-
-// ------------------------------------------------------- hardware volume
 
 /// One DAC's own hardware level (`get_hardware_volume`,
 /// `set_hardware_volume`): its mixer's playback volume element, read live.

@@ -12,9 +12,10 @@ use crate::tests::{FakeError, FakeSystem, reset_world, serial, world};
 use audivane_io_core::lifecycle::Rungs;
 use audivane_io_core::varispeed::rt::{VarispeedHold, VarispeedPort};
 use audivane_protocol::SampleFormat;
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::time::Duration;
+
+#[path = "../../../test-support/no_alloc.rs"]
+mod no_alloc;
 
 const RATE: u32 = 48_000;
 /// The fake DAC's period at 48 kHz (10 ms).
@@ -23,55 +24,15 @@ const CH: usize = 2;
 /// The DAC delay the tests report, output frames.
 const DAC_DELAY: i64 = 960;
 
-// ------------------------------------------------- allocation counting
-
-struct Counting;
-
-thread_local! {
-    static ARMED: Cell<bool> = const { Cell::new(false) };
-    static ALLOCS: Cell<usize> = const { Cell::new(0) };
-}
-
-fn note_alloc() {
-    let _ = ARMED.try_with(|armed| {
-        if armed.get() {
-            ALLOCS.with(|c| c.set(c.get() + 1));
-        }
-    });
-}
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        note_alloc();
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        note_alloc();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        note_alloc();
-        unsafe { System.dealloc(ptr, layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        note_alloc();
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
 #[global_allocator]
-static ALLOCATOR: Counting = Counting;
+static ALLOCATOR: no_alloc::Counting = no_alloc::Counting::new(None);
 
 /// Allocations on this thread while `f` runs.
 pub(super) fn allocations(f: impl FnOnce()) -> usize {
-    ALLOCS.with(|c| c.set(0));
-    ARMED.with(|a| a.set(true));
+    no_alloc::arm();
     f();
-    ARMED.with(|a| a.set(false));
-    ALLOCS.with(Cell::get)
+    no_alloc::disarm()
 }
-
-// ------------------------------------------------------ the stand-ins
 
 /// Source frame `i` (from 1): channel 0 holds `i / 2^24`, exact in `f32`.
 fn src_value(i: usize) -> f32 {
@@ -405,8 +366,6 @@ impl EngineAudioProcessor for VsProc {
     }
 }
 
-// ----------------------------------------------------------- harness
-
 struct H {
     rt: Rt<FakeSystem, VsProc>,
     core: Arc<SoftCore>,
@@ -435,6 +394,7 @@ fn open_request() -> OpenRequest {
 
 fn resume(fade_in: bool) -> Resume {
     Resume {
+        id: 0,
         graph_rate: RATE,
         ratio: RateRatio::ONE,
         sink: SinkChoice::Dsp,
@@ -442,6 +402,7 @@ fn resume(fade_in: bool) -> Resume {
         key: NegotiatedKey {
             graph_rate: RATE,
             period_out: Some(PERIOD as u32),
+            buffer_out: None,
             rates: None,
             refused: Rungs::EMPTY,
             transient: Rungs::EMPTY,
@@ -574,8 +535,6 @@ fn run(h: &mut H, n: usize) -> (Vec<u64>, Vec<i64>) {
 fn mean(v: &[u64]) -> f64 {
     v.iter().sum::<u64>() as f64 / v.len().max(1) as f64
 }
-
-// -------------------------------------------------------------- tests
 
 #[test]
 fn demand_and_position_follow_the_speed() {

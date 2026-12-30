@@ -41,8 +41,6 @@ export type LengthRule = Length["rule"];
 export type CutoffMode = Cutoff["mode"];
 export type PhaseType = Phase["type"];
 
-// ------------------------------------------------------------ labels
-
 export const KIND_LABEL: Record<DesignKind, string> = {
   windowed_sinc: "Windowed sinc",
   lanczos: "Lanczos",
@@ -50,6 +48,7 @@ export const KIND_LABEL: Record<DesignKind, string> = {
   cascade: "Cascade",
   interpolator: "Interpolator",
   block_fft: "Block FFT",
+  tunable_cascade: "Tunable cascade",
 };
 
 export const WINDOW_LABEL: Record<WindowType, string> = {
@@ -88,15 +87,13 @@ export const PATH_LABEL: Record<ArithmeticPath, string> = {
   standard: "Standard",
   fir: "FIR",
   fir_after: "FIR, normalised after",
-  exact_pi_inverse_after: "Exact (π·1/L), after",
+  exact_pi_inverse_after: "Exact (π×1/L), after",
   exact_over_ratio_before: "Exact (fc/L), before",
-  exact_pi_inverse_pairwise: "Exact (π·1/L), pairwise",
+  exact_pi_inverse_pairwise: "Exact (π×1/L), pairwise",
   double_double: "Double-double",
 };
 
 export const FLATTOP_LABEL: Record<FlattopSet, string> = { hft196d: "HFT196D", hft223d: "HFT223D", hft248d: "HFT248D" };
-
-// ------------------------------------------------------------ defaults
 
 const STANDARD_NUMERICS = { path: "standard", grid_cutoff: "design_ratio" } as const;
 const FIR_NUMERICS = { path: "fir", grid_cutoff: "scaled" } as const;
@@ -171,7 +168,6 @@ function baseDesign(): SincDesign {
   };
 }
 
-/** A new Custom design: windowed sinc, Kaiser β 16, 4096 taps, stop at Nyquist, linear phase. */
 export function defaultDesign(): SincDesign {
   return {
     ...baseDesign(),
@@ -181,21 +177,16 @@ export function defaultDesign(): SincDesign {
   };
 }
 
-/** "Music": a long linear-phase Kaiser filter, full band. */
 export function musicDesign(): SincDesign {
   return { ...baseDesign(), length: { rule: "fixed", taps: 262144 } };
 }
 
-/** "Low latency": a short minimum-phase Kaiser filter, full band. */
 export function lowLatencyDesign(): SincDesign {
   return { ...baseDesign(), length: { rule: "fixed", taps: 16384 }, phase: { type: "minimum", method: "reflect" } };
 }
 
-// ------------------------------------------------------------ queries
-
 export const isKernel = (d: FilterDesign): d is FilterDesign & KernelDesign => d.kind === "windowed_sinc" || d.kind === "lanczos" || d.kind === "optimal";
 export const isStandard = (d: KernelDesign) => d.numerics.path === "standard";
-/** The phase is made by checked zero reflection. */
 export const isReflected = (p: Phase) => p.type !== "linear" && p.method === "reflect";
 const searchedLength = (l: Length) => l.rule === "band" || l.rule === "auto";
 
@@ -214,20 +205,16 @@ export function pathBuilds(path: ArithmeticPath, w: WindowType): boolean {
   return PATH_WINDOWS[path].includes(w);
 }
 
-// ------------------------------------------------------------ stepped values
-
 export function isStepped<T>(v: Stepped<T>): v is { by_source_rate: Array<[number | null, T]> } {
   return typeof v === "object" && v !== null && "by_source_rate" in v;
 }
 
-/** The value a stepped value takes at a source rate. */
 export function steppedAt<T>(v: Stepped<T>, rate: number): T {
   if (!isStepped(v)) return v;
   for (const [bound, x] of v.by_source_rate) if (bound === null || rate < bound) return x;
   return v.by_source_rate[v.by_source_rate.length - 1][1];
 }
 
-/** "167 below 50 kHz, 83 below 100 kHz, 63 above". */
 export function steppedText<T>(v: Stepped<T>, fmt: (x: T) => string): string {
   if (!isStepped(v)) return fmt(v);
   const steps = v.by_source_rate;
@@ -236,16 +223,10 @@ export function steppedText<T>(v: Stepped<T>, fmt: (x: T) => string): string {
     .join(", ");
 }
 
-// ------------------------------------------------------------ Chebyshev in dB
-
-/** Sidelobe level in dB (positive) of a Chebyshev sidelobe ratio. */
+/** Positive dB sidelobe level. */
 export const sidelobeDb = (ratio: number) => -20 * Math.log10(ratio);
-/** The sidelobe ratio for a level in dB (positive). */
 export const sidelobeRatio = (db: number) => 10 ** (-db / 20);
 
-// ------------------------------------------------------------ edits
-
-/** The default window of a type for the design's path and phase. */
 export function defaultWindow(type: WindowType, d: KernelDesign): Window {
   const standard = isStandard(d);
   const reflect = isReflected(d.phase);
@@ -305,16 +286,12 @@ export function windowValueGiven(d: SincDesign): boolean {
   return d.cutoff.mode !== "band";
 }
 
-/** The window's value given or derived as the cutoff mode needs. */
 export function applyBetaRule(d: SincDesign): SincDesign {
   const window = windowValueGiven(d) ? explicitWindow(d.window) : derivedWindow(d.window);
   return window === d.window ? d : { ...d, window };
 }
 
-/**
- * A number of taps as typed: a plain number (commas allowed), a power of
- * two (`2^20`), or a binary suffix (`64k` = 65,536, `1M` = 1,048,576).
- */
+/** Parses plain integers, powers of two (`2^20`), or binary suffixes (`64k`, `1M`). */
 export function parseTaps(text: string): number | null {
   const t = text.trim().replace(/[,\s_]/g, "");
   const pow = t.match(/^2\^(\d{1,2})$/);
@@ -325,14 +302,12 @@ export function parseTaps(text: string): number | null {
   return Number.isFinite(v) && v > 0 ? Math.round(v) : null;
 }
 
-/** The power-of-two tap counts the taps menu offers: 16k up to the engine's limit. */
 export function tapPresets(maxKernelTaps: number): number[] {
   const out: number[] = [];
   for (let n = 16384; n <= Math.min(maxKernelTaps, 1 << 22); n *= 2) out.push(n);
   return out;
 }
 
-/** The arithmetic path changes, and the fields tied to it follow. */
 export function setPath<D extends KernelDesign>(d: D, path: ArithmeticPath): D {
   if (d.numerics.path === path) return d;
   const toStandard = path === "standard";
@@ -366,7 +341,6 @@ export function setWindowType(d: SincDesign, type: WindowType): SincDesign {
   return { ...next, window: defaultWindow(type, next) };
 }
 
-/** Change one parameter of the current window (same type). */
 export function setWindow(d: SincDesign, w: Window): SincDesign {
   return { ...d, window: w };
 }
@@ -395,7 +369,6 @@ export function setLengthRule(d: SincDesign, rule: LengthRule, prev?: Partial<Re
   return applyBetaRule(next);
 }
 
-/** The length rules an optimal design takes. */
 export type OptimalLengthRule = "fixed" | "per_input" | "auto";
 
 export function setOptimalLengthRule(d: OptimalDesign, rule: OptimalLengthRule): OptimalDesign {
@@ -516,10 +489,12 @@ export function setKind(d: FilterDesign, kind: DesignKind, memory: KindMemory = 
       return { ...based, kind, method: "table_sinc" };
     case "block_fft":
       return { ...based, kind, block: { input: 16384 }, overlap: "quarter_average" };
+    case "tunable_cascade":
+      // One x2 stage; the editor starts from rows for the ratio (`tunableCascade.startingDesign`).
+      return { ...based, kind, stages: [{ type: "fixed", stage: "fir" }] };
   }
 }
 
-/** Powers of two a block FFT block can be: input 2^10..2^16, output 2^11..2^22. */
 export function blockChoices(which: "input" | "output"): number[] {
   const [lo, hi] = which === "input" ? [10, 16] : [11, 22];
   const out: number[] = [];
@@ -530,8 +505,6 @@ export function blockChoices(which: "input" | "output"): number[] {
 export function blockSize(b: BlockSize): { which: "input" | "output"; size: number } {
   return "input" in b ? { which: "input", size: b.input } : { which: "output", size: b.output };
 }
-
-// ------------------------------------------------------------ comparing
 
 function canonical(v: unknown): unknown {
   if (Array.isArray(v)) return v.map(canonical);
@@ -547,20 +520,17 @@ function canonical(v: unknown): unknown {
   return v;
 }
 
-/** The design's values as a stable string, `based_on` left out. */
+/** Stable key for comparing design values (`based_on` excluded). */
 export function designKey(d: FilterDesign): string {
   const { based_on: _b, ...rest } = d;
   return JSON.stringify(canonical(rest));
 }
 
-/** Deep equality of two designs' values (the basis name is not a value). */
 export function sameDesign(a: FilterDesign, b: FilterDesign): boolean {
   return designKey(a) === designKey(b);
 }
 
-// ------------------------------------------------------------ plan timing
-
-/** The nearest graph quantum to the 48 kHz target duration. Ties round up. */
+/** Nearest graph quantum to the 48 kHz target duration. Ties round up. */
 export function scaledQuantum(quantum: number, rate: number): number {
   const referenceRate = 48000;
   const scaled = Math.min(8192 * referenceRate, Math.max(32 * referenceRate, Math.max(32, quantum) * Math.max(8000, rate)));
@@ -596,8 +566,6 @@ export function planLatencyMs(d: FilterDesign, plan: DesignPlan, sourceRate: num
   return kernelMs + (upsamplerEngineBlock(quantum, sourceRate) / sourceRate) * 1000;
 }
 
-// ------------------------------------------------------------ summaries
-
 function lengthShort(l: Length): string {
   switch (l.rule) {
     case "fixed":
@@ -613,30 +581,26 @@ function lengthShort(l: Length): string {
   }
 }
 
-/** The design part of the sidebar line: "Kaiser 64k · linear". */
 export function designSummary(d: FilterDesign): string {
   switch (d.kind) {
     case "windowed_sinc":
-      return `${WINDOW_LABEL[d.window.type]} ${lengthShort(d.length)} · ${d.phase.type}`;
+      return `${WINDOW_LABEL[d.window.type]} ${lengthShort(d.length)} / ${d.phase.type}`;
     case "lanczos":
-      return `Lanczos ${d.lobes} · ${d.phase.type}`;
+      return `Lanczos ${d.lobes} / ${d.phase.type}`;
     case "optimal":
-      return `${OPTIMAL_LABEL[d.method]} ${lengthShort(d.length)} · ${d.phase.type}`;
+      return `${OPTIMAL_LABEL[d.method]} ${lengthShort(d.length)} / ${d.phase.type}`;
     case "cascade":
       return `Cascade ${CASCADE_LABEL[d.stage]}`;
     case "interpolator":
       return INTERP_LABEL[d.method];
     case "block_fft":
       return "Block FFT";
+    case "tunable_cascade":
+      return `Tunable cascade / ${d.stages.length} stage${d.stages.length === 1 ? "" : "s"}`;
   }
 }
 
-// ------------------------------------------------------------ config patches
-
-/**
- * Merge a patch into an upsampler config: a preset clears the design and a
- * design clears the preset (exactly one of them is set on the wire).
- */
+/** A preset clears the design and a design clears the preset (mutually exclusive on the wire). */
 export function patchUpsampler(cur: UpsamplerConfig, patch: Partial<UpsamplerConfig>): UpsamplerConfig {
   const target: RateTarget = patch.target ?? cur.target;
   if (patch.preset) return { target, preset: patch.preset, design: null };

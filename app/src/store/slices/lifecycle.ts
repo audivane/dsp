@@ -1,15 +1,19 @@
 // The store's connection, daemon events, config and status, engine start and updates, view state.
 
 import type { AppStore } from "../store";
-import { type AppUpdateState, type ConnState, isUnknownMethod } from "../../api/transport";
+import { type AppUpdateState, type ConnState, type ConnectionInfo, isUnknownMethod } from "../../api/transport";
 import type { DaemonEvent, DeviceInfo, EngineConfig, FilterPreset, NowPlaying, PresetInfo, Status, StreamInfo } from "../../api/types";
 import { convList, hasSection, irPaths } from "../../lib/chain";
 import { designKey, RECOMMENDED_PRESET } from "../../lib/upsampling/filterDesign";
 import { type EqRange, type HarmGraphPrefs, saveEqRange, saveHarmGraph } from "../../lib/plot/graphPrefs";
 import { saveSpectrumPrefs, type SpectrumPrefs } from "../../lib/plot/spectrum";
+import { normalizeBrowserLead, saveBrowserLead, toLeadMode, type BrowserLeadSetting } from "../../lib/browserLead";
 import { onWindows } from "../../lib/platform";
 import { rateKind } from "../../lib/upsampling/upsamplerRate";
 import { meterStore } from "../meters";
+import { STEMS_ENABLED } from "../../lib/features";
+import { visibleView } from "../mainView";
+import { MUSIC_VIEWS } from "./music";
 import { blindFingerprint, errorText, stash } from "../shared";
 import { spectrumStore } from "../spectrum";
 import type { AppState, ViewId } from "../types";
@@ -45,7 +49,7 @@ export const lifecycleMethods = {
     spectrumStore.clear();
   },
 
-  onConnection(state: ConnState, detail?: string) {
+  onConnection(state: ConnState, detail?: string, info?: ConnectionInfo) {
     if (state !== this.state.conn) this.endVolumeGesture();
     if (state !== "up" && this.state.blindRun?.phase === "running") {
       // The engine may still hold the mask: clear it once connected again.
@@ -55,21 +59,38 @@ export const lifecycleMethods = {
     if (state === "up") {
       meterStore.clear();
       spectrumStore.clear();
-      this.set({ conn: "up", connDetail: null, everConnected: true, starting: false, startError: null });
+      this.set({ conn: "up", connDetail: null, everConnected: true, starting: false, startError: null, crashLoop: false });
       // Output EQ revisions belong to the daemon instance: read them again.
       this.resetOutputEq();
       void this.loadAll();
+      this.syncBrowserLead();
     } else {
       if (state === "down") {
         meterStore.clear();
         spectrumStore.clear();
       }
-      this.set({ conn: state, connDetail: detail ?? null });
+      this.set({
+        conn: state,
+        connDetail: detail ?? null,
+        crashLoop: state === "down" && info?.crashLoop === true,
+        ...(state === "down" ? { starting: false } : {}),
+      });
     }
+  },
+
+  /** The in-page engine's start button: the click is the user gesture audio needs. */
+  startBrowserEngine() {
+    this.set({ engineRequested: true, startError: null, starting: true });
+    if (!this.stop) {
+      this.connect();
+      return;
+    }
+    void this.startEngine();
   },
 
   async loadAll() {
     const epoch = this.state.connEpoch;
+    const statusOrder = this.beginStatusRead();
     const [config, status, streams, nowPlaying] = await Promise.all([
       this.call<EngineConfig>("get_config").catch(() => null),
       this.call<Status>("status").catch(() => null),
@@ -79,7 +100,7 @@ export const lifecycleMethods = {
     // Answers from a connection that has since gone are not this daemon's.
     if (epoch !== this.state.connEpoch) return;
     if (config) this.applyConfig(config);
-    if (status) this.applyStatus(status, epoch);
+    if (status) this.applyStatus(status, epoch, statusOrder);
     this.setStreams(streams ?? []);
     this.set({ nowPlaying });
     void this.refreshVolume();
@@ -126,7 +147,8 @@ export const lifecycleMethods = {
         break;
       }
       case "spectrum":
-        spectrumStore.push(e.data, typeof performance !== "undefined" ? performance.now() : Date.now());
+        // A frame can still be in flight when the page closes or a blind test begins.
+        if (this.spectrumSubscribed) spectrumStore.push(e.data, typeof performance !== "undefined" ? performance.now() : Date.now());
         break;
       case "status":
         // Only the live connection's: nothing from before a reconnect.
@@ -198,6 +220,35 @@ export const lifecycleMethods = {
     // `active` in the device list follows the configured device; re-read it when that changes.
     if (this.state.caps.devices && config.device !== this.devicesFor) void this.refreshDevices();
     for (const c of convList(config.chain)) for (const p of irPaths(c)) void this.loadIrInfo(p);
+  },
+
+  /** Change the browser output lead mode (browser UI only). */
+  async setBrowserLead(patch: Partial<BrowserLeadSetting>) {
+    const prev = this.state.browserLead;
+    const next = normalizeBrowserLead({ ...prev, ...patch });
+    if (next.mode === prev.mode && next.ms === prev.ms) return;
+    this.set({ browserLead: next });
+    saveBrowserLead(next);
+    if (this.state.transport !== "engine") return;
+    try {
+      await this.call("set_lead_mode", toLeadMode(next));
+    } catch (e) {
+      this.set({ browserLead: prev });
+      saveBrowserLead(prev);
+      this.toast(errorText(e), "error");
+    }
+  },
+
+  /** Reapply a persisted non-default browser lead after a (re)connect. */
+  async syncBrowserLead() {
+    if (this.state.transport !== "engine") return;
+    const setting = this.state.browserLead;
+    if (setting.mode === "live") return;
+    try {
+      await this.call("set_lead_mode", toLeadMode(setting));
+    } catch {
+      /* the next explicit change reports an error */
+    }
   },
 
   /** Choose and parse an impedance export. */
@@ -296,9 +347,12 @@ export const lifecycleMethods = {
     this.set({ updatePending: state });
   },
 
-  setView(view: ViewId) {
+  setView(view: ViewId, viewSection?: "binaural") {
+    view = visibleView(view, STEMS_ENABLED, this.state.transport);
+    // Your music hides every other page.
+    if (this.state.music && !MUSIC_VIEWS.includes(view)) view = "music";
     if (view !== "ab" && this.state.blindRun?.phase === "running") this.blindAbandon("You left the A/B view.");
-    this.set({ view });
+    this.set({ view, viewSection });
     if ((view === "eq" || view === "device") && this.followers().some((f) => !!f.output_id)) void this.refreshOutputEq();
   },
 

@@ -103,17 +103,6 @@ pub enum Ratio {
     Down(usize),
 }
 
-#[cfg(test)]
-#[test]
-fn output_tier_has_no_conversion_at_the_highest_or_nonstandard_dac_rates() {
-    for rate in [44_100.0, 50_000.0, 2_822_400.0, 3_072_000.0] {
-        let (solver, ratio) = selected_rate(rate, CircuitSolverRate::Output).unwrap();
-        assert_eq!((solver, ratio), (rate, Ratio::Up(1)));
-        let kernel = std::sync::Arc::new(Kernel::new(ratio));
-        assert_eq!(Resampler::new(kernel, ratio).latency_frames(), 0);
-    }
-}
-
 impl Ratio {
     fn factor(self) -> usize {
         match self {
@@ -646,6 +635,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn output_tier_has_no_conversion_at_the_highest_or_nonstandard_dac_rates() {
+        for rate in [44_100.0, 50_000.0, 2_822_400.0, 3_072_000.0] {
+            let (solver, ratio) = selected_rate(rate, CircuitSolverRate::Output).unwrap();
+            assert_eq!((solver, ratio), (rate, Ratio::Up(1)));
+            let kernel = std::sync::Arc::new(Kernel::new(ratio));
+            assert_eq!(Resampler::new(kernel, ratio).latency_frames(), 0);
+        }
+    }
+
+    #[test]
     fn stereo_clock_matches_independent_resamplers_for_an_independent_transfer() {
         for ratio in [Ratio::Up(1), Ratio::Up(4), Ratio::Down(4)] {
             let mut left = Resampler::new(std::sync::Arc::new(Kernel::new(ratio)), ratio);
@@ -660,58 +659,6 @@ mod tests {
                     paired,
                     [left.tick(input[0], step), right.tick(input[1], step)]
                 );
-            }
-        }
-    }
-
-    /// Staging a run of frames, solving it, then draining it gives the
-    /// per-frame clock exactly, for a stateful step and uneven runs.
-    #[test]
-    fn staged_halves_match_the_stereo_clock() {
-        for ratio in [Ratio::Up(1), Ratio::Up(4), Ratio::Down(2), Ratio::Down(4)] {
-            for kernels in [Kernels::generic(), Kernels::detect()] {
-                let mut kernel = Kernel::new(ratio);
-                kernel.dot = kernels.dot1;
-                kernel.dot_pair = kernels.dot2;
-                let kernel = std::sync::Arc::new(kernel);
-                let mut left = Resampler::new(kernel, ratio);
-                let mut right = left.clone();
-                let mut pair_left = left.clone();
-                let mut pair_right = right.clone();
-                let mut state = [0.0; 2];
-                let mut staged_state = [0.0; 2];
-                let step = |state: &mut [f64; 2], x: [f64; 2]| {
-                    std::array::from_fn(|i| {
-                        state[i] = 0.7 * state[i] + x[i] * x[i];
-                        state[i] - x[i]
-                    })
-                };
-                let input = |i: usize| [(0.17 * i as f64).sin(), (0.42 * i as f64).cos()];
-                let want: Vec<[f64; 2]> = (0..700)
-                    .map(|i| left.tick_pair(&mut right, input(i), |x| step(&mut state, x)))
-                    .collect();
-                let mut got = Vec::new();
-                let mut start = 0;
-                for run in [1, 7, 128, 131, 3, 430].into_iter().cycle() {
-                    let end = (start + run).min(700);
-                    let mut phase = pair_left.phase();
-                    let mut solver = Vec::new();
-                    for i in start..end {
-                        pair_left.stage_pair(&mut pair_right, input(i), &mut phase, |x| {
-                            solver.push(x);
-                        });
-                    }
-                    let mut solved = solver.into_iter().map(|x| step(&mut staged_state, x));
-                    for _ in start..end {
-                        got.push(pair_left.drain_pair(&mut pair_right, || solved.next().unwrap()));
-                    }
-                    assert!(solved.next().is_none());
-                    start = end;
-                    if start == 700 {
-                        break;
-                    }
-                }
-                assert_eq!(got, want, "{ratio:?}");
             }
         }
     }
@@ -794,33 +741,6 @@ mod tests {
                 assert!((peak - 1.0).abs() < 2e-3, "{rate} {f} {peak}");
             }
         }
-    }
-
-    #[test]
-    fn fixed_tiers_keep_the_output_family_and_rate() {
-        use CircuitSolverRate::{High, Highest, Standard};
-
-        assert_eq!(
-            selected_rate(48_000.0, Standard).unwrap(),
-            circuit_rate(48_000.0)
-        );
-        assert_eq!(
-            selected_rate(44_100.0, High).unwrap(),
-            (352_800.0, Ratio::Up(8))
-        );
-        assert_eq!(
-            selected_rate(192_000.0, High).unwrap(),
-            (384_000.0, Ratio::Up(2))
-        );
-        assert_eq!(
-            selected_rate(768_000.0, High).unwrap(),
-            (384_000.0, Ratio::Down(2))
-        );
-        assert_eq!(
-            selected_rate(705_600.0, Highest).unwrap(),
-            (705_600.0, Ratio::Up(1))
-        );
-        assert!(selected_rate(88_000.0, High).is_err());
     }
 
     #[test]

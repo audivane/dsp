@@ -3,7 +3,10 @@
 use super::*;
 
 impl Service {
+    /// A committed config write (under the mutation lock). It supersedes
+    /// the live circuit edits queued before it, unless it is their own.
     pub(super) fn note_config_change(&self) {
+        self.note_live_config_write();
         self.structural_revision.fetch_add(1, Ordering::Relaxed);
         self.note_level_change();
     }

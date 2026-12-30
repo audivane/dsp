@@ -90,3 +90,9 @@ export const FilterIcon = ({ kind }: { kind: FilterType }) => {
   const t = FILTER_TYPES.find((x) => x.kind === kind) ?? FILTER_TYPES[0];
   return <I vb="0 0 20 16" d={t.d} />;
 };
+
+/** Stem section icons: stereo image, EQ bell, compressor knee. */
+export const StereoIcon = (p: P) => <I {...p} d={["M9.5 6.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11z", "M14.5 6.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11z"]} />;
+export const EqIcon = (p: P) => <I {...p} d={["M3 17h3c3 0 3.5-10 6-10s3 10 6 10h3", "M3 20h18"]} />;
+export const DynIcon = (p: P) => <I {...p} d={["M4 20 12.5 11.5 20 9", "M4 4v16h16"]} />;
+export const Headphones = (p: P) => <I {...p} d={["M4 15v-3a8 8 0 0 1 16 0v3", "M4 15a2 2 0 0 1 2-2h1v7H6a2 2 0 0 1-2-2z", "M20 15a2 2 0 0 0-2-2h-1v7h1a2 2 0 0 0 2-2z"]} />;

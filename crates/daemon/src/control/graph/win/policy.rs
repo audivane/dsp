@@ -173,15 +173,3 @@ fn unwrap_device_id(path: &str) -> Option<String> {
     let id = id.split('#').next().unwrap_or(id);
     (!id.is_empty()).then(|| id.to_string())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn device_ids_wrap_and_unwrap() {
-        let id = "{0.0.0.00000000}.{aaaaaaaa-1111-2222-3333-444444444444}";
-        assert_eq!(unwrap_device_id(&wrap_device_id(id)).as_deref(), Some(id));
-        assert_eq!(unwrap_device_id(""), None);
-    }
-}

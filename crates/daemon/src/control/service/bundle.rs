@@ -36,18 +36,33 @@ impl Service {
             crate::control::calibration::read(path, &current, crate::engine::DEFAULT_CHANNELS)
                 .map_err(|e| invalid_params(format!("bundle_load: {e}")))?;
         let mut cal = loaded.calibration.clone();
-        let cards = self.cards_if(
-            !cal.followers.is_empty()
-                && current
-                    .calibration
-                    .as_ref()
-                    .is_some_and(|old| !old.followers.is_empty()),
-        );
-        crate::control::calibration::bind_replacement(&mut cal, &current, &cards)
-            .map_err(|e| invalid_params(format!("bundle_load: nothing changed: {e}")))?;
-        let master_db = self.master_level_db(&current);
-        let cfg = self
-            .edit_locked_kind(
+        // Snapshot the bundle into the uploads folder first, so the
+        // installed calibration never depends on the source staying put.
+        // The mutation lock is held throughout, so rollback below (which
+        // keeps anything the current config references) cannot delete a
+        // file another call committed.
+        let mut tracker = self.snapshot_tracker();
+        if let Err(e) = crate::control::uploads::snapshot_calibration(&mut tracker, &mut cal) {
+            self.rollback_snapshot_locked(tracker);
+            return Err(RpcError {
+                code: e.code,
+                message: format!("bundle_load: {}", e.message),
+            });
+        }
+        let installed = (|| {
+            let endpoints = self.bind_manifest_endpoints(&mut cal)?;
+            let cards = self.cards_if(
+                !cal.followers.is_empty()
+                    && current
+                        .calibration
+                        .as_ref()
+                        .is_some_and(|old| !old.followers.is_empty()),
+            );
+            crate::control::calibration::bind_replacement(&mut cal, &current, &cards)
+                .map_err(|e| invalid_params(format!("bundle_load: nothing changed: {e}")))?;
+            self.check_manifest_bound(&cal, endpoints.as_deref())?;
+            let master_db = self.master_level_db(&current);
+            self.edit_locked_kind(
                 |cfg| crate::control::calibration::install(cfg, cal, master_db),
                 None,
                 ApplyKind::CalibrationReload,
@@ -56,7 +71,15 @@ impl Service {
             .map_err(|e| RpcError {
                 code: e.code,
                 message: format!("bundle_load: nothing changed: {}", e.message),
-            })?;
+            })
+        })();
+        let cfg = match installed {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                self.rollback_snapshot_locked(tracker);
+                return Err(e);
+            }
+        };
         log::info!(
             "calibration: loaded {:?} from {}",
             loaded.calibration.label,
@@ -99,10 +122,22 @@ impl Service {
         Ok(warnings)
     }
 
+    /// The calibration's status as a reply, the guards' warnings appended
+    /// to its `warnings` (`notes` stays the manifest's text).
+    fn calibration_reply(&self, cfg: &EngineConfig) -> Result<Value, RpcError> {
+        let mut status = self.calibration_status(cfg);
+        if let Some(status) = &mut status {
+            status
+                .warnings
+                .extend(self.engine.conv_warnings().into_iter().map(|w| w.message));
+        }
+        to_value(&status)
+    }
+
     /// `bundle_gain`: one calibration part's level (its item's gain; `None`:
     /// the manifest's), as one config edit: the boost cap and the rest of
     /// the guards hold it, and on an error nothing changes. The reply is the
-    /// calibration's status, the guards' warnings in `notes`.
+    /// calibration's status, the guards' warnings in `warnings`.
     pub(super) fn bundle_gain(
         &self,
         device: Option<&str>,
@@ -131,13 +166,7 @@ impl Service {
                 code: e.code,
                 message: format!("bundle_gain: nothing changed: {}", e.message),
             })?;
-        let notes = self
-            .engine
-            .conv_warnings()
-            .into_iter()
-            .map(|w| w.message)
-            .collect();
-        with_notes(to_value(&self.calibration_status(&cfg))?, notes)
+        self.calibration_reply(&cfg)
     }
 
     /// `bundle_enable`: the loaded calibration on or off, as one config
@@ -145,7 +174,7 @@ impl Service {
     /// follower is muted at runtime (its own `enabled` kept); on, they play
     /// again if enabled individually. Parked parts block switching on, and
     /// returning parts stay muted. The reply is the calibration's
-    /// status, the guards' warnings in `notes`.
+    /// status, the guards' warnings in `warnings`.
     pub(super) fn bundle_enable(&self, on: bool) -> Result<Value, RpcError> {
         let _mutation = self.lock_mutation();
         let mut current = self.config();
@@ -170,13 +199,7 @@ impl Service {
                 code: e.code,
                 message: format!("bundle_enable: nothing changed: {}", e.message),
             })?;
-        let notes = self
-            .engine
-            .conv_warnings()
-            .into_iter()
-            .map(|w| w.message)
-            .collect();
-        with_notes(to_value(&self.calibration_status(&cfg))?, notes)
+        self.calibration_reply(&cfg)
     }
 
     /// `bundle_ab`: A/B of calibrations on the master. Side B is chain A
@@ -187,7 +210,7 @@ impl Service {
         &self,
         path: Option<&str>,
     ) -> Result<(AbStatus, Vec<String>), RpcError> {
-        let loaded = match path {
+        let mut loaded = match path {
             Some(p) => Some(
                 crate::control::calibration::read(
                     p,
@@ -198,6 +221,21 @@ impl Service {
             ),
             None => None,
         };
+        // Snapshot the bundle into the uploads folder before `set_ab`
+        // builds from it (which snapshots again, a dedupe hit); on its
+        // failure the rollback re-checks references under the mutation
+        // lock, so a bundle another call committed meanwhile is kept.
+        let mut tracker = self.snapshot_tracker();
+        if let Some(l) = loaded.as_mut()
+            && let Err(e) =
+                crate::control::uploads::snapshot_calibration(&mut tracker, &mut l.calibration)
+        {
+            self.rollback_snapshot(tracker);
+            return Err(RpcError {
+                code: e.code,
+                message: format!("bundle_ab: {}", e.message),
+            });
+        }
         let side = crate::control::calibration::ab_side(loaded.as_ref());
         let label = match &side.label {
             Some(l) => format!("Calibration: {l}"),
@@ -208,7 +246,13 @@ impl Service {
         )));
         ab.label = Some(label);
         ab.calibration_b = Some(side);
-        let (status, mut notes) = self.set_ab(Some(ab))?;
+        let (status, mut notes) = match self.set_ab(Some(ab)) {
+            Ok(ok) => ok,
+            Err(e) => {
+                self.rollback_snapshot(tracker);
+                return Err(e);
+            }
+        };
         if let Some(l) = &loaded {
             notes.extend(l.notes.iter().cloned());
             if !l.calibration.followers.is_empty() {

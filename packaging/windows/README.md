@@ -46,13 +46,13 @@ machine can use the shared test certificate instead (`build.ps1` without
 Microsoft-signed driver package to
 `build-driver-helper.ps1` with `-SigningMode release`. Driver and app signing
 are separate switches; [SIGNING.md](SIGNING.md) covers both, the upgrade
-behavior between test and release builds, and the owner checklist.
+behavior between test and release builds, and the release signing checklist.
 
 Requirements on Linux:
 
 - Rust with the `x86_64-pc-windows-msvc` target and `cargo-xwin`;
 - LLVM 19 (`clang-cl`, `lld-link`, `llvm-lib`, `llvm-rc`) first on `PATH`,
-  required by the MSVC STL included from `dsp-core`'s C++ pitch bridge;
+  required by `cargo-xwin`;
 - NSIS 3.13 (`makensis`), Node, npm, Python 3, and curl.
 - `pkg-config` and an AppIndicator development package (for example,
   `libayatana-appindicator3-dev` on Debian and Ubuntu). Tauri probes for it
@@ -67,7 +67,7 @@ Program Files.
 
 ```sh
 packaging/windows/build-installer.sh ./audivane-driver-setup.exe
-packaging/windows/build-installer.sh ./audivane-driver-setup.exe 0.14.0
+packaging/windows/build-installer.sh ./audivane-driver-setup.exe 0.15.0
 ```
 
 The first `cargo xwin` run downloads about 1 GB of MSVC CRT and Windows SDK
@@ -86,10 +86,21 @@ audivane-dsp-ui.exe        desktop app
 bin\audivane-dsp.exe       engine
 bin\audivane-dsp-supervisor.exe
 bin\avdsp.exe              CLI
+bin\audivane-web.exe       web gateway (off until `avdsp web setup`)
+bin\web\                   the web UI the gateway serves
 licenses\                  AGPL (LICENSE.txt), third-party notices, font and target notices
 docs\control-plane.md
+docs\web-gateway.md
 uninstall.exe
 ```
+
+The web gateway lets a paired phone or computer control the engine. Setup
+ships it but does not turn it on: `avdsp web setup` registers its task
+`Audivane DSP web gateway (<user>)` and adds its Windows Firewall rule (one
+administrator prompt). See [web-gateway.md](../../docs/web-gateway.md#windows).
+An update stops the gateway before it replaces files and starts it again
+only when its task exists; uninstalling removes the task, the rule (an
+administrator prompt when it is there) and `bin\web`.
 
 During installation, `avdsp setup install` runs as the current user to:
 
@@ -146,8 +157,9 @@ Windows Security Protection history entry; do not restore the file or
 retry around the block.
 
 If setup reports that it could not stop the running Audivane engine, it
-stopped before it replaced any files. End `audivane-dsp.exe` and
-`audivane-dsp-supervisor.exe` in Task Manager and run setup again. If the
+stopped before it replaced any files. End `audivane-dsp.exe`,
+`audivane-dsp-supervisor.exe` and `audivane-web.exe` in Task Manager and run
+setup again. If the
 cause is a quarantined program from an earlier install, report it as above.
 
 ## Upgrade and uninstall
@@ -162,7 +174,7 @@ Windows updates only endpoints that still have their standard name.
 If driver setup fails, setup restores the prior per-user choices before
 exiting. Windows can require a restart to finish binding the driver. In
 that case machine setup resumes at startup and the installer finishes on
-the owner's next sign-in.
+the user's next sign-in.
 
 Uninstalling through Windows Settings or `uninstall.exe` removes the root
 device, its packages and stale endpoints, the access group, and the
@@ -178,6 +190,19 @@ Without `AUDIVANE_SIGNER`, the build is unsigned and Windows SmartScreen warns
 about an unknown publisher (see Microsoft Defender). With it set, `build-installer.sh` signs every
 executable, the uninstaller and the installer through `sign.sh`. See
 [SIGNING.md](SIGNING.md).
+
+## Bundled stem model
+
+Set `AUDIVANE_STEMS_BUNDLE` to a ZIP or folder containing `small/` (R48BZS)
+and `medium/` (R48BZ). Optionally include `quality/` (R48B, Medium with
+seven hops of lookahead). This enables Stems in the desktop UI, engine,
+CLI and gateway. The installer places each folder under
+`<install folder>\stems`. Each must contain exactly `SHA256SUMS`,
+`model.json` and `weights.bin`. The packaging script requires Python 3.9+
+and checks every included model against `packaging/stems-bundle.sha256`.
+For a single flat legacy bundle set `AUDIVANE_STEMS_BUNDLE_SUMS` to the
+trusted SHA-256 of its checksum list. That override cannot change the
+pins for any R48 slot. Without a bundle the desktop build omits Stems.
 
 ## Virtual audio driver
 

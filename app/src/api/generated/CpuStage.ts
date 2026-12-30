@@ -3,4 +3,4 @@
 /**
  * The largest estimated contributor to one output's callback.
  */
-export type CpuStage = "harmonics" | "upsampling" | "room_correction" | "binaural" | "output";
+export type CpuStage = "codec" | "harmonics" | "upsampling" | "room_correction" | "binaural" | "output";

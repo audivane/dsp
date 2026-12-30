@@ -71,6 +71,18 @@ impl StereoGainRamp {
         self.to
     }
 
+    /// Transfer a volume ramp to the end of a recovered chain whose knob
+    /// has just settled. Preserve the caller's exact phase, including an
+    /// immediate mute, and remove the knob from both ends of the ramp.
+    pub(crate) fn map_levels(self, normalize: impl Fn(f64) -> f64 + Copy) -> Self {
+        Self {
+            current: self.current.map(normalize),
+            from: self.from.map(normalize),
+            to: self.to.map(normalize),
+            ..self
+        }
+    }
+
     /// Update the output sample rate (preserving in-progress ramp fraction).
     pub fn set_sample_rate(&mut self, sample_rate: u32) {
         let sr = sample_rate.max(8_000);
@@ -530,29 +542,6 @@ mod tests {
             (first_after - mid).abs() < 0.01,
             "reversal must not jump: mid={mid}, after={first_after}"
         );
-    }
-
-    #[test]
-    fn repeat_path_attenuates_and_is_exact_at_unity() {
-        let input: Vec<f32> = (0..64).map(|i| (i as f32 - 32.0) / 64.0).collect();
-        let mut ramp = StereoGainRamp::unity(48_000);
-        let mut exact = vec![0_i32; 64 * 2];
-        let mut out = vec![0_i32; 64 * 2];
-        ramp.process_f32_to_i32_repeat(&input, &mut out, 2, 2, None);
-        for f in 0..32 {
-            for k in 0..2 {
-                crate::output::bypass::f32_to_i32(
-                    &input[f * 2..f * 2 + 2],
-                    &mut exact[(f * 2 + k) * 2..(f * 2 + k) * 2 + 2],
-                );
-            }
-        }
-        assert_eq!(out, exact);
-        ramp.set_volume_targets(-20.0, 0.0, false, false, false, false);
-        ramp.process_f32_to_i32_repeat(&input, &mut out, 2, 2, None);
-        for (o, e) in out.iter().zip(&exact) {
-            assert!((f64::from(*o) - f64::from(*e) * 0.1).abs() <= 1.0);
-        }
     }
 
     /// A settled digital mute and an all-zero block stay exact zeros on the

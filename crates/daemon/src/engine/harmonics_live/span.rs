@@ -153,10 +153,8 @@ impl SpanFit {
     }
 
     /// Fit `g` over the newest complete groups and read every segment
-    /// from the oldest of them on (when `fixed`, tests only: `g` is `g0`,
-    /// the stage's linear part, which the sag leaves as it is); `None`
-    /// before the first group.
-    pub(super) fn fit(&self, g0: f64, fixed: bool) -> Option<Vec<SegRead>> {
+    /// from the oldest of them on. Return `None` before the first group.
+    pub(super) fn fit(&self) -> Option<Vec<SegRead>> {
         let partial = (self.done % PEAK_SEGMENTS as u64) as usize;
         let usable = self.segs.len().checked_sub(partial)?;
         let ng = (usable / PEAK_SEGMENTS).min(self.groups);
@@ -203,9 +201,6 @@ impl SpanFit {
         };
         // Least squares over the fitted groups, each around its own DC.
         let beta = loop {
-            if fixed {
-                break [0.0; 3];
-            }
             let mut a = [[0.0; 3]; 3];
             let mut b = [0.0; 3];
             for (gi, g) in groups[..ng].iter().enumerate() {
@@ -244,10 +239,6 @@ impl SpanFit {
             }
         };
         let gain = |si: usize| -> f64 {
-            if fixed {
-                // The rail compresses the curve, never the linear gain.
-                return g0;
-            }
             let r = regs(si, use_level, use_sag);
             beta[0] * r[0] + beta[1] * r[1] + beta[2] * r[2]
         };

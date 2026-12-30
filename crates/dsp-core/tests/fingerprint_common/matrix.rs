@@ -4,7 +4,7 @@
 //!
 //! The matrix is generated before any check, so refusals are cases too.
 
-#![allow(dead_code)] // each test binary uses part of it
+#![allow(dead_code, reason = "each test binary uses part of it")]
 
 use audivane_dsp_core::upsampling::design::{
     Accept, ArithmeticPath, Cutoff, Decimation, FilterDesign, GridCutoff, KernelDesign, Length,

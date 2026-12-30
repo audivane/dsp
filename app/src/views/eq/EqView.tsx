@@ -5,13 +5,11 @@ import { fmtDb } from "../../lib/format";
 import { EQ_MIN_HEIGHT, MAX_PLOT_HEIGHT, PLOT_HEIGHT_KEYS, usePersistentHeight } from "../../lib/plot/plotHeight";
 import { store, useApp } from "../../store/store";
 import { Download, Power, Redo, Undo } from "../../components/Icons";
-import { OverlayMenu } from "../../components/OverlayMenu";
 import { CompareButton } from "../../components/StageParts";
 import { NumberInput } from "../../components/NumberInput";
 import { ResizeHandle } from "../../components/ResizeHandle";
 import { BandStrip } from "./BandStrip";
-import { EqGraph } from "./EqGraph";
-import { SpectrumControls } from "../plot/SpectrumLayer";
+import { EqGraph, PEQ_LIMITS } from "./EqGraph";
 import type { SpectrumTap } from "../../lib/plot/spectrum";
 import { RangePresets } from "../../components/RangePresets";
 import { TiltPanel } from "./TiltPanel";
@@ -19,6 +17,9 @@ import { TonePanel } from "./TonePanel";
 import { PresetControl } from "../../components/PresetMenu";
 import { EqTargetBar, useEqTargetName } from "./EqTarget";
 import { OUTPUT_EQ_MODE_LABEL } from "../../lib/device/followers";
+import { useLayoutClass } from "../../lib/layoutClass";
+import { DockedBandEditor, revealDockedEditor } from "./DockedBandEditor";
+import { Disclosure, GraphOptions, RangeSelect, tiltSummary, toneSummary } from "./EqNarrow";
 
 const SECTIONS: { id: EqSection; label: string; title: string }[] = [
   { id: "linked", label: "L+R", title: "Shared EQ applied to both channels" },
@@ -122,7 +123,16 @@ export function EqView() {
   const curDashColor = mode === "left" ? "var(--ch-l)" : mode === "right" ? "var(--ch-r)" : same ? "var(--accent)" : "var(--fg)";
   const peakGainDb = eq ? profilePeakGainDb(eq, rate) : 0;
 
+  const layout = useLayoutClass();
   const eqStageRef = useRef<HTMLDivElement>(null);
+  // Narrow: a band picked in the list (or added there) brings the docked editor into view.
+  const [reveal, setReveal] = useState(0);
+  const graphWrapRef = useRef<HTMLDivElement>(null);
+  const dockRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const ed = dockRef.current?.firstElementChild;
+    if (reveal && ed instanceof HTMLElement && graphWrapRef.current) revealDockedEditor(ed, graphWrapRef.current);
+  }, [reveal]);
   const [measuredHeight, setMeasuredHeight] = useState(300);
   const eqHeight = usePersistentHeight({
     storageKey: PLOT_HEIGHT_KEYS.eq,
@@ -142,159 +152,273 @@ export function EqView() {
     ro.observe(el);
     update();
     return () => ro.disconnect();
-  }, []);
+    // The narrow layouts render their own graph stage.
+  }, [layout]);
 
-  const showHint = !!eq && set.bands.length > 0 && !locked;
   const showLegend = !same || showDashed;
   // On a device target the curve is that device's, the spectrum still the main output's.
   const showScope = !main && targetName !== null;
+  const power = main && (
+    <button className="pwr stage-pwr" aria-pressed={eqOn} aria-label="Parametric EQ on" title={eqOn ? "Turn the EQ off (the bands are kept)" : "Turn the EQ on"} onClick={() => st.setEqEnabled(!eqOn)}>
+      <Power />
+    </button>
+  );
+  const title = <h1 id="eq-title">Parametric EQ</h1>;
+  const stateTag = main ? <span className={"tag" + (eqOn ? " on" : "")}>{eqOn ? "On" : "Off"}</span> : entry && <span className={"tag" + (eqOn ? " on" : "")}>{OUTPUT_EQ_MODE_LABEL[entry.mode]}</span>;
+  const secTabs = (
+    <div className="sec-tabs" role="group" aria-label="EQ sections">
+      {SECTIONS.map((sec) => {
+        const present = hasSection(eq, sec.id);
+        const on = sectionEnabled(eq, sec.id);
+        const noSplit = sec.id !== "linked" && caps.perChannel === false;
+        if (sec.id !== "linked" && !present) {
+          return (
+            <div key={sec.id} className="sec-tab absent">
+              <button
+                className="sec-sel"
+                disabled={!eq || noSplit || locked}
+                title={`Add ${sec.id} channel section`}
+                onClick={() => st.addSection(sec.id as "left" | "right")}
+              >
+                <span>{sec.label}</span>
+              </button>
+            </div>
+          );
+        }
+        return (
+          <div
+            key={sec.id}
+            className={"sec-tab" + (mode === sec.id ? " active" : "") + (!on ? " off" : "")}
+          >
+            <button
+              className="pwr"
+              aria-pressed={on}
+              aria-label={`${sec.label} section on`}
+              title={on ? `Turn ${sec.label} section off` : `Turn ${sec.label} section on`}
+              disabled={!eq || locked}
+              onClick={() => st.toggleSectionEnabled(sec.id)}
+            >
+              <Power />
+            </button>
+            <button
+              className="sec-sel"
+              aria-pressed={mode === sec.id}
+              disabled={!eq || noSplit}
+              title={sec.title}
+              onClick={() => st.setEqSection(sec.id)}
+            >
+              <span>{sec.label}</span>
+            </button>
+          </div>
+        );
+      })}
+    </div>
+  );
+  const preamp = eq && <Preamp value={eq.preamp_db} locked={locked} />;
+  const clipWarn = eq && peakGainDb > 0.05 && (
+    <div className="clip-warn" role="status">
+      <span>Max boost {eq.tilt?.enabled || eq.tilt_high?.enabled ? "about " : ""}{fmtDb(peakGainDb, 1)} dB exceeds preamp</span>
+      {!locked && (
+        <button className="tag" onClick={() => st.setAutoPreamp(true)}>
+          Auto preamp
+        </button>
+      )}
+    </div>
+  );
+  const clear = eq && hasCur && !locked && (
+    <button
+      className="btn small"
+      disabled={set.bands.length === 0 && (mode === "linked" || set.preamp_db === 0)}
+      title={`Clear all bands in ${curLabel}`}
+      onClick={() => st.clearSection(mode)}
+    >
+      Clear
+    </button>
+  );
+  const remove = eq && mode !== "linked" && hasCur && !locked && (
+    <button
+      className="btn small danger"
+      title={`Remove the ${curLabel} section`}
+      onClick={() => st.removeSection(mode)}
+    >
+      Remove
+    </button>
+  );
+  const undo = (
+    <button className="icon-btn" aria-label="Undo" title="Undo (Ctrl+Z)" disabled={!canUndo} onClick={() => st.undo()}>
+      <Undo />
+    </button>
+  );
+  const redo = (
+    <button className="icon-btn" aria-label="Redo" title="Redo (Ctrl+Shift+Z)" disabled={!canRedo} onClick={() => st.redo()}>
+      <Redo />
+    </button>
+  );
+  const importBtn = !locked && <ImportApoButton onText={(t, n) => st.importApoToEq(t, n, target)} />;
+  const scope = showScope && (
+    <div className="eq-graph-scope" role="note">
+      <span className="eq-graph-curve" title={targetName}>
+        Curve: <b>{targetName}</b>
+      </span>
+      {spectrum.enabled && (
+        <span className="eq-graph-spectrum" title="The analyser listens to the main output only, not to this device.">
+          Spectrum: Main {SPECTRUM_TAP_TEXT[spectrum.tap]}
+        </span>
+      )}
+    </div>
+  );
+  const legend = showLegend && (
+    <div className="legend">
+      {!same ? (
+        <>
+          <span style={{ color: "var(--ch-l)" }}>
+            <i style={{ background: "var(--ch-l)" }} />
+            <span style={{ color: "var(--muted)" }}>Left</span>
+          </span>
+          <span style={{ color: "var(--ch-r)" }}>
+            <i style={{ background: "var(--ch-r)" }} />
+            <span style={{ color: "var(--muted)" }}>Right</span>
+          </span>
+        </>
+      ) : (
+        <span style={{ color: "var(--accent)" }}>
+          <i style={{ background: "var(--accent)" }} />
+          <span style={{ color: "var(--muted)" }}>L &amp; R</span>
+        </span>
+      )}
+      {showDashed && (
+        <span style={{ color: curDashColor }}>
+          <i className="dash" />
+          <span style={{ color: "var(--muted)" }}>{curLabel} section</span>
+        </span>
+      )}
+    </div>
+  );
+  const bandStrip = eq && <BandStrip bands={set.bands} selected={sel} disabled={locked} onSelect={(i) => st.selectBand(i)} onToggle={(i) => st.updateBand(i, { enabled: !set.bands[i].enabled })} onAdd={() => st.addBand()} />;
+  const narrowBandStrip = eq && (
+    <BandStrip
+      bands={set.bands}
+      selected={sel}
+      disabled={locked}
+      onSelect={(i) => {
+        st.selectBand(i);
+        setReveal((n) => n + 1);
+      }}
+      onToggle={(i) => st.updateBand(i, { enabled: !set.bands[i].enabled })}
+      onAdd={() => {
+        st.addBand();
+        setReveal((n) => n + 1);
+      }}
+    />
+  );
+
+  if (layout !== "wide") {
+    const compact = layout === "compact";
+    // The docked editor shows what the floating one would: the selected band, while editable.
+    const selBand = eq && !locked ? set.bands[sel] : undefined;
+    return (
+      <section className="view eq-view eq-narrow" aria-labelledby="eq-title">
+        <div className="view-head eq-head">
+          <div className="eq-head-row">
+            {power}
+            {title}
+            {stateTag}
+            {secTabs}
+            <div className="spacer" />
+            <div className="eq-undo">
+              {undo}
+              {redo}
+            </div>
+          </div>
+          {/* Two rows on a phone; one wrapping row from 600 px wide. */}
+          <div className="eq-head-pair">
+            <div className="eq-head-row">
+              {preamp}
+              {clear}
+              {remove}
+              <div className="spacer" />
+              {compact ? <RangeSelect value={range} onChange={(r) => st.setEqRange(r)} /> : <RangePresets x={range} onX={(r) => st.setEqRange(r)} className="eq-range" />}
+            </div>
+            {(main || importBtn) && (
+              <div className="eq-head-row">
+                {main && <CompareButton stage="eq" />}
+                {main && <PresetControl part="eq" />}
+                {importBtn}
+              </div>
+            )}
+          </div>
+          {clipWarn && <div className="eq-head-row">{clipWarn}</div>}
+          <GraphOptions />
+        </div>
+        <EqTargetBar />
+        <div ref={graphWrapRef} className="graph-wrap">
+          {(showLegend || showScope) && (
+            <div className="graph-head">
+              {scope}
+              {legend}
+            </div>
+          )}
+          <div ref={eqStageRef} className="graph-stage">
+            <EqGraph />
+          </div>
+        </div>
+        <div ref={dockRef} className="eq-dock">
+          {selBand && (
+            <DockedBandEditor
+              // A new band, channel or device gets fresh fields: text typed
+              // but not committed never moves to another band.
+              key={`${target ?? ""}:${mode}:${sel}`}
+              band={selBand}
+              index={sel}
+              channelNote={mode === "linked" ? "" : mode === "left" ? " / L" : " / R"}
+              limits={PEQ_LIMITS}
+              onChange={(patch) => st.updateBand(sel, patch)}
+              onDelete={() => st.deleteBand(sel)}
+              onClose={() => st.selectBand(-1)}
+            />
+          )}
+        </div>
+        {narrowBandStrip}
+        {eq && (
+          <Disclosure summary={toneSummary(eq)} className="eq-tone-disc">
+            <TonePanel />
+          </Disclosure>
+        )}
+        {eq && (
+          <Disclosure summary={tiltSummary(eq)} className="eq-tilt-disc">
+            <TiltPanel />
+          </Disclosure>
+        )}
+      </section>
+    );
+  }
 
   return (
     <section className="view eq-view" aria-labelledby="eq-title">
       <div className="view-head">
-        {main && (
-          <button className="pwr stage-pwr" aria-pressed={eqOn} aria-label="Parametric EQ on" title={eqOn ? "Turn the EQ off (the bands are kept)" : "Turn the EQ on"} onClick={() => st.setEqEnabled(!eqOn)}>
-            <Power />
-          </button>
-        )}
-        <h1 id="eq-title">Parametric EQ</h1>
-        {main ? <span className={"tag" + (eqOn ? " on" : "")}>{eqOn ? "On" : "Off"}</span> : entry && <span className={"tag" + (eqOn ? " on" : "")}>{OUTPUT_EQ_MODE_LABEL[entry.mode]}</span>}
-        <div className="sec-tabs" role="group" aria-label="EQ sections">
-          {SECTIONS.map((sec) => {
-            const present = hasSection(eq, sec.id);
-            const on = sectionEnabled(eq, sec.id);
-            const noSplit = sec.id !== "linked" && caps.perChannel === false;
-            if (sec.id !== "linked" && !present) {
-              return (
-                <div key={sec.id} className="sec-tab absent">
-                  <button
-                    className="sec-sel"
-                    disabled={!eq || noSplit || locked}
-                    title={`Add ${sec.id} channel section`}
-                    onClick={() => st.addSection(sec.id as "left" | "right")}
-                  >
-                    <span>{sec.label}</span>
-                    <span className="sec-add">+ add</span>
-                  </button>
-                </div>
-              );
-            }
-            return (
-              <div
-                key={sec.id}
-                className={"sec-tab" + (mode === sec.id ? " active" : "") + (!on ? " off" : "")}
-              >
-                <button
-                  className="pwr"
-                  aria-pressed={on}
-                  aria-label={`${sec.label} section on`}
-                  title={on ? `Turn ${sec.label} section off` : `Turn ${sec.label} section on`}
-                  disabled={!eq || locked}
-                  onClick={() => st.toggleSectionEnabled(sec.id)}
-                >
-                  <Power />
-                </button>
-                <button
-                  className="sec-sel"
-                  aria-pressed={mode === sec.id}
-                  disabled={!eq || noSplit}
-                  title={sec.title}
-                  onClick={() => st.setEqSection(sec.id)}
-                >
-                  <span>{sec.label}</span>
-                </button>
-              </div>
-            );
-          })}
-        </div>
-        {eq && <Preamp value={eq.preamp_db} locked={locked} />}
-        {eq && peakGainDb > 0.05 && (
-          <div className="clip-warn" role="status">
-            <span>Max boost {eq.tilt?.enabled || eq.tilt_high?.enabled ? "about " : ""}{fmtDb(peakGainDb, 1)} dB exceeds preamp</span>
-            {!locked && (
-              <button className="tag" onClick={() => st.setAutoPreamp(true)}>
-                Auto preamp
-              </button>
-            )}
-          </div>
-        )}
-        {eq && hasCur && !locked && (
-          <button
-            className="btn small"
-            disabled={set.bands.length === 0 && (mode === "linked" || set.preamp_db === 0)}
-            title={`Clear all bands in ${curLabel}`}
-            onClick={() => st.clearSection(mode)}
-          >
-            Clear
-          </button>
-        )}
-        {eq && mode !== "linked" && hasCur && !locked && (
-          <button
-            className="btn small danger"
-            title={`Remove the ${curLabel} section`}
-            onClick={() => st.removeSection(mode)}
-          >
-            Remove
-          </button>
-        )}
+        {power}
+        {title}
+        {stateTag}
+        {secTabs}
+        {preamp}
+        {clipWarn}
+        {clear}
+        {remove}
         <div className="spacer" />
-        <RangePresets x={range} onX={(r) => st.setEqRange(r)} className="eq-range" />
+        <RangeSelect value={range} onChange={(r) => st.setEqRange(r)} />
         {main && <CompareButton stage="eq" />}
         {main && <PresetControl part="eq" />}
-        <SpectrumControls />
-        <button className="icon-btn" aria-label="Undo" title="Undo (Ctrl+Z)" disabled={!canUndo} onClick={() => st.undo()}>
-          <Undo />
-        </button>
-        <button className="icon-btn" aria-label="Redo" title="Redo (Ctrl+Shift+Z)" disabled={!canRedo} onClick={() => st.redo()}>
-          <Redo />
-        </button>
-        {!locked && <ImportApoButton onText={(t, n) => st.importApoToEq(t, n, target)} />}
-        <OverlayMenu />
+        <GraphOptions />
+        {undo}
+        {redo}
+        {importBtn}
       </div>
       <EqTargetBar />
       <div className={"graph-wrap" + (eqHeight.height !== null ? " custom-h" : "")}>
-        {(showHint || showLegend || showScope) && (
+        {(showLegend || showScope) && (
           <div className="graph-head">
-            {showHint && <div className="graph-hint">Drag handles · scroll to change Q · double-click to add a band</div>}
-            {showScope && (
-              <div className="eq-graph-scope" role="note">
-                <span className="eq-graph-curve" title={targetName}>
-                  Curve: <b>{targetName}</b>
-                </span>
-                {spectrum.enabled && (
-                  <span className="eq-graph-spectrum" title="The analyser listens to the main output only, not to this device.">
-                    Spectrum: Main {SPECTRUM_TAP_TEXT[spectrum.tap]}
-                  </span>
-                )}
-              </div>
-            )}
-            {showLegend && (
-              <div className="legend">
-                {!same ? (
-                  <>
-                    <span style={{ color: "var(--ch-l)" }}>
-                      <i style={{ background: "var(--ch-l)" }} />
-                      <span style={{ color: "var(--muted)" }}>Left</span>
-                    </span>
-                    <span style={{ color: "var(--ch-r)" }}>
-                      <i style={{ background: "var(--ch-r)" }} />
-                      <span style={{ color: "var(--muted)" }}>Right</span>
-                    </span>
-                  </>
-                ) : (
-                  <span style={{ color: "var(--accent)" }}>
-                    <i style={{ background: "var(--accent)" }} />
-                    <span style={{ color: "var(--muted)" }}>L &amp; R</span>
-                  </span>
-                )}
-                {showDashed && (
-                  <span style={{ color: curDashColor }}>
-                    <i className="dash" />
-                    <span style={{ color: "var(--muted)" }}>{curLabel} section</span>
-                  </span>
-                )}
-              </div>
-            )}
+            {scope}
+            {legend}
           </div>
         )}
         <div
@@ -317,9 +441,11 @@ export function EqView() {
           measure={() => eqStageRef.current?.getBoundingClientRect().height ?? measuredHeight}
         />
       </div>
-      {eq && <TonePanel />}
-      {eq && <TiltPanel />}
-      {eq && <BandStrip bands={set.bands} selected={sel} disabled={locked} />}
+      {bandStrip}
+      {eq && <div className="eq-shaping">
+        <Disclosure summary={toneSummary(eq)} className="eq-tone-disc"><TonePanel /></Disclosure>
+        <Disclosure summary={tiltSummary(eq)} className="eq-tilt-disc"><TiltPanel /></Disclosure>
+      </div>}
     </section>
   );
 }

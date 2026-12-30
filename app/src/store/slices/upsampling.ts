@@ -4,7 +4,8 @@ import type { AppStore } from "../store";
 import { DaemonError, ErrorCode, isUnknownMethod } from "../../api/transport";
 import type { DesignCheck, FilterDesign, FilterPreset, RateTarget, ResponseWindowRequest, UpsamplerConfig, UpsamplerResponse } from "../../api/types";
 import { defaultDesign, patchUpsampler, RECOMMENDED_PRESET } from "../../lib/upsampling/filterDesign";
-import type { RateKind } from "../../lib/upsampling/upsamplerRate";
+import { resolveRateRatio, type RateKind } from "../../lib/upsampling/upsamplerRate";
+import { isTunable, resizeRows, stageCountFor } from "../../lib/upsampling/tunableCascade";
 import { RECOMMENDED_TARGET, recommendedUpsampler } from "../../lib/upsampling/upsamplerRecommended";
 import { errorText, stash } from "../shared";
 import type { AppState, UpsamplerPatch } from "../types";
@@ -13,7 +14,6 @@ import type { AppState, UpsamplerPatch } from "../types";
  *  before its outcome is left to later config updates. */
 const UPS_OUTCOME_WAITS = 3;
 
-/** Two upsampler settings are the same (key order aside). */
 function sameUpsampler(a: UpsamplerConfig, b: UpsamplerConfig): boolean {
   return stableJson(a) === stableJson(b);
 }
@@ -58,7 +58,6 @@ export const upsamplingMethods = {
       .then(() => result.ok);
   },
 
-  /** One (folded) upsampler edit, as `mutate` runs a job. */
   async runUpsamplerEdit(edit: UpsEdit): Promise<void> {
     let ok = false;
     try {
@@ -139,13 +138,30 @@ export const upsamplingMethods = {
 
   setUpsampler(patch: UpsamplerPatch, okText?: string) {
     if (patch.target && patch.target !== "off") stash("ups", patch.target);
+    const follow = this.tunableFollowsTarget(patch);
+    if (follow) return this.editUpsampler((cur) => patchUpsampler(cur, follow.patch), okText ?? follow.note);
     return this.editUpsampler((cur) => patchUpsampler(cur, patch), okText);
   },
 
   /**
-   * The Recommended setting: its rate target and `"recommended"` preset in one
-   * `set_upsampler`.
+   * A new target for a tunable cascade that plays: its rows follow the
+   * ratio at the playing rate (dropped or added at the output end, dropped
+   * ones kept to come back), sent with the target in one change, since
+   * the engine refuses a list that runs at no rate. Null when nothing
+   * follows. `commit: false` only says what would be sent.
    */
+  tunableFollowsTarget(patch: UpsamplerPatch, commit = true): { patch: UpsamplerPatch; note: string } | null {
+    const cur = this.upsampler();
+    const d = cur?.design;
+    if (!cur || cur.preset || !isTunable(d) || patch.design || patch.preset || !patch.target || patch.target === "off") return null;
+    const rate = this.state.status?.graph_rate || this.state.config?.rate.default_rate || 48000;
+    const n = stageCountFor(resolveRateRatio(patch.target, rate));
+    if (n === null || n === d.stages.length) return null;
+    const r = resizeRows(d.stages, n, this.tunableSpare);
+    if (commit) this.tunableSpare = r.spare;
+    return { patch: { ...patch, design: { ...d, stages: r.rows } }, note: r.note ?? "" };
+  },
+
   setUpsamplerRecommended() {
     if (this.state.upsDraft) this.set({ upsDraft: null });
     this.lastCustomDesign = null;
@@ -155,7 +171,6 @@ export const upsamplingMethods = {
     return this.editUpsampler((cur) => recommendedUpsampler(cur), "Recommended upsampling");
   },
 
-  /** Run a named filter preset (the last custom design is remembered in the UI). */
   setUpsamplerPreset(preset: FilterPreset) {
     const cur = this.upsampler();
     if (cur?.design) this.lastCustomDesign = cur.design;
@@ -240,13 +255,24 @@ export const upsamplingMethods = {
     }
   },
 
-  /** Drop the draft: the design that plays stays as it is. */
+  /**
+   * Hold `design` as the Custom draft without sending it: the tunable
+   * cascade editor's rows, checked and previewed until Apply
+   * (`editCustomDesign`) or Revert (`discardUpsDraft`). What plays stays.
+   */
+  setDesignDraft(design: FilterDesign) {
+    const cur = this.upsampler();
+    if (!cur) return;
+    // An edit still being checked or sent is superseded by the draft.
+    this.designSeq++;
+    this.set({ upsDraft: { ...cur, preset: null, design }, upsamplerError: null });
+  },
+
   discardUpsDraft() {
     this.designSeq++;
     if (this.state.upsDraft || this.state.upsamplerError) this.set({ upsDraft: null, upsamplerError: null });
   },
 
-  /** Run the preset a custom design was copied from ("Revert to preset", "Use the preset"). */
   useBasePreset(name: string) {
     this.discardUpsDraft();
     const cur = this.upsampler();
@@ -281,7 +307,6 @@ export const upsamplingMethods = {
     return this.setUpsampler({ preset: back, design: null });
   },
 
-  /** The last rate target of a kind used, if any. */
   lastUpsamplerTarget(kind: RateKind): RateTarget | undefined {
     return this.state.lastUpsTargets[kind];
   },
@@ -307,8 +332,8 @@ export const upsamplingMethods = {
     this.set({ upsOffTarget: target });
   },
 
-  upsamplerResponse(config: UpsamplerConfig | null, sourceRate: number | null, window?: ResponseWindowRequest): Promise<UpsamplerResponse> {
-    return this.transport.upsamplerResponse(config, sourceRate, window);
+  upsamplerResponse(config: UpsamplerConfig | null, sourceRate: number | null, window?: ResponseWindowRequest, stage?: number | null): Promise<UpsamplerResponse> {
+    return this.transport.upsamplerResponse(config, sourceRate, window, stage);
   }
 } satisfies ThisType<AppStore>;
 

@@ -73,6 +73,7 @@ pub fn circuit_presets() -> &'static [CircuitPreset] {
         vec![
             fixed_set.clone(),
             rectified_set,
+            system_preset("set_amp_rectified_dual_mono", "se_triode_tube_clc_dual_mono"),
             preset(
                 "se_triode_cathode_bias",
                 "SE triode, current-source driver and cathode bias",
@@ -101,10 +102,13 @@ pub fn circuit_presets() -> &'static [CircuitPreset] {
             cathode_set,
             system_preset("set_amp_cancel", "se_triode_cancel"),
             system_preset("pp_triode_amp", "pp_triode_reference"),
+            system_preset("pp_triode_amp_cathodyne", "pp_triode_cathodyne"),
             system_preset("pp_triode_amp_mismatched", "pp_triode_mismatched"),
             system_preset("pp_amp", "pp_pentode_silicon"),
+            system_preset("pp_amp_dual_mono", "pp_pentode_silicon_dual_mono"),
             system_preset("pp_amp_tube_rectifier", "pp_pentode_tube"),
             system_preset("class_ab_ss_amp", "ss_feedback_reference"),
+            system_preset("vintage_class_ab_ss_amp", "ss_feedback_vintage"),
             preset(
                 "mosfet_class_a_se",
                 "Class A follower, regulated, servo",

@@ -144,6 +144,7 @@ impl ControlThread {
             probe_handle: None,
             effective: Some(init_effective.clone()),
             moves: None,
+            open_failure_transient: false,
         };
         let published_policy = SentRatePolicies {
             published: init_effective,
@@ -221,13 +222,8 @@ impl ControlThread {
         self.flush_pending_rt_cmds();
         self.poll_output();
 
-        // 1. Check ReserveDevice1 external release request.
         self.check_external_release();
-
-        // 2. Drain requests from EngineDriverHandle (apply / release / acquire).
         self.drain_requests();
-
-        // 3. Process RT events (NeedReopen / ReleasedIdle / Resumed / RecycleBuffers / FatalError).
         self.drain_rt_events();
         self.retry_pipewire();
 

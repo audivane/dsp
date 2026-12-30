@@ -1,0 +1,331 @@
+{
+  "cases": [
+    {
+      "analyzed_frames": 176400,
+      "channels": 2,
+      "frames": 176400,
+      "id": "pink_noise_scaled_44100",
+      "kept_blocks": 37,
+      "latency_frames": 0,
+      "offset_db": 3.7000000000000006,
+      "pair": "pink_noise_scaled",
+      "sample_rate": 44100,
+      "signal": {
+        "a_amplitude": 0.8,
+        "b_gain": 0.6531305526474723,
+        "formula": "p = pink(w); A[c][i] = a_amplitude*p; B[c][i] = A[c][i]*b_gain",
+        "kind": "pink_scaled",
+        "lcg_seed": 305419896
+      },
+      "status": {
+        "max_seconds": 60.0,
+        "offset_db": 3.7000000000000006,
+        "seconds": 3.7,
+        "stable": false
+      },
+      "total_blocks": 37
+    },
+    {
+      "analyzed_frames": 176400,
+      "channels": 2,
+      "frames": 176400,
+      "id": "tone_burst_vs_quiet_tone_44100",
+      "kept_blocks": 21,
+      "latency_frames": 0,
+      "offset_db": 8.17655553878189,
+      "pair": "tone_burst_vs_quiet_tone",
+      "sample_rate": 44100,
+      "signal": {
+        "a_amplitude": 0.5,
+        "b_amplitude": 0.125,
+        "burst_on_frames": 11025,
+        "burst_period_frames": 44100,
+        "formula": "A[c][i] = (i % burst_period_frames < burst_on_frames ? a_amplitude : 0) * y[i]; B[c][i] = b_amplitude * y[i] (continuous)",
+        "frequency_hz": 1000.0,
+        "kind": "tone_burst_vs_quiet_tone",
+        "sin_omega": 0.14199431795762676,
+        "two_cos_omega": 1.9797349455598832
+      },
+      "status": {
+        "max_seconds": 60.0,
+        "offset_db": 8.17655553878189,
+        "seconds": 2.1,
+        "stable": false
+      },
+      "total_blocks": 37
+    },
+    {
+      "analyzed_frames": 176400,
+      "channels": 2,
+      "frames": 176400,
+      "id": "noise_vs_noise_plus_loud_burst_44100",
+      "kept_blocks": 28,
+      "latency_frames": 0,
+      "offset_db": -9.17237899135811,
+      "pair": "noise_vs_noise_plus_loud_burst",
+      "sample_rate": 44100,
+      "signal": {
+        "a_amplitude": 0.8,
+        "burst_end_frames": 123480,
+        "burst_gain": 4.0,
+        "burst_start_frames": 88200,
+        "formula": "p = pink(w); env = (i < quiet_frames ? quiet_gain : 1.0); A[c][i] = (a_amplitude*env)*p; B[c][i] = A[c][i] + ((burst_start_frames <= i < burst_end_frames) ? (a_amplitude*burst_gain)*p : 0)",
+        "kind": "noise_with_burst",
+        "lcg_seed": 195948557,
+        "quiet_frames": 52920,
+        "quiet_gain": 0.125
+      },
+      "status": {
+        "max_seconds": 60.0,
+        "offset_db": -9.17237899135811,
+        "seconds": 2.8000000000000003,
+        "stable": false
+      },
+      "total_blocks": 37
+    },
+    {
+      "analyzed_frames": 176400,
+      "channels": 2,
+      "frames": 176400,
+      "id": "silent_a_below_gate_44100",
+      "kept_blocks": 0,
+      "latency_frames": 0,
+      "offset_db": null,
+      "pair": "silent_a_below_gate",
+      "sample_rate": 44100,
+      "signal": {
+        "b_amplitude": 0.8,
+        "formula": "A[c][i] = 0; p = pink(w); B[c][i] = b_amplitude*p",
+        "kind": "silent_a_noise_b",
+        "lcg_seed": 286331153
+      },
+      "status": {
+        "max_seconds": 60.0,
+        "offset_db": null,
+        "seconds": 0.0,
+        "stable": false
+      },
+      "total_blocks": 37
+    },
+    {
+      "analyzed_frames": 176322,
+      "channels": 2,
+      "frames": 176400,
+      "id": "programme_set_amp_44100",
+      "kept_blocks": 36,
+      "latency_frames": 78,
+      "offset_db": -0.15734359201105258,
+      "pair": "programme_set_amp",
+      "sample_rate": 44100,
+      "signal": {
+        "amplitude": 0.8,
+        "envelope_high": 0.85,
+        "envelope_low": 0.35,
+        "envelope_period_frames": 44100,
+        "formula": "p = pink(w); x = (i % envelope_period_frames)/envelope_period_frames; tri = 1-abs(2*x-1); env = envelope_low + (envelope_high-envelope_low)*tri; A[c][i] = (amplitude*env)*p",
+        "kind": "pink_triangle_programme",
+        "lcg_seed": 1592594996,
+        "stage": {
+          "a_trim": "A_analyzed = A[0..analyzed_frames]",
+          "b_formula": "B = stage(A)[latency_frames..frames] after processing A in block_frames chunks with Harmonics::try_new(harmonics_system(\"set_amp\"), rate, 2), set_source_clip(true)",
+          "b_trim": "B_analyzed = B[latency_frames..frames]",
+          "block_frames": 1024,
+          "kind": "harmonics_stage",
+          "source_clip": true,
+          "system": "set_amp"
+        }
+      },
+      "status": {
+        "max_seconds": 60.0,
+        "offset_db": -0.15734359201105258,
+        "seconds": 3.6,
+        "stable": false
+      },
+      "total_blocks": 36
+    },
+    {
+      "analyzed_frames": 192000,
+      "channels": 2,
+      "frames": 192000,
+      "id": "pink_noise_scaled_48000",
+      "kept_blocks": 37,
+      "latency_frames": 0,
+      "offset_db": 3.700000000000001,
+      "pair": "pink_noise_scaled",
+      "sample_rate": 48000,
+      "signal": {
+        "a_amplitude": 0.8,
+        "b_gain": 0.6531305526474723,
+        "formula": "p = pink(w); A[c][i] = a_amplitude*p; B[c][i] = A[c][i]*b_gain",
+        "kind": "pink_scaled",
+        "lcg_seed": 305419896
+      },
+      "status": {
+        "max_seconds": 60.0,
+        "offset_db": 3.700000000000001,
+        "seconds": 3.7,
+        "stable": false
+      },
+      "total_blocks": 37
+    },
+    {
+      "analyzed_frames": 192000,
+      "channels": 2,
+      "frames": 192000,
+      "id": "tone_burst_vs_quiet_tone_48000",
+      "kept_blocks": 21,
+      "latency_frames": 0,
+      "offset_db": 8.176552756189432,
+      "pair": "tone_burst_vs_quiet_tone",
+      "sample_rate": 48000,
+      "signal": {
+        "a_amplitude": 0.5,
+        "b_amplitude": 0.125,
+        "burst_on_frames": 12000,
+        "burst_period_frames": 48000,
+        "formula": "A[c][i] = (i % burst_period_frames < burst_on_frames ? a_amplitude : 0) * y[i]; B[c][i] = b_amplitude * y[i] (continuous)",
+        "frequency_hz": 1000.0,
+        "kind": "tone_burst_vs_quiet_tone",
+        "sin_omega": 0.13052619222005157,
+        "two_cos_omega": 1.9828897227476208
+      },
+      "status": {
+        "max_seconds": 60.0,
+        "offset_db": 8.176552756189432,
+        "seconds": 2.1,
+        "stable": false
+      },
+      "total_blocks": 37
+    },
+    {
+      "analyzed_frames": 192000,
+      "channels": 2,
+      "frames": 192000,
+      "id": "noise_vs_noise_plus_loud_burst_48000",
+      "kept_blocks": 28,
+      "latency_frames": 0,
+      "offset_db": -9.173509680507909,
+      "pair": "noise_vs_noise_plus_loud_burst",
+      "sample_rate": 48000,
+      "signal": {
+        "a_amplitude": 0.8,
+        "burst_end_frames": 134400,
+        "burst_gain": 4.0,
+        "burst_start_frames": 96000,
+        "formula": "p = pink(w); env = (i < quiet_frames ? quiet_gain : 1.0); A[c][i] = (a_amplitude*env)*p; B[c][i] = A[c][i] + ((burst_start_frames <= i < burst_end_frames) ? (a_amplitude*burst_gain)*p : 0)",
+        "kind": "noise_with_burst",
+        "lcg_seed": 195948557,
+        "quiet_frames": 57600,
+        "quiet_gain": 0.125
+      },
+      "status": {
+        "max_seconds": 60.0,
+        "offset_db": -9.173509680507909,
+        "seconds": 2.8000000000000003,
+        "stable": false
+      },
+      "total_blocks": 37
+    },
+    {
+      "analyzed_frames": 192000,
+      "channels": 2,
+      "frames": 192000,
+      "id": "silent_a_below_gate_48000",
+      "kept_blocks": 0,
+      "latency_frames": 0,
+      "offset_db": null,
+      "pair": "silent_a_below_gate",
+      "sample_rate": 48000,
+      "signal": {
+        "b_amplitude": 0.8,
+        "formula": "A[c][i] = 0; p = pink(w); B[c][i] = b_amplitude*p",
+        "kind": "silent_a_noise_b",
+        "lcg_seed": 286331153
+      },
+      "status": {
+        "max_seconds": 60.0,
+        "offset_db": null,
+        "seconds": 0.0,
+        "stable": false
+      },
+      "total_blocks": 37
+    },
+    {
+      "analyzed_frames": 191922,
+      "channels": 2,
+      "frames": 192000,
+      "id": "programme_set_amp_48000",
+      "kept_blocks": 36,
+      "latency_frames": 78,
+      "offset_db": -0.15347683749585556,
+      "pair": "programme_set_amp",
+      "sample_rate": 48000,
+      "signal": {
+        "amplitude": 0.8,
+        "envelope_high": 0.85,
+        "envelope_low": 0.35,
+        "envelope_period_frames": 48000,
+        "formula": "p = pink(w); x = (i % envelope_period_frames)/envelope_period_frames; tri = 1-abs(2*x-1); env = envelope_low + (envelope_high-envelope_low)*tri; A[c][i] = (amplitude*env)*p",
+        "kind": "pink_triangle_programme",
+        "lcg_seed": 1592594996,
+        "stage": {
+          "a_trim": "A_analyzed = A[0..analyzed_frames]",
+          "b_formula": "B = stage(A)[latency_frames..frames] after processing A in block_frames chunks with Harmonics::try_new(harmonics_system(\"set_amp\"), rate, 2), set_source_clip(true)",
+          "b_trim": "B_analyzed = B[latency_frames..frames]",
+          "block_frames": 1024,
+          "kind": "harmonics_stage",
+          "source_clip": true,
+          "system": "set_amp"
+        }
+      },
+      "status": {
+        "max_seconds": 60.0,
+        "offset_db": -0.15347683749585556,
+        "seconds": 3.6,
+        "stable": false
+      },
+      "total_blocks": 36
+    }
+  ],
+  "generator": {
+    "arithmetic": "IEEE-754 binary64 in the left-to-right order written; no fused multiply-add and no transcendental calls when generating samples",
+    "lcg": {
+      "draw_order": "for frame i = 0..frames-1, then channel c = 0,1: advance state once and use w",
+      "formula": "state = (1664525 * state + 1013904223) mod 4294967296 (unsigned 32-bit wrapping)",
+      "increment": 1013904223,
+      "modulus": 4294967296,
+      "multiplier": 1664525,
+      "shift_right": 8,
+      "value_formula": "w = ((state >> 8) - 8388608) / 8388608"
+    },
+    "name": "audivane-lcg-pink-tone-v1",
+    "pink": {
+      "coefficients": [
+        0.25,
+        0.0625,
+        0.00390625
+      ],
+      "formula": "per channel, lp_k starts at 0; for each sample: lp_k += (w - lp_k) * coefficient_k for k=0,1,2 in order; p = weight_0*lp_0 + weight_1*lp_1 + weight_2*lp_2 left to right",
+      "weights": [
+        0.5,
+        0.3125,
+        0.1875
+      ]
+    },
+    "tone": {
+      "constants_note": "two_cos_omega and sin_omega are stored as full-precision f64 parameters per case; use those values, not a trig call",
+      "formula": "per channel y[-1]=0, y[0]=sin_omega; sample[n]=y[n]; y[n+1]=two_cos_omega*y[n]-y[n-1]"
+    }
+  },
+  "measurement": {
+    "absolute_gate_lufs": -70.0,
+    "block_hops": 4,
+    "block_seconds": 0.4,
+    "gate_side": "A",
+    "hop_seconds": 0.1,
+    "loudness_offset": -0.691,
+    "offset_formula": "10*log10(sum(E_A)/sum(E_B)) over the kept 400 ms blocks",
+    "relative_gate_lu": 10.0
+  },
+  "schema": "audivane-level-offset-1"
+}

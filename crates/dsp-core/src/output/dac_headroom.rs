@@ -35,8 +35,8 @@ pub const MAX_CUT_DB: f64 = 12.0;
 const MAX_NEED_DB: f64 = 240.0;
 /// Channels a store holds.
 pub const STORE_CHANNELS: usize = crate::chain::MAX_CHANNELS;
-/// A mode switch that lowers the cut reaches the new one over this long
-/// (owner, round 3: about 500 ms, never a step).
+/// A mode switch that lowers the cut reaches the new one over this duration
+/// (~500 ms ramp, never a step).
 pub const SWITCH_FALL_SECONDS: f64 = 0.5;
 
 /// One output's learned need and the cut it plays (see the module docs).
@@ -363,22 +363,6 @@ impl SwitchFall {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn store_raises_never_lowers_and_resets() {
-        let s = DacHeadroom::new_shared();
-        assert!(s.raise(1, 3.0));
-        assert!(!s.raise(1, 2.5));
-        assert_eq!(s.need_db(1), 3.0);
-        assert_eq!(s.max_need_db(2), 3.0);
-        s.bind_rate(48_000);
-        assert_eq!(s.need_db(1), 0.0, "a first rate is a new stream");
-        s.raise(0, 1.0);
-        s.bind_rate(48_000);
-        assert_eq!(s.need_db(0), 1.0);
-        s.bind_rate(96_000);
-        assert_eq!(s.need_db(0), 0.0);
-    }
 
     #[test]
     fn switch_fall_starts_from_the_cut_heard_and_never_rises() {

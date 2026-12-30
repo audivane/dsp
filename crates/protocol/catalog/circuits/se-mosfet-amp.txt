@@ -1,0 +1,21 @@
+* Single-ended Class A MOSFET power amp with active current source load. Generic device parameters.
+.in in 4.75k 2.5
+.out out speaker 12.65
+Vrail rail 0 dc 34
+R1 rail sense 0.33
+R3 sense base 221
+Q3 control base rail small_p
+R4 control upper 221
+R7 control bias 4.75k
+R6 bias 0 4.75k
+C5 rail bias 47u
+M2 drain upper sense class_a_p k=1 vt=3 lambda=0.005
+M1 drain gate 0 class_a_n k=1 vt=3 lambda=0.005
+R9 in 0 47.5k
+C6 in ac 47u
+R5 ac gate 4.75k
+R8 drain gate 22.1k
+Rtrim gate 0 7.6k
+C3 drain out 4400u
+R2 out 0 100
+.end

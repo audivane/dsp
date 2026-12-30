@@ -3,7 +3,7 @@
 use audivane_protocol::RateRatio;
 use std::f64::consts::PI;
 
-use super::{FilterPreset, PresetError, UpsamplerRuntime, check_ratio};
+use super::{FilterPreset, PresetError, UpsamplerRuntime, check_ratio, fma_available};
 use crate::upsampling::design::paths::fir::windows;
 
 const TABLE_LEN: usize = 128_000;
@@ -264,6 +264,10 @@ impl UpsamplerRuntime for PolyInterp {
 /// Design choice: emits exactly `ratio` outputs per input sample at exact
 /// phases `p = k / ratio` (`k = 0..ratio`), rather than accumulating `1 / ratio`
 /// in `f64`. Identical at power-of-two ratios.
+///
+/// On x86-64, construction selects a hardware FMA loop when supported.
+/// Both paths use [`dot_fma16`] in the same order with one rounding per
+/// fused step. NaN payloads and signs can differ across implementations.
 #[derive(Clone)]
 struct TableSinc {
     ratio: usize,
@@ -273,6 +277,7 @@ struct TableSinc {
     /// is always a contiguous slice in oldest-to-newest order.
     history: Vec<[f64; TAPS * 2]>,
     pos: Vec<usize>,
+    use_fma: bool,
 }
 
 impl TableSinc {
@@ -329,12 +334,51 @@ impl TableSinc {
             phases,
             history: vec![[0.0; TAPS * 2]; channels],
             pos: vec![0; channels],
+            use_fma: fma_available(),
         }
     }
 }
 
-#[inline]
-fn dot_fma16(x: &[f64], c: &[f64; TAPS]) -> f64 {
+impl TableSinc {
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "fma")]
+    fn run_fma(&mut self, input: &[&[f64]], output: &mut [&mut [f64]]) {
+        self.run_generic(input, output);
+    }
+
+    // Inline both loops into the target-feature function so the fused taps
+    // use hardware instructions even on a baseline x86-64 build.
+    #[inline(always)]
+    fn run_generic(&mut self, input: &[&[f64]], output: &mut [&mut [f64]]) {
+        for (c, (&inp, out)) in input.iter().zip(output.iter_mut()).enumerate() {
+            assert_eq!(out.len(), inp.len() * self.ratio, "output length mismatch");
+            let hist = &mut self.history[c];
+            let mut p = self.pos[c];
+            for (&x, out_slot) in inp.iter().zip(out.chunks_exact_mut(self.ratio)) {
+                hist[p] = x;
+                hist[p + TAPS] = x;
+                let window = hist[p + 1..]
+                    .first_chunk::<TAPS>()
+                    .expect("the mirrored ring holds a full window");
+                p += 1;
+                if p == TAPS {
+                    p = 0;
+                }
+                for (dst, coef) in out_slot.iter_mut().zip(&self.phases) {
+                    *dst = dot_fma16(window, coef);
+                }
+            }
+
+            self.pos[c] = p;
+        }
+    }
+}
+
+/// `x[0] c[0]` unfused, then seven groups of 16 fused taps (each group's
+/// 4 x 4 partials start from zero except `p[0][0]`, which carries the
+/// running sum) reduced pairwise, then the last 14 taps fused in order.
+#[inline(always)]
+fn dot_fma16(x: &[f64; TAPS], c: &[f64; TAPS]) -> f64 {
     let mut b = x[0] * c[0];
     let mut k = 1;
     while k + 16 <= TAPS {
@@ -368,30 +412,14 @@ impl UpsamplerRuntime for TableSinc {
     fn process(&mut self, input: &[&[f64]], output: &mut [&mut [f64]]) {
         assert_eq!(input.len(), self.history.len(), "input channel mismatch");
         assert_eq!(output.len(), self.history.len(), "output channel mismatch");
-        let r = self.ratio;
-
-        for (c, (&inp, out)) in input.iter().zip(output.iter_mut()).enumerate() {
-            assert_eq!(out.len(), inp.len() * r, "output length mismatch");
-            let hist = &mut self.history[c];
-            let mut pos = self.pos[c];
-
-            for (i, &x) in inp.iter().enumerate() {
-                hist[pos] = x;
-                hist[pos + TAPS] = x;
-                let window = &hist[pos + 1..pos + 1 + TAPS];
-                pos += 1;
-                if pos == TAPS {
-                    pos = 0;
-                }
-
-                let out_slot = &mut out[i * r..(i + 1) * r];
-                for (dst, coef) in out_slot.iter_mut().zip(&self.phases) {
-                    *dst = dot_fma16(window, coef);
-                }
-            }
-
-            self.pos[c] = pos;
+        #[cfg(target_arch = "x86_64")]
+        if self.use_fma {
+            // SAFETY: construction checked for FMA and split channels inherit that check.
+            unsafe { self.run_fma(input, output) };
+            return;
         }
+        let _ = self.use_fma;
+        self.run_generic(input, output);
     }
 
     fn reset(&mut self) {
@@ -444,40 +472,6 @@ mod tests {
         FilterPreset::CatmullRom,
         FilterPreset::TableSinc,
     ];
-
-    /// At ratios that are not powers of two the phases fall between table
-    /// entries; the linear interpolation must track the continuous
-    /// windowed sinc (truncating to the lower entry would be ~1e-3 off).
-    #[test]
-    fn table_sinc_interpolates_between_entries() {
-        let continuous = |u: f64| {
-            let s = if u == 0.0 {
-                1.0
-            } else {
-                (PI * u).sin() / (PI * u)
-            };
-            let i = TABLE_CENTRE as f64 + TABLE_PER_SAMPLE as f64 * u;
-            let t = 2.0 * i / TABLE_LEN as f64 - 1.0;
-            let w = windows::bessel_i0_series(KAISER_BETA * (1.0 - t * t).max(0.0).sqrt())
-                / windows::bessel_i0_series(KAISER_BETA);
-            s * w
-        };
-        for &ratio in &[3usize, 6, 12] {
-            let ts = TableSinc::new(ratio, 1);
-            for (k, c) in ts.phases.iter().enumerate() {
-                let p = k as f64 / ratio as f64;
-                let raw: Vec<f64> = (0..TAPS).map(|j| continuous(j as f64 - 63.0 - p)).collect();
-                let sum: f64 = raw.iter().sum();
-                for (j, (&got, &want)) in c.iter().zip(&raw).enumerate() {
-                    let want = want / sum;
-                    assert!(
-                        (got - want).abs() < 1e-5,
-                        "x{ratio} phase {k} tap {j}: {got} vs {want}"
-                    );
-                }
-            }
-        }
-    }
 
     #[test]
     fn unity_dc_gain_and_scale_output() {
@@ -552,3 +546,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod sinc_tests;

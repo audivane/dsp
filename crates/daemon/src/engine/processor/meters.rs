@@ -47,11 +47,15 @@ pub struct MeterBank {
     /// The last block was bypass away from x1 without a chain for the
     /// ratio, written as silence ([`Self::bypass_muted`]).
     bypass_muted: AtomicBool,
+    /// Fault code only. Format the diagnostic off the audio thread.
+    speaker_fault: AtomicU32,
+    codec_fault: AtomicBool,
     /// Stage overlap delay on the active route, in output frames.
     stage_overlap_delay: AtomicU32,
     pub(in crate::engine) cpu_projection: crate::engine::cpu_projection::ProjectionMeter,
     /// Swap sequence (low 22 bits), then three 14-bit period shares.
     stage_load: AtomicU64,
+    pub(crate) custom_hold: CustomHold,
     pub(crate) chain_swap_seq: AtomicU64,
     pub(crate) class_ab_cap: crate::control::overload::class_ab::CapMailbox,
     /// The running A/B level measurement's epoch, 0 when none runs.
@@ -60,6 +64,50 @@ pub struct MeterBank {
     pub(crate) ab_audible_swap_seq: AtomicU64,
     /// Its hops, from the audio thread to the control plane.
     pub(super) ab_hops: AbHopRing,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum CustomTarget {
+    #[default]
+    Inactive,
+    Ready(u64),
+    Held,
+}
+
+/// One word joins the request to its target. The processor advances the
+/// epoch on every change of chain, playing revision or stream. Bit 1 says
+/// a custom circuit is eligible, bit 0 requests its hold. A stale control
+/// write fails even if the same circuit resumes after a stop.
+#[derive(Default)]
+pub(crate) struct CustomHold(AtomicU64);
+
+impl CustomHold {
+    const ACTIVE: u64 = 2;
+    const REQUEST: u64 = 1;
+
+    pub(crate) fn token(&self) -> u64 {
+        let state = self.0.load(Ordering::Acquire);
+        match state & 3 {
+            Self::ACTIVE => state,
+            0 => 0,
+            _ => crate::api::CUSTOM_HELD,
+        }
+    }
+
+    pub(crate) fn request(&self, token: u64) {
+        if token & 3 == Self::ACTIVE {
+            let _ = self.0.compare_exchange(
+                token,
+                token | Self::REQUEST,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    pub(super) fn requested(&self) -> bool {
+        self.0.load(Ordering::Acquire) & Self::REQUEST != 0
+    }
 }
 
 /// Hops an [`AbHopRing`] holds (25.6 s; the control plane drains it every
@@ -165,6 +213,54 @@ fn atomic_add_nonneg_f64(slot: &AtomicU64, value: f64) {
 }
 
 impl MeterBank {
+    pub(crate) fn codec_fault(&self) -> Option<&'static str> {
+        self.codec_fault.load(Ordering::Relaxed).then_some(
+            "Live codec muted after an invalid sample or codec failure. Check the input, then switch the codec off and on."
+        )
+    }
+
+    pub(super) fn set_codec_fault(&self, failed: bool) {
+        if self.codec_fault.load(Ordering::Relaxed) != failed {
+            self.codec_fault.store(failed, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn speaker_fault(&self) -> Option<&'static str> {
+        match self.speaker_fault.load(Ordering::Relaxed) {
+            1 => Some("Speaker muted: invalid stereo layout"),
+            2 => Some("Speaker muted: nonfinite input"),
+            3 => Some("Speaker muted: profile peak exceeded. Reduce drive and retry."),
+            4 => Some("Speaker muted: nonfinite output"),
+            _ => None,
+        }
+    }
+
+    pub(super) fn clear_speaker_fault(&self) {
+        if self.speaker_fault.load(Ordering::Relaxed) != 0 {
+            self.speaker_fault.store(0, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn record_speaker_fault(&self, chain: &super::ActiveChain) {
+        use audivane_dsp_core::coupled_fit::Fault;
+        let fault = match chain {
+            super::ActiveChain::Single(chain) => chain.speaker_fault(),
+            super::ActiveChain::Ab(pair) => pair.speaker_fault(),
+            _ => None,
+        };
+        let code = match fault {
+            None => 0,
+            Some(Fault::InvalidLayout) => 1,
+            Some(Fault::NonfiniteInput) => 2,
+            Some(Fault::PeakExceeded) => 3,
+            Some(Fault::NonfiniteOutput) => 4,
+        };
+        if self.speaker_fault.load(Ordering::Relaxed) != code {
+            self.speaker_fault.store(code, Ordering::Relaxed);
+        }
+    }
+
     pub fn new(channels: usize) -> Arc<Self> {
         Arc::new(Self {
             channels: AtomicU32::new((channels.clamp(1, MAX_METER_CHANNELS)) as u32),
@@ -187,9 +283,12 @@ impl MeterBank {
             ab_overs_bits: std::array::from_fn(|_| AtomicU64::new(0)),
             ab_headroom_bits: AtomicU64::new(f64::NAN.to_bits()),
             bypass_muted: AtomicBool::new(false),
+            speaker_fault: AtomicU32::new(0),
+            codec_fault: AtomicBool::new(false),
             stage_overlap_delay: AtomicU32::new(0),
             cpu_projection: Default::default(),
             stage_load: AtomicU64::new(0),
+            custom_hold: CustomHold::default(),
             chain_swap_seq: AtomicU64::new(0),
             class_ab_cap: Default::default(),
             ab_measure_epoch: AtomicU32::new(0),
@@ -205,6 +304,22 @@ impl MeterBank {
 
     pub(crate) fn stage_overlap_delay(&self) -> u32 {
         self.stage_overlap_delay.load(Ordering::Relaxed)
+    }
+
+    /// Audio thread only. Discard the outgoing timing before publishing
+    /// the new hold epoch to the control thread.
+    pub(super) fn change_custom_target(&self, target: CustomTarget) {
+        self.stage_load.store(0, Ordering::Relaxed);
+        let epoch = (self.custom_hold.0.load(Ordering::Relaxed) & !3).wrapping_add(4);
+        self.custom_hold.0.store(
+            epoch
+                | match target {
+                    CustomTarget::Inactive => 0,
+                    CustomTarget::Ready(_) => CustomHold::ACTIVE,
+                    CustomTarget::Held => CustomHold::REQUEST,
+                },
+            Ordering::Release,
+        );
     }
 
     pub(super) fn record_stage_load(
@@ -391,6 +506,25 @@ impl MeterBank {
                 }
             }
         }
+        if clip_stats.measured {
+            for (c, chain_peak) in self.chain_peak_bits.iter().take(ch).enumerate() {
+                let slot = c.min(clip_stats.chain_peak_ch.len() - 1);
+                atomic_fetch_max_nonneg_f64(chain_peak, clip_stats.chain_peak_ch[slot]);
+            }
+            self.chain_blocks.fetch_add(1, Ordering::Relaxed);
+        }
+        self.record_pcm(out, ch, clip_stats);
+    }
+
+    pub(super) fn record_measurement_output(&self, out: &[i32], channels: usize) {
+        self.record_pcm(
+            out,
+            channels.clamp(1, MAX_METER_CHANNELS),
+            ClipStats::default(),
+        );
+    }
+
+    fn record_pcm(&self, out: &[i32], ch: usize, clip_stats: ClipStats) {
         let frames = out.len() / ch;
         if frames == 0 {
             return;
@@ -411,15 +545,9 @@ impl MeterBank {
         }
 
         if clip_stats.measured {
-            for c in 0..ch {
-                let slot = c.min(clip_stats.peak_ch.len() - 1);
-                peaks[c] = clip_stats.peak_ch[slot];
-                atomic_fetch_max_nonneg_f64(
-                    &self.chain_peak_bits[c],
-                    clip_stats.chain_peak_ch[slot],
-                );
+            for (c, peak) in peaks.iter_mut().take(ch).enumerate() {
+                *peak = clip_stats.peak_ch[c.min(clip_stats.peak_ch.len() - 1)];
             }
-            self.chain_blocks.fetch_add(1, Ordering::Relaxed);
         }
         for c in 0..ch {
             atomic_fetch_max_nonneg_f64(&self.peak_bits[c], peaks[c]);

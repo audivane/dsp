@@ -63,7 +63,7 @@ pub struct Harmonics {
     pub(super) input_hp: Option<Box<crate::harmonics::layer::input_hp::InputHighPass>>,
     /// Ideal voltage transfer for a cable endpoint or passive divider.
     pub(super) wire_gain: Option<f64>,
-    /// The owning device index for live meters of fitted parts.
+    /// Single device owning this stage, for fitted meters and clip diagnostics.
     pub(super) device_index: Option<usize>,
     pub(super) fitted_supply: Option<super::chassis::FittedSupply>,
     /// The drive following the master volume ([`follow`]; `None`: off,
@@ -220,7 +220,7 @@ impl Harmonics {
             return Some(db);
         }
         if let Some(probe) = &self.clip_probe {
-            return probe.measure(self).map(|(db, _)| db);
+            return probe.measure(self).ok().flatten().map(|(db, _)| db);
         }
         self.series.iter().find_map(Harmonics::measure_amp_clip_db)
     }
@@ -278,8 +278,7 @@ impl Harmonics {
         }
     }
 
-    /// Every circuit of the stage and its series (research).
-    #[cfg(feature = "classab-research")]
+    /// Every circuit of the stage and its series.
     pub(crate) fn for_each_circuit_mut(
         &mut self,
         f: &mut impl FnMut(&mut crate::harmonics::circuit::CircuitStage),

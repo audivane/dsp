@@ -2,8 +2,6 @@
 
 use super::*;
 
-// ---------------------------------------------------------------- presets
-
 /// A part of chain A that a page's preset picker saves and loads on its own,
 /// one per page of the app's signal path.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -20,7 +18,7 @@ pub enum PresetPart {
     Harmonics,
     /// `chain.upsampler` (target, filter preset or design).
     Upsampling,
-    /// The output-side pages together: `chain.dc_block`, `chain.pitch`,
+    /// The output-side pages together: `chain.codec`, `chain.pitch`,
     /// `chain.limiter` and `chain.output` (headroom, bits and dither).
     Output,
 }
@@ -62,7 +60,7 @@ impl PresetPart {
             Self::Harmonics => &[("harmonics", None)],
             Self::Upsampling => &[("upsampler", None)],
             Self::Output => &[
-                ("dc_block", None),
+                ("codec", None),
                 ("pitch", None),
                 ("limiter", None),
                 ("output", None),
@@ -91,7 +89,7 @@ impl PresetPart {
             Self::Harmonics => to.harmonics = from.harmonics.clone(),
             Self::Upsampling => to.upsampler = from.upsampler.clone(),
             Self::Output => {
-                to.dc_block = from.dc_block;
+                to.codec = from.codec;
                 to.pitch = from.pitch.clone();
                 to.limiter = from.limiter.clone();
                 to.output = from.output;
@@ -114,7 +112,7 @@ impl PresetPart {
             Self::Harmonics => a.harmonics == b.harmonics,
             Self::Upsampling => a.upsampler == b.upsampler,
             Self::Output => {
-                a.dc_block == b.dc_block
+                a.codec == b.codec
                     && a.pitch == b.pitch
                     && a.limiter == b.limiter
                     && a.output == b.output

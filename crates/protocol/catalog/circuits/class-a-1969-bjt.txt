@@ -1,0 +1,23 @@
+* Classic 1969 four-transistor Class A speaker amplifier. Generic device parameters.
+.in in 47k 0.5
+.out out speaker 8
+V1 rail 0 dc 27
+Cin in b1 2.2u
+R1 rail b1 100k
+R2 b1 0 100k
+Q1 c1 b1 e1 small_p
+Rc1 c1 0 3.3k
+Rfb mid e1 2.7k
+Re1 e1 e1c 220
+Ce1 e1c 0 220u
+Q2 c2 c1 e2 driver_n
+Cdom mid c1 100p
+Re2 e2 0 1.2k
+Rboot1 rail boot 470
+Rboot2 boot c2 470
+Cboot boot mid 220u
+Q3 rail c2 mid power_n
+Q4 mid e2 0 power_n
+Cout mid out 2200u
+Rbleed out 0 1k
+.end

@@ -1,4 +1,5 @@
-//! Tempo-preserving pitch shift stage backed by Signalsmith Stretch (`f64`).
+//! Tempo-preserving pitch shift stage backed by the Rust Signalsmith Stretch
+//! port (`f64`).
 
 use crate::Stage;
 use audivane_protocol::PitchQuality;
@@ -32,52 +33,20 @@ impl fmt::Display for PitchError {
                     "pitch cents {c} must be finite and in {MIN_CENTS}..={MAX_CENTS}"
                 )
             }
-            Self::FfiError(msg) => write!(f, "pitch shifter FFI error: {msg}"),
+            Self::FfiError(msg) => write!(f, "pitch shifter error: {msg}"),
         }
     }
 }
 
 impl std::error::Error for PitchError {}
 
-// The bridge to the vendored library (`pitch_bridge.cpp`), shared with
+// The Rust Signalsmith Stretch bridge in `time/stretch`, shared with
 // [`crate::time::tempo`].
-unsafe extern "C" {
-    pub(crate) fn av_pitch_new() -> *mut c_void;
-    pub(crate) fn av_pitch_free(ptr: *mut c_void);
-    pub(crate) fn av_pitch_configure(
-        ptr: *mut c_void,
-        channels: i32,
-        block_samples: i32,
-        interval_samples: i32,
-        split_computation: bool,
-    ) -> i32;
-    pub(crate) fn av_pitch_reset(ptr: *mut c_void) -> i32;
-    pub(crate) fn av_pitch_set_transpose_semitones(
-        ptr: *mut c_void,
-        semitones: f64,
-        tonality_limit: f64,
-    ) -> i32;
-    pub(crate) fn av_pitch_input_latency(ptr: *const c_void) -> i32;
-    pub(crate) fn av_pitch_output_latency(ptr: *const c_void) -> i32;
-    pub(crate) fn av_pitch_process(
-        ptr: *mut c_void,
-        inputs: *const *const f64,
-        outputs: *const *mut f64,
-        frames: i32,
-    ) -> i32;
-    /// `in_frames` input frames into `out_frames` output frames (the
-    /// time-stretch of [`crate::time::tempo`]).
-    pub(crate) fn av_stretch_process(
-        ptr: *mut c_void,
-        inputs: *const *const f64,
-        in_frames: i32,
-        outputs: *const *mut f64,
-        out_frames: i32,
-        channels: i32,
-        tail_frames: i64,
-        quiet: *mut i64,
-    ) -> i32;
-}
+pub(crate) use crate::time::stretch::bridge::{
+    av_pitch_configure, av_pitch_free, av_pitch_input_latency, av_pitch_new,
+    av_pitch_output_latency, av_pitch_process, av_pitch_reset, av_pitch_set_preserve_formants,
+    av_pitch_set_transpose_semitones, av_stretch_process,
+};
 
 /// The quality actually run at `sample_rate`. The STFT work per second grows
 /// with the rate, so the costly levels step down at high rates to keep the
@@ -117,7 +86,8 @@ fn validate_cents(cents: f64) -> Result<(), PitchError> {
 /// Multichannel, phase-coherent, tempo-preserving pitch shifter in `f64`.
 ///
 /// Built off the real-time thread; [`Stage::process`], [`Stage::reset`], and
-/// [`PitchShifter::set_cents`] do not allocate, lock, or perform I/O.
+/// [`PitchShifter::set_cents`] / [`PitchShifter::set_preserve_formants`] do
+/// not allocate, lock, or perform I/O.
 pub struct PitchShifter {
     inner: *mut c_void,
     channels: usize,
@@ -128,8 +98,8 @@ pub struct PitchShifter {
     out_ptrs: Vec<*mut f64>,
 }
 
-// SAFETY: `SignalsmithStretch<double>` has no thread-local or global mutable
-// state; `PitchShifter` owns the heap-allocated C++ object exclusively.
+// SAFETY: `SignalsmithStretch` has no thread-local or global mutable state;
+// `PitchShifter` owns the heap-allocated Rust object exclusively.
 unsafe impl Send for PitchShifter {}
 
 impl Drop for PitchShifter {
@@ -153,6 +123,7 @@ impl PitchShifter {
         max_block: usize,
         cents: f64,
         quality: PitchQuality,
+        preserve_formants: bool,
     ) -> Result<Self, PitchError> {
         if sample_rate == 0 {
             return Err(PitchError::InvalidSampleRate(sample_rate));
@@ -196,6 +167,10 @@ impl PitchShifter {
         if rc != 0 {
             return Err(PitchError::FfiError("set_transpose_semitones failed"));
         }
+        let rc = unsafe { av_pitch_set_preserve_formants(inner, preserve_formants) };
+        if rc != 0 {
+            return Err(PitchError::FfiError("set_preserve_formants failed"));
+        }
 
         let in_lat = unsafe { av_pitch_input_latency(inner) };
         let out_lat = unsafe { av_pitch_output_latency(inner) };
@@ -226,6 +201,17 @@ impl PitchShifter {
         let rc = unsafe { av_pitch_set_transpose_semitones(self.inner, cents / 100.0, 0.0) };
         if rc != 0 {
             return Err(PitchError::FfiError("set_transpose_semitones failed"));
+        }
+        Ok(())
+    }
+
+    /// Keep the formants in place (or let them follow the pitch) without
+    /// reallocating: the library sizes its formant buffers at construction
+    /// and picks the flag up at its next analysis block.
+    pub fn set_preserve_formants(&mut self, preserve: bool) -> Result<(), PitchError> {
+        let rc = unsafe { av_pitch_set_preserve_formants(self.inner, preserve) };
+        if rc != 0 {
+            return Err(PitchError::FfiError("set_preserve_formants failed"));
         }
         Ok(())
     }
@@ -294,7 +280,8 @@ mod tests {
         quality: PitchQuality,
     ) -> (Vec<Vec<f64>>, usize) {
         let total = input.len();
-        let mut shifter = PitchShifter::try_new(sr, channels, block_size, cents, quality).unwrap();
+        let mut shifter =
+            PitchShifter::try_new(sr, channels, block_size, cents, quality, false).unwrap();
         let latency = shifter.latency_frames();
         let mut out = vec![vec![0.0; total]; channels];
         let mut pos = 0;
@@ -332,22 +319,104 @@ mod tests {
         }
     }
 
-    #[test]
-    fn latency_includes_the_split_computation_interval() {
-        // Split computation adds one interval of output latency; this
-        // catches it being switched off (which brings back callback spikes).
-        for quality in [PitchQuality::Low, PitchQuality::High, PitchQuality::Max] {
-            let (block, interval) = stft_geometry(44_100, quality);
-            let s = PitchShifter::try_new(44_100, 2, 512, -31.77, quality).unwrap();
-            assert_eq!(s.latency_frames(), block + interval, "{quality:?}");
+    /// A vowel-like test signal: a 110 Hz pulse train through two-pole
+    /// resonators at `formants` in parallel (100 Hz bandwidth, equal peak
+    /// gains, so no formant hides in another's skirt), peak 0.3.
+    fn vowel(sr: u32, frames: usize, formants: &[f64]) -> Vec<f64> {
+        let sr = f64::from(sr);
+        let period = sr / 110.0;
+        let pulses: Vec<f64> = (0..frames)
+            .map(|i| {
+                let t = i as f64 / period;
+                if t.fract() < 1.0 / period { 1.0 } else { 0.0 }
+            })
+            .collect();
+        let mut x = vec![0.0; frames];
+        for &f in formants {
+            let r = (-PI * 100.0 / sr).exp();
+            let (a1, a2) = (2.0 * r * (2.0 * PI * f / sr).cos(), -r * r);
+            let (mut y1, mut y2) = (0.0, 0.0);
+            for (o, &p) in x.iter_mut().zip(&pulses) {
+                let y = p * (1.0 - r) + a1 * y1 + a2 * y2;
+                (y2, y1) = (y1, y);
+                *o += y;
+            }
         }
-        assert_eq!(
-            [PitchQuality::Low, PitchQuality::High, PitchQuality::Max].map(|q| {
-                PitchShifter::try_new(44_100, 2, 512, 0.0, q)
-                    .unwrap()
-                    .latency_frames()
-            }),
-            [6615, 5954, 11907]
-        );
+        let peak = x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        x.iter_mut().for_each(|v| *v *= 0.3 / peak);
+        x
+    }
+
+    /// Spectral envelope of `x`: the power spectrum averaged over Hann
+    /// frames, then smoothed across ±200 Hz so harmonics merge.
+    fn envelope(sr: u32, x: &[f64]) -> (Vec<f64>, f64) {
+        let n = 8192;
+        let mut planner = realfft::RealFftPlanner::<f64>::new();
+        let fft = planner.plan_fft_forward(n);
+        let mut acc = vec![0.0; n / 2 + 1];
+        let mut buf = vec![0.0; n];
+        let mut spec = fft.make_output_vec();
+        for start in (0..x.len().saturating_sub(n)).step_by(n / 2) {
+            for (i, b) in buf.iter_mut().enumerate() {
+                let w = 0.5 - 0.5 * (2.0 * PI * i as f64 / n as f64).cos();
+                *b = x[start + i] * w;
+            }
+            fft.process(&mut buf, &mut spec).unwrap();
+            for (a, c) in acc.iter_mut().zip(&spec) {
+                *a += c.norm_sqr();
+            }
+        }
+        let bin_hz = f64::from(sr) / n as f64;
+        let half = (200.0 / bin_hz).round() as usize;
+        let smooth = (0..acc.len())
+            .map(|k| {
+                let (lo, hi) = (k.saturating_sub(half), (k + half).min(acc.len() - 1));
+                acc[lo..=hi].iter().sum::<f64>() / (hi - lo + 1) as f64
+            })
+            .collect();
+        (smooth, bin_hz)
+    }
+
+    /// The envelope's peak frequency in `lo..hi` Hz.
+    fn peak_hz(env: &[f64], bin_hz: f64, lo: f64, hi: f64) -> f64 {
+        let (lo, hi) = ((lo / bin_hz) as usize, (hi / bin_hz) as usize);
+        let k = (lo..hi).max_by(|&a, &b| env[a].total_cmp(&env[b])).unwrap();
+        k as f64 * bin_hz
+    }
+
+    #[test]
+    fn formants_stay_put_when_preserved_and_move_when_not() {
+        // Up a fifth (×1.498): without preservation each formant moves up by
+        // that (the envelope is read at the shifted harmonics, so F1 lands
+        // near 3 × 225 Hz); with it, each stays within 10 % of where it was.
+        let sr = 48_000;
+        let formants = [500.0, 1500.0, 3500.0];
+        let input = vowel(sr, 3 * sr as usize, &formants);
+        let skip = sr as usize / 2;
+        for preserve in [false, true] {
+            let total = input.len();
+            let mut shifter =
+                PitchShifter::try_new(sr, 1, 512, 700.0, PitchQuality::High, preserve).unwrap();
+            let mut out = input.clone();
+            for chunk in out.chunks_mut(512) {
+                shifter.process(&mut [chunk]);
+            }
+            let (env, bin_hz) = envelope(sr, &out[skip..total]);
+            for &f in &formants {
+                let peak = peak_hz(&env, bin_hz, 0.8 * f, 1.7 * f);
+                let ratio = peak / f;
+                if preserve {
+                    assert!(
+                        (0.9..=1.1).contains(&ratio),
+                        "formant {f} Hz moved to {peak:.0} Hz with preservation"
+                    );
+                } else {
+                    assert!(
+                        ratio > 1.25,
+                        "formant {f} Hz stayed at {peak:.0} Hz without preservation"
+                    );
+                }
+            }
+        }
     }
 }

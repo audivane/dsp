@@ -62,7 +62,7 @@ function defaultPlan(base: number, len: number, maxPart: number): StagePlan[] {
   }
 }
 
-export function stageParts(st: StagePlan, len: number): number {
+function stageParts(st: StagePlan, len: number): number {
   return len <= st.offset ? 0 : Math.ceil((Math.min(len, st.end) - st.offset) / st.block);
 }
 
@@ -153,7 +153,7 @@ function planCost(plan: StagePlan[], base: number, r: number, len: number): numb
 }
 
 /** The schedule for base block `base`, `r` branches of at most `len` taps (`nupc::polyphase_plan`). */
-export function polyphasePlan(base: number, r: number, len: number): StagePlan[] {
+function polyphasePlan(base: number, r: number, len: number): StagePlan[] {
   let plan = defaultPlan(base, len, polyphaseMaxPart(base, r)).filter((st) => st.offset === 0 || stageParts(st, len) > 0);
   plan[plan.length - 1] = { ...plan[plan.length - 1], end: Infinity };
   for (;;) {

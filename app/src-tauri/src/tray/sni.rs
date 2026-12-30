@@ -252,6 +252,18 @@ impl<const MENU_ON_LEFT: bool> ksni::Tray for AvTray<MENU_ON_LEFT> {
                 ..Default::default()
             }
             .into(),
+        ]);
+        if m.pair_phone {
+            items.push(
+                StandardItem {
+                    label: "Pair a phone…".into(),
+                    activate: act("pair"),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        items.extend([
             MenuItem::Separator,
             StandardItem {
                 label: label(&line),

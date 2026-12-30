@@ -9,7 +9,6 @@ pub enum AbStage {
     Eq,
     Tilt,
     Conv,
-    Dc,
     Pitch,
     Harmonics,
 }
@@ -203,20 +202,6 @@ pub(crate) fn stage_patch(
                 CrossfeedConfig {
                     enabled: true,
                     ..cf
-                }
-                .is_active(),
-            )
-        }
-        AbStage::Dc => {
-            let active = a.dc_block.as_ref().is_some_and(DcBlockConfig::is_active);
-            let dc = a.dc_block.unwrap_or_default();
-            toggle(
-                "dc_block",
-                "DC block",
-                active,
-                DcBlockConfig {
-                    enabled: true,
-                    ..dc
                 }
                 .is_active(),
             )
@@ -417,7 +402,8 @@ pub(crate) fn ab_dispatch(client: &mut Client, command: AbCommand) -> CtlResult<
             // A full chain B: its upsampler target, limiter and output
             // follow chain A; it starts with A's filter.
             let chain_b = ChainConfig {
-                dc_block: None,
+                codec: None,
+                speaker: None,
                 crossfeed: None,
                 eq: Some(profile),
                 convolution: Vec::new(),

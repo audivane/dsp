@@ -241,6 +241,14 @@ pub fn nyquist_stop_cutoff_for(window: WindowKind, taps: usize, ratio: usize, be
     }
 }
 
+/// Largest probe length [`min_taps_for_half_width`] tests before giving up:
+/// `1 << 40` on 64-bit, unchanged from the original cap, and `1 << 30` on
+/// 32-bit targets where a shift of 40 does not fit.
+const PROBE_CAP: usize = match 1usize.checked_shl(if usize::BITS >= 64 { 40 } else { 30 }) {
+    Some(cap) => cap,
+    None => usize::MAX,
+};
+
 /// Fewest taps (at least 2) whose half transition fits in `w` (fraction of
 /// the source Nyquist), by doubling and bisection: `half_transition` falls
 /// with the length.
@@ -251,10 +259,13 @@ fn min_taps_for_half_width(window: WindowKind, ratio: f64, beta: f64, w: f64) ->
     }
     let mut hi = 4usize;
     while !fits(hi) {
-        if hi >= 1 << 40 {
+        if hi >= PROBE_CAP {
             return usize::MAX;
         }
-        hi *= 2;
+        let Some(next) = hi.checked_mul(2) else {
+            return usize::MAX;
+        };
+        hi = next;
     }
     let mut lo = hi / 2;
     while hi - lo > 1 {
@@ -541,4 +552,28 @@ fn band_design_exact(
         kaiser_beta: beta,
         cutoff,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_cap_is_width_safe_and_stops_at_the_boundary() {
+        let expected = if usize::BITS >= 64 { 1 << 40 } else { 1 << 30 };
+        assert_eq!(PROBE_CAP, expected);
+        // No half transition fits a negative width: the doubling probe must
+        // reach the cap and give up there instead of shifting or wrapping.
+        for window in [WindowKind::Kaiser, WindowKind::Gaussian] {
+            assert_eq!(
+                min_taps_for_half_width(window, 1.0, 14.0, -1.0),
+                usize::MAX,
+                "{window:?}"
+            );
+        }
+        // Below the cap, the probe still bisects to a finite length.
+        let taps = min_taps_for_half_width(WindowKind::Kaiser, 1.0, 14.0, 0.1);
+        assert!(taps > 2 && taps < PROBE_CAP, "{taps}");
+        assert!(half_transition_exact(WindowKind::Kaiser, taps, 1.0, 14.0) <= 0.1);
+    }
 }

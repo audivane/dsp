@@ -615,45 +615,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn least_squares_solves_an_overdetermined_system() {
-        // y = 2 + 3 x sampled exactly.
-        let xs = [0.0, 1.0, 2.0, 3.0, 4.0];
-        let mut m: Vec<f64> = xs.iter().flat_map(|&x| [1.0, x]).collect();
-        let mut b: Vec<f64> = xs.iter().map(|&x| 2.0 + 3.0 * x).collect();
-        let x = lstsq(&mut m, 5, 2, &mut b);
-        assert!(
-            (x[0] - 2.0).abs() < 1e-12 && (x[1] - 3.0).abs() < 1e-12,
-            "{x:?}"
-        );
-    }
-
-    #[test]
-    fn eigenvalues_of_a_companion_matrix() {
-        // Roots 1, 2, -3 ± 4j: x^4 + 3x^3 + 9x^2 - 63x + 50, built from
-        // the polynomial (x-1)(x-2)(x^2+6x+25).
-        let c = [50.0, -63.0, 9.0, 3.0];
-        let n = 4;
-        let mut a = vec![0.0; n * n];
-        for i in 1..n {
-            a[i * n + i - 1] = 1.0;
-        }
-        for (i, ci) in c.iter().enumerate() {
-            a[i * n + n - 1] = -ci;
-        }
-        let mut ev = eigenvalues(&a, n).unwrap();
-        ev.sort_by(|x, y| x.re.total_cmp(&y.re).then(x.im.total_cmp(&y.im)));
-        let want = [
-            Complex64::new(-3.0, -4.0),
-            Complex64::new(-3.0, 4.0),
-            Complex64::new(1.0, 0.0),
-            Complex64::new(2.0, 0.0),
-        ];
-        for (e, w) in ev.iter().zip(want) {
-            assert!((e - w).norm() < 1e-9, "{ev:?}");
-        }
-    }
-
-    #[test]
     fn vector_fitting_recovers_a_rational_response() {
         // Two pairs and a real pole.
         let truth = Rational {

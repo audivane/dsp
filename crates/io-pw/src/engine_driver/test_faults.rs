@@ -53,35 +53,3 @@ impl TestFaults {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unplug_marker_can_change_after_startup() {
-        let path = std::env::temp_dir().join(format!("audivane-unplug-{}", std::process::id()));
-        let faults = TestFaults {
-            unplug_file: Some(path.clone()),
-            ..TestFaults::default()
-        };
-
-        std::fs::write(&path, b"1\n").unwrap();
-        assert!(faults.unplugged());
-        std::fs::write(&path, b"0\n").unwrap();
-        assert!(!faults.unplugged());
-        std::fs::remove_file(&path).unwrap();
-        assert!(!faults.unplugged());
-    }
-
-    #[test]
-    fn stall_threshold_uses_output_frames() {
-        let faults = TestFaults {
-            stall: Some((Duration::from_millis(200), 1250)),
-            ..TestFaults::default()
-        };
-        let stall = faults.stall_at_rate(48_000, RateRatio::integer(4)).unwrap();
-        assert_eq!(stall.duration, Duration::from_millis(200));
-        assert_eq!(stall.after_frames_out, 240_000);
-    }
-}

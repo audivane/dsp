@@ -13,6 +13,7 @@ publish.workspace = true
 audivane-protocol.workspace = true
 rustfft.workspace = true
 realfft.workspace = true
+serde = { workspace = true, optional = true }
 serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -21,6 +22,19 @@ libc = "0.2"
 # WaitOnAddress/WakeByAddressAll for the channel workers.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
+
+# WASM SIMD FFT for the threaded browser target only, so the feature never
+# unifies into native or scalar wasm builds.
+[target.wasm32-wasip1-threads.dependencies]
+rustfft = { workspace = true, features = ["wasm_simd"] }
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+audivane-live-codec = { path = "../live-codec" }
+
+[dev-dependencies]
+# Golden-output digests (tests/harmonics/harmonics_golden.rs). Already in the
+# workspace lock through the other crates.
+sha2 = "0.10"
 
 [features]
 # Long playback qualification (clipping sweeps, optional music corpus): test
@@ -37,9 +51,18 @@ classab-research = []
 # These hooks sit in the solver's inner loop, so time with
 # `classab-research` alone.
 classab-research-solver = ["classab-research"]
+# Offline stock references for the custom circuit reference runner. Never
+# part of a shipped build.
+custom-circuit-research = []
+# Offline, transactional solves with an external current law.
+offline-coupled-load = []
+offline-physical-speaker = ["offline-coupled-load", "coupled-fit"]
+# Streaming 48 kHz speaker surrogate. Also enables native playback.
+coupled-fit = ["dep:serde"]
 
-[build-dependencies]
-cc = "1"
+[[example]]
+name = "coupled_fit"
+required-features = ["coupled-fit"]
 
 [[example]]
 name = "harmonics_circuit_fit"

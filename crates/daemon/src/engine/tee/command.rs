@@ -7,9 +7,6 @@ use std::sync::atomic::{AtomicU64, Ordering, fence};
 /// Entries the command log keeps for readers that fall behind.
 pub const LOG_LEN: usize = 64;
 
-// ---------------------------------------------------------------------------
-// The command log.
-
 /// A command the master's stage was given, as a follower's stage replays
 /// it (the same calls on `dsp_core::time::varispeed::Varispeed`).
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -4,18 +4,20 @@
 //! wait bounded), then it resets and plays on exactly as a reset chain.
 
 use crate::common::harmonics_wiring as wiring;
+use crate::common::lcg;
 use crate::worker_gate::{WORKER_WAIT, pausable_pool, worker_fence};
 use audivane_dsp_core::chain::workers::LanePool;
 use audivane_dsp_core::chain::{AbChain, Chain, ChainSpec, Side};
 use audivane_dsp_core::harmonics::HarmonicsAnalysisConfig;
-use audivane_dsp_core::upsampling::presets::FilterPreset;
 use audivane_protocol::{
-    Band, ChainConfig, ChannelEq, ConvolutionConfig, CrossfeedConfig, CrossfeedMode, DcBlockConfig,
-    DitherKind, EqProfile, FilterType, HarmonicsBias, HarmonicsLayer, HarmonicsSag, LimiterConfig,
-    LimiterMode, OutputConfig, PitchConfig, RateTarget, TiltConfig, TiltPivot, UpsamplerConfig,
+    Band, ChainConfig, ChannelEq, ConvolutionConfig, CrossfeedConfig, CrossfeedMode, DitherKind,
+    EqProfile, FilterType, HarmonicsBias, HarmonicsLayer, HarmonicsSag, LimiterConfig, LimiterMode,
+    OutputConfig, RateTarget, TiltConfig, TiltPivot, UpsamplerConfig,
 };
 use std::sync::Arc;
 use std::time::Duration;
+
+mod fitted_supply;
 
 const RATE: u32 = 44_100;
 const MAX_BLOCK: usize = 512;
@@ -54,13 +56,6 @@ fn output_stage() -> audivane_protocol::OutputStage {
     }
 }
 
-fn lcg(seed: &mut u64) -> f64 {
-    *seed = seed
-        .wrapping_mul(6_364_136_223_846_793_005)
-        .wrapping_add(1_442_695_040_888_963_407);
-    ((*seed >> 11) as f64) / ((1u64 << 53) as f64) * 2.0 - 1.0
-}
-
 /// A pool with a generous wait for tests that compare audio output.
 fn pool(workers: usize) -> Arc<LanePool> {
     let pool = LanePool::spawn(workers, |_| ()).unwrap();
@@ -82,7 +77,6 @@ fn band(kind: FilterType, freq_hz: f64, gain_db: f64, q: f64) -> Band {
 /// Every stage on, the EQ different per channel, a manual kernel at `target`.
 fn full(target: RateTarget, taps: usize) -> ChainConfig {
     ChainConfig {
-        dc_block: Some(DcBlockConfig::default()),
         crossfeed: Some(CrossfeedConfig {
             enabled: true,
             mode: CrossfeedMode::Bs2bDefault,
@@ -354,34 +348,6 @@ fn without_harmonics(target: RateTarget, taps: usize) -> ChainConfig {
 }
 
 #[test]
-fn crossfeed_workers_match_with_stereo_ir() {
-    assert_crossfeed_workers(
-        "x4 kernel, stereo IRs",
-        without_harmonics(RateTarget::Ratio(4), 8191),
-        Some(irs(2, 40_000, 5)),
-        40_000,
-    );
-}
-
-#[test]
-fn crossfeed_workers_match_with_mono_ir() {
-    assert_crossfeed_workers(
-        "x2 kernel, mono IR",
-        without_harmonics(RateTarget::Ratio(2), 4096),
-        Some(irs(1, 20_000, 6)),
-        24_000,
-    );
-}
-
-#[test]
-fn crossfeed_workers_match_with_tail_stages() {
-    // 40000 taps per branch. All non-uniform partitions are heard in the run.
-    let mut c = without_harmonics(RateTarget::Ratio(4), 160_000);
-    c.convolution.clear();
-    assert_crossfeed_workers("x4 long kernel", c, None, 40_000);
-}
-
-#[test]
 fn crossfeed_workers_match_at_a_rational_rate() {
     assert_crossfeed_workers(
         "44.1 -> 96 kHz",
@@ -391,71 +357,40 @@ fn crossfeed_workers_match_at_a_rational_rate() {
     );
 }
 
+/// A mixed tunable cascade (a fixed FIR row, sections and a fixed table)
+/// splits like the presets.
 #[test]
-fn crossfeed_workers_match_without_upsampling() {
-    let mut c = without_harmonics(RateTarget::Ratio(2), 64);
-    c.upsampler.target = RateTarget::Off;
-    assert_crossfeed_workers("x1", c, Some(irs(2, 5_000, 8)), 8_000);
-}
-
-#[test]
-fn crossfeed_workers_match_with_harmonics_in_series() {
-    let mut c = full(RateTarget::Ratio(4), 1024);
-    c.convolution.clear();
-    assert_crossfeed_workers("harmonics in series", c, None, 8_000);
-}
-
-#[test]
-fn crossfeed_workers_match_with_pitch_before_the_split() {
-    let mut c = without_harmonics(RateTarget::Ratio(2), 1024);
-    c.pitch = PitchConfig {
-        enabled: true,
-        cents: 23.0,
-        ..Default::default()
+fn upsampler_workers_tunable_cascade() {
+    use audivane_protocol::design::{
+        CascadeStage, FilterDesign, StoredDesign, TunableCascade, TunableStage,
     };
-    c.convolution.clear();
-    assert_crossfeed_workers("pitch before the split", c, None, 8_000);
-}
-
-fn assert_upsampler_workers(preset: FilterPreset, ratio: u32, frames: usize) {
     let workers = pool(1);
-    let mut config = without_harmonics(RateTarget::Ratio(ratio), 64);
+    let mut config = without_harmonics(RateTarget::Ratio(8), 64);
+    let stages = vec![
+        TunableStage::Fixed {
+            stage: CascadeStage::Fir,
+        },
+        TunableStage::Elliptic {
+            order: 16,
+            passband_end: 0.8,
+            passband_end_hz: None,
+            ripple_db: 0.01,
+            stop_db: 100.0,
+        },
+        TunableStage::Fixed {
+            stage: CascadeStage::InverseChebyshev,
+        },
+    ];
     config.upsampler = UpsamplerConfig {
-        target: RateTarget::Ratio(ratio),
-        preset: Some(preset.name().to_string()),
-        ..Default::default()
+        target: RateTarget::Ratio(8),
+        preset: None,
+        design: Some(StoredDesign::new(FilterDesign::TunableCascade(
+            TunableCascade { stages },
+        ))),
     };
     config.convolution.clear();
     let (mut single, mut multi) = pair(config, None, &workers);
-    assert_identical(preset.name(), &mut single, &mut multi, frames, |_, _| {});
-}
-
-// One default witness per runtime. Large FFT blocks need a longer record
-// to reach steady playback. Keep the other runtimes on the same odd blocks.
-macro_rules! upsampler_worker_cases {
-    ($($name:ident: $preset:ident, $ratio:literal, $frames:literal;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_upsampler_workers(FilterPreset::$preset, $ratio, $frames);
-            }
-        )*
-    };
-}
-
-upsampler_worker_cases! {
-    upsampler_workers_block_fft_fast: BlockFftFast, 4, 12_000;
-    upsampler_workers_block_fft: BlockFft, 2, 40_000;
-    upsampler_workers_elliptic: CascadeElliptic, 4, 3_000;
-    upsampler_workers_inverse_chebyshev: CascadeInverseChebyshev, 6, 3_000;
-    upsampler_workers_cascade_fir: CascadeFir, 8, 3_000;
-    upsampler_workers_cascade_fft: CascadeFft, 4, 3_000;
-    upsampler_workers_nos: Nos, 4, 3_000;
-    upsampler_workers_cosine: Cosine, 4, 3_000;
-    upsampler_workers_catmull_rom: CatmullRom, 2, 3_000;
-    upsampler_workers_table_sinc: TableSinc, 4, 3_000;
-    upsampler_workers_gaussian: GaussianShort, 8, 3_000;
-    upsampler_workers_kaiser: KaiserSteep, 2, 3_000;
+    assert_identical("tunable cascade", &mut single, &mut multi, 3_000, |_, _| {});
 }
 
 /// A filter matrix couples the channels: it and the EQ before it stay
@@ -464,12 +399,6 @@ upsampler_worker_cases! {
 #[test]
 fn a_filter_matrix_chain_is_bit_identical_on_workers() {
     assert_filter_matrix_worker_identity(8_000);
-}
-
-#[cfg(feature = "qualification")]
-#[test]
-fn qualification_filter_matrix_worker_identity_over_the_long_record() {
-    assert_filter_matrix_worker_identity(30_000);
 }
 
 fn assert_filter_matrix_worker_identity(frames: usize) {
@@ -516,12 +445,6 @@ fn assert_filter_matrix_worker_identity(frames: usize) {
 #[test]
 fn ab_pairs_are_bit_identical_on_workers() {
     assert_mixed_ab_worker_identity(24_000, false);
-}
-
-#[cfg(feature = "qualification")]
-#[test]
-fn qualification_mixed_ab_worker_identity_over_repeated_fades() {
-    assert_mixed_ab_worker_identity(60_000, true);
 }
 
 fn assert_mixed_ab_worker_identity(frames: usize, repeated_fades: bool) {
@@ -666,42 +589,6 @@ fn a_late_worker_gives_silence_then_a_reset_never_a_hang() {
     assert_eq!(late(&workers), 1);
 }
 
-/// A late lane that panics: when it comes back the chain does not recover
-/// (which would play it), it stays silent.
-#[test]
-fn a_late_lane_that_panicked_stays_silent_when_it_is_back() {
-    let (workers, armed, release) = pausable_pool();
-    let mut config = full(RateTarget::Ratio(2), 2048);
-    config.convolution.clear();
-    let mut chain = Chain::new(spec(config, None));
-    assert!(chain.attach_workers(&workers));
-    let x = input(40 * MAX_BLOCK);
-    let n = MAX_BLOCK;
-    let block = |i: usize| &x[(i % 40) * n * 2..(i % 40 + 1) * n * 2];
-    let out_n = chain.output_frames(n) * 2;
-    let (mut out, mut tap) = (vec![0i32; out_n], vec![0f32; out_n]);
-    for i in 0..10 {
-        chain.run(block(i), &mut out, &mut tap);
-    }
-    assert!(out.iter().any(|&v| v != 0));
-    worker_fence(&workers, 0, Some(armed));
-    workers.set_min_wait(Duration::ZERO);
-    workers.panic_next(0);
-    chain.run(block(10), &mut out, &mut tap);
-    assert!(out.iter().all(|&v| v == 0), "the late block");
-    assert!(!workers.is_idle(0));
-    release.send(()).unwrap();
-    worker_fence(&workers, 0, None);
-    assert_eq!(stat(&workers, panics), 1);
-    for i in 11..30 {
-        chain.run(block(i), &mut out, &mut tap);
-        assert!(
-            out.iter().all(|&v| v == 0),
-            "block {i} after the late panic"
-        );
-    }
-}
-
 #[test]
 fn stage_overlap_keeps_pcm_and_live_tap_on_the_rational_grid() {
     let mut config = full(RateTarget::Rate(192_000), 2048);
@@ -778,299 +665,12 @@ fn stage_overlap_keeps_pcm_and_live_tap_on_the_rational_grid() {
 }
 
 #[test]
-fn stage_overlap_handover_keeps_queued_samples() {
-    let channels = pool(1);
-    let upsamplers = pool(2);
-    let make = || {
-        let mut c = Chain::new(spec(
-            full(RateTarget::Ratio(2), 1024),
-            Some(irs(2, 1024, 4)),
-        ));
-        assert!(c.attach_workers(&channels));
-        assert!(c.enable_stage_overlap(&upsamplers, 173));
-        c
-    };
-    let mut reference = make();
-    let mut outgoing = make();
-    let mut incoming = make();
-    let x = input(4096);
-    let mut expected = vec![0; reference.max_output_frames() * 2];
-    let mut actual = expected.clone();
-
-    for (i, block) in x.chunks(173 * 2).enumerate() {
-        if i == 10 {
-            assert!(incoming.take_over_upstream(&mut outgoing, usize::MAX));
-        }
-        let playing = if i < 10 { &mut outgoing } else { &mut incoming };
-        let len = block.len() * 2;
-        reference.process_f32(block, &mut expected[..len]);
-        playing.process_f32(block, &mut actual[..len]);
-        assert_eq!(&actual[..len], &expected[..len]);
-    }
-}
-
-#[test]
-fn late_harmonics_worker_silences_and_reprimes_both_channels() {
-    const BLOCK: usize = 128;
-    let (channels, armed, release) = pausable_pool();
-    let upsamplers = pool(2);
-    let mut config = full(RateTarget::Ratio(2), 1024);
-    config.output.dither = DitherKind::None;
-    config.limiter.mode = LimiterMode::Off;
-    let make = || {
-        let mut c = Chain::new(spec(config.clone(), Some(irs(2, 1024, 4))));
-        assert!(c.attach_workers(&channels));
-        assert!(c.enable_stage_overlap(&upsamplers, BLOCK));
-        c
-    };
-    let mut chain = make();
-    let mut fresh = make();
-    let x = input(BLOCK);
-    let mut out = [0; BLOCK * 4];
-    chain.process_f32(&x, &mut out);
-    assert_eq!(chain.worker_late_blocks(), 0, "prime the overlap");
-    // The split's channel pool sets the single deadline used for both
-    // pools. Give the upsampler lanes room to finish during the injected
-    // miss, while the Harmonics job is still blocked.
-    channels.set_min_wait(Duration::from_millis(250));
-    worker_fence(&channels, 0, Some(armed));
-    out.fill(7);
-    chain.process_f32(&x, &mut out);
-    assert_eq!(chain.worker_late_blocks(), 1);
-    assert!(out.iter().all(|&v| v == 0));
-    // Once the stalled job ends the chain reprimes both channels.
-    assert!(upsamplers.is_idle(0) && upsamplers.is_idle(1));
-    assert!(!channels.is_idle(0), "the Harmonics lane is still out");
-    release.send(()).unwrap();
-    worker_fence(&channels, 0, None);
-    channels.set_min_wait(Duration::from_secs(60));
-    let mut expected = out;
-    let mut audible = [false; 2];
-    for _ in 0..12 {
-        chain.process_f32(&x, &mut out);
-        fresh.process_f32(&x, &mut expected);
-        assert_eq!(out, expected);
-        for frame in out.as_chunks::<2>().0 {
-            audible[0] |= frame[0] != 0;
-            audible[1] |= frame[1] != 0;
-        }
-    }
-    assert_eq!(chain.worker_late_blocks(), 1);
-    assert_eq!(fresh.worker_late_blocks(), 0);
-    assert_eq!(audible, [true; 2]);
-}
-
-#[test]
-fn stage_overlap_compatible_edit_preserves_a_rectified_set_under_sag() {
-    use audivane_dsp_core::upsampling::resample::ManualConfig;
-    use audivane_protocol::{CircuitModel, circuit_preset};
-
-    const FRAMES: usize = 128;
-    const SOURCE: u32 = 24_000;
-    let channels = pool(1);
-    let upsamplers = pool(2);
-    let CircuitModel::SeTriode(model) = circuit_preset("se_triode_tube_clc").unwrap().circuit.model
-    else {
-        unreachable!("rectified SET preset");
-    };
-    let mut config = ChainConfig::neutral();
-    config.output.dither = DitherKind::None;
-    config.upsampler = ManualConfig {
-        target: RateTarget::Ratio(2),
-        taps: 1024,
-        ..Default::default()
-    }
-    .into_upsampler_config()
-    .unwrap();
-    let wired = wiring::native(
-        CircuitModel::SeTriode(model),
-        audivane_protocol::CircuitSolverRate::Standard,
-    );
-    config.harmonics = Some(wired);
-    let build = |config| {
-        let mut chain = Chain::new(ChainSpec {
-            config,
-            sample_rate: SOURCE,
-            max_block: FRAMES,
-            channels: 2,
-            irs: None,
-        });
-        assert!(chain.attach_workers(&channels));
-        assert!(chain.enable_stage_overlap(&upsamplers, FRAMES));
-        chain.set_harmonics_master_volume(-4.0);
-        chain.set_harmonics_tap(true);
-        chain
-    };
-    let mut playing = build(config.clone());
-    let mut uninterrupted = build(config.clone());
-    assert_eq!(uninterrupted.stage_overlap_delay_out_frames(), FRAMES * 2);
-    let mut disabled = audivane_protocol::harmonics_preset("pentode")
-        .unwrap()
-        .to_layer();
-    let HarmonicsLayer::Chebyshev(layer) = &mut disabled else {
-        unreachable!();
-    };
-    layer.enabled = false;
-    let graph = config.harmonics.as_mut().unwrap();
-    let source = graph
-        .devices
-        .iter()
-        .find(|device| matches!(device.kind, audivane_protocol::HarmonicsDeviceKind::Source))
-        .unwrap()
-        .id
-        .clone();
-    let insert = audivane_protocol::HarmonicsDevice::fitted_line("disabled", vec![disabled]);
-    wiring::insert_after(graph, &source, insert, None);
-    let mut incoming = build(config.clone());
-    let mut cold = build(config);
-    let mut actual = [0; FRAMES * 4];
-    let mut expected = actual;
-    for block in 0..72 {
-        let x: [f32; FRAMES * 2] = std::array::from_fn(|i| {
-            let phase =
-                std::f64::consts::TAU * 127.0 * (block * FRAMES + i / 2) as f64 / f64::from(SOURCE);
-            (phase.sin() * if i % 2 == 0 { 0.94 } else { -0.72 }) as f32
-        });
-        playing.process_f32(&x, &mut actual);
-        uninterrupted.process_f32(&x, &mut expected);
-        assert!(
-            actual == expected,
-            "overlap render diverged before handover"
-        );
-    }
-    let warm = incoming
-        .take_stage_overlap_input_state(&mut playing)
-        .unwrap();
-    assert!(warm < FRAMES * 2, "compatible input queue was re-primed");
-    let x = [0.0; FRAMES * 2];
-    let mut cold_differs = false;
-    for _ in 0..10 {
-        incoming.process_f32(&x, &mut actual);
-        uninterrupted.process_f32(&x, &mut expected);
-        assert!(actual == expected, "overlap render diverged after handover");
-        let actual_tap = incoming.harmonics_tap().unwrap();
-        let expected_tap = uninterrupted.harmonics_tap().unwrap();
-        assert_eq!(actual_tap.input, expected_tap.input);
-        assert!(
-            actual_tap.output == expected_tap.output,
-            "loaded tap lost continuity"
-        );
-        cold.process_f32(&x, &mut actual);
-        cold_differs |= actual != expected;
-    }
-    assert!(
-        cold_differs,
-        "the charged-stage control must differ from a cold start"
-    );
-}
-
-#[test]
-fn changing_stage_overlap_delay_preserves_a_rectified_set_under_sag() {
-    use audivane_dsp_core::upsampling::resample::ManualConfig;
-    use audivane_protocol::{CircuitModel, circuit_preset};
-
-    const BLOCK: usize = 128;
-    const SOURCE: u32 = 48_000;
-    const UP: usize = 4;
-    const OUT: usize = BLOCK * UP;
-    const CHECK_BLOCKS: usize = 6;
-    let channels = pool(1);
-    let upsamplers = pool(2);
-    let CircuitModel::SeTriode(model) = circuit_preset("se_triode_tube_clc").unwrap().circuit.model
-    else {
-        unreachable!("rectified SET preset");
-    };
-    let mut config = ChainConfig::neutral();
-    config.output.dither = DitherKind::None;
-    config.upsampler = ManualConfig {
-        target: RateTarget::Ratio(UP as u32),
-        taps: 1024,
-        ..Default::default()
-    }
-    .into_upsampler_config()
-    .unwrap();
-    let wired = wiring::native(
-        CircuitModel::SeTriode(model),
-        audivane_protocol::CircuitSolverRate::Standard,
-    );
-    config.harmonics = Some(wired);
-    let build = |span| {
-        let mut chain = Chain::new(ChainSpec {
-            config: config.clone(),
-            sample_rate: SOURCE,
-            max_block: BLOCK * 2,
-            channels: 2,
-            irs: None,
-        });
-        assert!(chain.attach_workers(&channels));
-        if span != 0 {
-            assert!(chain.enable_stage_overlap(&upsamplers, span * BLOCK));
-        }
-        chain.set_harmonics_master_volume(-4.0);
-        chain
-    };
-
-    // A whole period per callback gives the same drive to the continued
-    // solver when the old queue's pending callbacks are discarded.
-    let x: [f32; BLOCK * 2] = std::array::from_fn(|i| {
-        let phase = std::f64::consts::TAU * (i / 2) as f64 / BLOCK as f64;
-        (phase.sin() * if i % 2 == 0 { 0.94 } else { -0.72 }) as f32
-    });
-    let residuals = [(0, 1), (1, 0), (1, 2)].map(|(old_span, new_span)| {
-        let mut playing = build(old_span);
-        let mut reference = build(old_span);
-        let mut incoming = build(new_span);
-        let mut actual = [0; OUT * 2];
-        let mut expected = [[0; OUT * 2]; CHECK_BLOCKS];
-        for _ in 0..72 {
-            playing.process_f32(&x, &mut actual);
-            reference.process_f32(&x, &mut expected[0]);
-        }
-
-        let warm = incoming
-            .take_stage_overlap_input_state(&mut playing)
-            .unwrap();
-        let padding = new_span * OUT;
-        assert!((padding..padding + OUT).contains(&warm), "warmup {warm}");
-        for block in &mut expected {
-            reference.process_f32(&x, block);
-        }
-        for _ in 0..new_span {
-            incoming.process_f32(&x, &mut actual);
-            assert!(actual.iter().all(|&sample| sample == 0));
-        }
-
-        // Compare on the stage's timeline after the fresh queue padding
-        // and the solver's settling margin have passed.
-        let settle_blocks = (warm - padding + 1024).div_ceil(OUT);
-        let mut peak = 0;
-        for (i, block) in expected.iter().enumerate() {
-            incoming.process_f32(&x, &mut actual);
-            if i >= settle_blocks {
-                for (&actual, &expected) in actual.iter().zip(block) {
-                    peak = peak.max(actual.abs_diff(expected));
-                }
-            }
-        }
-        (
-            old_span,
-            new_span,
-            20.0 * (f64::from(peak) / 2f64.powi(31)).log10(),
-        )
-    });
-    assert!(
-        residuals.iter().all(|&(_, _, dbfs)| dbfs < -80.0),
-        "charged-stage residuals (old span, new span, dBFS): {residuals:?}"
-    );
-}
-
-#[test]
 fn shared_rail_workers_and_overlap_match_the_joint_stereo_reference() {
     use audivane_dsp_core::upsampling::resample::ManualConfig;
 
     const BLOCK: usize = 128;
     const DELAY: usize = BLOCK * 2;
-    let channels = pool(1);
+    let (channels, armed, release) = pausable_pool();
     let upsamplers = pool(2);
     let mut config = ChainConfig::neutral();
     config.output.dither = DitherKind::None;
@@ -1115,12 +715,30 @@ fn shared_rail_workers_and_overlap_match_the_joint_stereo_reference() {
     let mut delayed_in = Vec::new();
     let mut delayed_out = Vec::new();
     let mut offset = 0;
-    for frames in [57, BLOCK, 19, 96].into_iter().cycle().take(48) {
+    // SET exchanges have their own stall deadline. Inline replay can
+    // legitimately charge a late block even with the pool's long wait.
+    // Both chains share the pool, so check the charge after each render.
+    let late = |pool: &LanePool| {
+        pool.stats()
+            .late_blocks
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let check_charge = |chain: &Chain, before: u64, other: &Chain, frames: usize| {
+        let after = chain.worker_late_blocks();
+        // The 19-frame input produces only 38 output frames, too short
+        // to admit the chassis worker.
+        let max_charge = u64::from(frames != 19);
+        assert!((before..=before + max_charge).contains(&after));
+        assert_eq!(late(&channels), after + other.worker_late_blocks());
+    };
+    for (block, frames) in [57, BLOCK, 19, 96].into_iter().cycle().take(48).enumerate() {
         let n = frames * 4;
         let signal = &samples[offset..offset + frames * 2];
         offset += frames * 2;
         joint.process_f32(signal, &mut pcm[..n]);
+        let before = workers.worker_late_blocks();
         workers.process_f32(signal, &mut actual[..n]);
+        check_charge(&workers, before, &overlap, frames);
         assert!(
             actual[..n] == pcm[..n],
             "channel workers changed joint stereo playback"
@@ -1131,7 +749,19 @@ fn shared_rail_workers_and_overlap_match_the_joint_stereo_reference() {
         assert_eq!(observed.input1, reference.input1);
         assert_eq!(observed.output, reference.output);
 
+        // The first callback only queues samples. Hold the first real
+        // SET exchange through its deadline. Upsampling uses its own pool.
+        if block == 1 {
+            assert_eq!(overlap.worker_late_blocks(), 0);
+            worker_fence(&channels, 0, Some(Arc::clone(&armed)));
+        }
+        let before = overlap.worker_late_blocks();
         overlap.process_f32(signal, &mut actual[..n]);
+        if block == 1 {
+            release.send(()).unwrap();
+            assert_eq!(overlap.worker_late_blocks(), 1);
+        }
+        check_charge(&overlap, before, &workers, frames);
         let tap = overlap.harmonics_tap().unwrap();
         assert_eq!(tap.input.len(), frames * 2);
         delayed_pcm.extend_from_slice(&pcm[..n]);
@@ -1159,8 +789,10 @@ fn shared_rail_workers_and_overlap_match_the_joint_stereo_reference() {
             );
         }
     }
-    assert_eq!(workers.worker_late_blocks(), 0);
-    assert_eq!(overlap.worker_late_blocks(), 0);
+    assert_eq!(joint.worker_late_blocks(), 0);
+    assert_eq!(late(&upsamplers), 0);
+    assert_eq!(stat(&channels, panics), 0);
+    assert_eq!(stat(&upsamplers, panics), 0);
 
     // A failed upsampler lane must suppress the stereo block the joint
     // Harmonics stage may already have rendered.

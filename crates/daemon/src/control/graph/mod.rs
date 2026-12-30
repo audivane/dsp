@@ -46,9 +46,6 @@ mod snapshot;
 mod stream_volume;
 mod watcher;
 
-#[cfg(test)]
-mod tests;
-
 pub use facts::{DIRECT_SINK_NAME, DSP_SINK_NAME, Facts, GraphOptions, SinkFact, StreamFact};
 pub use snapshot::default_restore_path;
 

@@ -1,0 +1,344 @@
+#!/usr/bin/env node
+// Build a reproducible, publishable browser artifact for crates/harmonics-wasm.
+//
+//   tools/build-harmonics-wasm [--allow-dirty] [--target-dir PATH]
+//
+// Builds the wasm32-unknown-unknown release through scratchpad/tools/rigpace
+// when it is present, remaps every toolchain and checkout path out of the
+// binary, strips all custom sections (including the name section), scans the
+// final bytes for private paths, writes dist/wasm/harmonics-<abi>-<shortsha>.wasm
+// and dist/wasm/manifest.json, then runs crates/harmonics-wasm/smoke.mjs
+// against the artifact. No npm dependencies.
+
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import {
+  buildRustflags,
+  brotliSize,
+  createWasmBuild,
+  makeNeedles,
+  repoRoot,
+  sha256Hex,
+  stripCustomSections,
+  toPublicRustflags,
+  writeArtifact,
+} from "./wasmBuild.mjs";
+
+const repo = repoRoot(import.meta.url);
+const crateDir = path.join(repo, "crates", "harmonics-wasm");
+const target = "wasm32-unknown-unknown";
+
+const wasm = createWasmBuild({ tool: "build-harmonics-wasm", repo });
+const { fail, runChecked } = wasm;
+
+function usage() {
+  console.log(
+    "usage: tools/build-harmonics-wasm [--allow-dirty] [--target-dir PATH]",
+  );
+}
+
+let allowDirty = false;
+let targetDir = path.join(repo, "target", "harmonics-wasm-build");
+const args = process.argv.slice(2);
+for (let i = 0; i < args.length; i++) {
+  const arg = args[i];
+  if (arg === "--allow-dirty") {
+    allowDirty = true;
+  } else if (arg === "--target-dir") {
+    if (i + 1 >= args.length) fail("--target-dir needs a path");
+    targetDir = path.resolve(args[++i]);
+  } else if (arg.startsWith("--target-dir=")) {
+    targetDir = path.resolve(arg.slice("--target-dir=".length));
+  } else if (arg === "--help" || arg === "-h") {
+    usage();
+    process.exit(0);
+  } else {
+    usage();
+    fail(`unknown argument: ${arg}`);
+  }
+}
+
+const dirty = wasm.checkDirtyTree(allowDirty);
+const commit = wasm.gitCommit();
+const shortSha = wasm.gitShortSha();
+const { rustcVv, sysroot } = wasm.rustcInfo();
+const { home, envHome, cargoHome } = wasm.homePaths();
+
+// Neutral prefixes for every build-machine path rustc could record.
+const remaps = [
+  [repo, "/src/audivane-dsp"],
+  [path.join(cargoHome, "registry"), "/cargo/registry"],
+  [path.join(cargoHome, "git"), "/cargo/git"],
+  [cargoHome, "/cargo"],
+  [sysroot, "/toolchain"],
+];
+const { rustflags, rustflagsText } = buildRustflags(fail, remaps);
+// The manifest is published with the artifact: record the flags with the
+// build-machine paths replaced by placeholders.
+const placeholders = [
+  [repo, "<checkout>"],
+  [cargoHome, "<cargo-home>"],
+  [sysroot, "<sysroot>"],
+];
+const publicRustflags = toPublicRustflags(rustflags, placeholders);
+
+mkdirSync(targetDir, { recursive: true });
+runChecked(
+  "cargo build wasm release",
+  "cargo",
+  [
+    "build",
+    "--release",
+    "--locked",
+    "--target",
+    target,
+    "--package",
+    "audivane-harmonics-wasm",
+  ],
+  {
+    CARGO_TARGET_DIR: targetDir,
+    CARGO_INCREMENTAL: "0",
+    CARGO_TERM_COLOR: "never",
+    RUSTFLAGS: rustflagsText,
+  },
+);
+
+const builtPath = path.join(
+  targetDir,
+  target,
+  "release",
+  "audivane_harmonics_wasm.wasm",
+);
+if (!existsSync(builtPath)) fail(`build did not produce ${builtPath}`);
+const rawBuilt = readFileSync(builtPath);
+
+const stripped = stripCustomSections(fail, rawBuilt);
+// Confirm the stripper left no custom sections behind.
+if (stripCustomSections(fail, stripped.bytes).custom !== 0) {
+  fail("custom sections remain after stripping");
+}
+const artifactBytes = stripped.bytes;
+
+const sha256 = sha256Hex(artifactBytes);
+if (!Number.isFinite(artifactBytes.length)) fail("invalid artifact size");
+
+// Path scan over the final bytes.
+const { needles, addNeedle, scan: scanNeedles } = makeNeedles();
+addNeedle("user home directory", home);
+if (envHome !== home) addNeedle("HOME", envHome);
+addNeedle("/home/", "/home/");
+addNeedle("/root/", "/root/");
+addNeedle(".cargo/registry", ".cargo/registry");
+addNeedle("checkout path", repo);
+const matches = scanNeedles(artifactBytes);
+if (matches.length > 0) {
+  for (const m of matches) {
+    console.error(
+      `path scan: found ${m.label} (${m.count} match(es), first at byte ${m.first})`,
+    );
+  }
+  fail("final wasm contains private paths");
+}
+
+// Read the artifact's contract by instantiating it in Node.
+const { instance } = await WebAssembly.instantiate(artifactBytes, {});
+const w = instance.exports;
+if (typeof w.harmonics_abi_version !== "function") {
+  fail("artifact does not export harmonics_abi_version");
+}
+const abi = w.harmonics_abi_version();
+if (!Number.isInteger(abi) || abi <= 0) fail(`unexpected ABI version ${abi}`);
+
+const libSource = readFileSync(path.join(crateDir, "src", "lib.rs"), "utf8");
+function parseStringArrayConst(name) {
+  const re = new RegExp(
+    `pub const ${name}: \\[&str; \\d+\\] = \\[([^\\]]*)\\];`,
+  );
+  const match = libSource.match(re);
+  if (!match) fail(`could not read ${name} from crates/harmonics-wasm/src/lib.rs`);
+  const values = [];
+  const stringRe = /"((?:[^"\\]|\\.)*)"/g;
+  for (let m; (m = stringRe.exec(match[1])) !== null; ) {
+    values.push(JSON.parse(`"${m[1]}"`));
+  }
+  if (values.length === 0) fail(`${name} is empty in lib.rs`);
+  return values;
+}
+function parseNumberArrayConst(name) {
+  const re = new RegExp(
+    `pub const ${name}: \\[u32; \\d+\\] = \\[([^\\]]*)\\];`,
+  );
+  const match = libSource.match(re);
+  if (!match) fail(`could not read ${name} from crates/harmonics-wasm/src/lib.rs`);
+  const values = match[1]
+    .split(",")
+    .map((s) => s.trim().replace(/_/g, ""))
+    .filter(Boolean)
+    .map(Number);
+  if (values.length === 0 || values.some((v) => !Number.isInteger(v) || v <= 0)) {
+    fail(`invalid ${name} in lib.rs`);
+  }
+  return values;
+}
+function parseBlockConst() {
+  const match = libSource.match(/pub const BLOCK: usize = ([0-9_]+);/);
+  if (!match) return null;
+  return Number(match[1].replace(/_/g, ""));
+}
+
+const systems = parseStringArrayConst("SYSTEMS");
+const rates = parseNumberArrayConst("RATES");
+const sourceBlock = parseBlockConst();
+
+function lastError() {
+  const len = w.harmonics_last_error_len();
+  if (len === 0) return "";
+  const ptr = w.harmonics_last_error_ptr();
+  if (ptr === 0) return "<null error pointer>";
+  return new TextDecoder().decode(
+    new Uint8Array(w.memory.buffer, ptr, len),
+  );
+}
+
+function newRenderer(system, rate, channels) {
+  const id = new TextEncoder().encode(system);
+  const scratchPtr = w.harmonics_scratch_ptr();
+  const capacity = w.harmonics_scratch_capacity();
+  if (scratchPtr === 0 || id.length > capacity) {
+    fail("scratch buffer unavailable");
+  }
+  new Uint8Array(w.memory.buffer, scratchPtr, id.length).set(id);
+  return w.harmonics_renderer_new(id.length, rate, channels);
+}
+
+// All declared systems and rates must be accepted by the artifact.
+for (const system of systems) {
+  for (const rate of rates) {
+    for (const channels of [1, 2]) {
+      const handle = newRenderer(system, rate, channels);
+      if (handle === 0) {
+        fail(`artifact refused ${system} ${rate} Hz x${channels}: ${lastError()}`);
+      }
+      const freed = w.harmonics_renderer_free(handle);
+      if (freed !== 0) {
+        fail(`free failed for ${system} ${rate} x${channels}: ${lastError()}`);
+      }
+    }
+  }
+}
+if (newRenderer("no_such_system", rates[0], 2) !== 0) {
+  fail("artifact accepted an unknown system");
+}
+if (newRenderer(systems[0], rates[0] + 1, 2) !== 0) {
+  fail("artifact accepted an unsupported sample rate");
+}
+
+const latencyFrames = {};
+for (const system of systems) {
+  latencyFrames[system] = {};
+  for (const rate of rates) {
+    const latencies = [];
+    for (const channels of [1, 2]) {
+      const handle = newRenderer(system, rate, channels);
+      if (handle === 0) {
+        fail(`artifact refused ${system} ${rate} Hz x${channels}: ${lastError()}`);
+      }
+      const latency = w.harmonics_renderer_latency_frames(handle);
+      const freed = w.harmonics_renderer_free(handle);
+      if (freed !== 0) fail(`free failed for ${system} ${rate} Hz: ${lastError()}`);
+      if (!Number.isInteger(latency) || latency < 0) {
+        fail(`invalid latency ${latency} for ${system} ${rate} Hz`);
+      }
+      latencies.push(latency);
+    }
+    if (latencies[0] !== latencies[1]) {
+      fail(
+        `${system} ${rate} Hz latency differs by channel: ` +
+          `${latencies[0]} vs ${latencies[1]}`,
+      );
+    }
+    latencyFrames[system][String(rate)] = latencies[0];
+  }
+}
+
+// Discover the accepted frame block size from the artifact's own exports.
+function acceptsFrames(frames) {
+  const handle = newRenderer(systems[0], rates[0], 1);
+  if (handle === 0) {
+    fail(`block probe construction failed: ${lastError()}`);
+  }
+  // A fresh renderer's buffer is zero-initialized and finite.
+  const status = w.harmonics_renderer_process(handle, frames);
+  const freed = w.harmonics_renderer_free(handle);
+  if (freed !== 0) fail(`block probe free failed: ${lastError()}`);
+  return status === 0;
+}
+if (!acceptsFrames(1)) fail("artifact refused a 1-frame block");
+if (acceptsFrames(0)) fail("artifact accepted a 0-frame block");
+let lo = 1;
+let hi = 2;
+while (acceptsFrames(hi)) {
+  lo = hi;
+  hi *= 2;
+  if (hi > 1 << 22) fail("block size probe did not find a limit");
+}
+while (hi - lo > 1) {
+  const mid = Math.floor((lo + hi) / 2);
+  if (acceptsFrames(mid)) lo = mid;
+  else hi = mid;
+}
+const blockSize = lo;
+if (sourceBlock !== null && blockSize !== sourceBlock) {
+  fail(`artifact block size ${blockSize} differs from BLOCK ${sourceBlock}`);
+}
+
+const outDir = path.join(repo, "dist", "wasm");
+mkdirSync(outDir, { recursive: true });
+const artifactName = `harmonics-${abi}-${shortSha}.wasm`;
+const artifactPath = path.join(outDir, artifactName);
+writeArtifact(artifactPath, artifactBytes, { chmod: true });
+
+const manifest = {
+  schema: "harmonics-wasm-v1",
+  artifact: artifactName,
+  commit,
+  dirty,
+  abi,
+  rustc: rustcVv,
+  target,
+  rustflags: publicRustflags,
+  size: artifactBytes.length,
+  sha256,
+  systems,
+  rates,
+  block_size: blockSize,
+  latency_frames: latencyFrames,
+};
+const manifestText = `${JSON.stringify(manifest, null, 2)}\n`;
+const manifestBytes = Buffer.from(manifestText);
+for (const needle of needles) {
+  if (manifestBytes.includes(needle.bytes ?? Buffer.from(needle.text ?? ""))) {
+    fail(`manifest contains a private path (${needle.label})`);
+  }
+}
+const manifestPath = path.join(outDir, "manifest.json");
+writeArtifact(manifestPath, manifestText);
+
+console.log(`artifact ${path.relative(repo, artifactPath)}`);
+console.log(
+  `stripped ${stripped.custom} custom section(s) (built-in wasm section stripper)`,
+);
+console.log(
+  `path scan clean (${needles.length} patterns: ${needles.map((n) => n.label).join(", ")})`,
+);
+const brotliBytes = brotliSize(artifactBytes);
+console.log(
+  `size ${artifactBytes.length} bytes raw, ${brotliBytes} bytes brotli (q11), sha256 ${sha256}`,
+);
+console.log(`manifest ${path.relative(repo, manifestPath)} (dirty ${dirty})`);
+
+runChecked("smoke.mjs", process.execPath, [
+  path.join(crateDir, "smoke.mjs"),
+  artifactPath,
+]);
+console.log("build-harmonics-wasm: ok");

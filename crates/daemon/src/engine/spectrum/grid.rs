@@ -40,6 +40,10 @@ pub(super) const RING_FRAMES: usize = 16_384;
 /// starts a new epoch, so audio is never joined across a gap.
 pub(super) const POST_RING_FRAMES: usize =
     RING_FRAMES * (audivane_protocol::MAX_OUTPUT_RATE as usize / 384_000);
+/// Ring capacity of the tuning scan's source tap, at the graph rate: four
+/// of the largest pulls (a varispeed call at the largest quantum), 171 ms
+/// at 768 kHz.
+pub(super) const SOURCE_RING_FRAMES: usize = 4 * crate::engine::tee::MAX_BLOCK_FRAMES;
 /// Frames the analyser takes from a ring per tick (10 ms): 65,536 frames,
 /// twice the highest output rate's 30,720 per tick.
 pub(super) const READ_FRAMES: usize = RING_FRAMES * 4;

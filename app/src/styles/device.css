@@ -1,5 +1,5 @@
 /* Wide windows: the Device page's panels in two columns; sliders on the stage pages grow with the window. */
-.dev-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 760px), 1fr)); gap: 12px; align-items: start; }
+.dev-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 680px), 1fr)); gap: 12px; align-items: start; }
 .dev-cols > .panel, .dev-col > .panel { margin: 0; }
 .dev-col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 @media (min-width: 1600px) {
@@ -11,3 +11,11 @@
 .dev-adv .notice { overflow-wrap: anywhere; }
 .dev-adv .ups-adv-toggle .hint { color: var(--faint); font-size: 12px; font-weight: 400; }
 .dev-buffer-note { margin: 4px 0 0; }
+/* Device in the compact layout: Tray and Window fold (views/device/FoldPanel.tsx). */
+.dev-fold-toggle {
+  display: inline-flex; align-items: center; gap: 6px; width: 100%; min-height: 32px; margin: -6px 0; padding: 0 4px 0 0;
+  border: 0; border-radius: 6px; background: transparent; color: var(--fg); font: inherit; text-align: left;
+}
+.dev-fold-toggle:hover { background: var(--panel-2); }
+.dev-fold-toggle .chev { color: var(--muted); }
+.dev-fold-body { display: flex; flex-direction: column; gap: 12px; }

@@ -1,3 +1,4 @@
+import { liveStages } from "../../lib/ab/liveStages";
 import { useState } from "react";
 import type { DeviceInfo } from "../../api/types";
 import { store, useApp } from "../../store/store";
@@ -5,7 +6,9 @@ import { deviceLabel, nameOf } from "../../lib/device/devices";
 import { ValueSlider } from "../../components/ValueSlider";
 import { Close, Plus, Power, Trash } from "../../components/Icons";
 import { OutputPairPicker } from "./OutputPairPicker";
+import { Hint } from "../../components/Hint";
 import { adviceBelowUsage } from "./followerAdvice";
+import { followerRateLimit, windowsEngine, windowsFollowerFailure } from "../../lib/device/windowsEngine";
 import { followerPending, followerScopeChip, mainScopeLine, type ScopeContext } from "./followerScope";
 import {
   FOLLOWER_MIN_DB,
@@ -52,11 +55,14 @@ function ErrorLine({ text, onClose }: { text: string; onClose: () => void }) {
   );
 }
 
-function FollowerCard({ row, devices, epoch, scope }: { row: FollowerRow; devices: readonly DeviceInfo[]; epoch: number; scope: ScopeContext }) {
+function FollowerCard({ row, devices, epoch, scope, win }: { row: FollowerRow; devices: readonly DeviceInfo[]; epoch: number; scope: ScopeContext; win: boolean }) {
   const st = store();
   const f = row.config;
   const error = useApp((s) => s.followerErrors[f.device]);
   const mainLatency = useApp((s) => s.status?.latency_ms ?? null);
+  const graphRate = useApp((s) =>
+    s.status?.state === "playing" && s.status.dsp_enabled && s.status.active_sink === "dsp" ? s.status.graph_rate : undefined,
+  );
   const chip = followerScopeChip(row, scope);
   const pending = followerPending(row);
   const detail = followerDetail(row.status, mainLatency);
@@ -76,6 +82,9 @@ function FollowerCard({ row, devices, epoch, scope }: { row: FollowerRow; device
   const confirm = useApp((s) => s.followerConfirm[f.device] ?? null);
   const fresh = st.followerIsFresh(f.device);
   const freshNote = fresh && !row.parked ? freshFollowerNote(f) : null;
+  // Windows: no rate chips to grey, so each card says what it cannot follow and why it stopped.
+  const rateLimit = win && !row.parked ? followerRateLimit(row.status, graphRate) : null;
+  const failure = win && !row.parked ? windowsFollowerFailure(row.status) : null;
   return (
     <li className={"follower-card" + (f.enabled ? "" : " off")} aria-label={name}>
       <div className="follower-head">
@@ -84,7 +93,13 @@ function FollowerCard({ row, devices, epoch, scope }: { row: FollowerRow; device
           aria-pressed={f.enabled}
           aria-label={`Play on ${name}`}
           disabled={row.parked}
-          title={row.parked ? chip.title : f.enabled ? "Mute this device. It keeps its device and stays in sync, so turning it back on is instant." : "Play on this device again"}
+          title={
+            row.parked
+              ? chip.title
+              : f.enabled
+                ? `Mute this device. It keeps its device and stays in sync, so turning it back on is instant.${win ? " Other apps cannot use it meanwhile." : ""}`
+                : "Play on this device again"
+          }
           onClick={() => (f.enabled ? st.editFollower(f.device, { enabled: false }, "commit", id) : st.enableFollower(f.device, id))}
         >
           <Power />
@@ -99,18 +114,18 @@ function FollowerCard({ row, devices, epoch, scope }: { row: FollowerRow; device
         </div>
         <span className="follower-state">
           {pending && <span className="follower-pending">{pending}</span>}
-          <span className={`follower-chip ${chip.tone}`} title={chip.title} role="status">
+          <Hint className={`follower-chip ${chip.tone}`} text={chip.title} role="status" name={`About ${chip.text}`}>
             {chip.text}
-          </span>
+          </Hint>
         </span>
         <button className="icon-btn" aria-label={`Remove ${name}`} title="Remove this device and its saved settings" onClick={() => st.removeFollower(f.device, id)}>
           <Trash />
         </button>
       </div>
       {!row.parked && <div className="follower-ctl" key={epoch}>
-        <label className="k" htmlFor={`trim-${f.device}`} title={TRIM_TITLE}>
+        <Hint as="label" className="k" htmlFor={`trim-${f.device}`} text={TRIM_TITLE} name="About Delay">
           Delay
-        </label>
+        </Hint>
         <ValueSlider
           id={`trim-${f.device}`}
           label={`Delay of ${name}`}
@@ -123,9 +138,9 @@ function FollowerCard({ row, devices, epoch, scope }: { row: FollowerRow; device
           onChange={(v, mode) => st.editFollower(f.device, { trim_ms: v }, mode, id)}
           onEnd={() => st.endFollowerDrag(f.device)}
         />
-        <label className="k" htmlFor={`vol-${f.device}`} title={volumeTitle}>
+        <Hint as="label" className="k" htmlFor={`vol-${f.device}`} text={volumeTitle} name="About Volume">
           Volume
-        </label>
+        </Hint>
         <ValueSlider
           id={`vol-${f.device}`}
           label={`Volume of ${name}`}
@@ -197,11 +212,13 @@ function FollowerCard({ row, devices, epoch, scope }: { row: FollowerRow; device
           </button>
         </div>
       )}
+      {rateLimit && <p className="follower-note" role="status">{rateLimit}</p>}
+      {failure && <p className="follower-note" role="status">{failure}</p>}
       {!row.parked && ampNote && <p className="follower-note">{ampNote}</p>}
       {!row.parked && own && (
-        <div className="follower-own" title="This device plays its own chain: the main chain with changes of its own (set with avdsp ctl follower DEVICE --chain-patch). It follows every other edit of the main chain.">
+        <Hint as="div" className="follower-own" text="This device uses its own settings for some stages. It follows all other changes to the main chain.">
           {own}
-        </div>
+        </Hint>
       )}
       {error && <ErrorLine text={error} onClose={() => st.clearFollowerError(f.device)} />}
     </li>
@@ -221,6 +238,7 @@ export function FollowersPanel({ advice, showLimit }: { advice?: number; showLim
   const mainMuted = useApp((s) => s.status?.volume?.muted ?? null);
   const activeSink = useApp((s) => s.status?.active_sink);
   const dspEnabled = useApp((s) => s.status?.dsp_enabled);
+  const win = useApp((s) => windowsEngine(s.status));
   const [pick, setPick] = useState("");
   if (!cfg) return null;
   const known = cfg.outputs !== undefined;
@@ -231,7 +249,10 @@ export function FollowersPanel({ advice, showLimit }: { advice?: number; showLim
   const parked = followers.length - live;
   const rows = followerRows(followers, outputs?.followers, drafts, limit);
   const candidates = followerCandidates(devices, cfg.device, followers, limit);
-  const blocked = addBlockedReason(candidates, followers, limit);
+  const stages = liveStages(cfg);
+  const blocked = stages.codec || stages.speaker
+    ? "Turn off Codec and virtual speakers on both sides before adding followers."
+    : addBlockedReason(candidates, followers, limit);
   const chosen = candidates.some((d) => d.id === pick) ? pick : (candidates[0]?.id ?? "");
   const capNote = speedCapNote(live, cfg.varispeed.enabled);
   const alignment = live ? outputs?.alignment_ms ?? 0 : 0;
@@ -241,13 +262,15 @@ export function FollowersPanel({ advice, showLimit }: { advice?: number; showLim
   return (
     <div className="panel followers" aria-labelledby="followers-title">
       <div className="followers-head">
-        <h2
+        <Hint
+          as="h2"
           id="followers-title"
-          title="Play the same music on other DACs at the same time, in sync with the main device. Each one runs its own copy of the processing, so it costs CPU per device."
+          text="Play the same music on other DACs at the same time, in sync with the main device. Each one runs its own copy of the processing, so it costs CPU per device."
+          name="About Also play on"
         >
           Also play on
-        </h2>
-        {known && <span className="tag">{live} of {limit} in use{parked > 0 && ` · ${parked} parked`}</span>}
+        </Hint>
+        {known && <span className="tag">{live} of {limit} in use{parked > 0 && ` / ${parked} parked`}</span>}
         {alignment > 0 && (
           <span className="hint" title="The main device waits this long so the other devices have their audio in time. It grows when one needs more and stays until they are removed.">
             Main device delayed {alignment.toFixed(0)} ms to line them up
@@ -265,14 +288,14 @@ export function FollowersPanel({ advice, showLimit }: { advice?: number; showLim
             </p>
           )}
           {reach && (
-            <p className={"followers-scope" + (mainMuted ? " muted" : "")} role="status" title={reach.title}>
+            <Hint as="div" className={"followers-scope" + (mainMuted ? " muted" : "")} role="status" text={reach.title}>
               {reach.text}
-            </p>
+            </Hint>
           )}
           {rows.length > 0 && (
             <ul className="follower-list">
               {rows.map((r) => (
-                <FollowerCard key={followerKey(r.config)} row={r} devices={devices} epoch={epoch} scope={scope} />
+                <FollowerCard key={followerKey(r.config)} row={r} devices={devices} epoch={epoch} scope={scope} win={win} />
               ))}
             </ul>
           )}
@@ -282,7 +305,7 @@ export function FollowersPanel({ advice, showLimit }: { advice?: number; showLim
                 {candidates.length === 0 && <option value="">No device to add</option>}
                 {candidates.map((d) => (
                   <option key={d.id} value={d.id}>
-                    {deviceLabel(d)}
+                    {deviceLabel(d, devices)}
                     {d.hdmi ? " (HDMI)" : d.loopback ? " (loopback)" : ""}
                   </option>
                 ))}
@@ -306,6 +329,11 @@ export function FollowersPanel({ advice, showLimit }: { advice?: number; showLim
             </div>
           )}
           {addError && <ErrorLine text={addError} onClose={() => st.clearFollowerError("")} />}
+          {win && (
+            <p className="followers-note">
+              Audivane keeps active DACs in sync even while muted. To use a DAC in another app, remove it here or release the DACs.
+            </p>
+          )}
           {live > 0 && (
             <p className="followers-note">
               Each device in use has its own processing. The Direct path and DSP off play on the main device only. A/B compare stays on the main device.

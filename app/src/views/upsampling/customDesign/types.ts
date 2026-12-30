@@ -20,4 +20,8 @@ export interface CustomProps {
   readoutRate: number;
   /** Advanced is open: its errors show there, not in the general list. */
   advancedOpen: boolean;
+  /** The design that plays now (the draft is compared with it). */
+  applied?: FilterDesign | null;
+  /** The preview's refusal of the shown draft, as the engine worded it. */
+  previewError?: string | null;
 }

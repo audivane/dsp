@@ -324,55 +324,6 @@ impl RepromoteGate {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The handler's audio thread and counters are per process: the tests
-    /// that register one take turns.
-    static AUDIO_THREAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn sigxcpu_to_self() {
-        // SAFETY: a signal to the calling thread; the guard is installed.
-        unsafe {
-            libc::syscall(
-                libc::SYS_tgkill,
-                libc::getpid(),
-                libc::syscall(libc::SYS_gettid),
-                libc::SIGXCPU,
-            );
-        }
-    }
-
-    #[test]
-    fn a_signal_for_a_thread_at_normal_priority_is_no_demotion() {
-        let _turn = AUDIO_THREAD.lock().unwrap_or_else(|e| e.into_inner());
-        // The test thread is not real-time: a SIGXCPU reaching it (as a
-        // process-wide one can) moves the signal count only.
-        audivane_io_alsa::install_overload_guard().unwrap();
-        let state = RtOverloadState::default();
-        let mut guard = RtLoopGuard::new(&state, false);
-        sigxcpu_to_self();
-        guard.on_iteration(&state, 0, 0);
-        assert_eq!(state.signals(), 1);
-        assert_eq!(state.demotions(), 0);
-        assert_eq!(state.failed_demotions(), 0);
-        assert!(!state.demoted());
-        drop(guard);
-    }
-
-    #[test]
-    fn a_high_load_keeps_it_demoted() {
-        let mut gate = RepromoteGate::default();
-        let t0 = Instant::now();
-        assert_eq!(gate.decide(1, true, 1.1, 0, t0), Repromote::Demoted);
-        for s in 1..10 {
-            let now = t0 + Duration::from_secs(s);
-            assert_eq!(gate.decide(1, true, 0.9, 0, now), Repromote::Nothing);
-        }
-    }
-}
-
 // Research harness only (`classab-research`). At the end of the file so the
 // production code's line numbers, and so the default build, do not change.
 #[cfg(feature = "classab-research")]

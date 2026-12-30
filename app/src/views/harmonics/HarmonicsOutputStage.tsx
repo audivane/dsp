@@ -1,6 +1,7 @@
 // The Harmonics page's output stage: the amp's output network into its load
 // (editor card after the layers), its readout plots, and an explainer.
 
+import { baselineGains } from "./analysisBaseline";
 import { useId, useRef, useState } from "react";
 import type { HarmonicsReadoutPoint, LoadRef, OutputStage, OutputStageReadout } from "../../api/types";
 import { ValueSlider } from "../../components/ValueSlider";
@@ -25,8 +26,9 @@ import {
   stageFromPreset,
   validateOutputStage,
 } from "../../lib/harmonics/outputStage";
-import { errorText, store } from "../../store/store";
-import { Chart, type Axis } from "./HarmonicsExplain";
+import { errorText } from "../../store/shared";
+import { store } from "../../store/store";
+import { Chart, type Axis } from "./ResponseChart";
 import { HarmonicsNumber } from "./HarmonicsNumber";
 
 const fmtHz = (f: number) => (f >= 1000 ? `${fmtFreq(f).slice(0, -1)} kHz` : `${fmtFreq(f)} Hz`);
@@ -356,36 +358,29 @@ function CurveName({ id, value, disabled, onCommit }: { id: string; value: strin
   );
 }
 
-/** The explainer under the output stage's editor, collapsed by default. */
-export function OutputStageExplain() {
-  return (
-    <details className="harm-explain">
-      <summary>What the output stage does</summary>
-      <p className="stage-note">A tube amp's output impedance (a few ohms) and the speaker's impedance form a divider, so the response follows the impedance curve: a little more bass at the woofer's resonance, a shifted top end. The output transformer adds a bass corner and a treble resonance. A solid-state amp barely changes anything.</p>
-      <p className="stage-note">The built-in loads are typical curves. Import your own speaker's impedance curve (REW, ZMA or CSV) to make it exact.</p>
-    </details>
-  );
-}
-
-// ---------------------------------------------------------------- readouts
-
 const F_TICKS = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
 const freqAxis: Axis = { min: 20, max: 20000, ticks: F_TICKS, log: true, fmt: (v) => (v >= 1000 ? `${v / 1000}k` : String(v)) };
 
 /** Fundamental gain through the loaded circuit at the selected sweep level. */
-export function StageGainResponse({ load, points, level, height }: { load?: string; points: HarmonicsReadoutPoint[]; level: number; height: number }) {
+export function StageGainResponse({ load, points, level, height, baseline }: { load?: string; baseline?: HarmonicsReadoutPoint[]; points: HarmonicsReadoutPoint[]; level: number; height: number }) {
   const tones = points.filter((p) => p.input_dbfs === level);
+  const failed = tones.find(p => p.failure);
+  if (failed) return <p className="stage-note warn-t">Response unavailable at {fmtHz(failed.freq_hz)} / {failed.failure}</p>;
   if (tones.length < 2) return null;
   const freqs = tones.map((p) => p.freq_hz);
   const gain = tones.map((p) => p.gain_db);
   const dbfs = `${fmtDb(level, 0, false)} dBFS`;
-  const range = responseRange([gain], freqs);
+  const reference = baselineGains(tones, baseline);
+  const range = responseRange(reference ? [gain, reference] : [gain], freqs);
   return <Chart
     label={`Gain${load ? ` into ${load}` : ""} at ${dbfs}`}
     x={freqAxis}
     y={{ ...range, fmt: (v) => `${v} dB` }}
     height={height}
-    series={[{ xs: freqs, ys: gain, colour: "var(--accent)" }]}
+    series={[
+      { xs: freqs, ys: gain, colour: "var(--accent)", label: reference ? "Current" : undefined },
+      ...(reference ? [{ xs: freqs, ys: reference, colour: "var(--warn)", dash: true, label: "Baseline" }] : []),
+    ]}
   />;
 }
 
@@ -483,7 +478,7 @@ export function OutputStageReadouts({ r, rate }: { r: OutputStageReadout; rate: 
         </div>
       </div>
       <p className="stage-note" title={`The realised filter has ${r.poles} poles. Its fit to the circuit over 20 Hz to 20 kHz: within ${fmtDb(r.fit_error_db, 2, false)} dB and ${r.fit_error_deg.toFixed(1)}°${r.phase_reference === "minimum_phase" ? " (phase against the minimum-phase version of the circuit's response: the circuit's own phase near the top of the band needs a large ultrasonic peak)" : ""}. Worst-case gain on any signal: ${fmtDb(r.peak_gain_db, 1)} dB.`}>
-        {parts.join(" · ")}.
+        {parts.join(" / ")}.
         {r.fit_error_db > 0.1 && ` Within ${fmtDb(r.fit_error_db, 1, false)} dB of the circuit near 20 kHz at this rate.`}
       </p>
     </div>

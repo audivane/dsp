@@ -6,7 +6,7 @@ use crate::harmonics::output_stage::OutputFilter;
 use audivane_protocol::{ChebyshevLayer, output_stage::OutputStage};
 use std::{f64::consts::TAU, sync::Arc};
 
-const FLUSH: f64 = 7.888_609_052_210_118e-31;
+const FLUSH: f64 = crate::FLUSH_BELOW_2_POW_MINUS_100;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PrimaryState {

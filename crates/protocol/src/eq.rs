@@ -2,8 +2,6 @@
 
 use super::*;
 
-// ---------------------------------------------------------------- EQ
-
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "snake_case")]

@@ -1,12 +1,13 @@
 import type {
-  CircuitModel, HarmonicsChannelSpan, HarmonicsConfig, HarmonicsDevice, HarmonicsEdge,
+  HarmonicsChannelSpan, HarmonicsConfig, HarmonicsDevice, HarmonicsEdge,
   HarmonicsInputJack, HarmonicsLayer, HarmonicsOutputJack, HarmonicsOutputNetwork, HarmonicsSectionTransfer,
   HarmonicsVolumePosition, LoadRef, OutputStage,
 } from "../../api/generated";
+import type { StockCircuitModel } from "./harmonicsCircuitAssembly";
 import { DEFAULT_LOAD, loadName } from "./outputStage";
 
 type DeviceIdentity = { id?: string; incomingOhm?: number };
-export type Amplifier = Pick<Extract<HarmonicsDevice, { kind: "amplifier" }>, "kind" | "preset" | "trim_db" | "input_gain_db" | "pot" | "active_model" | "circuit" | "approximation"> &
+export type Amplifier = Pick<Extract<HarmonicsDevice, { kind: "amplifier" }>, "kind" | "preset" | "import_revision" | "trim_db" | "input_gain_db" | "pot" | "active_model" | "circuit" | "approximation"> &
   DeviceIdentity & { input: Omit<HarmonicsInputJack, "impedance"> & { impedance_ohm: number }; output: HarmonicsOutputJack };
 
 export function amplifierInputImpedance(device: Amplifier): number {
@@ -190,7 +191,8 @@ export function blankHarmonics(enabled: boolean): HarmonicsConfig {
   return configFromPath(blankPath(enabled));
 }
 
-export function circuitLevel(model: CircuitModel): "line" | "speaker" {
+/** A stock circuit's output level. A custom circuit's is its output jack's. */
+export function circuitLevel(model: StockCircuitModel): "line" | "speaker" {
   return model.kind === "line_stage" && model.load.kind === "resistor" ? "line" : "speaker";
 }
 
@@ -214,6 +216,14 @@ export function fittedDevice(level: "line" | "speaker", layer: HarmonicsLayer): 
 export function playingInputGainDb(device: Amplifier): number {
   const own = device.active_model === "approximation" ? device.approximation?.input_gain_db : undefined;
   return own ?? device.input_gain_db ?? 0;
+}
+
+export function withPlayingInputGainDb<T extends Amplifier | Extract<HarmonicsDevice, { kind: "amplifier" }>>(device: T, db: number): T {
+  if (!Number.isFinite(db) || db < -60 || db > 40 || isRecording(device)) return device;
+  if (device.active_model === "approximation" && device.approximation?.input_gain_db != null) {
+    return { ...device, approximation: { ...device.approximation, input_gain_db: db } };
+  }
+  return { ...device, input_gain_db: db };
 }
 
 export function newLoadBox(): LoadBox {
@@ -248,6 +258,9 @@ export function canCouple(devices: readonly PathDevice[], from: number, knob?: n
   const power = devices[from + 1];
   if (line?.kind !== "amplifier" || power?.kind !== "amplifier" || knob === from + 1 || power.incomingOhm) return false;
   if (line.active_model !== "circuit" || power.active_model !== "circuit") return false;
+  // Match Path::split_before. A loaded pot and a gain stage both split the
+  // solver, even when their dB values sum to zero.
+  if ((power.trim_db ?? 0) !== 0 || playingInputGainDb(power) !== 0) return false;
   const a = line.circuit?.model;
   const b = power.circuit?.model;
   if (a?.kind !== "line_stage" || a.follower || a.supply.kind !== "regulated" || a.load.kind !== "resistor") return false;
@@ -309,19 +322,19 @@ export function wiringProblem(devices: readonly PathDevice[], knob?: number): st
     } else {
       if (level !== "line") return "Insert a load box with a pad before connecting a power output to a line input.";
       if (device.active_model === "circuit" && !device.circuit) return "Build the circuit before selecting it.";
-      if (device.active_model === "approximation" && !device.approximation) return "Add a curve component to the approximation.";
-      if (device.circuit && circuitLevel(device.circuit.model) !== device.output.level) return "The circuit and output jack must have the same level.";
+      if (device.active_model === "approximation" && !device.approximation) return "Add a curve component to the parametric model.";
+      if (device.circuit && device.circuit.model.kind !== "custom" && circuitLevel(device.circuit.model) !== device.output.level) return "The circuit and output jack must have the same level.";
       if (device.approximation?.layers.some((layer) => layer.kind === "flux" && layer.follow_output) && !device.approximation.output_network) {
         return "A linked transformer core needs an output network.";
       }
       if (device.approximation && (device.output.level === "speaker") !== !!device.approximation.output_network) {
-        return device.output.level === "speaker" ? "A power approximation requires one output network." : "A line approximation uses the next jack as its load.";
+        return device.output.level === "speaker" ? "A parametric power stage requires one output network." : "A parametric line stage uses the next jack as its load.";
       }
     }
     if (device.incomingOhm && level !== "line") return "Series resistance is available on line-level connections.";
     if (canCouple(devices, index - 1, knob)) {
       const previous = devices[index - 1] as Amplifier;
-      if (previous.circuit?.solver_rate !== (device as Amplifier).circuit?.solver_rate) {
+      if ((previous.circuit?.solver_rate ?? "standard") !== ((device as Amplifier).circuit?.solver_rate ?? "standard")) {
         return "Coupled circuits need the same solver rate. Choose the second one's pot as the volume to set their rates separately.";
       }
     }

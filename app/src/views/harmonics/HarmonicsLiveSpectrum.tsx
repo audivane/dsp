@@ -1,6 +1,6 @@
 import { useMemo, type ReactNode } from "react";
 import type { HarmonicsLive } from "../../api/types";
-import { RangePresets } from "../../components/RangePresets";
+import { GraphMenu, RangeSelect } from "../eq/EqNarrow";
 import { Seg } from "../../components/Seg";
 import { fmtDb } from "../../lib/format";
 import { X_PRESETS, Y_PRESETS, xPresetSpan, type XPreset, type YPreset } from "../../lib/plot/graphPrefs";
@@ -201,16 +201,27 @@ export function LiveSpectrum({ frame, g: s, height, resize, head }: { frame: Har
         <span className="k harm-graph-title" title="Band power of the stage input (grey) and the quiet-reference residual (blue). The residual removes the stage's small-signal gain and phase response. 0 dBFS is a full-scale sine. dBr puts the music's level at 0.">
           Live spectrum
         </span>
-        <Seg<SpecUnit>
-          label="Spectrum level unit"
-          value={unit}
-          onChange={setUnit}
-          options={[
-            ["dbfs", "dBFS", "Levels against full scale"],
-            ["dbr", "dBr", "Levels against the music's current level (0 dBr)"],
-          ]}
-        />
-        <SmoothingSelect value={smoothing} onChange={setSmoothing} finest={f.bins_per_octave} />
+        <div className="spectrum-options">
+          <RangeSelect value={xOn ?? null} onChange={pickX} />
+          <GraphMenu summary={unit === "dbr" ? "dBr" : "dBFS"}>
+            <Seg<SpecUnit>
+              label="Spectrum level unit"
+              value={unit}
+              onChange={setUnit}
+              options={[
+                ["dbfs", "dBFS", "Levels against full scale"],
+                ["dbr", "dBr", "Levels against the music's current level (0 dBr)"],
+              ]}
+            />
+            <SmoothingSelect value={smoothing} onChange={setSmoothing} finest={f.bins_per_octave} />
+            <label className="eq-range-select">
+              <select aria-label="Level range" value={yOn ?? ""} onChange={e => pickY(e.target.value as YPreset)}>
+                {!yOn && <option value="" disabled>Custom</option>}
+                {Y_PRESETS.map(p => <option key={p} value={p}>{p === "fit" ? "Fit" : yName(-Number(p))}</option>)}
+              </select>
+            </label>
+          </GraphMenu>
+        </div>
         <button
           type="button"
           className="btn small"
@@ -225,17 +236,6 @@ export function LiveSpectrum({ frame, g: s, height, resize, head }: { frame: Har
         </button>
         <div className="spacer" />
         {head}
-      </div>
-      <div className="row harm-graph-controls">
-        <span className="k">Range</span>
-        <RangePresets
-          x={xOn ?? null}
-          onX={pickX}
-          y={yOn ?? null}
-          onY={pickY}
-          yTitle={(p) => (p === "fit" ? `${yName(yTop(unit))} down to just under the quietest trace now (picking it again fits again)` : `${yName(yTop(unit))} down to ${yName(-Number(p))}`)}
-          xTitle={{ nyquist: "Up to half the output rate, including the residual above the audio band" }}
-        />
       </div>
       <ZoomPlot
         ariaLabel="Spectrum of the music playing and the harmonics stage's nonlinear residual"
@@ -267,7 +267,7 @@ export function LiveSpectrum({ frame, g: s, height, resize, head }: { frame: Har
           <i style={{ background: "var(--accent)" }} />
           nonlinear residual{!residual.length && " unavailable"}
         </span>
-        <span className="hint">{hold ? "peak hold" : cleared ? "nothing playing" : `${Math.round(f.window_ms)} ms window, every ${Math.round(f.interval_ms)} ms`}</span>
+        <span className="hint">{hold ? "peak hold" : cleared ? "nothing playing" : ""}</span>
       </div>
     </div>
   );

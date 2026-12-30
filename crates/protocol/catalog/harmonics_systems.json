@@ -220,7 +220,7 @@
   },
   {
     "id": "class_ab_ss_amp",
-    "name": "Class AB solid-state power amp",
+    "name": "Reference Class AB power amp",
     "gear": "A differential input, Miller-compensated voltage amplifier and complementary emitter followers on a split transformer supply.",
     "sound": "Global feedback keeps low-level distortion low. Bias, load and supply sag shape the response near crossover and clipping.",
     "config": {
@@ -276,6 +276,7 @@
             "solver_rate": "auto",
             "model": {
               "kind": "ss_feedback",
+              "front_end": "reference",
               "input_cap_uf": 10,
               "input_bias_ohm": 10000,
               "input_emitter_ohm": 100,
@@ -325,7 +326,7 @@
                 "Overdrive range at 1 kHz: H2 off by 2.07 dB at +1.74 dBFS. Some levels were silent or did not settle."
               ],
               "load_name": "Ported two-way bookshelf, 8 Ω",
-              "source_hash": "v3-6ed1aa2a2d1ba99e",
+              "source_hash": "v3-027430e583f8bf24",
               "source_ohm": 0.008012356497694275
             },
             "input_high_pass": {
@@ -453,6 +454,234 @@
             ],
             "output_network": {
               "low_hz": 2.8475673049458994,
+              "nominal_ohm": 8.572220482126166
+            }
+          }
+        },
+        {
+          "id": "load",
+          "channels": {
+            "first": 0,
+            "count": 2
+          },
+          "inputs": [
+            {
+              "id": "in",
+              "level": "speaker",
+              "impedance": {
+                "kind": "archetype",
+                "id": "ported_2way_8"
+              },
+              "nominal_peak_v": 36.8365
+            }
+          ],
+          "outputs": [],
+          "kind": "load",
+          "sections": [
+            {
+              "input": "in",
+              "transfer": {
+                "kind": "flat"
+              }
+            }
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from": {
+            "device": "source",
+            "jack": "out"
+          },
+          "to": {
+            "device": "power",
+            "jack": "in"
+          }
+        },
+        {
+          "from": {
+            "device": "power",
+            "jack": "out"
+          },
+          "to": {
+            "device": "load",
+            "jack": "in"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "vintage_class_ab_ss_amp",
+    "name": "Vintage Class AB power amp",
+    "gear": "Classic Lin differential input with a 310 Ω collector load driving the voltage amplifier directly, followed by complementary emitter followers.",
+    "sound": "Global feedback keeps low-level distortion low. Bias, load and supply sag shape the response near crossover and clipping.",
+    "config": {
+      "enabled": true,
+      "dc_block": true,
+      "devices": [
+        {
+          "id": "source",
+          "channels": {
+            "first": 0,
+            "count": 2
+          },
+          "inputs": [],
+          "outputs": [
+            {
+              "id": "out",
+              "level": "line",
+              "impedance_ohm": 47,
+              "nominal_peak_v": 2.8284271247461903
+            }
+          ],
+          "kind": "source"
+        },
+        {
+          "id": "power",
+          "channels": {
+            "first": 0,
+            "count": 2
+          },
+          "inputs": [
+            {
+              "id": "in",
+              "level": "line",
+              "impedance": {
+                "kind": "resistor",
+                "ohm": 10000
+              },
+              "nominal_peak_v": 1.5
+            }
+          ],
+          "outputs": [
+            {
+              "id": "out",
+              "level": "speaker",
+              "impedance_ohm": 0.008,
+              "nominal_peak_v": 28.284271247461902
+            }
+          ],
+          "kind": "amplifier",
+          "active_model": "circuit",
+          "input_gain_db": -3.13,
+          "circuit": {
+            "solver_rate": "auto",
+            "model": {
+              "kind": "ss_feedback",
+              "front_end": "vintage",
+              "input_cap_uf": 10,
+              "input_bias_ohm": 10000,
+              "input_emitter_ohm": 100,
+              "tail_ma": 4,
+              "vas_ma": 6,
+              "miller_pf": 100,
+              "bias_trim_ohm": 121,
+              "emitter_ohm": 0.22,
+              "driver_base_ohm": 100,
+              "driver_bridge_ohm": 220,
+              "driver_speedup_uf": 1,
+              "bias_top_ohm": 1000,
+              "bias_bottom_ohm": 220,
+              "bias_compensation_ohm": 16,
+              "bias_bypass_uf": 47,
+              "feedback_ohm": 10000,
+              "feedback_ground_ohm": 560,
+              "feedback_cap_uf": 220,
+              "zobel_ohm": 10,
+              "zobel_nf": 100,
+              "output_coil_uh": 0.7,
+              "coil_damping_ohm": 10,
+              "supply": {
+                "secondary_rms_v": 27,
+                "mains_hz": 50,
+                "winding_ohm": 0.12,
+                "reservoir_mf": 15,
+                "diode_v": 0.8,
+                "diode_ohm": 0.03
+              }
+            }
+          },
+          "approximation": {
+            "circuit_fit": {
+              "accuracy": {
+                "settled": true
+              },
+              "across_volume_clean": true,
+              "across_volume_overdrive": false,
+              "circuit_name": "class AB feedback amp",
+              "core_note": "No nonlinear output transformer to fit.",
+              "gain": 0.9959855221139045,
+              "limitations": [
+                "Signed H2 to H5 miss by up to 27.2 dB and 179° across frequency at -12 to 0 dBFS. Over target at 1 kHz: 0 dBFS H3 2.46 dB and 26.7°. One curve and shared shelves simplify bias-dependent crossover, frequency-dependent loop feedback and rail limiting.",
+                "7 grid points reached the settling cap with drifting phasors. The residual statistics exclude these points.",
+                "THD misses by up to 22.8 dB, with up to 9.4 dB error in the change between levels.",
+                "The measured average rail step is matched by one envelope. The circuit also has ripple and independent supply states.",
+                "Overdrive range at 1 kHz: fundamental within 0.40 dB, H4 off by 50.46 dB at +2.34 dBFS."
+              ],
+              "load_name": "Ported two-way bookshelf, 8 Ω",
+              "source_hash": "v3-e6ff87c0496dc6cb",
+              "source_ohm": 0.011856011291011093
+            },
+            "input_high_pass": {
+              "corners_hz": [
+                0.4461
+              ]
+            },
+            "layers": [
+              {
+                "amount": 1.0,
+                "clip": {
+                  "device": "solid_state",
+                  "negative": {
+                    "conduct": 1.0,
+                    "headroom": 0.1,
+                    "knee": 12.0,
+                    "onset": 0.05
+                  },
+                  "positive": {
+                    "conduct": 1.0,
+                    "headroom": 0.1,
+                    "knee": 12.0,
+                    "onset": 0.05
+                  }
+                },
+                "drive_db": -0.6404897102287479,
+                "enabled": true,
+                "kind": "chebyshev",
+                "levels_db": [
+                  -69.01932846467811,
+                  -76.94194930740989,
+                  -109.1673899665608,
+                  -113.53046208286747,
+                  -106.85638807128812,
+                  -105.98751493194271,
+                  -116.66712235640576,
+                  -104.58679780500634
+                ],
+                "load_law": {
+                  "exponent": 0.0,
+                  "supply_gain": 0.5
+                },
+                "sag": {
+                  "attack_ms": 14.923747204031903,
+                  "depth_db": 0.49938511061206886,
+                  "release_ms": 17.35020371390448
+                },
+                "signs": [
+                  "+",
+                  "-",
+                  "+",
+                  "-",
+                  "-",
+                  "-",
+                  "-",
+                  "+"
+                ]
+              }
+            ],
+            "output_network": {
+              "low_hz": 2.836478139704399,
               "nominal_ohm": 8.572220482126166
             }
           }
@@ -1082,6 +1311,312 @@
                 "id": "ported_2way_8"
               },
               "nominal_peak_v": 10.763
+            }
+          ],
+          "outputs": [],
+          "kind": "load",
+          "sections": [
+            {
+              "input": "in",
+              "transfer": {
+                "kind": "flat"
+              }
+            }
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from": {
+            "device": "source",
+            "jack": "out"
+          },
+          "to": {
+            "device": "power",
+            "jack": "in"
+          }
+        },
+        {
+          "from": {
+            "device": "power",
+            "jack": "out"
+          },
+          "to": {
+            "device": "load",
+            "jack": "in"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "set_amp_rectified_dual_mono",
+    "name": "Single-ended triode amp, dual mono",
+    "gear": "Each fixed-bias triode channel has its own tube rectifier, reservoir capacitor, filter choke and second capacitor.",
+    "sound": "Sustained drive lowers the plate supply independently in each channel. The coupling capacitor shapes recovery after overload.",
+    "config": {
+      "enabled": true,
+      "dc_block": true,
+      "devices": [
+        {
+          "id": "source",
+          "channels": {
+            "first": 0,
+            "count": 2
+          },
+          "inputs": [],
+          "outputs": [
+            {
+              "id": "out",
+              "level": "line",
+              "impedance_ohm": 47,
+              "nominal_peak_v": 2.8284271247461903
+            }
+          ],
+          "kind": "source"
+        },
+        {
+          "id": "power",
+          "channels": {
+            "first": 0,
+            "count": 2
+          },
+          "inputs": [
+            {
+              "id": "in",
+              "level": "line",
+              "impedance": {
+                "kind": "resistor",
+                "ohm": 100000
+              },
+              "nominal_peak_v": 1.75
+            }
+          ],
+          "outputs": [
+            {
+              "id": "out",
+              "level": "speaker",
+              "impedance_ohm": 2.6,
+              "nominal_peak_v": 6
+            }
+          ],
+          "kind": "amplifier",
+          "active_model": "circuit",
+          "input_gain_db": 3.27,
+          "circuit": {
+            "model": {
+              "kind": "se_triode",
+              "drive_v": 39,
+              "bias": "fixed",
+              "driver": {
+                "tube": "medium_mu",
+                "plate_v": 200,
+                "bias_v": -6
+              },
+              "driver_load": {
+                "kind": "current_source"
+              },
+              "power": {
+                "tube": "low_mu_power",
+                "plate_v": 340,
+                "bias_v": -72
+              },
+              "grid": {
+                "coupling": "capacitor",
+                "cap_uf": 0.47,
+                "leak_kohm": 100,
+                "stopper_ohm": 1000,
+                "grid_current": true
+              },
+              "supply": {
+                "kind": "tube_rectifier",
+                "filter": "capacitor_input",
+                "winding_ohm": 50,
+                "reservoir_uf": 33,
+                "choke_h": 10,
+                "choke_ohm": 82,
+                "filter_uf": 100,
+                "mains_hz": 60
+              },
+              "transformer": {
+                "plate_load_ohm": 3000,
+                "nominal_ohm": 8,
+                "primary_ohm": 164,
+                "secondary_ohm": 0.5,
+                "primary_h": 46,
+                "gap_share": 0.8,
+                "dc_flux": 0.45,
+                "leakage_mh": 4.6,
+                "winding_nf": 0.47
+              },
+              "dual_mono": true
+            }
+          },
+          "approximation": {
+            "circuit_fit": {
+              "accuracy": {
+                "magnitude_db": 1.129153394380488,
+                "phase_deg": 2.9040219214044027,
+                "reason": "One static curve and per-harmonic shelves share settings across drive levels. The circuit changes harmonic generation with tube cutoff, transformer current and supply behavior.",
+                "settled": true
+              },
+              "across_volume_overdrive": false,
+              "circuit_name": "single-ended triode amp",
+              "core_note": "A transformer core was tried. A model with a core did not improve the 20 to 80 Hz fit enough to retain it.",
+              "gain": 1.0595124231304258,
+              "limitations": [
+                "Signed H2 to H5 miss by up to 43.0 dB and 177° across frequency at -12 to 0 dBFS. Over target at 1 kHz: -6 dBFS H2 1.13 dB, H4 1.66 dB; 0 dBFS H4 1.15 dB and 19.2°, H5 11.81 dB. One static curve and per-harmonic shelves share settings across drive levels. The circuit changes harmonic generation with tube cutoff, transformer current and supply behavior.",
+                "THD misses by up to 16.1 dB, with up to 11.2 dB error in the change between levels. The core and clipping curve approximate the interaction of transformer current and tube cutoff in bass overdrive.",
+                "The loaded burst shows different blocking or bias recovery. The fitted parts use lumped envelopes for charge and omit the circuit's separate bias and coupling states.",
+                "Clean range at 1 kHz: fundamental within 0.03 dB, H2 off by 1.21 dB at -21.00 dBFS.",
+                "Overdrive range at 1 kHz: fundamental within 0.12 dB, H2 off by 4.93 dB at +7.44 dBFS."
+              ],
+              "load_name": "Ported two-way bookshelf, 8 Ω",
+              "source_hash": "v3-dccd52efb6a1f059",
+              "source_ohm": 3.2576368988760716
+            },
+            "input_high_pass": {
+              "corners_hz": [
+                1.063,
+                3.95
+              ]
+            },
+            "layers": [
+              {
+                "amount": 1.0,
+                "clip": {
+                  "blocking": {
+                    "charge_ms": 0.47000000000000003,
+                    "recover_ms": 47.0
+                  },
+                  "device": "triode",
+                  "negative": {
+                    "conduct": 1.0,
+                    "headroom": 1.2,
+                    "knee": 2.0,
+                    "onset": 0.05
+                  },
+                  "positive": {
+                    "conduct": 0.15,
+                    "headroom": 0.2,
+                    "knee": 2.0,
+                    "onset": 0.05
+                  }
+                },
+                "drive_db": -5.312568315420801,
+                "enabled": true,
+                "kind": "chebyshev",
+                "levels_db": [
+                  -29.72286843862247,
+                  -37.58253645965898,
+                  -49.774314853284814,
+                  -69.62881624323538,
+                  -69.72161724857406,
+                  -64.2892306195615,
+                  -75.47359650154311,
+                  -72.0526783235243
+                ],
+                "signs": [
+                  "-",
+                  "-",
+                  "-",
+                  "+",
+                  "+",
+                  "+",
+                  "+",
+                  "+"
+                ],
+                "tilt": {
+                  "high": {
+                    "db": 0.0,
+                    "hz": 2000.0
+                  },
+                  "low": {
+                    "db": 0.0,
+                    "hz": 100.0
+                  },
+                  "orders": [
+                    {
+                      "high": {
+                        "db": 12.0,
+                        "hz": 3000.0,
+                        "slope": 24
+                      },
+                      "low": {
+                        "db": 12.0,
+                        "hz": 1600.0,
+                        "slope": 24
+                      }
+                    },
+                    {
+                      "high": {
+                        "db": 12.0,
+                        "hz": 3000.0,
+                        "slope": 18
+                      },
+                      "low": {
+                        "db": 12.0,
+                        "hz": 1600.0,
+                        "slope": 24
+                      }
+                    },
+                    {
+                      "high": {
+                        "db": 18.0,
+                        "hz": 5000.0,
+                        "slope": 24
+                      },
+                      "low": {
+                        "db": 18.0,
+                        "hz": 2000.0,
+                        "slope": 24
+                      }
+                    },
+                    {
+                      "high": {
+                        "db": 24.0,
+                        "hz": 8000.0,
+                        "slope": 24
+                      },
+                      "low": {
+                        "db": -24.0,
+                        "hz": 630.0,
+                        "slope": 24
+                      }
+                    },
+                    null,
+                    null,
+                    null,
+                    null
+                  ]
+                }
+              }
+            ],
+            "output_network": {
+              "high": {
+                "hz": 175000.0,
+                "q": 0.707
+              },
+              "low_hz": 1.82,
+              "nominal_ohm": 8.0
+            }
+          }
+        },
+        {
+          "id": "load",
+          "channels": {
+            "first": 0,
+            "count": 2
+          },
+          "inputs": [
+            {
+              "id": "in",
+              "level": "speaker",
+              "impedance": {
+                "kind": "archetype",
+                "id": "ported_2way_8"
+              },
+              "nominal_peak_v": 11.192435526692844
             }
           ],
           "outputs": [],
@@ -2082,6 +2617,333 @@
     }
   },
   {
+    "id": "pp_amp_dual_mono",
+    "name": "Push-pull tube power amp, dual mono",
+    "gear": "Each channel has a class AB pentode pair with global feedback and its own silicon rectifier, reservoir, choke and filter capacitor.",
+    "sound": "The plate and screen voltages respond to each channel’s own peaks. A loud passage on one side leaves the other supply steady.",
+    "config": {
+      "enabled": true,
+      "dc_block": true,
+      "devices": [
+        {
+          "id": "source",
+          "channels": {
+            "first": 0,
+            "count": 2
+          },
+          "inputs": [],
+          "outputs": [
+            {
+              "id": "out",
+              "level": "line",
+              "impedance_ohm": 47,
+              "nominal_peak_v": 2.8284271247461903
+            }
+          ],
+          "kind": "source"
+        },
+        {
+          "id": "power",
+          "channels": {
+            "first": 0,
+            "count": 2
+          },
+          "inputs": [
+            {
+              "id": "in",
+              "level": "line",
+              "impedance": {
+                "kind": "resistor",
+                "ohm": 100000
+              },
+              "nominal_peak_v": 1.5
+            }
+          ],
+          "outputs": [
+            {
+              "id": "out",
+              "level": "speaker",
+              "impedance_ohm": 2,
+              "nominal_peak_v": 20
+            }
+          ],
+          "kind": "amplifier",
+          "active_model": "circuit",
+          "input_gain_db": -2.66,
+          "circuit": {
+            "model": {
+              "kind": "pp_pentode",
+              "supply": {
+                "rectifier": "silicon",
+                "mains_hz": 60,
+                "secondary_v_rms": 300,
+                "winding_ohm": 50,
+                "reservoir_uf": 100,
+                "choke_h": 5,
+                "choke_ohm": 57,
+                "filter_uf": 100
+              },
+              "transformer": {
+                "primary_ohm": 4300,
+                "nominal_ohm": 8,
+                "left_winding_ohm": 37.19,
+                "right_winding_ohm": 42.17,
+                "secondary_ohm": 0.377,
+                "primary_h": 85.5,
+                "leakage_mh": 7.2,
+                "winding_nf": 0.47,
+                "saturation_vs": 6
+              },
+              "screen_feed_ohm": 2200,
+              "dual_mono": true
+            }
+          },
+          "approximation": {
+            "circuit_fit": {
+              "accuracy": {
+                "magnitude_db": 5.770778823925049,
+                "phase_deg": 144.30988408510447,
+                "reason": "The shared curve and shelves omit the separate feedback, screen-current and transfer paths of the two pentodes.",
+                "settled": true
+              },
+              "across_volume_overdrive": false,
+              "circuit_name": "push-pull pentode amp",
+              "core_note": "A transformer core improved the bass trial. The final refinement selected a different playback model.",
+              "gain": 0.9344090577711978,
+              "limitations": [
+                "Signed H2 to H5 miss by up to 26.2 dB and 178° across frequency at -12 to 0 dBFS. Over target at 1 kHz: -6 dBFS H2 5.25 dB, H3 12.49 dB and 114.0°; 0 dBFS H2 2.51 dB, H3 140.6°, H4 3.82 dB and 34.7°, H5 5.77 dB and 144.3°. The shared curve and shelves omit the separate feedback, screen-current and transfer paths of the two pentodes.",
+                "1 grid points reached the settling cap with drifting phasors. The residual statistics exclude these points.",
+                "THD misses by up to 26.2 dB, with up to 15.2 dB error in the change between levels. The curve and envelope simplify frequency-dependent feedback, screen and plate currents under drive.",
+                "The loaded burst shows different blocking or bias recovery. The fitted parts use lumped envelopes for charge and omit the circuit's separate bias and coupling states.",
+                "The fitted rail step misses the measured sag depth or timing. One envelope combines the circuit's supply time constants and cannot reproduce rail rise, ripple or a separate screen recovery.",
+                "Clean range at 1 kHz: fundamental within 0.08 dB, H3 off by 7.01 dB at -3.00 dBFS.",
+                "Overdrive range at 1 kHz: fundamental within 0.08 dB, H5 off by 10.90 dB at +2.84 dBFS."
+              ],
+              "load_name": "Ported two-way bookshelf, 8 Ω",
+              "source_hash": "v3-1c7154e552df919a",
+              "source_ohm": 1.909895157859031
+            },
+            "input_high_pass": {
+              "corners_hz": [
+                0.5709,
+                2.699
+              ]
+            },
+            "layers": [
+              {
+                "amount": 1.0,
+                "clip": {
+                  "blocking": {
+                    "charge_ms": 1.32,
+                    "recover_ms": 22.0
+                  },
+                  "device": "pentode",
+                  "negative": {
+                    "conduct": 0.0396,
+                    "conduct_from": 1.2,
+                    "headroom": 0.36651999999999996,
+                    "knee": 1.19,
+                    "onset": 0.0118
+                  },
+                  "positive": {
+                    "conduct": 0.0396,
+                    "conduct_from": 1.2,
+                    "headroom": 0.36651999999999996,
+                    "knee": 1.19,
+                    "onset": 0.0118
+                  }
+                },
+                "drive_db": -3.4,
+                "enabled": true,
+                "kind": "chebyshev",
+                "levels_db": [
+                  -70.1187503721533,
+                  -44.40052748039916,
+                  -73.81949862592563,
+                  -45.884735318949645,
+                  null,
+                  -72.0,
+                  null,
+                  -86.0
+                ],
+                "load_law": {
+                  "exponent": 0.35,
+                  "low_exponent": 0.45,
+                  "oversample": true,
+                  "supply_gain": 0.76
+                },
+                "sag": {
+                  "attack_ms": 17.4497467754522,
+                  "depth_db": 0.666160042058853,
+                  "release_ms": 13.613644241319772
+                },
+                "signs": [
+                  "+",
+                  "-",
+                  "-",
+                  "+",
+                  "+",
+                  "-",
+                  "+",
+                  "+"
+                ],
+                "tilt": {
+                  "high": {
+                    "db": 14.0,
+                    "hz": 4000.0,
+                    "slope": 18
+                  },
+                  "low": {
+                    "db": 0.0,
+                    "hz": 45.0
+                  },
+                  "orders": [
+                    {
+                      "high": {
+                        "db": 14.0,
+                        "hz": 6000.0,
+                        "slope": 12
+                      },
+                      "low": {
+                        "db": 0.0,
+                        "hz": 45.0
+                      }
+                    },
+                    null,
+                    {
+                      "high": {
+                        "db": 14.0,
+                        "hz": 3000.0,
+                        "slope": 18
+                      },
+                      "low": {
+                        "db": 0.0,
+                        "hz": 45.0
+                      }
+                    },
+                    {
+                      "high": {
+                        "db": 14.0,
+                        "hz": 2400.0,
+                        "slope": 18
+                      },
+                      "low": {
+                        "db": 0.0,
+                        "hz": 45.0
+                      }
+                    },
+                    {
+                      "high": {
+                        "db": 14.0,
+                        "hz": 2000.0,
+                        "slope": 18
+                      },
+                      "low": {
+                        "db": 0.0,
+                        "hz": 45.0
+                      }
+                    },
+                    {
+                      "high": {
+                        "db": 14.0,
+                        "hz": 1714.3,
+                        "slope": 18
+                      },
+                      "low": {
+                        "db": 0.0,
+                        "hz": 45.0
+                      }
+                    },
+                    {
+                      "high": {
+                        "db": 14.0,
+                        "hz": 1500.0,
+                        "slope": 18
+                      },
+                      "low": {
+                        "db": 0.0,
+                        "hz": 45.0
+                      }
+                    },
+                    {
+                      "high": {
+                        "db": 14.0,
+                        "hz": 1333.3,
+                        "slope": 18
+                      },
+                      "low": {
+                        "db": 0.0,
+                        "hz": 45.0
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "output_network": {
+              "high": {
+                "hz": 29400.0,
+                "q": 0.707
+              },
+              "low_hz": 2.8340000000000005,
+              "nominal_ohm": 8.0
+            }
+          }
+        },
+        {
+          "id": "load",
+          "channels": {
+            "first": 0,
+            "count": 2
+          },
+          "inputs": [
+            {
+              "id": "in",
+              "level": "speaker",
+              "impedance": {
+                "kind": "archetype",
+                "id": "ported_2way_8"
+              },
+              "nominal_peak_v": 22.1054164061869
+            }
+          ],
+          "outputs": [],
+          "kind": "load",
+          "sections": [
+            {
+              "input": "in",
+              "transfer": {
+                "kind": "flat"
+              }
+            }
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from": {
+            "device": "source",
+            "jack": "out"
+          },
+          "to": {
+            "device": "power",
+            "jack": "in"
+          }
+        },
+        {
+          "from": {
+            "device": "power",
+            "jack": "out"
+          },
+          "to": {
+            "device": "load",
+            "jack": "in"
+          }
+        }
+      ]
+    }
+  },
+  {
     "id": "pp_amp_tube_rectifier",
     "name": "Push-pull tube power amp, tube rectifier",
     "gear": "A class-AB pentode pair uses a vacuum rectifier and CLC filter. The output transformer feeds the speaker from the push-pull plates.",
@@ -2650,6 +3512,232 @@
     }
   },
   {
+    "id": "pp_triode_amp_cathodyne",
+    "name": "Push-pull triode amp, cathodyne",
+    "gear": "A split-load phase inverter drives a matched pair of fixed-bias power triodes into a centre-tapped transformer.",
+    "sound": "The plate and cathode drive opposite halves of the output stage. Their different output impedances affect the balance as the grids draw current.",
+    "config": {
+      "enabled": true,
+      "dc_block": true,
+      "devices": [
+        {
+          "id": "source",
+          "channels": {
+            "first": 0,
+            "count": 2
+          },
+          "inputs": [],
+          "outputs": [
+            {
+              "id": "out",
+              "level": "line",
+              "impedance_ohm": 47,
+              "nominal_peak_v": 2.8284271247461903
+            }
+          ],
+          "kind": "source"
+        },
+        {
+          "id": "power",
+          "channels": {
+            "first": 0,
+            "count": 2
+          },
+          "inputs": [
+            {
+              "id": "in",
+              "level": "line",
+              "impedance": {
+                "kind": "resistor",
+                "ohm": 470000
+              },
+              "nominal_peak_v": 0.1
+            }
+          ],
+          "outputs": [
+            {
+              "id": "out",
+              "level": "speaker",
+              "impedance_ohm": 3.5,
+              "nominal_peak_v": 6.5
+            }
+          ],
+          "kind": "amplifier",
+          "active_model": "circuit",
+          "input_gain_db": -10.73,
+          "circuit": {
+            "model": {
+              "kind": "pp_triode",
+              "drive_v": 45,
+              "mismatch_db": 0,
+              "bias_v": -73,
+              "supply": {
+                "rectifier": "silicon",
+                "mains_hz": 60,
+                "secondary_v_rms": 275,
+                "winding_ohm": 50,
+                "reservoir_uf": 100,
+                "choke_h": 5,
+                "choke_ohm": 57,
+                "filter_uf": 100
+              },
+              "transformer": {
+                "primary_ohm": 4300,
+                "nominal_ohm": 8,
+                "left_winding_ohm": 37.19,
+                "right_winding_ohm": 42.17,
+                "secondary_ohm": 0.377,
+                "primary_h": 85.5,
+                "leakage_mh": 7.2,
+                "winding_nf": 0.47,
+                "saturation_vs": 6
+              },
+              "phase_splitter": "cathodyne"
+            }
+          },
+          "approximation": {
+            "circuit_fit": {
+              "accuracy": {
+                "magnitude_db": 0.7044014443003732,
+                "phase_deg": 0.5407327816762436,
+                "settled": true
+              },
+              "across_volume_clean": true,
+              "across_volume_overdrive": false,
+              "circuit_name": "push-pull triode amp",
+              "core_note": "A transformer core was tried. A model with a core did not improve the 20 to 80 Hz fit enough to retain it.",
+              "gain": 0.19756021886472408,
+              "limitations": [
+                "Signed H2 to H5 miss by up to 51.1 dB and 125° across frequency at -12 to 0 dBFS. Over target at 1 kHz: 0 dBFS H3 3.00 dB and 24.7°. One curve and shared shelves simplify splitter phase, the two triodes' bias and the transformer interaction.",
+                "2 grid points reached the settling cap with drifting phasors. The residual statistics exclude these points.",
+                "THD misses by up to 56.3 dB, with up to 36.9 dB error in the change between levels. The curve simplifies the splitter, mismatched half waves and transformer saturation.",
+                "Loaded gain misses by up to 0.69 dB. The fitted network has one bass corner and one upper resonance for the circuit's combined poles and load interaction.",
+                "The measured average rail step is matched by one envelope. The circuit also has ripple and independent supply states.",
+                "Overdrive range at 1 kHz: fundamental within 0.43 dB, H2 off by 39.89 dB at +15.00 dBFS."
+              ],
+              "load_name": "Ported two-way bookshelf, 8 Ω",
+              "source_hash": "v3-9eb52276de98fcda",
+              "source_ohm": 3.6873556551546733
+            },
+            "input_high_pass": {
+              "corners_hz": [
+                0.5769,
+                0.5801,
+                0.5802
+              ]
+            },
+            "layers": [
+              {
+                "amount": 1.0,
+                "clip": {
+                  "device": "triode",
+                  "negative": {
+                    "conduct": 0.15,
+                    "headroom": 2.0999999999999996,
+                    "knee": 2.0,
+                    "onset": 0.05
+                  },
+                  "positive": {
+                    "conduct": 0.15,
+                    "headroom": 2.0999999999999996,
+                    "knee": 2.0,
+                    "onset": 0.05
+                  }
+                },
+                "drive_db": -16.426955046703057,
+                "enabled": true,
+                "kind": "chebyshev",
+                "levels_db": [
+                  -33.26264278299728,
+                  -40.19998904398611,
+                  -44.31099843681583,
+                  -47.639329101666064,
+                  -50.74782194794732,
+                  -54.78135797385207,
+                  -62.97060980607345,
+                  -69.33015927690161
+                ],
+                "load_law": {
+                  "exponent": 0.0,
+                  "supply_gain": 0.5
+                },
+                "sag": {
+                  "attack_ms": 15.601521584076632,
+                  "depth_db": 0.13668459188249615,
+                  "release_ms": 16.821443029630917
+                },
+                "signs": [
+                  "+",
+                  "-",
+                  "+",
+                  "-",
+                  "+",
+                  "-",
+                  "+",
+                  "-"
+                ]
+              }
+            ],
+            "output_network": {
+              "low_hz": 8.197032463673574,
+              "nominal_ohm": 8.0
+            }
+          }
+        },
+        {
+          "id": "load",
+          "channels": {
+            "first": 0,
+            "count": 2
+          },
+          "inputs": [
+            {
+              "id": "in",
+              "level": "speaker",
+              "impedance": {
+                "kind": "archetype",
+                "id": "ported_2way_8"
+              },
+              "nominal_peak_v": 7.53523677761305
+            }
+          ],
+          "outputs": [],
+          "kind": "load",
+          "sections": [
+            {
+              "input": "in",
+              "transfer": {
+                "kind": "flat"
+              }
+            }
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from": {
+            "device": "source",
+            "jack": "out"
+          },
+          "to": {
+            "device": "power",
+            "jack": "in"
+          }
+        },
+        {
+          "from": {
+            "device": "power",
+            "jack": "out"
+          },
+          "to": {
+            "device": "load",
+            "jack": "in"
+          }
+        }
+      ]
+    }
+  },
+  {
     "id": "pp_triode_amp_mismatched",
     "name": "Push-pull triode amp, mismatched tubes",
     "gear": "The fixed-bias push-pull triodes differ in current strength, feeding the same centre-tapped transformer.",
@@ -3069,6 +4157,7 @@
             "solver_rate": "auto",
             "model": {
               "kind": "ss_feedback",
+              "front_end": "reference",
               "input_cap_uf": 10,
               "input_bias_ohm": 10000,
               "input_emitter_ohm": 100,
@@ -3118,7 +4207,7 @@
                 "Overdrive range at 1 kHz: fundamental within 0.16 dB, H4 off by 6.73 dB at +30.00 dBFS. Some levels were silent or did not settle."
               ],
               "load_name": "Ported two-way bookshelf, 8 Ω",
-              "source_hash": "v3-24c63853a00b3a22",
+              "source_hash": "v3-381aaf7532353650",
               "source_ohm": 0.008012356497694275
             },
             "input_high_pass": {
@@ -3263,6 +4352,366 @@
                 "id": "ported_2way_8"
               },
               "nominal_peak_v": 36.7803
+            }
+          ],
+          "outputs": [],
+          "kind": "load",
+          "sections": [
+            {
+              "input": "in",
+              "transfer": {
+                "kind": "flat"
+              }
+            }
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from": {
+            "device": "source",
+            "jack": "out"
+          },
+          "to": {
+            "device": "preamp",
+            "jack": "in"
+          }
+        },
+        {
+          "from": {
+            "device": "preamp",
+            "jack": "out"
+          },
+          "to": {
+            "device": "power",
+            "jack": "in"
+          }
+        },
+        {
+          "from": {
+            "device": "power",
+            "jack": "out"
+          },
+          "to": {
+            "device": "load",
+            "jack": "in"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "tube_pre_vintage_ss_power",
+    "name": "Tube preamp, Vintage Class AB power amp",
+    "gear": "A regulated tube line stage with local degeneration feeds the 10 kΩ input of a Vintage Class AB amplifier with a Lin differential pair.",
+    "sound": "The tube stage adds low-order harmonics. The bipolar output stage and its unregulated supply shape the peaks.",
+    "config": {
+      "enabled": true,
+      "dc_block": true,
+      "devices": [
+        {
+          "id": "source",
+          "channels": {
+            "first": 0,
+            "count": 2
+          },
+          "inputs": [],
+          "outputs": [
+            {
+              "id": "out",
+              "level": "line",
+              "impedance_ohm": 47,
+              "nominal_peak_v": 2.8284271247461903
+            }
+          ],
+          "kind": "source"
+        },
+        {
+          "id": "preamp",
+          "channels": {
+            "first": 0,
+            "count": 2
+          },
+          "inputs": [
+            {
+              "id": "in",
+              "level": "line",
+              "impedance": {
+                "kind": "resistor",
+                "ohm": 100000
+              },
+              "nominal_peak_v": 0.5
+            }
+          ],
+          "outputs": [
+            {
+              "id": "out",
+              "level": "line",
+              "impedance_ohm": 13800,
+              "nominal_peak_v": 2.83
+            }
+          ],
+          "kind": "amplifier",
+          "active_model": "circuit",
+          "input_gain_db": -23.46,
+          "circuit": {
+            "model": {
+              "kind": "line_stage",
+              "drive_v": 2.8284271247461903,
+              "tube": "medium_mu",
+              "bplus_v": 250,
+              "plate_ohm": 22000,
+              "cathode_ohm": 1500,
+              "coupling_uf": 2.2,
+              "load": {
+                "kind": "resistor",
+                "ohm": 10000
+              },
+              "supply": {
+                "kind": "regulated",
+                "filter": "capacitor_input",
+                "winding_ohm": 50,
+                "reservoir_uf": 33,
+                "choke_h": 10,
+                "choke_ohm": 82,
+                "filter_uf": 100
+              },
+              "grid_current": true
+            }
+          },
+          "approximation": {
+            "circuit_fit": {
+              "accuracy": {
+                "magnitude_db": 0.0034161640672536464,
+                "phase_deg": 0.3927987741140823,
+                "settled": true
+              },
+              "across_volume_clean": true,
+              "circuit_name": "tube line stage",
+              "core_note": "No nonlinear output transformer to fit.",
+              "gain": -1.1304281616411989,
+              "limitations": [
+                "Signed H2 to H5 miss by up to 0.2 dB and 19° across frequency at -12 to 0 dBFS. One static curve and per-harmonic shelves simplify the shift of tube bias and coupling-capacitor charge with level.",
+                "No 0.5 dB compression crossing was measured through +12.00 dBFS at the input jack."
+              ],
+              "load_name": "Flat 10000 Ω",
+              "source_hash": "v3-653e6c859bbadb6b",
+              "source_ohm": 13814.40173378244
+            },
+            "input_high_pass": {
+              "corners_hz": [
+                3.038
+              ]
+            },
+            "layers": [
+              {
+                "amount": 1.0,
+                "clip": {
+                  "device": "triode",
+                  "negative": {
+                    "conduct": 1.0,
+                    "headroom": 0.4,
+                    "knee": 2.5,
+                    "onset": 0.05
+                  },
+                  "positive": {
+                    "conduct": 1.0,
+                    "headroom": 1.0,
+                    "knee": 2.0,
+                    "onset": 0.05
+                  }
+                },
+                "drive_db": -12.0,
+                "enabled": true,
+                "kind": "chebyshev",
+                "levels_db": [
+                  -39.868219655318704,
+                  -67.63922361191592,
+                  -95.63404871290348,
+                  null,
+                  null,
+                  -119.80545851289958,
+                  null,
+                  null
+                ],
+                "signs": [
+                  "+",
+                  "-",
+                  "+",
+                  "+",
+                  "-",
+                  "+",
+                  "-",
+                  "+"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "power",
+          "channels": {
+            "first": 0,
+            "count": 2
+          },
+          "inputs": [
+            {
+              "id": "in",
+              "level": "line",
+              "impedance": {
+                "kind": "resistor",
+                "ohm": 10000
+              },
+              "nominal_peak_v": 1.5
+            }
+          ],
+          "outputs": [
+            {
+              "id": "out",
+              "level": "speaker",
+              "impedance_ohm": 0.008,
+              "nominal_peak_v": 28.284271247461902
+            }
+          ],
+          "kind": "amplifier",
+          "active_model": "circuit",
+          "input_gain_db": 11.81,
+          "circuit": {
+            "solver_rate": "auto",
+            "model": {
+              "kind": "ss_feedback",
+              "front_end": "vintage",
+              "input_cap_uf": 10,
+              "input_bias_ohm": 10000,
+              "input_emitter_ohm": 100,
+              "tail_ma": 4,
+              "vas_ma": 6,
+              "miller_pf": 100,
+              "bias_trim_ohm": 121,
+              "emitter_ohm": 0.22,
+              "driver_base_ohm": 100,
+              "driver_bridge_ohm": 220,
+              "driver_speedup_uf": 1,
+              "bias_top_ohm": 1000,
+              "bias_bottom_ohm": 220,
+              "bias_compensation_ohm": 16,
+              "bias_bypass_uf": 47,
+              "feedback_ohm": 10000,
+              "feedback_ground_ohm": 560,
+              "feedback_cap_uf": 220,
+              "zobel_ohm": 10,
+              "zobel_nf": 100,
+              "output_coil_uh": 0.7,
+              "coil_damping_ohm": 10,
+              "supply": {
+                "secondary_rms_v": 27,
+                "mains_hz": 50,
+                "winding_ohm": 0.12,
+                "reservoir_mf": 15,
+                "diode_v": 0.8,
+                "diode_ohm": 0.03
+              }
+            }
+          },
+          "approximation": {
+            "circuit_fit": {
+              "accuracy": {
+                "settled": true
+              },
+              "across_volume_clean": true,
+              "across_volume_overdrive": false,
+              "circuit_name": "class AB feedback amp",
+              "core_note": "No nonlinear output transformer to fit.",
+              "gain": 0.9959855221139045,
+              "limitations": [
+                "Signed H2 to H5 miss by up to 27.2 dB and 179° across frequency at -12 to 0 dBFS. Over target at 1 kHz: 0 dBFS H3 2.46 dB and 26.7°. One curve and shared shelves simplify bias-dependent crossover, frequency-dependent loop feedback and rail limiting.",
+                "19 grid points reached the settling cap with drifting phasors. The residual statistics exclude these points.",
+                "THD misses by up to 22.8 dB, with up to 9.4 dB error in the change between levels.",
+                "The measured average rail step is matched by one envelope. The circuit also has ripple and independent supply states.",
+                "Overdrive range at 1 kHz: fundamental within 0.46 dB, H4 off by 45.34 dB at +3.00 dBFS. Some levels were silent or did not settle."
+              ],
+              "load_name": "Ported two-way bookshelf, 8 Ω",
+              "source_hash": "v3-27d8996c46e68dac",
+              "source_ohm": 0.011856011291011093
+            },
+            "input_high_pass": {
+              "corners_hz": [
+                0.4461
+              ]
+            },
+            "layers": [
+              {
+                "amount": 1.0,
+                "clip": {
+                  "device": "solid_state",
+                  "negative": {
+                    "conduct": 1.0,
+                    "headroom": 0.1,
+                    "knee": 12.0,
+                    "onset": 0.05
+                  },
+                  "positive": {
+                    "conduct": 1.0,
+                    "headroom": 0.1,
+                    "knee": 12.0,
+                    "onset": 0.05
+                  }
+                },
+                "drive_db": -0.6404897102287479,
+                "enabled": true,
+                "kind": "chebyshev",
+                "levels_db": [
+                  -69.01932846467811,
+                  -76.94194930740989,
+                  -109.1673899665608,
+                  -113.53046208286747,
+                  -106.85638807128812,
+                  -105.98751493194271,
+                  -116.66712235640576,
+                  -104.58679780500634
+                ],
+                "load_law": {
+                  "exponent": 0.0,
+                  "supply_gain": 0.5
+                },
+                "sag": {
+                  "attack_ms": 14.923747204031903,
+                  "depth_db": 0.49938511061206886,
+                  "release_ms": 17.35020371390448
+                },
+                "signs": [
+                  "+",
+                  "-",
+                  "+",
+                  "-",
+                  "-",
+                  "-",
+                  "-",
+                  "+"
+                ]
+              }
+            ],
+            "output_network": {
+              "low_hz": 2.836478139704399,
+              "nominal_ohm": 8.572220482126166
+            }
+          }
+        },
+        {
+          "id": "load",
+          "channels": {
+            "first": 0,
+            "count": 2
+          },
+          "inputs": [
+            {
+              "id": "in",
+              "level": "speaker",
+              "impedance": {
+                "kind": "archetype",
+                "id": "ported_2way_8"
+              },
+              "nominal_peak_v": 37.02499012346415
             }
           ],
           "outputs": [],

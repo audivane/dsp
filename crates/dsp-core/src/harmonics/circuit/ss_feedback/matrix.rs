@@ -3,9 +3,9 @@
 //! The matrix stores only the entries the factorization can touch, so
 //! copying, stamping and factoring stay in a few cache lines.
 
-use super::super::solver::fast_math::Number;
-use super::step::{FIXED, REACTIVE_BRANCHES};
 use super::{BJTS, Connection, N, Vector};
+use super::{FIXED, step::REACTIVE_BRANCHES};
+use crate::harmonics::circuit::solver::fast_math::Number;
 
 const fn link(pattern: &mut [u32; N], a: usize, b: usize) {
     if a < N && b < N {
@@ -217,12 +217,11 @@ macro_rules! pivots {
 pub(super) fn solve<T: Number>(a: &mut Matrix<T>, b: &mut Vector<T>) -> bool {
     #[cfg(feature = "classab-research-solver")]
     super::research::factorization();
-    const { assert!(N == 22) };
-    pivots!(a, b; 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,);
+    all_pivots!(a, b);
     true
 }
 
 /// Solve a new right-hand side with the same local linearization.
 pub(super) fn reuse<T: Number>(a: &Matrix<T>, b: &mut Vector<T>) {
-    pivots!(reuse a, b; 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,);
+    all_pivots!(reuse a, b);
 }

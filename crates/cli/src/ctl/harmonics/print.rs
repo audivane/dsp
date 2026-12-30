@@ -23,10 +23,20 @@ pub(crate) fn print_harmonics(h: Option<&HarmonicsConfig>) {
 }
 
 pub(crate) fn print_harmonics_readout(r: &audivane_protocol::ipc::HarmonicsReadout) {
-    println!(
-        "readouts at {} Hz: level vs Harmonics off {:+.2} dB (volume taken out)",
-        r.rate_hz, r.level_vs_off_db
-    );
+    if let Some(reason) = &r.level_failure {
+        println!("readouts at {} Hz: level unavailable ({reason})", r.rate_hz);
+    } else {
+        println!(
+            "readouts at {} Hz: level vs Harmonics off {:+.2} dB (volume taken out)",
+            r.rate_hz, r.level_vs_off_db
+        );
+    }
+    if let Some(reason) = &r.small_signal_failure {
+        println!("  small signal unavailable ({reason})");
+    }
+    if let Some(reason) = &r.aliasing.failure {
+        println!("  aliasing unavailable ({reason})");
+    }
     println!(
         "  peak gain {:+.2} dB (worst case at full scale; the output limiter handles what goes over)",
         r.peak_gain_db
@@ -61,6 +71,13 @@ pub(crate) fn print_harmonics_readout(r: &audivane_protocol::ipc::HarmonicsReado
         );
     }
     for p in &r.points {
+        if let Some(reason) = &p.failure {
+            println!(
+                "  {:>4} dBFS {:>5} Hz: unavailable ({reason})",
+                p.input_dbfs, p.freq_hz
+            );
+            continue;
+        }
         println!(
             "  {:>4} dBFS {:>5} Hz: THD {} ({:.1} dB), GedLee Gm {:.4}",
             p.input_dbfs,

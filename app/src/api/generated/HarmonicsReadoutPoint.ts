@@ -6,6 +6,10 @@ import type { HarmonicsAlias } from "./HarmonicsAlias";
  */
 export type HarmonicsReadoutPoint = { 
 /**
+ * When present, the measurement is unavailable. Ignore its numerical placeholders.
+ */
+failure?: string, 
+/**
  * Sine peak level, dBFS.
  */
 input_dbfs: number, freq_hz: number, 

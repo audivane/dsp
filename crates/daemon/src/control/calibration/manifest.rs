@@ -96,7 +96,9 @@ pub(super) fn read_checked(
             MAX_MANIFEST_BYTES >> 10
         ));
     }
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = crate::control::uploads::regular_file(&path)
+        .and_then(std::io::read_to_string)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     let m: Manifest =
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
@@ -263,8 +265,10 @@ fn entry(e: &ManifestEntry, dir: &Path, channels: usize, at: &str) -> Result<Mat
     } else {
         dir.join(&e.ir)
     };
-    let wav =
-        hound::WavReader::open(&ir).map_err(|err| format!("{at}.ir {}: {err}", ir.display()))?;
+    let wav = crate::control::uploads::regular_file(&ir)
+        .map_err(hound::Error::from)
+        .and_then(|file| hound::WavReader::new(std::io::BufReader::new(file)))
+        .map_err(|err| format!("{at}.ir {}: {err}", ir.display()))?;
     let ch = usize::from(wav.spec().channels);
     match e.channel {
         Some(c) if c >= ch => {
@@ -302,7 +306,10 @@ pub fn ir_files_readable(c: &ConvolutionConfig) -> Result<(), String> {
         paths.push(&e.ir_path);
     }
     for p in paths {
-        hound::WavReader::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        crate::control::uploads::regular_file(p)
+            .map_err(hound::Error::from)
+            .and_then(|file| hound::WavReader::new(std::io::BufReader::new(file)))
+            .map_err(|e| format!("{}: {e}", p.display()))?;
     }
     Ok(())
 }

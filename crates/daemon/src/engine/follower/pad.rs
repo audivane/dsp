@@ -9,9 +9,6 @@ use std::f64::consts::PI;
 /// takes up never moves the pad.
 pub(super) const PAD_SETTLE_S: f64 = 0.5;
 
-// ---------------------------------------------------------------------------
-// The compensation pad.
-
 /// What a follower's pad does about a need of `want` device frames (the
 /// master's chain and compensation less its own chain; negative: its own
 /// is longer).

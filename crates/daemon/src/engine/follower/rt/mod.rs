@@ -2,7 +2,6 @@
 //! the loop, the chain and its swaps.
 
 use super::controls::{FollowerControls, MAX_TRIM_MS, known_rms, rate_family, seed_loop};
-use super::num::{bits, fixed};
 use super::pad::{OutPad, PAD_FADE_MS};
 use super::status::{FollowerState, FollowerStatus};
 use super::swaps::{ChainSwaps, OfferedChain, PlaybackIdentity};
@@ -24,6 +23,11 @@ use std::f64::consts::PI;
 mod chain;
 mod reading;
 mod skip;
+
+/// Source frames in 64.64 fixed point.
+fn fixed(x: f64) -> i128 {
+    (x * FRAME as f64).round() as i128
+}
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -95,9 +99,6 @@ enum Swap {
     },
     SerialFadeIn(SerialFadeIn),
 }
-
-// ---------------------------------------------------------------------------
-// The source queue.
 
 /// The follower's source frames by index: what it read from its tee ring,
 /// contiguous from `base`, with `history` frames kept behind the read
@@ -244,9 +245,6 @@ impl SourceQueue {
         b.saturating_sub(a) as usize
     }
 }
-
-// ---------------------------------------------------------------------------
-// The source fade.
 
 /// A raised-cosine fade of the stage's input: `pos` frames into it
 /// (0: silent, `len`: open).
@@ -506,6 +504,25 @@ fn period_seconds(p: &FollowerParams) -> f64 {
     p.period as f64 / f64::from(p.device_rate)
 }
 
+/// The placement floor on Windows (seconds): a first start's floor, kept
+/// for good. WASAPI readings wander by a few frames over seconds, slower
+/// than the bias trackers' window (about ±4 frames at 48 kHz once settled,
+/// ±8 while the master's clock fit settles after a start), so the default
+/// 0.05 ms floor muted a follower in place on that wander until its
+/// placements failed into an acquisition (seconds of silence). 0.25 ms is
+/// about 9 degrees at 100 Hz.
+const WINDOWS_PLACE_ERROR_S: f64 = 0.25e-3;
+
+/// The drift loop's constants (`windows`: on Windows devices, the wider
+/// placement floor [`WINDOWS_PLACE_ERROR_S`]; elsewhere the defaults).
+fn loop_config(windows: bool) -> LoopConfig {
+    let mut cfg = LoopConfig::default();
+    if windows {
+        cfg.place_error_s = WINDOWS_PLACE_ERROR_S;
+    }
+    cfg
+}
+
 impl FollowerRt {
     /// A follower at `p` reading `reader`, with its `chain` (built for `p`:
     /// the graph rate, the ratio and the device's format).
@@ -543,7 +560,7 @@ impl FollowerRt {
         // The loop's own delay: the device buffer and a period.
         let delay_s = (p.buffer + p.period) as f64 / f64::from(p.device_rate);
         let mut lp =
-            DriftLoop::new(LoopConfig::default(), g, delay_s).map_err(|e| e.to_string())?;
+            DriftLoop::new(loop_config(cfg!(windows)), g, delay_s).map_err(|e| e.to_string())?;
         let pair_gen = controls.pair_gen.load(Ordering::Acquire);
         let mem = controls.memory_at(rate_family(p.device_rate));
         seed_loop(&mut lp, mem);
@@ -681,10 +698,12 @@ impl FollowerRt {
         // it needs late at this rate and period its slack shows again (muted
         // until it locks). The last stream's slack is not this one's.
         rt.controls.set_lag_ms(0.0);
-        rt.status.slack_ms.store(bits(f64::NAN), Ordering::Relaxed);
+        rt.status
+            .slack_ms
+            .store(f64::to_bits(f64::NAN), Ordering::Relaxed);
         rt.status
             .slack_low_ms
-            .store(bits(f64::NAN), Ordering::Relaxed);
+            .store(f64::to_bits(f64::NAN), Ordering::Relaxed);
         rt.status
             .device_rate
             .store(u64::from(p.device_rate), Ordering::Relaxed);
@@ -1262,16 +1281,19 @@ impl FollowerRt {
         } else {
             FollowerState::Acquiring
         });
-        s.ppm.store(bits(self.lp.ppm()), r);
-        s.phase_error.store(bits(self.lp.filtered_error()), r);
-        s.bandwidth.store(bits(self.lp.bandwidth()), r);
-        s.eps.store(bits(self.stage.epsilon().0), r);
+        s.ppm.store(f64::to_bits(self.lp.ppm()), r);
+        s.phase_error
+            .store(f64::to_bits(self.lp.filtered_error()), r);
+        s.bandwidth.store(f64::to_bits(self.lp.bandwidth()), r);
+        s.eps.store(f64::to_bits(self.stage.epsilon().0), r);
         s.gated.store(self.lp.gated(), r);
-        s.slack_ms.store(bits(self.slack_last), r);
-        s.slack_low_ms.store(bits(self.slack_low), r);
-        s.slack_speed
-            .store(bits(self.loop_rate / f64::from(self.p.graph_rate)), r);
-        s.lead_ms.store(bits(self.lead_last), r);
+        s.slack_ms.store(f64::to_bits(self.slack_last), r);
+        s.slack_low_ms.store(f64::to_bits(self.slack_low), r);
+        s.slack_speed.store(
+            f64::to_bits(self.loop_rate / f64::from(self.p.graph_rate)),
+            r,
+        );
+        s.lead_ms.store(f64::to_bits(self.lead_last), r);
         let chain = self.chain.latency_out_frames();
         s.chain_graph.set(self.out_graph(chain));
         s.chain_frames.store(chain as u64, r);
@@ -1283,7 +1305,8 @@ impl FollowerRt {
                 .source_at(f)
                 .map(|p| (i128::from(self.want) * FRAME - p) as f64 / FRAME as f64);
             if let Some(l) = lat {
-                s.latency_ms.store(bits(l / self.loop_rate * 1e3), r);
+                s.latency_ms
+                    .store(f64::to_bits(l / self.loop_rate * 1e3), r);
             }
         }
     }

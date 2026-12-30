@@ -1,16 +1,16 @@
 // Advanced kernel fields: window sampling, phase method, kept samples, the
 // accepted ratios, decimation length, the arithmetic path and the peak.
 
-import { useId } from "react";
 import type { FieldError, FilterDesign, PhaseMethod, Sampling, UpsamplerResponse, Window } from "../../../api/types";
 import { NumField } from "../../../components/NumField";
 import { Seg } from "../../../components/Seg";
-import { whyFor } from "../../../components/Why";
 import { clamp, fmtInt } from "../../../lib/format";
 import {
   groupErrors,
   isKernel,
   isStepped,
+  setCutoffMode,
+  setPhaseType,
   setPath,
   setPhaseMethod,
   PATH_LABEL,
@@ -34,16 +34,11 @@ export function AdvancedDesign({ design: d, onEdit, off, errors, measured }: { d
   const sinc = k.kind === "windowed_sinc" ? k : null;
   const w = sinc?.window ?? null;
   const samplings: Sampling[] = w?.type === "gaussian" && "alpha" in w ? ["symmetric", "integer_centre"] : w?.type === "dpss" ? ["symmetric"] : ["periodic", "symmetric"];
-  const keepWhy =
-    k.kind === "lanczos"
-      ? "A Lanczos kernel's zeros are off the input grid."
-      : k.kind === "optimal"
-        ? "An optimal low-pass is not a Nyquist filter: its zeros are off the input grid."
-      : k.phase.type !== "linear"
-        ? "Needs linear phase."
-        : sinc && (sinc.cutoff.mode !== "fraction" || sinc.cutoff.value !== 1)
-          ? "Needs the Fraction cutoff at 1.0."
-          : null;
+  const fraction = sinc?.cutoff.mode === "fraction" ? sinc.cutoff.value : undefined;
+  const unity = fraction !== undefined && (isStepped(fraction)
+    ? fraction.by_source_rate.every(([, value]) => value === 1)
+    : fraction === 1);
+  const needsSetup = !k.preserve_samples && (k.phase.type !== "linear" || !unity);
   const dec = k.decimation;
   const perInputTaps = sinc && sinc.length.rule === "per_input" && !isStepped(sinc.length.taps) ? sinc.length.taps : 255;
   const rates = k.rates;
@@ -72,7 +67,21 @@ export function AdvancedDesign({ design: d, onEdit, off, errors, measured }: { d
       <FieldErrors errors={groups.phase?.filter((e) => e.path.includes("method"))} />
       <RowPair>
         <Row label="Original samples" title="Whether every input sample passes through unchanged (a Nyquist filter)">
-          <KeepCheck checked={k.preserve_samples} off={off} blocked={!k.preserve_samples ? keepWhy : null} onChange={(preserve_samples) => onEdit({ ...k, preserve_samples })} />
+          {!sinc && !k.preserve_samples ? <span className="hint">Windowed sinc only</span>
+            : sinc && needsSetup ? (
+              <button type="button" className="btn small" disabled={off}
+                title="Switch to linear phase and full Nyquist cutoff. Automatic length becomes manual."
+                onClick={() => onEdit({ ...setCutoffMode(setPhaseType(sinc, "linear"), "fraction"),
+                  cutoff: { mode: "fraction", value: 1 }, preserve_samples: true })}>
+                Enable with linear phase and 1.0 cutoff
+              </button>
+            ) : (
+              <label className="ups-check">
+                <input type="checkbox" checked={k.preserve_samples} disabled={off}
+                  onChange={e => onEdit({ ...k, preserve_samples: e.target.checked })} />
+                Keep unchanged
+              </label>
+            )}
         </Row>
         <Row label="Ratios" title="Which ratios the design accepts; at others the engine refuses it">
           <Seg<"default" | "any" | "upsampling" | "integer">
@@ -163,20 +172,5 @@ export function AdvancedDesign({ design: d, onEdit, off, errors, measured }: { d
         </div>
       )}
     </>
-  );
-}
-
-function KeepCheck({ checked, off, blocked, onChange }: { checked: boolean; off: boolean; blocked: string | null; onChange: (on: boolean) => void }) {
-  const id = useId();
-  const why = whyFor(id, !off && !!blocked, blocked);
-  const title = "A Nyquist filter: every original sample passes through unchanged. −6 dB at the source Nyquist, so images of the very top of the band are only partly rejected.";
-  return (
-    <span className="why-wrap">
-      <label className={"ups-check" + (off || blocked ? " disabled" : "")} title={blocked ?? title}>
-        <input type="checkbox" checked={checked} disabled={off} {...why.attrs} onChange={(e) => !blocked && onChange(e.target.checked)} />
-        <span>Keep them unchanged</span>
-      </label>
-      {why.tip}
-    </span>
   );
 }

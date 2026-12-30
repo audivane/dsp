@@ -10,15 +10,20 @@
 
 import { useSyncExternalStore } from "react";
 import type { Transport } from "../api/transport";
-import type { EngineConfig, EqProfile, FilterDesign, FilterPreset, RateTarget, SetVarispeedParams, Status, UpsamplerConfig } from "../api/types";
+import type { EngineConfig, EqProfile, FilterDesign, FilterPreset, RateTarget, SetStemsParams, SetVarispeedParams, Status, TunableStage, UpsamplerConfig } from "../api/types";
 import { loadSaved } from "../lib/ab/abCustom";
 import type { FollowerJob } from "../lib/device/followers";
 import { loadEqRange, loadHarmGraph } from "../lib/plot/graphPrefs";
 import { MutationQueue } from "../lib/queue";
 import { loadSpectrumPrefs } from "../lib/plot/spectrum";
+import { loadBrowserLead } from "../lib/browserLead";
 import type { StreamLevelEdit } from "../lib/volume/streamVolume";
 import { type Throttle, throttleLatest } from "../lib/throttle";
 import type { RateKind } from "../lib/upsampling/upsamplerRate";
+import { layoutClassNow } from "../lib/layoutClass";
+import { setBrowserPlatform } from "../lib/platform";
+import { isEngineUi } from "../lib/engineUi";
+import { editorAfter, knownView, offersStems, SESSION_VIEW_KEY, startView, visibleView } from "./mainView";
 import { EQ_INTERVAL_MS, errorText, loadUi, stash, UI_KEY } from "./shared";
 import { abMethods, type AbSlice } from "./slices/ab";
 import { blindMethods, type BlindSlice } from "./slices/blind";
@@ -35,9 +40,21 @@ import { routingMethods, type RoutingSlice } from "./slices/routing";
 import { stagesMethods, type StagesSlice } from "./slices/stages";
 import { upsamplingMethods, type UpsamplingSlice } from "./slices/upsampling";
 import { varispeedMethods, type VarispeedSlice } from "./slices/varispeed";
+import { stemsMethods, type StemsSlice } from "./slices/stems";
+import { musicMethods, type MusicStoreSlice } from "./slices/music";
+import type { MusicEngineHandle } from "../api/musicMode";
 import { VolumeGestureState, volumeMethods, type VolumeSlice, volumeWritable } from "./slices/volume";
 import { spectrumStore } from "./spectrum";
-import type { AppState, StageEdit, StageId, Toast } from "./types";
+import type { AppState, EditorView, StageEdit, StageId, Toast, ViewId } from "./types";
+
+/** The page this browser tab showed before a reload, if any. */
+function sessionView(stems: boolean): ViewId | null {
+  try {
+    return knownView(sessionStorage.getItem(SESSION_VIEW_KEY), stems);
+  } catch {
+    return null;
+  }
+}
 
 /**
  * The app's store. The methods live in ./slices (connection, EQ, upsampling,
@@ -56,6 +73,11 @@ export class AppStore {
   toastTimer: ReturnType<typeof setTimeout> | null = null;
   stop: (() => void) | null = null;
   spectrumSubscribed: boolean | null = null;
+  // A pushed status supersedes reads already in flight, including an
+  // initial snapshot waiting for slower playlist or device calls.
+  private statusOrder = 0;
+  private lastStatusOrder = 0;
+  beginStatusRead() { return ++this.statusOrder; }
   overlayChains = new Map<string, Promise<void>>();
 
   /**
@@ -69,6 +91,10 @@ export class AppStore {
     public opts: { secondary?: boolean } = {},
   ) {
     const ui = loadUi();
+    const stems = offersStems(transport.kind);
+    const stored = knownView(ui.view, stems);
+    setBrowserPlatform(isEngineUi(transport.kind));
+    const editor = stored && stored !== "remote" ? visibleView(stored, undefined, transport.kind) as EditorView : "eq";
     this.state = {
       transport: transport.kind,
       conn: "connecting",
@@ -82,7 +108,8 @@ export class AppStore {
       devices: [],
       caps: { presets: null, devices: null, volume: null, perChannel: null, convChain: null, streamVolume: null },
       irInfo: {},
-      view: ui.view ?? "eq",
+      view: opts.secondary ? editor : startView({ transport: transport.kind, layout: layoutClassNow(), editor, session: sessionView(stems) }),
+      editorView: editor,
       spectrum: loadSpectrumPrefs(),
       harmGraph: loadHarmGraph(),
       eqRange: loadEqRange(),
@@ -110,19 +137,27 @@ export class AppStore {
       upsOffTarget: stash<RateTarget>("ups") ?? null,
       streamDrafts: {},
       streamMessages: {},
+      streamRoutes: {},
       stageDrafts: {},
       varispeedDraft: null,
       varispeedError: null,
+      stemsDraft: null,
+      stemsError: null,
+      stemsModels: null,
+      stemsSolo: null,
       followerDrafts: {},
       followerErrors: {},
       followerFresh: {},
       followerConfirm: {},
       deviceConflict: null,
       stageErrors: {},
-      stageCaps: { dc_block: null, pitch: null, crossfeed: null, harmonics: null, limiter: null, tilt: null, volumeSettings: null, ditherKinds: null },
+      crashLoop: false,
+      browserLead: loadBrowserLead(),
+      stageCaps: { opus: null, pitch: null, crossfeed: null, harmonics: null, limiter: null, tilt: null, volumeSettings: null, ditherKinds: null },
       selfTest: { state: "idle" },
       starting: false,
       startError: null,
+      engineRequested: false,
       engineAtLogin: null,
       engineAtLoginError: null,
       appVersion: null,
@@ -144,6 +179,7 @@ export class AppStore {
       blindRun: null,
       abCustomSel: null,
       abCustomSaved: loadSaved(),
+      music: null,
     };
     this.eqGestures = new EqGestureState(this);
     this.volumeGestures = new VolumeGestureState(this);
@@ -157,6 +193,11 @@ export class AppStore {
   };
 
   set(patch: Partial<AppState>) {
+    // Remote never replaces the remembered editor.
+    if (patch.view !== undefined) {
+      const editorView = editorAfter(patch.view, patch.editorView ?? this.state.editorView, offersStems(this.state.transport));
+      patch = { ...patch, editorView };
+    }
     this.state = { ...this.state, ...patch };
     if (this.opts.secondary) {
       for (const l of this.listeners) l();
@@ -164,19 +205,28 @@ export class AppStore {
     }
     if ("view" in patch || "autoPreamp" in patch || "overlayRef" in patch) {
       try {
-        localStorage.setItem(UI_KEY, JSON.stringify({ view: this.state.view, autoPreamp: this.state.autoPreamp, overlayRef: this.state.overlayRef }));
+        localStorage.setItem(UI_KEY, JSON.stringify({ view: this.state.editorView, autoPreamp: this.state.autoPreamp, overlayRef: this.state.overlayRef }));
       } catch {
         /* ignore */
       }
     }
-    if ("view" in patch || "spectrum" in patch || "conn" in patch) {
+    if ("view" in patch) {
+      try {
+        sessionStorage.setItem(SESSION_VIEW_KEY, this.state.view);
+      } catch {
+        /* ignore */
+      }
+    }
+    if ("view" in patch || "spectrum" in patch || "conn" in patch || "status" in patch || "blindRun" in patch) {
       this.syncSpectrumSubscription();
     }
     for (const l of this.listeners) l();
   }
 
   syncSpectrumSubscription() {
-    const want = this.state.conn === "up" && this.state.view === "eq" && this.state.spectrum.enabled;
+    const { conn, view, spectrum, status, blindRun } = this.state;
+    const want = conn === "up" && !status?.ab?.blind && blindRun?.phase !== "running"
+      && (view === "visualizer" || (view === "eq" && spectrum.enabled));
     if (this.spectrumSubscribed === want) return;
     this.spectrumSubscribed = want;
     this.transport.setSpectrumEnabled(want);
@@ -234,13 +284,14 @@ export class AppStore {
       this.flushVolumeThrottle();
       for (const t of this.stageThrottles.values()) if (t.pending) t.flush();
       if (this.varispeedThrottle.pending) this.varispeedThrottle.flush();
+      if (this.stemsThrottle.pending) this.stemsThrottle.flush();
       for (const t of this.followerThrottles.values()) if (t.pending) t.flush();
       for (const g of this.outputEqGestures.values()) if (g.throttle.pending) g.throttle.flush();
       await Promise.all([this.queue.drained(), this.controlsQueue.drained()]);
       if (this.overlayChains.size > 0) await Promise.all([...this.overlayChains.values()]);
       const outputEqThrottles = [...this.outputEqGestures.values()].map((g) => g.throttle);
       const stagePending = [...this.stageThrottles.values(), ...this.followerThrottles.values(), ...outputEqThrottles].some((t) => t.pending);
-      if (this.queue.idle && this.controlsQueue.idle && !this.eqThrottlePending() && !this.volumeThrottlePending() && !this.varispeedThrottle.pending && !stagePending && this.overlayChains.size === 0) return;
+      if (this.queue.idle && this.controlsQueue.idle && !this.eqThrottlePending() && !this.volumeThrottlePending() && !this.varispeedThrottle.pending && !this.stemsThrottle.pending && !stagePending && this.overlayChains.size === 0) return;
     }
   }
 
@@ -250,8 +301,9 @@ export class AppStore {
    * volume replaces the held one unless it is older (the same daemon
    * instance with a lower revision: a late reply or snapshot).
    */
-  applyStatus(status: Status, epoch = this.state.connEpoch) {
-    if (epoch !== this.state.connEpoch) return;
+  applyStatus(status: Status, epoch = this.state.connEpoch, order = this.beginStatusRead()) {
+    if (epoch !== this.state.connEpoch || order < this.lastStatusOrder) return;
+    this.lastStatusOrder = order;
     const held = this.state.status?.volume ?? null;
     const incoming = status.volume ?? null;
     const older =
@@ -264,7 +316,7 @@ export class AppStore {
       status.state === "idle" ||
       status.state === "switching" ||
       status.state === "error" ||
-      (prev && prev.graph_rate !== status.graph_rate)
+      (prev && (prev.graph_rate !== status.graph_rate || prev.output_rate !== status.output_rate))
     ) {
       spectrumStore.clear();
     }
@@ -289,6 +341,8 @@ export class AppStore {
   /** `config.device` the device list was last read for (its `active` flags). */
   devicesFor: string | null = null;
   lastCustomDesign: FilterDesign | null = null;
+  /** Tunable cascade rows a smaller ratio dropped at the output end, nearest it first: a larger one restores them. */
+  tunableSpare: TunableStage[] = [];
   /** The preset (Recommended included) that played before Custom: Preset returns to it. */
   presetBeforeCustom: string | null = null;
 
@@ -313,6 +367,19 @@ export class AppStore {
   varispeedDragging = false;
   varispeedThrottle: Throttle<true> = throttleLatest(() => this.flushVarispeed(), EQ_INTERVAL_MS);
 
+  stemsPending: SetStemsParams | null = null;
+  stemsDragging = false;
+  stemsThrottle: Throttle<true> = throttleLatest(() => this.flushStems(), EQ_INTERVAL_MS);
+
+  /** Your music: the demo engine while the mode is on. */
+  musicEngine: MusicEngineHandle | null = null;
+  musicUnsub: (() => void) | null = null;
+  /** Bumped by every enter and leave: an older load disposes its engine and does nothing. */
+  musicEnterToken = 0;
+  musicAutoDone = false;
+  /** The page shown before Your music opened, to return to. */
+  musicPrevView: ViewId | null = null;
+
   /** The engine kept a blind mask from a run this app lost (a dropped connection). */
   blindMaskStale = false;
 
@@ -322,6 +389,8 @@ export class AppStore {
   streamThrottles = new Map<number, Throttle<true>>();
   streamPending = new Map<number, StreamLevelEdit>();
   streamDragging = new Set<number>();
+  /** Per-stream request number for Windows route edits. */
+  streamRouteSeq = 0;
 
   followerPending = new Map<string, FollowerJob>();
   followerThrottles = new Map<string, Throttle<true>>();
@@ -343,7 +412,7 @@ export class AppStore {
 }
 
 export interface AppStore extends
-  LifecycleSlice, EqSlice, ConvolutionSlice, UpsamplingSlice, OutputSlice, StagesSlice, HarmonicsSlice, VarispeedSlice, VolumeSlice, OverlaysSlice, PresetsSlice, AbSlice, BlindSlice, RoutingSlice, FollowersSlice, OutputEqSlice {}
+  LifecycleSlice, EqSlice, ConvolutionSlice, UpsamplingSlice, OutputSlice, StagesSlice, HarmonicsSlice, VarispeedSlice, StemsSlice, VolumeSlice, OverlaysSlice, PresetsSlice, AbSlice, BlindSlice, RoutingSlice, FollowersSlice, OutputEqSlice, MusicStoreSlice {}
 
 Object.assign(
   AppStore.prototype,
@@ -355,6 +424,7 @@ Object.assign(
   stagesMethods,
   harmonicsMethods,
   varispeedMethods,
+  stemsMethods,
   volumeMethods,
   overlaysMethods,
   presetsMethods,
@@ -363,6 +433,7 @@ Object.assign(
   routingMethods,
   followersMethods,
   outputEqMethods,
+  musicMethods,
 );
 
 let storeInstance: AppStore | null = null;
@@ -382,8 +453,3 @@ export function useApp<T>(select: (s: AppState) => T): T {
   const s = store();
   return useSyncExternalStore(s.subscribe, () => select(s.getState()));
 }
-
-// The public surface, unchanged for callers of ./store.
-export type * from "./types";
-export { STAGE_NAME, clearStash, errorText } from "./shared";
-export { volumeWritable, type VolumeGesture, type VolumeView } from "./slices/volume";

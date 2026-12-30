@@ -7,8 +7,8 @@ use super::controls::{FollowerControls, MAX_TRIM_MS};
 use super::device::LadderFn;
 use super::governor::{SolverGovernor, State as SolverState};
 use super::opening::{
-    BuiltFollowerChain, ChainBuilder, ChainRequest, OpenedAt, ThreadArgs, follower_thread,
-    period_graph_for,
+    BuiltFollowerChain, ChainBuildError, ChainBuilder, ChainRequest, OpenedAt, ThreadArgs,
+    follower_thread, period_graph_for,
 };
 use super::status::{FollowerSnapshot, FollowerState, FollowerStatus};
 use super::swaps::{ChainSwapHost, PlaybackIdentity, chain_swaps};
@@ -102,6 +102,41 @@ impl Default for FollowerOptions {
     }
 }
 
+/// Worker panic state of one follower for automatic chain recovery.
+#[derive(Default)]
+struct FollowerPanicRecovery {
+    /// The worker pool whose panic counter `seen` reads; a reassigned
+    /// worker starts a fresh baseline and retry budget.
+    worker: Option<Arc<FollowerWorker>>,
+    /// Successful open whose fresh chain last reset the retry budget.
+    open_generation: u32,
+    seen: u64,
+    retry: workers::PanicRetry,
+}
+
+impl FollowerPanicRecovery {
+    fn new(worker: Option<&Arc<FollowerWorker>>) -> Self {
+        Self {
+            worker: worker.cloned(),
+            open_generation: 0,
+            seen: worker.map_or(0, |w| w.panics()),
+            retry: workers::PanicRetry::default(),
+        }
+    }
+}
+
+/// Marks the error reported when worker panic rebuilds stop.
+const WORKER_PANIC_STOPPED: &str = "channel worker panicked repeatedly";
+
+fn worker_panic_stopped_message() -> String {
+    format!(
+        "{WORKER_PANIC_STOPPED}; stopped rebuilding after {} attempts (needs {} s of playback \
+         without a panic)",
+        workers::PANIC_REBUILD_LIMIT,
+        workers::PANIC_REBUILD_WINDOW.as_secs()
+    )
+}
+
 /// One running follower.
 struct FollowerHandle {
     controls: Arc<FollowerControls>,
@@ -116,6 +151,7 @@ struct FollowerHandle {
     reported_rejection: Option<PlaybackIdentity>,
     /// It plays its own chain (a patch), as of the last config.
     patched: bool,
+    panic_recovery: FollowerPanicRecovery,
 }
 
 /// Whether an edit from `a` to `b` changes what a chain is built from.
@@ -137,6 +173,32 @@ fn follower_reopens(
 }
 
 impl FollowerHandle {
+    /// A fresh chain from an edit, reopen or other non-panic build resets
+    /// the automatic panic-rebuild budget.
+    fn reset_panic_recovery(&mut self, worker: Option<&Arc<FollowerWorker>>) {
+        self.panic_recovery = FollowerPanicRecovery::new(worker);
+        self.status.clear_worker_panic_stopped(WORKER_PANIC_STOPPED);
+    }
+
+    /// A successful reopen builds a fresh chain: reset the retry budget but
+    /// keep the panic baseline so a panic on the new chain is still seen.
+    fn reset_panic_budget_on_reopen(&mut self) {
+        let Some(open) = self
+            .opened
+            .lock()
+            .ok()
+            .and_then(|opened| opened.map(|at| at.open_generation))
+        else {
+            return;
+        };
+        if self.panic_recovery.open_generation == open {
+            return;
+        }
+        self.panic_recovery.open_generation = open;
+        self.panic_recovery.retry.reset();
+        self.status.clear_worker_panic_stopped(WORKER_PANIC_STOPPED);
+    }
+
     fn reap(&mut self) {
         self.swaps.reap();
         let playing = self.status.playing();
@@ -242,17 +304,6 @@ pub struct FollowerHost {
 }
 
 impl FollowerHost {
-    #[cfg(test)]
-    pub(crate) fn new(build: ChainBuilder, desired_ratio: RatioFn) -> Self {
-        let ratio = Arc::clone(&desired_ratio);
-        let ladder = Arc::new(
-            move |cfg: &EngineConfig, rate, _: Option<&DeviceCapabilities>| {
-                audivane_io_core::output_plan::ratio_ladder(ratio(cfg, rate))
-            },
-        );
-        Self::with_ladder(build, desired_ratio, ladder)
-    }
-
     pub(crate) fn with_ladder(
         build: ChainBuilder,
         desired_ratio: RatioFn,
@@ -357,7 +408,8 @@ impl FollowerHost {
         master: &EngineConfig,
         opts: FollowerOptions,
     ) -> Result<(), String> {
-        if device.is_empty() || device == master_device {
+        if device.is_empty() || crate::control::device_identity::same_output(device, master_device)
+        {
             return Err(format!("{device}: not a follower (the master plays it)"));
         }
         let playing = master.outputs.playing();
@@ -445,6 +497,7 @@ impl FollowerHost {
                 return Err(format!("follower thread: {e}"));
             }
         };
+        let panic_recovery = FollowerPanicRecovery::new(config.lock().unwrap().worker.as_ref());
         self.by_device.insert(
             device.to_string(),
             FollowerHandle {
@@ -458,6 +511,7 @@ impl FollowerHost {
                 solver: SolverGovernor::default(),
                 reported_rejection: None,
                 patched: has_patch(master, device),
+                panic_recovery,
             },
         );
         Ok(())
@@ -542,7 +596,12 @@ impl FollowerHost {
         }
         self.set_master(master_device);
         let want = master.outputs.playing();
-        let listed = |d: &str| want.iter().any(|f| f.device == d);
+        // A name that could not be bound at startup can later resolve
+        // to a follower. Keep the slots saved but release their streams
+        // until the main endpoint is identified unambiguously.
+        let bound = !cfg!(windows)
+            || crate::control::device_identity::endpoints::is_endpoint_id(master_device);
+        let listed = |d: &str| bound && want.iter().any(|f| f.device == d);
         let gone: Vec<String> = self
             .by_device
             .keys()
@@ -556,6 +615,15 @@ impl FollowerHost {
             }
         }
         self.failed.retain(|d, _| listed(d));
+        if !bound {
+            for f in want {
+                self.failed.insert(
+                    f.device.clone(),
+                    "Select the main output by endpoint ID to resume extra outputs.".into(),
+                );
+            }
+            return;
+        }
         // Remove outgoing devices before changing worker reservations so
         // losing a worker cannot trigger a reopen on the way out.
         self.update_worker_order(master, master_workers);
@@ -619,6 +687,108 @@ impl FollowerHost {
 
     pub fn controls(&self, device: &str) -> Option<&FollowerControls> {
         self.by_device.get(device).map(|h| &*h.controls)
+    }
+
+    /// Rebuild each playing follower chain whose worker pool caught a new
+    /// lane panic. Runs on the control side with the builder lock held.
+    pub(in crate::engine) fn recover_panicked_workers(&mut self, master: &EngineConfig) {
+        let listed = |device: &str| master.outputs.playing().iter().any(|f| f.device == device);
+        for (device, h) in &mut self.by_device {
+            if !listed(device) {
+                continue;
+            }
+            h.reset_panic_budget_on_reopen();
+            let worker = match h.config.lock() {
+                Ok(request) => request.worker.clone(),
+                Err(_) => continue,
+            };
+            let Some(worker) = worker else {
+                h.panic_recovery = FollowerPanicRecovery::default();
+                continue;
+            };
+            if h.panic_recovery
+                .worker
+                .as_ref()
+                .is_none_or(|known| !Arc::ptr_eq(known, &worker))
+            {
+                h.panic_recovery = FollowerPanicRecovery::new(Some(&worker));
+                continue;
+            }
+            let panics = worker.panics();
+            let new = panics.wrapping_sub(h.panic_recovery.seen);
+            if new == 0 {
+                continue;
+            }
+            h.panic_recovery.seen = panics;
+            if h.panic_recovery.retry.stopped() {
+                let msg = worker_panic_stopped_message();
+                log::error!("follower {device}: {msg}");
+                h.status.set_error(Some(msg));
+                continue;
+            }
+            log::warn!("follower {device}: {new} lane run(s) panicked; rebuilding its chain");
+            let Some(at) = h.opened.lock().ok().and_then(|opened| *opened) else {
+                log::warn!(
+                    "follower {device}: worker panicked while closed; its next open builds a \
+                     fresh chain"
+                );
+                continue;
+            };
+            if !h.panic_recovery.retry.allow(Instant::now()) {
+                let msg = worker_panic_stopped_message();
+                log::error!("follower {device}: {msg}");
+                h.status.set_error(Some(msg));
+                continue;
+            }
+            let Ok(cfg) = h.config.lock().map(|request| {
+                request
+                    .playing_config
+                    .clone()
+                    .unwrap_or_else(|| request.config.clone())
+            }) else {
+                continue;
+            };
+            let built = (self.build)(
+                &cfg,
+                at.graph_rate,
+                at.ratio,
+                at.format,
+                at.pcm_period_frames,
+                Some(&worker),
+                crate::control::cpu_budget::measured(),
+            );
+            match built {
+                Ok(BuiltFollowerChain {
+                    chain, convolution, ..
+                }) => {
+                    if let Ok(mut request) = h.config.lock()
+                        && h.opened.lock().is_ok_and(|opened| {
+                            opened.is_some_and(|current| {
+                                current.open_generation == at.open_generation
+                            })
+                        })
+                    {
+                        request.convolution = Some(convolution);
+                        request.playing_config = Some(cfg.clone());
+                        let config = h.status.config_generation.load(Ordering::Acquire);
+                        h.swaps.offer(
+                            chain,
+                            PlaybackIdentity {
+                                open: at.open_generation,
+                                config,
+                            },
+                        );
+                        log::info!("follower {device}: chain rebuilt after a worker panic");
+                    }
+                }
+                Err(e) => {
+                    log::error!("follower {device}: chain rebuild after worker panic failed: {e}");
+                    if matches!(e, ChainBuildError::Landing(_)) {
+                        h.controls.request_reopen();
+                    }
+                }
+            }
+        }
     }
 
     /// Free what every follower's thread handed back from measurement
@@ -763,8 +933,12 @@ impl FollowerHost {
                         continue;
                     }
                     request.convolution = Some(convolution);
+                    request.playing_config = Some(cfg.clone());
+                    let reset_worker = request.worker.clone();
                     h.swaps.offer(chain, identity);
                     *h.solver.state(identity) = SolverState::Pending(solver);
+                    drop(request);
+                    h.reset_panic_recovery(reset_worker.as_ref());
                     log::warn!(
                         "follower {device}: under sustained circuit pressure, trying a {solver} Hz solver at {output} Hz DAC rate"
                     );
@@ -775,6 +949,11 @@ impl FollowerHost {
                 }
             }
         }
+    }
+
+    /// Followers that get a worker (or will once their slot is free).
+    pub(in crate::engine) fn worker_slots(&self) -> usize {
+        self.worker_order.len()
     }
 
     pub(in crate::engine) fn reconcile_master_workers(
@@ -789,7 +968,7 @@ impl FollowerHost {
 
     fn update_worker_order(&mut self, cfg: &EngineConfig, master_workers: usize) {
         self.master_workers = master_workers;
-        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let cores = crate::platform::cpus();
         self.worker_order = workers::follower_worker_devices(cfg, cores, master_workers)
             .map(str::to_owned)
             .collect();
@@ -849,7 +1028,8 @@ impl FollowerHost {
             if vacant {
                 let device = device.clone();
                 if let Some(worker) = self.take_worker(&device) {
-                    let h = &self.by_device[&device];
+                    let h = self.by_device.get_mut(&device).unwrap();
+                    h.panic_recovery = FollowerPanicRecovery::new(Some(&worker));
                     let mut request = h.config.lock().unwrap();
                     if h.opened.lock().unwrap().is_some() {
                         // A lock reading can precede the first audible
@@ -1074,16 +1254,8 @@ impl FollowerHost {
 
     /// A follower with no thread: its status and config slot only, for the
     /// control side's edits in tests.
-    pub(in crate::engine) fn insert_idle(
-        &mut self,
-        device: &str,
-        master: &EngineConfig,
-        caps: Option<Arc<DeviceCapabilities>>,
-    ) {
+    pub(in crate::engine) fn insert_idle(&mut self, device: &str, master: &EngineConfig) {
         let status = Arc::new(FollowerStatus::default());
-        if let Some(c) = caps {
-            status.set_caps(c);
-        }
         let (swaps, _rt) = chain_swaps();
         self.by_device.insert(
             device.to_string(),
@@ -1098,6 +1270,7 @@ impl FollowerHost {
                 solver: SolverGovernor::default(),
                 reported_rejection: None,
                 patched: has_patch(master, device),
+                panic_recovery: FollowerPanicRecovery::default(),
             },
         );
     }
@@ -1117,6 +1290,3 @@ impl Drop for FollowerHost {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

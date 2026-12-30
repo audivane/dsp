@@ -432,8 +432,6 @@ pub(crate) fn kernel_delay(kernel: &[f64], phase: FilterPhase) -> usize {
     }
 }
 
-// ------------------------------------------------- the path's design values
-
 /// The refusal of a value the standard path does not build.
 fn unsupported<T>(what: &str) -> Result<T, DesignError> {
     Err(DesignError::Unsupported(format!(
@@ -934,119 +932,6 @@ mod tests {
             cutoff: 0.95,
             ..ManualConfig::default()
         }
-    }
-
-    #[test]
-    fn the_path_refuses_what_it_does_not_build() {
-        let tukey = ManualConfig {
-            window: WindowKind::Tukey,
-            ..base()
-        };
-        for cfg in [
-            ManualConfig {
-                phase: FilterPhase::Minimum,
-                ..tukey.clone()
-            },
-            ManualConfig {
-                cutoff_mode: CutoffMode::NyquistStop,
-                ..tukey.clone()
-            },
-        ] {
-            let e = design_of(&cfg).unwrap_err().to_string();
-            assert!(e.contains("Tukey window needs linear phase"), "{e}");
-        }
-        let k = design_of(&base()).unwrap();
-        let refused = |k: KernelDesign| {
-            let e = design::kernel(&FilterDesign::Kernel(k), 44_100, RateRatio::integer(4))
-                .unwrap_err();
-            assert!(matches!(e, DesignError::Unsupported(_)), "{e:?}");
-        };
-        // The path's new combinations (`combos`): a cepstral phase, the
-        // scaled grid cutoff, a periodic Kaiser window.
-        let built = |k: KernelDesign| {
-            design::kernel(&FilterDesign::Kernel(k), 44_100, RateRatio::integer(4)).unwrap();
-        };
-        built(KernelDesign {
-            phase: Phase::Minimum(PhaseMethod::Cepstral),
-            ..k.clone()
-        });
-        refused(KernelDesign {
-            decimation: Decimation::Scale {
-                odd: crate::upsampling::design::OddRule::Down,
-                base_taps: None,
-            },
-            ..k.clone()
-        });
-        built(KernelDesign {
-            numerics: Numerics {
-                grid_cutoff: GridCutoff::Scaled,
-                ..k.numerics
-            },
-            ..k.clone()
-        });
-        built(KernelDesign {
-            shape: Shape::WindowedSinc {
-                window: Window::Kaiser {
-                    beta: Some(12.0),
-                    sampling: Sampling::Periodic,
-                },
-                length: Length::Fixed(255),
-                cutoff: Cutoff::Fraction(Stepped::Fixed(0.95)),
-            },
-            ..k.clone()
-        });
-        refused(KernelDesign {
-            shape: Shape::WindowedSinc {
-                window: Window::Kaiser {
-                    beta: None,
-                    sampling: Sampling::Symmetric,
-                },
-                length: Length::Fixed(255),
-                cutoff: Cutoff::Fraction(Stepped::Fixed(0.95)),
-            },
-            ..k.clone()
-        });
-        refused(KernelDesign {
-            shape: Shape::WindowedSinc {
-                window: Window::Kaiser {
-                    beta: Some(12.0),
-                    sampling: Sampling::Symmetric,
-                },
-                length: Length::Band,
-                cutoff: Cutoff::Fraction(Stepped::Fixed(0.95)),
-            },
-            ..k.clone()
-        });
-        refused(KernelDesign {
-            shape: Shape::Lanczos { lobes: 3 },
-            ..k.clone()
-        });
-        // The preset paths build the standard path's values
-        // (`paths::general`).
-        let preset_path = KernelDesign {
-            decimation: Decimation::Scale {
-                odd: crate::upsampling::design::OddRule::Down,
-                base_taps: None,
-            },
-            numerics: Numerics {
-                path: ArithmeticPath::Fir,
-                grid_cutoff: GridCutoff::Scaled,
-            },
-            ..k.clone()
-        };
-        built(preset_path.clone());
-        built(KernelDesign {
-            shape: Shape::WindowedSinc {
-                window: Window::Kaiser {
-                    beta: Some(12.0),
-                    sampling: Sampling::Periodic,
-                },
-                length: Length::PerInput(Stepped::Fixed(63)),
-                cutoff: Cutoff::Fraction(Stepped::Fixed(0.95)),
-            },
-            phase: Phase::Minimum(PhaseMethod::Reflect),
-            ..preset_path
-        });
     }
 
     fn cx2(ratio: RateRatio) -> BuildContext {

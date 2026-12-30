@@ -2,7 +2,7 @@
 // Source (virtual DAC), preamps, the power amp and the load, where the volume
 // sits among them, and the load kept across system presets.
 
-import type { ChainConfig, HarmonicsConfig, LoadCalibrationStatus, HarmonicsPot, HarmonicsPotTaper, HarmonicsVolumePosition } from "../../api/generated";
+import type { ChainConfig, HarmonicsClipProbe, HarmonicsConfig, LoadCalibrationStatus, HarmonicsPot, HarmonicsPotTaper, HarmonicsVolumePosition } from "../../api/generated";
 import { fmtDb } from "../format";
 import { isRecording, type HarmonicsPath } from "./harmonicsDevices";
 
@@ -108,28 +108,27 @@ export function potDevices(path: HarmonicsPath): number[] {
 export function positionText(position: HarmonicsVolumePosition, deviceName?: string): string {
   switch (position.kind) {
     case "digital":
-      return "Digital, before Harmonics";
+      return "Digital, before Circuit Lab";
     case "pot":
       return "Passive pot";
     case "device":
       return deviceName ? `${deviceName}'s own pot` : "A device's own pot";
     case "after_harmonics":
-      return "After Harmonics";
+      return "After Circuit Lab";
   }
 }
 
-/** How far up the engine's clip probe turns the knob, dB (its margin plus a step): no clip by then reads as none on the volume. */
-export const CLIP_PROBE_TOP_DB = 3;
 
-/**
- * The readout for the clip point on the volume, from the engine's
- * measurement (dB on the knob). A measured readout without a clip means the
- * amp did not compress up to the probe's top: it does not clip on the volume.
- */
-export function clipPointText(clipDb: number | null | undefined, position: HarmonicsVolumePosition, measured = clipDb != null): { value: string; sub: string } {
-  if (position.kind === "after_harmonics") return { value: "Fixed drive", sub: "volume after the amp" };
-  if (!measured) return { value: "-", sub: "not measured" };
-  if (clipDb == null || !Number.isFinite(clipDb)) return { value: "Above the top", sub: `no clip up to +${CLIP_PROBE_TOP_DB} dB on the volume` };
+export function upstreamLimited(probe?: HarmonicsClipProbe) {
+  return !!probe?.upstream_device || (probe?.upstream_compression_db ?? 0) >= 0.5;
+}
+
+/** The knob sweep cannot detect compression already present at its input. */
+export function clipPointText(clipDb: number | null | undefined, position: HarmonicsVolumePosition, probe?: HarmonicsClipProbe) {
+  if (upstreamLimited(probe)) return { value: "Upstream", sub: "before the volume" };
+  if (position.kind === "after_harmonics" || probe?.status === "fixed_drive") return { value: "Fixed drive", sub: "volume after the amp" };
+  if (probe?.status === "no_crossing") return { value: "No crossing", sub: "in the knob sweep" };
+  if (probe?.status === "unavailable" || clipDb == null || !Number.isFinite(clipDb)) return { value: "-", sub: "not measured" };
   if (clipDb > 0) return { value: "Above the top", sub: `${fmtDb(clipDb, 1)} dB on the volume` };
   return { value: `${fmtDb(clipDb, 1)} dB`, sub: "on the volume" };
 }

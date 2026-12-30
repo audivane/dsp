@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { Hint } from "../../components/Hint";
 import type { HarmonicsLive, HarmonicsReadout } from "../../api/types";
 import { fmtDb } from "../../lib/format";
 import { gmAt } from "../../lib/harmonics/harmonicsLive";
@@ -20,7 +21,7 @@ const STATE_TEXT: Record<Exclude<HarmonicsLive["state"], "playing">, string> = {
 export function StatCard({ k, v, sub, title, accent = false }: { k: string; v: ReactNode; sub?: ReactNode; title?: string; accent?: boolean }) {
   return (
     <div className={"fact harm-stat" + (accent ? " accent" : "")} title={title}>
-      <div className="k">{k}</div>
+      {title ? <Hint as="div" className="k" text={title} name={`About ${k}`}>{k}</Hint> : <div className="k">{k}</div>}
       <div className="v">{v}</div>
       {sub ? <div className="sub">{sub}</div> : null}
     </div>
@@ -59,7 +60,7 @@ export function LiveStats({ live, blind = false, unit, readout }: { live: LiveFe
         k="Output difference"
         accent
         v={unit === "pct" ? pct : db}
-        sub={`${unit === "pct" ? db : pct} · with the path's response`}
+        sub={`${unit === "pct" ? db : pct} / with the path's response`}
         title={`The loaded output minus a gain-matched copy of the device path input, relative to that copy. It includes the path's linear response (frequency and phase, an output transformer's corners for example) as well as hum and distortion, so it stays put when the volume drops. Peak over the last second ${fmtDb(f.added_peak_db, 1)} dB.`}
       />
       <StatCard
@@ -76,8 +77,8 @@ export function LiveStats({ live, blind = false, unit, readout }: { live: LiveFe
         <StatCard
           k="Sag"
           v={sag > 0.005 ? `${fmtDb(-sag, 2)} dB` : "none"}
-          sub={biased.length ? biased.map((l) => `bias L${l.layer + 1} ${(100 * l.bias).toFixed(1)} %`).join(" · ") : "the deepest approximation"}
-          title="How far the supply rail has sagged now (the deepest approximation): the lower rail drives the curve harder. Bias: each approximation’s operating point now, as a fraction of full scale."
+          sub={biased.length ? biased.map((l) => `bias L${l.layer + 1} ${(100 * l.bias).toFixed(1)} %`).join(" / ") : "the largest sag across models"}
+          title="How far the supply rail has sagged now (the largest sag across models): the lower rail drives the curve harder. Bias: each model’s operating point now, as a fraction of full scale."
         />
       )}
       {gm !== null && gmTone !== undefined && (
@@ -85,13 +86,13 @@ export function LiveStats({ live, blind = false, unit, readout }: { live: LiveFe
           k="Gm"
           v={gm.toFixed(3)}
           sub={`a ${fmtHz(gmTone)} sine at the music's peak`}
-          title={`GedLee Gm of the stage's curve over the swing the music uses now: read off the "Against level" sweep (a ${fmtHz(gmTone)} sine) at the music's peak, ${fmtDb(f.music_peak_dbfs, 1)} dBFS${readout?.under_load?.length ? ", under load" : ""}. Gm weighs the curve by where a signal spends its time, so it reads the curve, not the music: the test sine's tone sets which approximations’ frequency shaping counts. Lower is cleaner.`}
+          title={`GedLee Gm of the stage's curve over the swing the music uses now: read off the "Against level" sweep (a ${fmtHz(gmTone)} sine) at the music's peak, ${fmtDb(f.music_peak_dbfs, 1)} dBFS${readout?.under_load?.length ? ", under load" : ""}. Gm weighs the curve by where a signal spends its time, so it reads the curve, not the music: the test sine's tone sets which models’ frequency shaping counts. Lower is cleaner.`}
         />
       )}
       <StatCard
         k="Path input"
         v={`${fmtDb(f.music_level_dbfs, 1)} dBFS`}
-        sub={`mono average · peak ${fmtDb(f.music_peak_dbfs, 1)} · centre ${fmtHz(f.centroid_hz)}`}
+        sub={`mono average / peak ${fmtDb(f.music_peak_dbfs, 1)} / centre ${fmtHz(f.centroid_hz)}`}
         title="The level going into the path now, a mono average of both channels: RMS + 3 dB (the sine level the sweeps use), its sample peak, and where its energy is centred (power-weighted, 20 Hz–20 kHz)."
       />
     </div>

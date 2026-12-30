@@ -248,8 +248,6 @@ fn taps_of(c: &[f64]) -> Vec<f64> {
     h
 }
 
-// ------------------------------------------------------------ equiripple
-
 /// A barycentric weight: mantissa times `2^exp`.
 #[derive(Clone, Copy)]
 struct Scaled {
@@ -638,8 +636,6 @@ fn cosine_coefficients(a: &[f64], n: usize) -> Vec<f64> {
     }
     c
 }
-
-// --------------------------------------------------------- least squares
 
 /// The least-squares cosine coefficients (`M + 1`): conjugate gradients on
 /// the normal equations, Jacobi-preconditioned, products by FFT.

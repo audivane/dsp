@@ -118,8 +118,6 @@ use audivane_protocol::{ChainConfig, FilterPhase, RateRatio, RateTarget, Upsampl
 use matrix::{COST4_PICKS, Case, Design};
 use realfft::RealFftPlanner;
 
-// ------------------------------------------------------------ heap counter
-
 /// Live heap bytes and their high-water mark, per thread. The design code
 /// spawns short helper threads for some windows and root sweeps; their own
 /// allocations are not counted (they fill buffers the case thread owns).
@@ -189,8 +187,6 @@ fn measure<T>(f: impl FnOnce() -> T) -> (T, u64) {
     (out, (peak - base).max(0) as u64)
 }
 
-// ------------------------------------------------------------ constants
-
 /// Input frames per `process` call (the engine's largest block).
 const MAX_BLOCK: usize = 1024;
 /// Channels of every built runtime.
@@ -206,8 +202,6 @@ const SOLO_BYTES: u64 = 1 << 30;
 /// With `AVDSP_FINGERPRINT_RSS=1`, cases whose construction is estimated
 /// above this run alone too, so their peak resident set can be measured.
 const RSS_BYTES: u64 = 256 << 20;
-
-// ------------------------------------------------------------ one case
 
 #[derive(Clone, Debug, Default)]
 struct Row {
@@ -933,8 +927,6 @@ fn run_chain(inner: &Design, rate: u32, ratio: RateRatio) -> Outcome {
     }
 }
 
-// ------------------------------------------------------------ safety gate
-
 /// The post-build safety gate, report only. Gains are against unity before headroom.
 #[derive(Clone, Debug, Default)]
 struct Gate {
@@ -1227,8 +1219,6 @@ const GATE_COLUMNS: &str = "taps_hash\tbranches\tpositions\tfinite\tnonzero\tdc_
 dc_ok\tboost_sampled_db\tboost_bound_db\tboost_ok\tnfft\tl1_db\tpeak_at\texpected_delay\tdelay\t\
 delay_ok\tfirst_case";
 
-// ------------------------------------------------------------ environment
-
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn libc_version() -> String {
     unsafe extern "C" {
@@ -1332,8 +1322,6 @@ fn artifacts_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("filter-fingerprints"))
 }
-
-// ------------------------------------------------------------ pool
 
 fn mem_available() -> u64 {
     std::fs::read_to_string("/proc/meminfo")
@@ -1615,8 +1603,6 @@ fn run_all(cases: &[Case], gate: bool, pools: usize) -> PoolRun {
         failures: failures.into_inner().unwrap_or_else(|e| e.into_inner()),
     }
 }
-
-// ------------------------------------------------------------ fixtures
 
 const COLUMNS: &str = "name\tsource_rate\tratio\tkind\tstatus\tpaths\ttaps_len\ttaps_hash\t\
 kernel_delay\tlatency_frames\tlatency_exact\truntime_hash";
@@ -2110,8 +2096,6 @@ fn uncovered(gates: &BTreeMap<u64, (Gate, String)>) -> Vec<String> {
     }
     out
 }
-
-// ------------------------------------------------------------ tests
 
 /// The rational probe reaches every tap: changing any one tap of a
 /// rational kernel changes the runtime hash.

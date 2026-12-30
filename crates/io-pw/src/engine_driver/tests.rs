@@ -504,3 +504,41 @@ fn core_loss_invalidates_the_driver_session_once_and_waits_for_the_right_stream(
     shared.pipewire_ready.store(2, Ordering::Release);
     assert!(!shared.pipewire_reconnecting());
 }
+
+#[test]
+fn queue_depth_changes_across_a_same_rate_reopen() {
+    use crate::lifecycle::{NegotiatedKey, Rungs};
+    let shared = SharedEngineState::new(&EngineDriverConfig::default());
+    let key = NegotiatedKey {
+        graph_rate: 48000,
+        period_out: None,
+        buffer_out: None,
+        rates: None,
+        refused: Rungs::EMPTY,
+        transient: Rungs::EMPTY,
+        generation: 1,
+        session: 0,
+    };
+    shared.graph_rate.store(48000, Ordering::Release);
+    shared.output_rate.store(48000, Ordering::Release);
+    shared.set_open_key(key.with_alsa_buffer(256, 768));
+    shared.alsa_delay_frames.store(512, Ordering::Relaxed);
+    shared.set_state(EngineState::Playing);
+    let old = shared.output_timing();
+    shared.set_state(EngineState::Switching);
+    shared.set_open_key(
+        NegotiatedKey {
+            generation: 2,
+            ..key
+        }
+        .with_alsa_buffer(256, 512),
+    );
+    assert_eq!(shared.output_timing().state, EngineState::Switching);
+    shared.set_state(EngineState::Playing);
+    assert_eq!(shared.output_timing().delay, 0);
+    shared.alsa_delay_frames.store(256, Ordering::Relaxed);
+    let new = shared.output_timing();
+    assert_eq!(old.output_rate, new.output_rate);
+    assert_eq!((old.key.unwrap().buffer_out, old.delay), (Some(768), 512));
+    assert_eq!((new.key.unwrap().buffer_out, new.delay), (Some(512), 256));
+}

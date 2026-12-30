@@ -25,13 +25,13 @@ export interface NudgeRule {
 const decimalsOf = (step: number) => Math.max(0, Math.min(12, -Math.floor(Math.log10(step) + 1e-9)));
 
 /** Round `v` to a multiple of `step`, without float noise (0.1 + 0.2 is 0.3). */
-export function snap(v: number, step: number): number {
+function snap(v: number, step: number): number {
   const n = Math.round(v / step) * step;
   return Number(n.toFixed(decimalsOf(step)));
 }
 
 /** The relative step for a value: a power of ten, two significant digits (three when fine). */
-export function relativeStep(value: number, dir: 1 | -1, fine = false, rule: NudgeRule = {}): number {
+function relativeStep(value: number, dir: 1 | -1, fine = false, rule: NudgeRule = {}): number {
   const a = Math.abs(value);
   if (!(a > 0) || !Number.isFinite(a)) {
     // At zero: a hundredth of the range when there is one, else 1 (0.1 fine).

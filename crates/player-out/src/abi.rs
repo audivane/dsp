@@ -5,8 +5,6 @@
 //! bits, 64-bit integers are `{hi, lo}` pairs, sample rates are `double`,
 //! and the C++ methods use the x64 calling convention with `this` first.
 
-#![allow(dead_code)]
-
 use std::ffi::c_void;
 
 pub type AsioBool = i32;

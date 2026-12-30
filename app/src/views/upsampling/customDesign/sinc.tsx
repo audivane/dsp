@@ -72,7 +72,7 @@ export function SincControls({ design: d, onEdit, off, lengths, groups, check, r
         <div className="ups-adv-readout">
           {plan.plan.grid_taps_exact ? "" : "≤ "}
           {fmtInt(plan.plan.grid_taps)} taps at {fmtRate(readoutRate)} ({plan.ratio.down === 1 ? `×${plan.ratio.up}` : `${plan.ratio.up}/${plan.ratio.down}`})
-          {measured && measured.taps !== plan.plan.grid_taps && measured.source_rate === readoutRate ? ` · the engine picked ${fmtInt(measured.taps)}` : ""}
+          {measured && measured.taps !== plan.plan.grid_taps && measured.source_rate === readoutRate ? ` / the engine picked ${fmtInt(measured.taps)}` : ""}
         </div>
       )}
       <RowPair>

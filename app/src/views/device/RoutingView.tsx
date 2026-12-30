@@ -8,11 +8,16 @@ import { volumeTaper } from "../../lib/volume/taper";
 import { streamDbText, streamVolumeBlock } from "../../lib/volume/streamVolume";
 import { Seg } from "../../components/Seg";
 import { SINK_LABEL, sinkOptions } from "../../lib/device/routing";
-import { directRateNote, directResamples } from "../../lib/device/deviceCaps";
+import { WINDOWS_ROUTING_NOTE, windowsRuleState, windowsStreamRoute, type WindowsRouteState } from "../../lib/device/windowsRouting";
+import { directResamples } from "../../lib/device/deviceCaps";
 import { windowsDriverMissing, windowsDriverNote } from "../../lib/device/windowsDriver";
+import { windowsEngine } from "../../lib/device/windowsEngine";
+import { isEngineUi } from "../../lib/engineUi";
+import { useRef } from "react";
+import { useStreamCards } from "./routingLayout";
 
 function fmtStream(s: StreamInfo) {
-  return [s.rate ? fmtRateShort(s.rate) : null, s.format?.replace(/LE$|BE$/, ""), s.channels ? `${s.channels}ch` : null].filter(Boolean).join(" · ") || "-";
+  return [s.rate ? fmtRateShort(s.rate) : null, s.format?.replace(/LE$|BE$/, ""), s.channels ? `${s.channels}ch` : null].filter(Boolean).join(" / ") || "-";
 }
 
 const STREAM_TAPER = volumeTaper(VOLUME_MIN_DB, VOLUME_MAX_DB);
@@ -20,8 +25,9 @@ const STREAM_TIP =
   `This app's own volume in Audivane, 0 dB = 100%, down to −120 dB. It sets the app's stream in PipeWire, so the app's own slider still works, and it never goes above the app stream cap. Below 0 dB the stream is not bit-perfect. Arrow keys or wheel: 0.5 dB, with Shift 0.1 dB, with Alt 0.01 dB; Page Up/Down: 6 dB. Double-click the value to type it. ${WHEEL_HINT}`;
 
 /** One stream's volume: a dB slider, a mute toggle, and the engine's note
- *  or refusal beside them. */
-function StreamVolumeCell({ s, name }: { s: StreamInfo; name: string }) {
+ *  or refusal beside them. `showBlock`: say why it is off in words (a card,
+ *  where there is no hover). */
+function StreamVolumeCell({ s, name, showBlock = false }: { s: StreamInfo; name: string; showBlock?: boolean }) {
   const st = store();
   const cap = useApp((x) => x.caps.streamVolume);
   const epoch = useApp((x) => x.connEpoch);
@@ -57,6 +63,7 @@ function StreamVolumeCell({ s, name }: { s: StreamInfo; name: string }) {
           <Speaker muted={muted} />
         </button>
       </div>
+      {showBlock && block && <p className="stream-vol-note">{block}</p>}
       {message &&
         (message.error ? (
           <div className="inline-err" role="alert">
@@ -74,20 +81,53 @@ function StreamVolumeCell({ s, name }: { s: StreamInfo; name: string }) {
   );
 }
 
+/** The output choice for one stream. */
+function StreamOutput({ s, name, value, options, normalOutput }: { s: StreamInfo; name: string; value: SinkChoice; options: [SinkChoice, string][]; normalOutput: unknown }) {
+  const st = store();
+  return (
+    <select aria-label={`Output for ${name}`} value={value} onChange={(e) => void st.routeStream(s, e.target.value as SinkChoice)}>
+      {options.map(([k, label]) => (
+        <option key={k} value={k} disabled={k === "default" && !normalOutput && value !== "default"}>
+          {label}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+const RESAMPLED_TIP =
+  "This device does not play this rate natively and the engine does not convert it for Direct, so PipeWire resamples the stream: not bit-perfect.";
+
+/** A Windows per-app route state beside a playing stream or an app rule. */
+function RouteState({ state }: { state: WindowsRouteState }) {
+  return (
+    <p className={`route-state ${state.kind}`} role="status">
+      {state.text}
+    </p>
+  );
+}
+
 export function RoutingView() {
   const st = store();
+  const panel = useRef<HTMLDivElement>(null);
+  const wrap = useRef<HTMLDivElement>(null);
+  const cards = useStreamCards(panel, wrap);
   const routing = useApp((s) => s.config?.routing);
   const streams = useApp((s) => s.streams);
+  const streamRoutes = useApp((s) => s.streamRoutes);
+  const transport = useApp((s) => s.transport);
   const normalOutput = useApp((s) => s.status?.normal_output);
   const routingNote = useApp((s) => s.status?.routing_note);
-  const effectiveRates = useApp((s) => s.status?.effective_rates);
   const directRates = useApp((s) => s.status?.direct_rates);
-  const deviceCaps = useApp((s) => s.status?.device_caps);
+  const driverMissing = useApp((s) => windowsDriverMissing(s.status));
   const driverNote = useApp((s) => (windowsDriverMissing(s.status) ? windowsDriverNote(s.status) : null));
+  // No PipeWire on Windows: the Device page shows its playable rates instead.
+  const win = useApp((s) => windowsEngine(s.status));
+  // Windows route state applies to desktop Windows routing, not the in-page engine.
+  const winRouting = win && !driverMissing && !isEngineUi(transport);
   if (!routing) return null;
   const apps = routing.mode === "apps";
   const options = sinkOptions(apps, normalOutput);
-  const directNote = directRateNote(effectiveRates, directRates, deviceCaps);
   return (
     <section className="view" aria-labelledby="routing-title">
       <div className="view-head">
@@ -108,6 +148,7 @@ export function RoutingView() {
           ? "Only the apps you choose play through Audivane. Everything else uses your normal output. A choice below is remembered for that app."
           : "All audio plays through Audivane DSP. Move a stream to Direct for bit-perfect playback beside it."}
       </p>
+      {winRouting && <p className="hint routing-live-note">{WINDOWS_ROUTING_NOTE}</p>}
       {driverNote && (
         <p className="notice" role="status">
           {driverNote}
@@ -118,13 +159,38 @@ export function RoutingView() {
           {routingNote}
         </p>
       )}
-      <div className="panel">
+      <div className="panel" ref={panel}>
         <h2>Playing now</h2>
-        {directNote && <p className="hint">{directNote}</p>}
         {streams.length === 0 ? (
           <p className="lede">No app is playing audio.</p>
+        ) : cards ? (
+          <ul className="stream-cards">
+            {streams.map((s) => {
+              const name = s.app_name || s.binary || `Stream ${s.node}`;
+              const value: SinkChoice = s.sink ?? (apps ? "default" : "dsp");
+              const routeState = winRouting ? windowsStreamRoute(s, routing, streamRoutes) : null;
+              return (
+                <li key={s.node} className="stream-card" aria-label={name}>
+                  <div className="stream-card-title">
+                    <span className="n">{name}</span>
+                    {s.media_name && <span className="muted">{s.media_name}</span>}
+                  </div>
+                  <div className="stream-card-fmt mono">
+                    {fmtStream(s)}
+                    {!win && value === "direct" && directResamples(s.rate, directRates) && <span className="muted"> / resampled (not bit-perfect)</span>}
+                  </div>
+                  <StreamVolumeCell s={s} name={name} showBlock />
+                  <label className="stream-card-out">
+                    <span className="k">Sends to</span>
+                    <StreamOutput s={s} name={name} value={value} options={options} normalOutput={normalOutput} />
+                  </label>
+                  {routeState && <RouteState state={routeState} />}
+                </li>
+              );
+            })}
+          </ul>
         ) : (
-          <div className="table-wrap">
+          <div className="table-wrap" ref={wrap}>
             <table className="streams">
               <thead>
                 <tr>
@@ -141,16 +207,17 @@ export function RoutingView() {
                   // In system-wide routing an unrouted stream plays on the
                   // default, which is Audivane DSP.
                   const value: SinkChoice = s.sink ?? (apps ? "default" : "dsp");
+                  const routeState = winRouting ? windowsStreamRoute(s, routing, streamRoutes) : null;
                   return (
                     <tr key={s.node}>
                       <td>{name}</td>
                       <td className="muted">{s.media_name ?? ""}</td>
                       <td className="mono">
                         {fmtStream(s)}
-                        {value === "direct" && directResamples(s.rate, directRates) && (
-                          <span className="muted" title="This device does not play this rate natively and the engine does not convert it for Direct, so PipeWire resamples the stream: not bit-perfect.">
+                        {!win && value === "direct" && directResamples(s.rate, directRates) && (
+                          <span className="muted" title={RESAMPLED_TIP}>
                             {" "}
-                            · resampled
+                            / resampled
                           </span>
                         )}
                       </td>
@@ -158,13 +225,8 @@ export function RoutingView() {
                         <StreamVolumeCell s={s} name={name} />
                       </td>
                       <td>
-                        <select aria-label={`Output for ${name}`} value={value} onChange={(e) => void st.routeStream(s, e.target.value as SinkChoice)}>
-                          {options.map(([k, label]) => (
-                            <option key={k} value={k} disabled={k === "default" && !normalOutput && value !== "default"}>
-                              {label}
-                            </option>
-                          ))}
-                        </select>
+                        <StreamOutput s={s} name={name} value={value} options={options} normalOutput={normalOutput} />
+                        {routeState && <RouteState state={routeState} />}
                       </td>
                     </tr>
                   );
@@ -181,14 +243,22 @@ export function RoutingView() {
             <p className="lede">None yet. Choose an output for a playing app above.</p>
           ) : (
             <div className="rules">
-              {routing.rules.map((r) => (
-                <span key={r.app} className="rule">
-                  {r.app} → {SINK_LABEL[r.sink]}
-                  <button className="icon-btn" aria-label={`Forget ${r.app}`} onClick={() => void st.removeAppRule(r.app)}>
-                    <Close />
-                  </button>
-                </span>
-              ))}
+              {routing.rules.map((r) => {
+                const routeState = winRouting ? windowsRuleState(r, streams, streamRoutes) : null;
+                return (
+                  <span key={r.app} className="rule">
+                    {r.app} → {SINK_LABEL[r.sink]}
+                    {routeState && (
+                      <span className={`rule-state ${routeState.kind}`} title={routeState.text}>
+                        {routeState.short}
+                      </span>
+                    )}
+                    <button className="icon-btn" aria-label={`Forget ${r.app}`} onClick={() => void st.removeAppRule(r.app)}>
+                      <Close />
+                    </button>
+                  </span>
+                );
+              })}
             </div>
           )}
         </div>

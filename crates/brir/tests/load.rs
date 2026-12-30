@@ -2,6 +2,7 @@
 //! (`crates/brir/tools/gen_fixtures.py` regenerates them) and generated WAVs.
 
 use audivane_dsp_brir::{Angles, load, taps};
+use audivane_dsp_core::convolution::conv::MAX_COMBINED_IR_TAPS;
 use hound::{SampleFormat, WavSpec, WavWriter};
 use std::path::Path;
 
@@ -165,6 +166,45 @@ fn write_wav_with(
 }
 
 #[test]
+fn four_path_wav_preserves_source_then_ear_order_and_delay() {
+    let impulses = [(1, 0.75), (5, -0.25), (8, 0.125), (2, -0.5)];
+    let path = write_wav_with("pair.wav", 4, |c, n| {
+        let (delay, gain) = impulses[c];
+        Some(if n == delay { gain } else { 0.0 })
+    });
+    let set = load(&path, Angles::default()).unwrap();
+    assert_eq!(taps(&path).unwrap(), (48_000, 16));
+    assert_eq!(set.sample_rate, 48_000);
+    assert!(set.source.contains("LL, LR, RL, RR"));
+    for (ir, (delay, gain)) in set.irs.iter().zip(impulses) {
+        let mut expected = [0.0; 16];
+        expected[delay] = f64::from(gain);
+        assert_eq!(ir.as_slice(), expected);
+    }
+}
+
+#[test]
+fn four_path_pcm_wav_uses_signed_full_scale() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("brir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("pair_pcm.wav");
+    let spec = WavSpec {
+        channels: 4,
+        sample_rate: 44_100,
+        bits_per_sample: 16,
+        sample_format: SampleFormat::Int,
+    };
+    let mut writer = WavWriter::create(&path, spec).unwrap();
+    for sample in [i16::MIN, 8192, -4096, 16384] {
+        writer.write_sample(sample).unwrap();
+    }
+    writer.finalize().unwrap();
+    let set = load(&path, Angles::default()).unwrap();
+    assert_eq!(taps(&path).unwrap(), (44_100, 1));
+    assert_eq!(set.irs.map(|ir| ir[0]), [-1.0, 0.25, -0.125, 0.5]);
+}
+
+#[test]
 fn hesuvi_14_channel_order_is_the_documented_one() {
     let path = write_wav("hesuvi14.wav", 14);
     let set = load(&path, Angles::default()).unwrap();
@@ -212,14 +252,58 @@ fn taps_reads_a_header_without_the_samples() {
 fn a_wav_of_another_channel_count_is_refused() {
     let path = write_wav("stereo.wav", 2);
     let err = load(&path, Angles::default()).unwrap_err().to_string();
-    assert!(err.contains("14") && err.contains("16"), "{err}");
+    assert!(
+        err.contains("4 (LL, LR, RL, RR)") && err.contains("14") && err.contains("16"),
+        "{err}"
+    );
 }
 
 #[test]
 fn a_wav_with_a_non_finite_sample_is_refused() {
-    let path = write_wav_with("nan16.wav", 16, |c, n| {
-        (c == 3 && n == 2).then_some(f32::NAN)
+    for channels in [4, 16] {
+        let path = write_wav_with(&format!("nan{channels}.wav"), channels, |c, n| {
+            (c == 3 && n == 2).then_some(f32::NAN)
+        });
+        let err = load(&path, Angles::default()).unwrap_err().to_string();
+        assert!(err.contains("non-finite"), "{err}");
+    }
+}
+
+#[test]
+fn wav_duration_is_checked_before_allocating_responses() {
+    for (name, bytes, reason) in [
+        ("empty.wav", 0_u32, "no samples"),
+        ("partial_frame.wav", 12, "data chunk"),
+        (
+            "oversize.wav",
+            (MAX_COMBINED_IR_TAPS as u32 + 1) * 16,
+            "limit",
+        ),
+    ] {
+        let path = write_wav(name, 4);
+        let mut wav = std::fs::read(&path).unwrap();
+        let offset = wav.windows(4).position(|w| w == b"data").unwrap() + 4;
+        wav[offset..offset + 4].copy_from_slice(&bytes.to_le_bytes());
+        std::fs::write(&path, wav).unwrap();
+        for error in [
+            taps(&path).unwrap_err(),
+            load(&path, Angles::default()).unwrap_err(),
+        ] {
+            assert!(error.message.contains(reason), "{error}");
+        }
+    }
+}
+
+#[test]
+fn wav_checks_even_discarded_channels_for_truncation_and_nonfinite_values() {
+    let path = write_wav_with("discarded.wav", 16, |c, n| {
+        (c == 15 && n == 15).then_some(f32::INFINITY)
     });
-    let err = load(&path, Angles::default()).unwrap_err().to_string();
-    assert!(err.contains("non-finite"), "{err}");
+    let err = load(&path, Angles::default()).unwrap_err();
+    assert!(err.message.contains("non-finite"), "{err}");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.pop();
+    std::fs::write(&path, bytes).unwrap();
+    let err = load(&path, Angles::default()).unwrap_err();
+    assert!(err.message.contains("could not read"), "{err}");
 }

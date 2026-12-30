@@ -1,0 +1,11 @@
+{
+  "artifact": "harmonics-2-3598832c.wasm",
+  "commit": "3598832cd02d6a5d5dc4c437165572bd9ab179ea",
+  "sha256": "4fdd5f947690fe2f16d4b5fac9fb891f055655bb98523cfed50a3dc22ef3ec0d",
+  "size": 4830232,
+  "abi": 2,
+  "latency_frames": {
+    "set_amp": { "44100": 78, "48000": 78 },
+    "class_a_ss_amp": { "44100": 78, "48000": 78 }
+  }
+}

@@ -13,6 +13,7 @@ import { Power } from "../../components/Icons";
 import { Seg } from "../../components/Seg";
 import { CompareButton, InlineError, NumField } from "../../components/StageParts";
 import { ValueSlider } from "../../components/ValueSlider";
+import { Hint } from "../../components/Hint";
 
 type Mode = "drag" | "commit";
 
@@ -107,9 +108,9 @@ export function TiltPanel() {
         >
           <Power />
         </button>
-        <h2 id="tilt-title" title="A constant slope in dB per octave, for every channel; counts toward the auto preamp">
+        <Hint as="h2" id="tilt-title" text="A constant slope in dB per octave, for every channel; counts toward the auto preamp">
           Tilt
-        </h2>
+        </Hint>
         <Seg<TiltShape>
           label="Tilt shape"
           value={shape}
@@ -159,9 +160,9 @@ export function TiltPanel() {
           <div className="tilt-side">
             {shape === "whole" ? (
               <>
-                <span className="k" title="The frequency that stays at 0 dB">
+                <Hint className="k" text="The frequency that stays at 0 dB">
                   Pivot
-                </span>
+                </Hint>
                 <Seg<"center" | "hz">
                   label="Tilt pivot"
                   value={pivotKind}

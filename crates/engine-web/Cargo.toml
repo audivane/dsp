@@ -1,0 +1,55 @@
+[package]
+name = "audivane-engine-web"
+description = "Audivane DSP engine module for the browser (wasm32-wasip1-threads)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "engine-web"
+path = "src/main.rs"
+
+[features]
+default = []
+# Optional daemon model import (tract). The local player uses the shared
+# tensor runtime in both core and full builds.
+stems = ["audivane-dsp-daemon/stems"]
+
+# The engine module is built only for wasm32-wasip1-threads; its
+# dependencies are target-scoped so native workspace builds never compile
+# the daemon or its wasi arms into this crate. The player logic itself
+# (model/feed) is native-tested and uses the same web-decode crate.
+[target.'cfg(target_os = "wasi")'.dependencies]
+audivane-dsp-daemon = { path = "../daemon", default-features = false }
+audivane-io-web.workspace = true
+audivane-io-win.workspace = true
+audivane-platform.workspace = true
+audivane-dsp-core = { workspace = true, features = ["offline-physical-speaker"] }
+audivane-dsp-brir.workspace = true
+audivane-protocol.workspace = true
+hound.workspace = true
+realfft.workspace = true
+sha2 = "0.10"
+audivane-web-decode = { path = "../web-decode" }
+anyhow.workspace = true
+env_logger.workspace = true
+log.workspace = true
+serde = { workspace = true }
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+serde_json.workspace = true
+audivane-dsp-core = { workspace = true, features = ["offline-physical-speaker"] }
+audivane-dsp-brir.workspace = true
+audivane-protocol.workspace = true
+hound.workspace = true
+realfft.workspace = true
+sha2 = "0.10"
+audivane-web-decode = { path = "../web-decode" }
+serde = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"

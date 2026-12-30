@@ -1,14 +1,15 @@
 // The engine's named upsampling filters (`FilterPreset`), decomposed into a
 // family and up to three choices (length, shape, phase) so the Upsampling
 // view can offer them as "family, then variant". One table entry per preset
-// name: `filterPresets.test.ts` checks it against the generated type, so a
-// new engine preset fails the test instead of silently missing from the UI.
+// name, so a new engine preset must be added here instead of silently
+// missing from the UI.
 //
 // Lengths, cutoffs and the ratio rules follow `upsampling::presets::check_ratio`
 // and `upsampling::design::rates::check` in dsp-core.
 
 import type { FilterPhase, FilterPreset, RateRatio, RateTarget } from "../../api/types";
-import { ALLOWED_SOURCE_RATES } from "./upsamplerLimits";
+import { ALLOWED_SOURCE_RATES, RATIONAL_MAX_GRID_TAPS, RATIONAL_MAX_MACS } from "./upsamplerLimits";
+
 import { fractionalRungs, pastTermLimit, resolveRateRatio } from "./upsamplerRate";
 import { FALLBACK_LIMITS } from "../engineLimits";
 
@@ -402,8 +403,6 @@ export function dimValueLabel(family: FamilyId, dim: Dim, value: string): string
   return familyInfo(family).shapes?.[value]?.label ?? value;
 }
 
-// ------------------------------------------------------------ ratio rules
-
 /**
  * Why `name` cannot run at `ratio` ("a power-of-two ratio"), or null.
  * Mirrors `check_rate_ratio`, with the engine's kernel limit
@@ -464,9 +463,7 @@ function rationalClass(p: PresetEntry, runtime: Runtime): RationalClass {
 const khz = (r: number) => `${Number((r / 1000).toFixed(1))} kHz`;
 const ratioStr = (r: RateRatio) => (r.down === 1 ? `×${r.up}` : `${r.up}/${r.down}`);
 
-/** Rational runtime limits: `MAX_RATIONAL_GRID_TAPS` and `MAX_RATIONAL_MACS_PER_SECOND` (per channel). */
-export const RATIONAL_MAX_GRID_TAPS = 1_048_576;
-export const RATIONAL_MAX_MACS = 800e6;
+/** Rational runtime limits (`MAX_RATIONAL_GRID_TAPS`, `MAX_RATIONAL_MACS_PER_SECOND` per channel): defined in upsamplerLimits, re-exported above. */
 /** Pipelines that can run at once (`rational_pipelines`): a swap runs two; A/B doubles it. */
 export const RATIONAL_PIPELINES = 2;
 export const rationalPipelines = (ab: boolean) => RATIONAL_PIPELINES * (ab ? 2 : 1);
@@ -535,8 +532,6 @@ export function presetBlockReason(name: FilterPreset, target: RateTarget, allowe
   }
   return null;
 }
-
-// ------------------------------------------------------------ picking
 
 export interface DimOption {
   value: string;
@@ -615,7 +610,7 @@ export function familyPick(family: FamilyId, remembered: FilterPreset | null | u
 export function presetSummary(name: FilterPreset): string {
   const p = presetEntry(name);
   if (!p) return name.replace(/_/g, " ");
-  return `${p.label} · ${p.phase}`;
+  return `${p.label} / ${p.phase}`;
 }
 
 /** A preset's −6 dB cutoff as a fraction of the source Nyquist at `sourceRate` (1 when it has none of its own). */

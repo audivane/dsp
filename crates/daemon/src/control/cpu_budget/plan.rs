@@ -21,12 +21,14 @@ use super::machine::RT_BUDGET;
 ///   form of it when Recommended is over [`RT_BUDGET`];
 ///   [`RateFallbackCause::Design`]), as admission prices it;
 /// - else, where the requested chain A upsampler is over [`RT_BUDGET`] by
-///   the estimate, or overloaded there in this run (`tripped`), the first
+///   the estimate (a tunable cascade's share left out:
+///   [`super::Worst::binding_load`]), or overloaded there in this run
+///   (`tripped`), the first
 ///   that builds there and fits of `last_good` (the last upsampler setting
 ///   that ran without overload) and [`fallback_upsamplers`], all at the
 ///   requested target so the device lands as it would; the cheapest that
 ///   builds when none fits. An estimate alone only replaces the request
-///   if the substitute lowers the total cost.
+///   if the substitute fits the budget.
 ///
 /// Without `rates` (the CPU not measured yet) only the design's fallbacks
 /// are planned, the first that builds, their rows priced at 0. Empty with
@@ -67,6 +69,7 @@ pub fn plan_rates(
             .filter(|(_, up)| up != wanted),
     );
     let unbuilt = design_fallbacks(requested, &landings);
+    let advisory = super::load::advisory_upsampler(wanted);
     for (rate, r) in landings {
         if r.is_unity() {
             continue;
@@ -103,9 +106,12 @@ pub fn plan_rates(
                 continue;
             }
         };
+        // An adjustable tunable cascade is never stepped down by its
+        // estimate (owner rule): only real overload replaces it. Swapping
+        // it out for the rest of the chain would not fix that either.
         let cause = if tripped.contains(&w.source_rate) {
             Some(RateFallbackCause::Overload)
-        } else if w.load > RT_BUDGET {
+        } else if w.binding_load() > RT_BUDGET && !advisory {
             Some(RateFallbackCause::Estimate)
         } else {
             None
@@ -122,8 +128,9 @@ pub fn plan_rates(
             )?;
             let load = sub.load?;
             // A heavy side B can put every candidate over budget. Replacing
-            // A at equal or greater cost would only change what plays.
-            if cause == RateFallbackCause::Estimate && load >= w.load {
+            // A while the pair remains over budget would only change what
+            // plays without fixing the overload.
+            if cause == RateFallbackCause::Estimate && sub.binding.unwrap_or(load) > RT_BUDGET {
                 return None;
             }
             plan.rates.push((w.source_rate, sub.up));

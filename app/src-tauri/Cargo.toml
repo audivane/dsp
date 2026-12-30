@@ -43,7 +43,9 @@ custom-protocol = ["gui", "tauri/custom-protocol"]
 
 [dependencies]
 audivane-protocol.workspace = true
-audivane-dsp-core.workspace = true
+audivane-dsp-core = { workspace = true, features = ["offline-physical-speaker"] }
+audivane-dsp-brir.workspace = true
+sha2 = "0.10"
 serde.workspace = true
 serde_json.workspace = true
 hound.workspace = true
@@ -90,11 +92,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-[dev-dependencies]
-# Tests only: a real daemon (with its hardware-free waiting engine) behind
-# the native client.
-audivane-dsp-daemon = { path = "../../crates/daemon" }
 
 [build-dependencies]
 tauri-build = { version = "2", optional = true, features = [] }

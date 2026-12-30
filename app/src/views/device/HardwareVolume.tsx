@@ -11,12 +11,16 @@ import { liveFollowers } from "../../lib/device/followers";
 import { fmtDb } from "../../lib/format";
 import { hwGestures, hwLabel, hwTaper } from "../../lib/volume/hardwareVolume";
 import { store, useApp } from "../../store/store";
+import { Hint } from "../../components/Hint";
+import { engineSupports, isEngineUi } from "../../lib/engineUi";
 
 /** How often the levels are read while the page is open, ms. */
 const POLL_MS = 1500;
 
 export function HardwareVolumeRows() {
   const st = store();
+  const transport = useApp((s) => s.transport);
+  const browser = isEngineUi(transport) || !engineSupports(transport, "get_hardware_volume");
   const devices = useApp((s) => s.devices);
   // Re-read when the outputs change.
   const outputs = useApp((s) => [s.config?.device ?? "", ...liveFollowers(s.config?.outputs).map((f) => f.device)].join("\n"));
@@ -41,6 +45,10 @@ export function HardwareVolumeRows() {
   useEffect(() => () => gestures.reset(), [gestures]);
 
   useEffect(() => {
+    if (browser) {
+      setCards(null);
+      return;
+    }
     let live = true;
     let asked = 0;
     let answered = 0;
@@ -79,9 +87,9 @@ export function HardwareVolumeRows() {
       live = false;
       clearInterval(t);
     };
-  }, [st, gestures, outputs]);
+  }, [st, gestures, outputs, browser]);
 
-  if (cards === "unsupported") return null;
+  if (browser || cards === "unsupported") return null;
   return (
     <>
       {(cards ?? []).map((v, i) => {
@@ -93,9 +101,13 @@ export function HardwareVolumeRows() {
         const taper = hwTaper(v.min_db ?? -100, v.max_db ?? 0);
         return (
           <div className="row" key={JSON.stringify([v.device, cardToken])}>
-            <label className="k" htmlFor={id} title={`The DAC's own volume (${v.control ?? "mixer"}), set on the card. Separate from Audivane's volume. Audivane does not save it; the DAC keeps it.`}>
-              {i === 0 ? "Hardware volume" : ""}
-            </label>
+            {i === 0 ? (
+              <Hint as="label" className="k" htmlFor={id} text={`The DAC's own volume (${v.control ?? "mixer"}), set on the card. Separate from Audivane's volume. Audivane reads the mixer directly. Check the level after a restart or reconnect because the system may reset it.`} name="About Hardware volume">
+                Hardware volume
+              </Hint>
+            ) : (
+              <label className="k" htmlFor={id} title={`The DAC's own volume (${v.control ?? "mixer"}), set on the card. Separate from Audivane's volume. Audivane reads the mixer directly. Check the level after a restart or reconnect because the system may reset it.`}></label>
+            )}
             <div className="vol-col">
               <FineSlider
                 id={id}

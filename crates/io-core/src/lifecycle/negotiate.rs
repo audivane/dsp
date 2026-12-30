@@ -27,6 +27,8 @@ use crate::driver::EngineAudioProcessor;
 pub struct NegotiatedKey {
     pub graph_rate: u32,
     pub period_out: Option<u32>,
+    /// Actual main ALSA buffer capacity, in the same DAC frames as the period.
+    pub buffer_out: Option<u32>,
     pub rates: Option<DeviceRates>,
     pub refused: Rungs,
     pub transient: Rungs,
@@ -39,6 +41,15 @@ impl NegotiatedKey {
     pub fn with_period(self, period_out: u32) -> Self {
         Self {
             period_out: Some(period_out),
+            ..self
+        }
+    }
+
+    /// Record both ALSA results from the same open, before publishing the key.
+    pub fn with_alsa_buffer(self, period_out: u32, buffer_out: u32) -> Self {
+        Self {
+            period_out: Some(period_out),
+            buffer_out: Some(buffer_out),
             ..self
         }
     }
@@ -97,6 +108,7 @@ pub fn negotiated_key(
     NegotiatedKey {
         graph_rate,
         period_out: None,
+        buffer_out: None,
         rates,
         refused: rungs(&open.refused),
         transient: rungs(&open.transient),

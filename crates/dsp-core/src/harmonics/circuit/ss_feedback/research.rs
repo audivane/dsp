@@ -2,30 +2,11 @@
 //! the per-sample trace, the charge ablations, the accepted-voltage output
 //! path, plain Newton and synchronised rails. Feature `classab-research`.
 
+use super::super::trace::{COUNTS, TRACE};
 use super::solver::JunctionLimits;
 use super::step::{Frame, LimitVoltages, Point};
 use super::*;
 use crate::harmonics::circuit::research::{self as settings, Charge};
-use std::cell::RefCell;
-
-/// Columns of a trace row: physical input V, positive and negative rail
-/// magnitudes, VAS V, buffer V, pre-coil output V, last accepted speaker V
-/// relative to idle, emitted V, charged evaluations, status (0 accepted,
-/// 1 failed, 2 skipped), recovery active, damped point, factorizations,
-/// strict and relaxed inner accepts, largest accepted inner KCL (A).
-pub const TRACE_COLUMNS: usize = 16;
-
-thread_local! {
-    static COUNTS: RefCell<[f64; 4]> = const { RefCell::new([0.0; 4]) };
-    static TRACE: RefCell<Vec<[f64; TRACE_COLUMNS]>> = const { RefCell::new(Vec::new()) };
-}
-
-/// This thread's trace rows since the last call, and a fresh count.
-pub fn take_trace() -> Vec<[f64; TRACE_COLUMNS]> {
-    COUNTS.with(|counts| *counts.borrow_mut() = [0.0; 4]);
-    TRACE.with(|trace| std::mem::take(&mut *trace.borrow_mut()))
-}
-
 #[inline]
 pub(super) fn factorization() {
     if settings::solver().trace {
@@ -176,7 +157,7 @@ impl FeedbackAmp {
                 rails[0],
                 rails[1],
                 self.point.volts[VAS],
-                self.point.volts[VAS_BUFFER],
+                self.point.volts[VAS_BASE],
                 self.point.volts[OUT],
                 self.point.volts[SPEAKER] - self.idle.volts[SPEAKER],
                 emitted,

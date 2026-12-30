@@ -1,4 +1,4 @@
-//! Inspect a SOFA or HeSuVi/Impulcifer WAV the way the `binaural` crossfeed
+//! Inspect a SOFA or binaural WAV the way the `binaural` crossfeed
 //! mode loads it: the chosen positions, their angular distance, the rate,
 //! the length and the level rule's constant.
 //!

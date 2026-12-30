@@ -111,14 +111,28 @@ cmd_ns_exec() {
   exec chroot "$root" /usr/bin/env -i HOME=/cache/home TERM=dumb LANG=C.UTF-8 \
     PATH=/opt/rust/bin:/opt/node/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     CARGO_HOME=/cache/cargo npm_config_cache=/cache/npm \
-    CARGO_TARGET_DIR=/cache/target CARGO_BUILD_JOBS="$(nproc)" \
-    SKIP_TESTS="${SKIP_TESTS:-0}" FAST="${FAST:-0}" "$@"
+    CARGO_TARGET_DIR=/cache/target CARGO_BUILD_JOBS="${RIGPACE_CPUS:-$(nproc)}" \
+    ARCH_ONLY="${ARCH_ONLY:-0}" ARCH_DEV="${ARCH_DEV:-0}" ARCH_JOBS="${ARCH_JOBS:-${RIGPACE_CPUS:-$(nproc)}}" \
+    AUDIVANE_WITH_STEMS="${AUDIVANE_WITH_STEMS:-0}" SKIP_TESTS="${SKIP_TESTS:-0}" "$@"
 }
 
 in_root() {
   [ -f "$STAMP" ] || die "run '$0 setup' first"
   mkdir -p "$CACHE/cache/home" "$CACHE/cache/cargo" "$CACHE/cache/npm" "$CACHE/cache/target"
-  WORK_DIR=${WORK_DIR:-} TOOLCHAIN=$TOOLCHAIN NODE_DIR=$NODE_DIR SKIP_TESTS=${SKIP_TESTS:-0} FAST=${FAST:-0} \
+  if command -v bwrap >/dev/null; then
+    bwrap --bind "$ROOT" / --dev /dev --ro-bind /sys /sys --proc /proc \
+      --ro-bind /etc/resolv.conf /etc/resolv.conf \
+      --ro-bind "$TOOLCHAIN" /opt/rust --ro-bind "$NODE_DIR" /opt/node \
+      --bind "$CACHE/cache" /cache --bind "$WORK_DIR" /work --chdir /work \
+      /usr/bin/env -i HOME=/cache/home TERM=dumb LANG=C.UTF-8 \
+      PATH=/opt/rust/bin:/opt/node/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+      CARGO_HOME=/cache/cargo npm_config_cache=/cache/npm CARGO_TARGET_DIR=/cache/target \
+      CARGO_BUILD_JOBS="${RIGPACE_CPUS:-$(nproc)}" \
+      ARCH_ONLY="${ARCH_ONLY:-0}" ARCH_DEV="${ARCH_DEV:-0}" ARCH_JOBS="${ARCH_JOBS:-${RIGPACE_CPUS:-$(nproc)}}" \
+      AUDIVANE_WITH_STEMS="${AUDIVANE_WITH_STEMS:-0}" SKIP_TESTS="${SKIP_TESTS:-0}" "$@"
+    return
+  fi
+  WORK_DIR=${WORK_DIR:-} TOOLCHAIN=$TOOLCHAIN NODE_DIR=$NODE_DIR SKIP_TESTS=${SKIP_TESTS:-0} \
     unshare -r -m -p -f "$SCRIPT" _ns_exec "$ROOT" "$@"
 }
 

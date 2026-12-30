@@ -1,0 +1,42 @@
+/* Custom circuit import and parts editor. */
+.cc-import { display: flex; flex-direction: column; gap: 10px; min-width: 0; container: ccimport / inline-size; }
+.cc-import > .harm-circuit-toolbar > h3 { margin: 0; font-size: 13.5px; font-weight: 600; }
+.cc-import .stage-note code, .cc-notes code { font-family: var(--mono); font-size: 11.5px; }
+.cc-import-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(240px, 320px); gap: 14px; align-items: start; }
+@container ccimport (max-width: 720px) { .cc-import-body { grid-template-columns: minmax(0, 1fr); } }
+.cc-source { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.cc-source-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.cc-source-head .k { color: var(--muted); font-size: 12px; font-family: var(--mono); overflow-wrap: anywhere; }
+.cc-text { width: 100%; font-family: var(--mono); font-size: 12px; line-height: 1.55; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel-2); color: var(--fg); resize: vertical; }
+.cc-listing { border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); padding: 6px 0; max-height: 520px; overflow: auto; font-size: 12px; }
+.cc-line { display: grid; grid-template-columns: 34px minmax(0, 1fr); column-gap: 8px; padding: 0 10px 0 0; line-height: 1.55; }
+.cc-line > code { font-family: var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.cc-no { color: var(--faint); font-family: var(--mono); text-align: right; user-select: none; }
+.cc-line.error { background: var(--bad-soft); }
+.cc-msg { grid-column: 2; padding: 1px 0 3px; font-size: 12px; }
+.cc-msg.error { color: var(--bad); }
+.cc-summary { display: flex; flex-direction: column; gap: 10px; min-width: 0; font-size: 12.5px; }
+.cc-diags { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+.cc-diags .error { color: var(--bad); }
+.cc-size { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 14px; }
+.cc-size .k { color: var(--muted); }
+.cc-size .v { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.cc-limit { color: var(--faint); font-family: var(--font); }
+.cc-gate { margin: 0; font-weight: 500; }
+.cc-gate-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 14px; }
+.cc-gate-facts .k { color: var(--muted); }
+.cc-gate-facts .v { font-variant-numeric: tabular-nums; }
+.cc-mute { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.cc-help { flex: 1 1 170px; min-width: 0; }
+.cc-help summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+.cc-help .cc-notes { margin-top: 6px; }
+.cc-panel { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.cc-notes { margin: 0; padding-left: 18px; color: var(--muted); font-size: 12px; display: flex; flex-direction: column; gap: 2px; }
+.cc-extra { display: grid; gap: 8px; min-width: 0; justify-items: start; }
+.cc-connects .cc-pinlist { font-size: 12px; color: var(--muted); font-family: var(--mono); overflow-wrap: anywhere; min-width: 0; }
+.cc-jacks { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 14px; }
+.cc-readout.stale .harm-stat-cards, .cc-readout.stale .harm-points { opacity: .6; transition: opacity .2s; }
+.cc-readout .harm-group-k .hint { font-weight: 400; margin-inline-start: 6px; }
+.row.cc-override, .cc-extra .row, .cc-panel .harm-circuit-toolbar, .cc-actions { flex-wrap: wrap; }
+.cc-override .num-input { width: 140px; min-width: 0; color: var(--fg); }
+.cc-override .warn-t { flex-basis: 100%; }

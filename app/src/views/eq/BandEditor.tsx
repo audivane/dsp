@@ -2,7 +2,6 @@ import type { Band } from "../../api/types";
 import { isGainless } from "../../lib/eq/eqmath";
 import { clamp, minus } from "../../lib/format";
 import { NumField } from "../../components/NumField";
-import { store } from "../../store/store";
 import { Close, FilterIcon, FILTER_TYPES, Power, Trash } from "../../components/Icons";
 import { bandColor } from "./eqColors";
 
@@ -28,10 +27,34 @@ export function guardEditorChrome(e: { target: unknown; detail?: number; type: s
 export const EDITOR_W = 452;
 export const EDITOR_H = 96;
 
-export function BandEditor({ band, index, channelNote, style }: { band: Band; index: number; channelNote: string; style?: React.CSSProperties }) {
-  const st = store();
+/** What the editor's fields keep a band inside. */
+export interface BandEditorLimits {
+  freq: readonly [number, number];
+  typedGain: number;
+  q: readonly [number, number];
+}
+
+export function BandEditor({
+  band,
+  index,
+  channelNote,
+  style,
+  limits,
+  onChange,
+  onDelete,
+  onClose,
+}: {
+  band: Band;
+  index: number;
+  channelNote: string;
+  style?: React.CSSProperties;
+  limits: BandEditorLimits;
+  onChange: (patch: Partial<Band>) => void;
+  onDelete: () => void;
+  onClose: () => void;
+}) {
   const gl = isGainless(band.kind);
-  const set = (patch: Partial<Band>) => st.updateBand(index, patch);
+  const set = onChange;
   return (
     <div className="editor" role="group" aria-label={`Band ${index + 1} editor`} style={style} onPointerDown={(e) => e.stopPropagation()} onMouseDown={guardEditorChrome} onDragStart={guardEditorChrome}>
       <div className="ed-top">
@@ -63,18 +86,18 @@ export function BandEditor({ band, index, channelNote, style }: { band: Band; in
           <button className="pwr" aria-pressed={band.enabled} aria-label={`Band ${index + 1} on`} title={band.enabled ? "Turn band off" : "Turn band on"} onClick={() => set({ enabled: !band.enabled })}>
             <Power />
           </button>
-          <button className="icon-btn" aria-label="Delete band" title="Delete band (Delete)" onClick={() => st.deleteBand(index)}>
+          <button className="icon-btn" aria-label="Delete band" title="Delete band (Delete)" onClick={onDelete}>
             <Trash />
           </button>
-          <button className="icon-btn" aria-label="Close editor" title="Close" onClick={() => st.selectBand(-1)}>
+          <button className="icon-btn" aria-label="Close editor" title="Close" onClick={onClose}>
             <Close />
           </button>
         </div>
       </div>
       <div className="ed-fields">
-        <NumField label="Freq" unit="Hz" value={band.freq_hz} format={fmtF} onCommit={(v) => set({ freq_hz: clamp(v, BAND_F_MIN, BAND_F_MAX) })} />
-        <NumField label="Gain" unit="dB" value={band.gain_db} format={fmtG} disabled={gl} onCommit={(v) => set({ gain_db: Math.round(clamp(v, -30, 30) * 10) / 10 })} />
-        <NumField label="Q" value={band.q} format={fmtQ} onCommit={(v) => set({ q: Math.round(clamp(v, Q_MIN, Q_MAX) * 100) / 100 })} />
+        <NumField label="Freq" unit="Hz" value={band.freq_hz} format={fmtF} onCommit={(v) => set({ freq_hz: clamp(v, limits.freq[0], limits.freq[1]) })} />
+        <NumField label="Gain" unit="dB" value={band.gain_db} format={fmtG} disabled={gl} onCommit={(v) => set({ gain_db: Math.round(clamp(v, -limits.typedGain, limits.typedGain) * 10) / 10 })} />
+        <NumField label="Q" value={band.q} format={fmtQ} onCommit={(v) => set({ q: Math.round(clamp(v, limits.q[0], limits.q[1]) * 100) / 100 })} />
       </div>
     </div>
   );

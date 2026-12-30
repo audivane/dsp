@@ -4,10 +4,6 @@
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-// ---------------------------------------------------------------------------
-// The carrier: a silent stream into our DSP sink, so the graph (and the
-// engine) runs whether or not anything else plays.
-
 pub(super) struct Carrier {
     quit: pipewire::channel::Sender<()>,
     thread: Option<JoinHandle<()>>,

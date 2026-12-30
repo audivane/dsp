@@ -1,5 +1,5 @@
-//! The follower's device: the PCM trait the loop drives, its ALSA
-//! implementation, and the loop itself.
+//! The follower's device: the PCM trait the loop drives, its ALSA (Linux)
+//! and WASAPI exclusive (Windows) implementations, and the loop itself.
 
 use super::controls::FollowerControls;
 use super::rt::FollowerRt;
@@ -18,13 +18,16 @@ pub use alsa::AlsaFollowerPcm;
 #[cfg(target_os = "linux")]
 pub type PlatformFollowerPcm = AlsaFollowerPcm;
 
-#[cfg(not(target_os = "linux"))]
-mod unsupported;
-#[cfg(not(target_os = "linux"))]
-pub type PlatformFollowerPcm = unsupported::UnsupportedFollowerPcm;
+#[cfg(windows)]
+mod wasapi;
+/// The follower device of this OS ([`FollowerPcm`]).
+#[cfg(windows)]
+pub type PlatformFollowerPcm = wasapi::WasapiFollowerPcm;
 
-// ---------------------------------------------------------------------------
-// The device.
+#[cfg(not(any(target_os = "linux", windows)))]
+mod unsupported;
+#[cfg(not(any(target_os = "linux", windows)))]
+pub type PlatformFollowerPcm = unsupported::UnsupportedFollowerPcm;
 
 /// A device fault the follower cannot play through, as the errno the
 /// device gave (carried out of the audio loop as is: nothing is formatted
@@ -36,11 +39,16 @@ pub enum PcmFault {
     Lost(i32),
 }
 
-/// What a fault's errno means (off the audio path).
+/// What a fault's errno means (off the audio path). On Windows the code
+/// is the device call's HRESULT, or one of the WASAPI follower's own.
 pub fn fault_text(errno: i32) -> String {
     #[cfg(target_os = "linux")]
     if errno == libc::ESTRPIPE {
         return "suspended".into();
+    }
+    #[cfg(windows)]
+    if let Some(text) = wasapi::fault_text(errno) {
+        return text;
     }
     match errno {
         e if e > 0 => std::io::Error::from_raw_os_error(e).to_string(),
@@ -48,11 +56,44 @@ pub fn fault_text(errno: i32) -> String {
     }
 }
 
+/// Why a follower's device did not open (off the audio path).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenError {
+    pub text: String,
+    /// Another application holds the device (or exclusive use is off for
+    /// it): retry later with a growing pause, keeping the probe.
+    pub busy: bool,
+}
+
+impl From<String> for OpenError {
+    fn from(text: String) -> Self {
+        Self { text, busy: false }
+    }
+}
+
 /// The follower's device, as [`run_device`] drives it.
 pub trait FollowerPcm {
-    /// Device frames queued ahead of the DAC, and when that was read
-    /// (`CLOCK_MONOTONIC_RAW` ns, the master's readings' clock).
+    /// Device frames queued ahead of the DAC (the whole playback delay, not
+    /// only what [`Self::avail`] offers), and when that was read (the
+    /// master's readings' clock: `CLOCK_MONOTONIC_RAW` ns on Linux, QPC ns
+    /// on Windows).
     fn status(&mut self) -> Result<(i64, i64), PcmFault>;
+    /// Whether the reading [`Self::status`] just gave may steer the clock
+    /// loop. A device whose clock is still settling (after a start or an
+    /// underrun) says no: the period is written all the same, the loop
+    /// waits for a reading that tells the truth.
+    fn reading_usable(&mut self) -> bool {
+        true
+    }
+    /// The time the clock loop takes for the usable reading [`Self::status`]
+    /// just gave (`time_ns` its own, which measurements keep): the same
+    /// reading on a coherent fit of a device clock whose reading times
+    /// scatter, or `None` when the reading must not steer the loop (the fit
+    /// is too young, or the reading is off it). Called once per usable
+    /// reading. Other devices: the reading's own time.
+    fn sync_time_ns(&mut self, time_ns: i64) -> Option<i64> {
+        Some(time_ns)
+    }
     /// Frames that can be written now.
     fn avail(&mut self) -> Result<usize, PcmFault>;
     /// Write interleaved frames (non-blocking): frames written.
@@ -152,11 +193,17 @@ pub fn step_device<P: FollowerPcm>(
         if pcm.needs_restart() {
             return restart(pcm, rt);
         }
-        rt.on_reading(Reading {
-            written: rt.written(),
-            delay,
-            time_ns,
-        });
+        if pcm.reading_usable() {
+            let sync_ns = pcm.sync_time_ns(time_ns);
+            rt.on_reading_synced(
+                Reading {
+                    written: rt.written(),
+                    delay,
+                    time_ns,
+                },
+                sync_ns,
+            );
+        }
         let mut room = pcm.avail()?;
         if pcm.needs_restart() {
             return restart(pcm, rt);
@@ -231,15 +278,22 @@ pub type LadderFn =
 /// Publish what a follower's probe says it plays with its chain now: the
 /// engine rates whose ladder lands on a (rate, format) of its device. A
 /// chain edit changes the ladder, so it is called on an open and on every
-/// config change, not only on an open. No probe: rates stay unknown.
+/// config change, not only on an open. No probe: rates stay unknown. A
+/// probe taken for another output pair's width
+/// ([`crate::control::follower_chain::probe_fits`]) says nothing of this
+/// one: rates become unknown (empty, greying none of the master's).
 pub(super) fn publish_playable(
     status: &FollowerStatus,
     caps: Option<&DeviceCapabilities>,
     cfg: &EngineConfig,
     ladder: &LadderFn,
 ) {
-    if let Some(c) = caps {
-        status.set_playable_rates(playable_engine_rates(c, cfg, ladder));
+    match caps {
+        Some(c) if crate::control::follower_chain::probe_fits(c, cfg.output_channels) => {
+            status.set_playable_rates(playable_engine_rates(c, cfg, ladder));
+        }
+        Some(_) => status.set_playable_rates(Vec::new()),
+        None => {}
     }
 }
 

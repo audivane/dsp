@@ -34,7 +34,7 @@ use audivane_dsp_core::time::varispeed::Varispeed;
 use audivane_protocol::RateRatio;
 use block::out_rate;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use swap::Transition;
 
 pub use chain::ActiveChain;
@@ -82,6 +82,7 @@ pub struct DaemonProcessor {
     active_chain: ActiveChain,
     fractional_rungs: Arc<AtomicU32>,
     active_generation: u64,
+    custom_hold_target: meters::CustomTarget,
     cap_landing: Option<crate::control::overload::class_ab::CapLanding>,
     active_generation_atomic: Arc<AtomicU64>,
     /// Packed `(active_generation << 1) | u64::from(in_flight)` updated
@@ -96,7 +97,6 @@ pub struct DaemonProcessor {
     last_processing_load: Option<f64>,
     /// Chains installed so far (a measurement faults on a swap).
     chain_installs: u64,
-    swap_drain_paused: Arc<AtomicBool>,
     swap_phase: SwapPhase,
     dsp_enabled: bool,
     /// The last DSP toggle has the chain for its new mode on its way
@@ -126,6 +126,7 @@ pub struct DaemonProcessor {
     direct_dither: TpdfDither,
     dac_bits: Arc<AtomicU32>,
     meters: Arc<MeterBank>,
+    meter_after_injection: bool,
     cmd_rx: rtrb::Consumer<RtDspCmd>,
     swap_rx: rtrb::Consumer<PendingSwap>,
     recycle_tx: rtrb::Producer<ActiveChain>,
@@ -154,6 +155,9 @@ pub struct DaemonProcessor {
     /// the command log and the alignment delay (`tee`). Inert until a
     /// follower is attached.
     tee: TeeRt,
+    /// Stem playback: one shared stage on the source ahead of the tee
+    /// (`engine::stems`). Inert until a host installs a stage.
+    stems: crate::engine::stems::StemsSlot,
     /// Measurement playback (`measure_play`): the mute of other streams
     /// and the file on the routed channels. Inert until a job is posted.
     measure: MasterMeasure,
@@ -164,10 +168,6 @@ pub struct DaemonProcessor {
     /// empty), oldest first: a chain built before its value landed takes
     /// it as it arrives (`prepare_incoming`).
     load_landed: [(u64, Option<f64>); LOAD_LANDED],
-    /// Tests: run without the multi-device hooks, as the processor did
-    /// before them (the cost comparison).
-    #[cfg(test)]
-    base_path: bool,
 }
 
 impl DaemonProcessor {
@@ -195,6 +195,7 @@ impl DaemonProcessor {
             fractional_rungs: Arc::new(AtomicU32::new(initial_chain.fractional_rungs())),
             active_chain: initial_chain,
             active_generation: 0,
+            custom_hold_target: Default::default(),
             cap_landing: None,
             active_generation_atomic: Arc::new(AtomicU64::new(0)),
             swap_state: Arc::new(AtomicU64::new(0)),
@@ -204,7 +205,6 @@ impl DaemonProcessor {
             processing_load: None,
             last_processing_load: None,
             chain_installs: 0,
-            swap_drain_paused: Arc::new(AtomicBool::new(false)),
             swap_phase: SwapPhase::Idle,
             dsp_enabled,
             hold_outgoing: false,
@@ -222,6 +222,7 @@ impl DaemonProcessor {
             direct_dither: TpdfDither::new(0x5eed_d17e),
             dac_bits: Arc::new(AtomicU32::new(32)),
             meters,
+            meter_after_injection: false,
             cmd_rx,
             swap_rx,
             recycle_tx,
@@ -237,30 +238,15 @@ impl DaemonProcessor {
             device_period: None,
             period_frames: 0,
             tee: TeeRt::inert(),
+            stems: crate::engine::stems::StemsSlot::inert(),
             measure: MasterMeasure::inert(channels),
             dac_headroom,
             load_landed: [(0, None); LOAD_LANDED],
-            #[cfg(test)]
-            base_path: false,
         }
     }
 }
 
 impl DaemonProcessor {
-    /// Whether the multi-device hooks run: always, except in a test that
-    /// times the processor without them.
-    #[inline(always)]
-    fn multi_device_hooks(&self) -> bool {
-        #[cfg(test)]
-        {
-            !self.base_path
-        }
-        #[cfg(not(test))]
-        {
-            true
-        }
-    }
-
     /// Attach the slot measurement jobs arrive by (`measure_play`).
     pub fn with_measure(mut self, slot: Arc<MeasureSlot>, channels: usize) -> Self {
         self.measure = MasterMeasure::new(slot, channels);
@@ -271,6 +257,13 @@ impl DaemonProcessor {
     /// `tee::TeeHost::pair`, before the audio thread starts).
     pub fn with_tee(mut self, tee: TeeRt) -> Self {
         self.tee = tee;
+        self
+    }
+
+    /// Attach the stem stage slot (`stems::StemsHost::pair`, before the
+    /// audio thread starts).
+    pub fn with_stems(mut self, stems: crate::engine::stems::StemsSlot) -> Self {
+        self.stems = stems;
         self
     }
 
@@ -538,17 +531,15 @@ impl DaemonProcessor {
         self.active_swap_seq
     }
 
-    #[cfg(test)]
-    pub fn swap_drain_paused_handle(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.swap_drain_paused)
-    }
-
-    #[cfg(test)]
-    pub fn set_swap_drain_paused(&self, paused: bool) {
-        self.swap_drain_paused.store(paused, Ordering::Release);
+    fn clear_custom_target(&mut self) {
+        if self.custom_hold_target != meters::CustomTarget::Inactive {
+            self.custom_hold_target = meters::CustomTarget::Inactive;
+            self.meters.change_custom_target(self.custom_hold_target);
+        }
     }
 
     fn set_active_swap(&mut self, generation: u64, swap_seq: u64) {
+        self.clear_custom_target();
         // Negotiation can install a fresh chain at the same rates and
         // config generation. Its work cap starts fresh with the chain.
         if let Some(landing) = self.cap_landing.take() {

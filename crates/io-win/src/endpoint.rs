@@ -20,15 +20,38 @@ use std::sync::Arc;
 /// The rates each endpoint plays now ([`PublishedRates`]).
 pub type RateSource = Arc<dyn Fn() -> PublishedRates + Send + Sync>;
 
-/// What an open lands on per endpoint (DSP, Direct) on the probed device
-/// (`None` until a device was probed), and the probe's generation: it
-/// moves whenever the probe is dropped (another device, route or
-/// format), so a player forgets what the DAC refused before.
+/// The source rates an open plays per endpoint (DSP, Direct) on the probed
+/// device (`None` until a device was probed), and the probe's generation:
+/// it moves whenever the probe is dropped (another device, route or
+/// format), so a player forgets what the DAC refused before. `lists` is
+/// what the player outputs offer, `windows` what the Windows endpoints
+/// play. Both come from the open ladder `try_open` lands with
+/// ([`crate::control`]), so status, player negotiation and opens agree.
 #[derive(Clone, Debug, Default)]
 pub struct PublishedRates {
     pub generation: u32,
     pub lists: Option<[Vec<u32>; 2]>,
+    pub windows: Option<[Vec<u32>; 2]>,
 }
+
+impl PublishedRates {
+    /// The four routes for status, `None` while unknown.
+    pub fn status(&self) -> Option<audivane_protocol::ipc::WindowsRates> {
+        let [player_dsp, player_direct] = self.lists.clone()?;
+        let [windows_dsp, windows_direct] = self.windows.clone()?;
+        Some(audivane_protocol::ipc::WindowsRates {
+            windows_dsp,
+            windows_direct,
+            player_dsp,
+            player_direct,
+        })
+    }
+}
+
+/// The highest rate the Windows virtual endpoints list
+/// (`windows/driver/src/render.cpp`, `kRates`). Player outputs take every
+/// engine rate through 768 kHz.
+pub const WINDOWS_ENDPOINT_MAX_RATE: u32 = 384_000;
 use std::sync::atomic::{AtomicU32, AtomicUsize};
 
 /// The rate an idle endpoint reports (the Windows shared format).

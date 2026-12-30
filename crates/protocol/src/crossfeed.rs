@@ -2,8 +2,6 @@
 
 use super::*;
 
-// ---------------------------------------------------------------- Crossfeed
-
 pub const CROSSFEED_CUTOFF_MIN_HZ: f64 = 300.0;
 pub const CROSSFEED_CUTOFF_MAX_HZ: f64 = 2000.0;
 pub const CROSSFEED_FEED_MIN_DB: f64 = 1.0;
@@ -24,6 +22,9 @@ pub const STEREO_WIDTH_MAX: f64 = 2.0;
 /// Range of the `above_bass` width shape's corner.
 pub const STEREO_WIDTH_CORNER_MIN_HZ: f64 = 200.0;
 pub const STEREO_WIDTH_CORNER_MAX_HZ: f64 = 2000.0;
+/// Range of the mono bass corner (the side's second-order high-pass).
+pub const MONO_BASS_MIN_HZ: f64 = 40.0;
+pub const MONO_BASS_MAX_HZ: f64 = 300.0;
 /// A measured binaural set's ears within this of each other pass, dB
 /// (A-weighted, a centred mono signal): the image sits centred.
 pub const BINAURAL_BALANCE_WARN_DB: f64 = 3.0;
@@ -84,6 +85,15 @@ pub struct CrossfeedConfig {
     /// Corner of the `above_bass` shape in Hz (200..=2000).
     #[serde(default = "default_stereo_width_corner_hz")]
     pub width_corner_hz: f64,
+    /// Mono bass: remove the side (L − R) below `mono_bass_hz` with a
+    /// second-order Butterworth high-pass; the centre is untouched.
+    /// Independent of `width` and `width_shape`, and not loudness
+    /// compensated.
+    #[serde(default)]
+    pub mono_bass: bool,
+    /// Corner of the mono bass high-pass in Hz (40..=300).
+    #[serde(default = "default_mono_bass_hz")]
+    pub mono_bass_hz: f64,
     /// The SOFA or HeSuVi/Impulcifer WAV file the `binaural` mode loads.
     #[serde(default, skip_serializing_if = "path_is_empty")]
     pub binaural_path: PathBuf,
@@ -114,6 +124,8 @@ impl Default for CrossfeedConfig {
             width: default_stereo_width(),
             width_shape: StereoWidthShape::default(),
             width_corner_hz: default_stereo_width_corner_hz(),
+            mono_bass: false,
+            mono_bass_hz: default_mono_bass_hz(),
             binaural_path: PathBuf::new(),
             speaker_azimuth_deg: default_binaural_azimuth_deg(),
             speaker_elevation_deg: default_binaural_elevation_deg(),
@@ -124,10 +136,10 @@ impl Default for CrossfeedConfig {
 }
 
 impl CrossfeedConfig {
-    /// True when the stage changes the signal: on, with a crossfeed mode or
-    /// a width other than 1.
+    /// True when the stage changes the signal: on, with a crossfeed mode,
+    /// a width other than 1 or mono bass.
     pub fn is_active(&self) -> bool {
-        self.enabled && (self.crossfeed_active() || self.width_active())
+        self.enabled && (self.crossfeed_active() || self.width_active() || self.mono_bass)
     }
 
     /// True when a crossfeed mode (not `none`) is selected.
@@ -183,6 +195,10 @@ fn default_stereo_width() -> f64 {
 
 fn default_stereo_width_corner_hz() -> f64 {
     700.0
+}
+
+fn default_mono_bass_hz() -> f64 {
+    100.0
 }
 
 fn default_binaural_azimuth_deg() -> f64 {

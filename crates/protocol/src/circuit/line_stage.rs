@@ -66,7 +66,6 @@ pub struct LineStageCircuit {
     pub follower: Option<CathodeFollower>,
     /// Output coupling capacitor, uF (0.01..=10000).
     pub coupling_uf: f64,
-    /// What the output drives.
     pub load: LineLoad,
     pub supply: CircuitSupply,
     /// Model grid current (a positive grid conducts, Child's law).

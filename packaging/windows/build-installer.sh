@@ -2,8 +2,9 @@
 # shellcheck shell=bash
 #
 # Build the Windows installer (x64, per user) on Linux: the engine,
-# supervisor and avdsp with cargo-xwin, then the app and Tauri's NSIS bundle
-# with the same runner. See packaging/windows/README.md.
+# supervisor, avdsp and the web gateway with cargo-xwin, the web UI, then the
+# app and Tauri's NSIS bundle with the same runner. See
+# packaging/windows/README.md.
 #
 # Needs: cargo-xwin with LLVM 19 on PATH (clang-cl, lld-link, llvm-lib,
 # llvm-rc), the x86_64-pc-windows-msvc Rust target, NSIS 3.13 (makensis), Node
@@ -15,6 +16,9 @@
 #   SKIP_NOTICES=1     do not check packaging/windows/THIRD_PARTY_LICENSES.txt
 #   AUDIVANE_SIGNER    Authenticode-sign every executable with sign.sh (see
 #                      SIGNING.md); unset builds stay unsigned
+#   AUDIVANE_STEMS_BUNDLE  the stem model archive (.zip) or unpacked folder
+#                      to install in <install dir>\stems (verified against
+#                      its SHA256SUMS); unset builds ship without it
 #
 # Output: target/windows-installer/Audivane DSP_<version>_x64-setup.exe
 set -euo pipefail
@@ -50,6 +54,16 @@ need npm "Node and npm"
 need curl "download the pinned Tauri NSIS template"
 need python3 "prepare the NSIS template"
 
+export VITE_STEMS=0
+engine_features=()
+web_features=()
+if [ -n "${AUDIVANE_STEMS_BUNDLE:-}" ]; then
+  packaging/stems-bundle.sh --verify "$AUDIVANE_STEMS_BUNDLE" >/dev/null
+  export VITE_STEMS=1
+  engine_features=(--features audivane-dsp-daemon/stems,audivane-dsp-cli/stems)
+  web_features=(--features audivane-web/stems)
+fi
+
 log "frontend dependencies"
 (cd app && npm ci --no-audit --no-fund --loglevel=error)
 
@@ -65,7 +79,22 @@ fi
 log "engine, supervisor and avdsp (release)"
 CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="${CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS:-} -C target-feature=+crt-static" \
   cargo xwin build --release --locked --target "$triple" \
-  -p audivane-dsp-daemon -p audivane-dsp-cli
+  -p audivane-dsp-daemon -p audivane-dsp-cli "${engine_features[@]}"
+
+# The web gateway: release-ui like the app, the C runtime static like the
+# engine. Its own target folder: the app's build below uses other flags,
+# and builds sharing one folder would keep rebuilding each other's crates.
+# Its own invocation: built with the engine, Cargo would unify features.
+log "web gateway (release-ui)"
+CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="${CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS:-} -C target-feature=+crt-static" \
+  cargo xwin build --profile release-ui --locked --target "$triple" \
+  --target-dir "$target/web" -p audivane-web "${web_features[@]}"
+
+# The built UI, which the app embeds and the gateway serves from
+# bin\web. Built once here; the Tauri build below reuses it.
+log "web UI"
+(cd app && npm run build)
+[ -f app/dist/index.html ] || { echo "error: app/dist has no index.html" >&2; exit 1; }
 
 log "stage"
 rm -rf "$stage"
@@ -73,11 +102,13 @@ mkdir -p "$stage/bin" "$stage/licenses" "$stage/docs"
 for exe in audivane-dsp audivane-dsp-supervisor avdsp; do
   cp "$target/$triple/release/$exe.exe" "$stage/bin/"
 done
+cp "$target/web/$triple/release-ui/audivane-web.exe" "$stage/bin/"
+cp -r app/dist "$stage/bin/web"
 cp "$helper" "$stage/bin/audivane-driver-setup.exe"
 sign=$src/packaging/windows/sign.sh
 if [ -n "${AUDIVANE_SIGNER:-}" ]; then
   log "Authenticode ($AUDIVANE_SIGNER)"
-  for exe in audivane-dsp audivane-dsp-supervisor avdsp; do
+  for exe in audivane-dsp audivane-dsp-supervisor avdsp audivane-web; do
     "$sign" "$stage/bin/$exe.exe"
   done
   # Sign the helper before its size and hash are pinned below. A helper that
@@ -112,6 +143,37 @@ cp docs/font-licensing.md "$lic/font-licensing.md"
 cp app/src/assets/targets/SOURCES.md "$lic/targets-SOURCES.md"
 cp app/src/assets/research-targets/SOURCES.md "$lic/research-targets-SOURCES.md"
 cp docs/control-plane.md "$stage/docs/control-plane.md"
+cp docs/web-gateway.md "$stage/docs/web-gateway.md"
+
+# The bundled stem model: the engine (bin\audivane-dsp.exe) finds it in
+# <install dir>\stems. Its files join the Tauri resources.
+stems_config=
+if [ -n "${AUDIVANE_STEMS_BUNDLE:-}" ]; then
+  log "bundled stem model"
+  packaging/stems-bundle.sh "$AUDIVANE_STEMS_BUNDLE" "$stage/stems" "$lic/THIRD_PARTY_LICENSES.txt"
+  resources=(stems)
+  if [ -f "$stage/stems/LICENSE-StemgenRT.txt" ]; then
+    cp "$stage/stems/LICENSE-StemgenRT.txt" "$lic/StemgenRT-LICENSE.txt"
+    resources+=(licenses/StemgenRT-LICENSE.txt)
+  fi
+  stems_config=$(cd "$stage" && find "${resources[@]}" -type f | sort | python3 -I -c '
+import json, sys
+files = sys.stdin.read().split("\n")
+res = {f"../../target/windows-installer/stage/{f}": f for f in files if f}
+print(json.dumps({"bundle": {"resources": res}}))
+')
+else
+  echo "note: AUDIVANE_STEMS_BUNDLE is not set: building without the bundled stem model"
+fi
+
+# The web UI files go in <install dir>\bin\web, beside the gateway. Hashed
+# names change every build, so the list is made here.
+web_config=$(cd "$stage" && find bin/web -type f | sort | python3 -I -c '
+import json, sys
+files = sys.stdin.read().split("\n")
+res = {f"../../target/windows-installer/stage/{f}": f for f in files if f}
+print(json.dumps({"bundle": {"resources": res}}))
+')
 
 # Tauri removes NSISDIR on its MakeNSIS child. Restore the verified data
 # directory at that boundary so the stock runtime cannot be picked up.
@@ -129,7 +191,11 @@ chmod +x "$nsis_wrapper/makensis"
 export PATH="$nsis_wrapper:$PATH"
 
 log "app and installer (Tauri NSIS)"
-configs=(--config ../packaging/windows/tauri.installer.json)
+configs=(--config ../packaging/windows/tauri.installer.json --config "$web_config")
+# app/dist is built above (JSON Merge Patch: null removes the command).
+configs+=(--config '{"build":{"beforeBuildCommand":null}}')
+# Merged into the resources above (JSON Merge Patch).
+[ -z "$stems_config" ] || configs+=(--config "$stems_config")
 if [ -n "${1:-}" ]; then
   configs+=(--config "{\"version\":\"$1\"}")
 fi

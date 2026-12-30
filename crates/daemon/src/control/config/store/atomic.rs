@@ -6,12 +6,27 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+/// Suffix that keeps concurrent temp writes apart. WASI preview1 has no
+/// pids (`std::process::id` panics there); a process-wide counter is enough.
+#[cfg(target_os = "wasi")]
+fn temp_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// See [`temp_id`].
+#[cfg(not(target_os = "wasi"))]
+fn temp_id() -> u32 {
+    std::process::id()
+}
+
 pub(in crate::control::config) fn tmp_path(path: &Path) -> PathBuf {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "config.json".to_string());
-    path.with_file_name(format!(".{name}.tmp.{}", std::process::id()))
+    path.with_file_name(format!(".{name}.tmp.{}", temp_id()))
 }
 
 /// Write `bytes` to `path` atomically: a temp file in the same directory is

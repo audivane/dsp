@@ -1,5 +1,7 @@
 # Harmonics
 
+> Shown in the desktop UI as **Circuit Lab**; protocol, IPC, CLI and config keys retain `harmonics`.
+
 [Daemon control plane](../control-plane.md) · [Chain wire shapes](chain.md#chain-wire-shapes-eq--convolution)
 
 - **Harmonic distortion (`ChainConfig.harmonics`, `set_harmonics`):** after
@@ -503,10 +505,11 @@
 
   **Amp protection (`amp_protection`):** `off` (default, left out) or
   `limiter` (a config with the dropped `cap_volume` reads as `limiter`).
-  When the stage is built with protection on, a copy of the path is
+  When a stock stage is built with protection on, a copy of the path is
   probed with a full-scale 1 kHz sine at the Source while the knob steps up
-  from -36 dB to +2 dB: the knob level where the fundamental compresses
-  0.5 dB is the amp's clip, and protection acts from 1 dB below it
+  from -36 dB through +4 dB in 2 dB steps. The knob level where the
+  fundamental compresses 0.5 dB is the amp's clip, and protection acts
+  from 1 dB below it
   (`HarmonicsReadout.amp_protection_db`; left out when that is not below
   0 dB, then protection does nothing). `limiter` runs a linked
   look-ahead peak limiter (2 ms, its latency; 50 ms release) right after the
@@ -517,6 +520,23 @@
   (`HarmonicsReadout.amp_clip_db`, and the volume slider's marker
   `VolumeStatus.amp_clip_db`) with protection off too, measured on request:
   it never holds the volume.
+
+  Custom paths measure 100 Hz, 1 kHz and 6 kHz separately. Each uses its
+  own low-level fundamental as a reference. The marker shows the earliest
+  0.5 dB compression point on the knob. The limiter uses the lowest voltage
+  at a crossing, with the same 1 dB margin. The private sweep uses calibrated
+  gain at the pot so passive treble loss cannot trigger a false clip.
+  An upstream circuit, guard clamp, failed or skipped solve, or missing
+  crossing can leave the marker unavailable. A missing marker gives no
+  guarantee of headroom.
+
+  With a custom circuit at eight ports, a projected load of at least 65%
+  dominated by Harmonics, or a live circuit warning, the app recommends
+  protection when the upstream volume and measured threshold allow it.
+  The user may continue unprotected. Clipping is allowed within the
+  numerical guards. A limiter can reduce peak drive but cannot guarantee
+  real-time processing. Sustained overload can hold the custom circuit
+  silent until reset or replacement. Quick fit remains available offline.
 
   **Amp gain (`amp_gain`):** the amp's gain switch, `unity` (default, left
   out), `plus3` or `plus6`: that much fixed gain right after the knob (after
@@ -531,9 +551,20 @@
   reaches the amp's clip (above 0 dB: it does not clip on the knob); the
   app words the gain's clip point from it only. An adjacent regulated tube voltage
   stage and regulated SET or servo MOSFET follower can share a nodal solve
-  when connected directly with no knob or trim between them. The
-  SET's `input_network` supplies its input coupling and capacitances. The
+  when connected directly with no series resistor, knob, trim or input
+  gain between them. Equal and opposite trim and input gain still split
+  the pair. The SET's `input_network` supplies its input coupling and
+  capacitances. The
   receiving jack supplies the grid-leak resistance for that connection.
+
+  **Output compensation.** `HarmonicsConfig.post_gain_db` is a finite
+  digital gain from -24 to +24 dB. It defaults to zero and is omitted at
+  unity. The final wire applies it after scaling the loaded output to
+  digital full scale. It counts toward output peak bounds, limiter
+  decisions, spectrum and A/B level matching. Device jack traces, circuit
+  drive, amp protection and the load calibration reference stay unchanged.
+  Automatic load calibration excludes this setting even when the first
+  play of an imported system includes compensation.
 
   **Single-ended triode bias.** With `grid.coupling: "direct"`, the driver
   plate connects to the power grid through its stopper. The power cathode
@@ -547,14 +578,41 @@
   The build also reports cutoff and excess plate-to-cathode voltage or
   dissipation by stage.
 
-  **Stereo chassis.** Native push-pull circuits and unregulated SET and
+  **Push-pull triode driver.** On a `pp_triode` model, `phase_splitter`
+  selects the driver ahead of the fixed-bias power pair. The default
+  `"long_tail"` uses a long-tailed pair. With `"cathodyne"`, one triode
+  supplies opposite swings from its plate and cathode through matched
+  loads. The serializer omits `"long_tail"`, preserving existing presets.
+
+  **Stereo chassis.** By default, native push-pull circuits and unregulated SET and
   tube line circuits advance one B+ rail from both channels' accepted
   currents on the common solver clock. An unregulated MOSFET follower or
   class AB feedback amplifier shares both power rails. A chassis with one
   channel carrying signal still includes the idle channel's standing draw.
-  Fitted PP uses a common plate envelope driven by both curves' demand.
-  Regulated models use ideal rails. A pipeline keeps a shared stage together
-  when selecting channel workers.
+  Regulated models use ideal rails.
+
+  Stereo Class AB exchanges supply current every 16 solver samples.
+  Cathode-bias SET and push-pull triode exchange every four. At solver
+  rates of at least 88.2 kHz with a filter capacitor of at least 100 µF,
+  fixed-bias rectified SET exchanges every two samples and push-pull
+  pentode every four. Below either threshold these last two circuits
+  update their shared supply every sample. Between exchanges each channel
+  predicts the other's draw from its previous average. The shared supply
+  replays both actual draws in order. The same calculation runs when a
+  worker is unavailable.
+
+  On `se_triode` and `pp_pentode` models, set `dual_mono: true` to give
+  each channel its own supply loaded by that channel alone. The device
+  keeps its stereo span and wiring. Omission means `false`, and the
+  serializer omits `false`. A fitted approximation uses the retained
+  circuit's setting to determine how many channels load each supply.
+  Without a retained circuit it uses the device's channel count.
+
+  In a mixed stereo path, a regulated tube line stage or a custom line
+  circuit can run its right channel on a worker before the power stage
+  runs. The line stage remains eligible even when the power stage must
+  run both channels together. An unregulated tube line stage shares B+
+  and cannot use this independent line worker.
 
   **Circuit rates.** Circuit families include single-ended triode,
   push-pull triode, push-pull pentode, bipolar class AB, MOSFET follower,
@@ -590,7 +648,13 @@
   notice ("DSP overload").
 
   **Class AB feedback.** The `ss_feedback` circuit has a line input and
-  a speaker output. Its physical parts include the input coupling and
+  a speaker output. The optional `front_end` defaults to `reference`.
+  Reference Class AB (`class_ab_ss_amp`) uses 11 BJTs with a current mirror
+  and a buffered voltage amplifier. Vintage Class AB
+  (`vintage_class_ab_ss_amp`, `front_end: "vintage"`) uses the eight-BJT
+  classic Lin circuit. A 310 Ω collector resistor loads the differential
+  pair, which drives the fast-recovery voltage amplifier directly.
+  Their shared physical parts include the input coupling and
   bias network, differential tail source, voltage amplifier current source
   and Miller capacitor, Vbe multiplier, complementary driver and power
   followers, emitter resistors, global feedback divider, Zobel, and
@@ -599,7 +663,11 @@
   per half of the secondary, and `reservoir_mf` is per rail. Capacitance,
   current and inductance fields carry their units in the wire names. The
   stock standalone and tube-preamp systems select `auto` (Standard, its
-  floor). Its transistors follow a Gummel-Poon law: high injection (IKF),
+  floor). In `tube_pre_vintage_ss_power`, a regulated tube preamp with
+  local degeneration feeds the Vintage amplifier's 10 kΩ input. The
+  Vintage amplifier also uses `auto` with a Standard floor.
+
+  The Class AB transistors follow a Gummel-Poon law: high injection (IKF),
   SPICE depletion charge with the forward-bias knee, and storage (TR).
   The active circuit's input load follows
   `input_bias_ohm`. The editor shows the derived impedance as read-only,
@@ -665,6 +733,21 @@
   preset's id when it loads one (part edits keep it; comparing a config
   with a preset ignores it).
 
+  **Custom circuit imports.** Replacing an amplifier with a deck or a
+  standalone Quick fit clears the old preset and device `input_gain_db`.
+  The user's trim, pot and cable stay in the path. A fit keeps its own
+  calibration. Clients assign a fresh opaque `import_revision` string
+  to the amplifier on each import and keep it across component edits.
+  This distinguishes a replacement from tuning an existing circuit,
+  including a replacement that uses exactly the same wiring.
+
+  The daemon measures the actual imported chain, including its upstream
+  stages and routed load, even when `system` still names a stock preset.
+  Matching applies at the output so it leaves circuit drive unchanged.
+  It matches quiet reference levels. Peaks and heavily driven material
+  may differ from bypass. The optional amp limiter remains independent.
+  Previously saved decks retain their input settings until replaced.
+
   **Output calibration follows the load.** A system's output calibration
   (its load's input reference, the calibration rules above) holds unity
   against Harmonics off on its own load. The engine measures each playing
@@ -684,8 +767,9 @@
   uncached path can wait while the previous calibrated path keeps playing.
   New edits replace the waiting path. A cached path can start its
   handover immediately. After a failed measurement or five seconds of
-  waiting, the replacement uses 0 dB correction on sides with no
-  result. Any later result reaches only the chains built for its key,
+  waiting, a side without a result uses 0 dB correction for a stock
+  path or -30 dB for an imported path. Imported paths keep this reserve
+  until a finite measurement lands. Any later result reaches only the chains built for its key,
   with no rebuild. A correction ramps in dB over 500 ms when it raises
   the level and 100 ms when it lowers it. Target corrections stay within
   +-30 dB.
@@ -697,14 +781,14 @@
   On an A/B pair this accounts for each side's match trim. The starting
   gain can lie outside the target cap to preserve the reference level.
   A load released without a result starts at a conservative correction of
-  at most -20 dB and ramps toward 0 dB. A later result retargets the same
+  at most -20 dB and ramps toward its unmeasured target. A later result retargets the same
   gain. Both A/B sides advance their own correction on the mix clock,
   including the unselected side. A superseding request freezes the old
   correction while its replacement waits. System or preset changes use
   the normal DAC-headroom transition. Unequal latency or limited processor
   budget can call for the ordinary short fade out and in.
   `Status.load_calibration` reports each requested side's correction
-  (`load_calibration_db`, 0 while pending or if unmeasurable) and whether
+  (`load_calibration_db`, including any temporary reserve) and whether
   its measurement is pending (`load_calibration_pending`).
   `Status.load_calibration_held_generation` identifies the config edit
   waiting for a result and is omitted once its chain is queued for
@@ -735,13 +819,70 @@
   the active model, jacks and connections. CLI commands live under
   `avdsp ctl harmonics`.
 
-  `harmonics_readout {config?, sweep?, sweep_freq_hz?, sweep_level_dbfs?}`
+  `harmonics_readout {config?, sweep?, sweep_freq_hz?, sweep_level_dbfs?, clip_only?}`
   measures the loaded playback path and reports peak gain, level against
   Harmonics off (`level_vs_off_db`: the loudness change on pink noise played
   30 dB down with the volume fully up, the volume taken out; what the A/B
   match counts), distortion, and optional sweeps. The level probe uses the
   same output rate as the other measurements. Fitted sag and bias are applied for the
   `under_load` sweep. Circuit tones run with their physical supplies.
+  Each tone, hum reference and alias probe has its own fault state.
+  A muted circuit, failed or skipped solve, invalid sample or missing
+  fundamental can make a measurement unavailable. Affected test points,
+  signed device tones, alias diagnostics and spectrum lines carry an
+  optional `failure` string. Ignore numerical placeholders on these
+  records. Keep the tone coordinates and display the reason. Failed
+  spectrum traces have no zoom bins. The optional `small_signal_failure`
+  and `level_failure` fields invalidate `small_signal_gain_db` and
+  `level_vs_off_db` respectively. Other measurements remain usable.
+
+  **Clip calibration.** With `clip_only: true`, the call returns
+  `HarmonicsClipReadout` containing `rate_hz`, optional `amp_clip_db`,
+  optional `clip_probe` and optional `stale`. It skips the grids,
+  aliasing and loudness render, and ignores sweep settings. The default
+  remains a full readout.
+
+  The optional `clip_probe` on an enabled wired readout reports
+  `rate_hz` and `channels`. It drives both channels
+  together (one for a mono path) with identical tones at the readout
+  output rate and measures the first channel. The distortion grids retain
+  their mono test signals. The daemon uses 96 kHz for an offline readout
+  when it has no output rate.
+
+  - `status: "crossing"` supplies the knob threshold in the existing
+    top-level `amp_clip_db`. Positive values use virtual drive beyond the
+    knob's maximum. The volume marker additionally accounts for A/B gain,
+    learned headroom and the volume ceiling.
+  - `"no_crossing"` means the sweep completed within its tested range.
+    `"unavailable"` covers failed or incomplete measurements. Only a
+    completed sweep can justify trying more drive to find a crossing.
+  - `"fixed_drive"` means volume is after Harmonics. There is no knob
+    threshold and all device compression is upstream.
+
+  At a feedback amp's rails, the solver can render an overload estimate
+  on held or skipped ticks. That output can establish a crossing, while
+  a quiet reference and a clean sweep require completed solves. Custom
+  drive guards and reconstruction clamps invalidate calibration.
+
+  A separate 1 kHz test with protection off and the knob fully open compares
+  -40 dBFS with full input. `quiet_gain_db` is the quiet tone's transfer gain
+  including output compensation. This reference always excludes the
+  asynchronous load correction, which can land between trials. The physical
+  load remains connected. Matching the gain preserves this reference
+  level and makes no claim about perceived loudness. The maximum cumulative
+  loss before the knob is `upstream_compression_db`. A loss of 0.5 dB or
+  more can occur even with no knob crossing. `first_compression_device`
+  identifies the first device in signal order whose loaded output reaches
+  that loss. `upstream_device` gives its ID when it precedes the knob.
+  The optional `devices` array gives each individually measured amplifier's
+  `device` ID, `input_peak_v` after trim and sensitivity, `output_peak_v`
+  at its loaded jack before any outgoing series resistor, and cumulative
+  `compression_db` from the source to that output. Peaks use the steady
+  full-input tone. When a solver exposes only a pair's combined output,
+  both its individual entries and the attribution to one device are absent.
+  These tests describe steady tones. A missing marker cannot establish
+  that arbitrary material will play cleanly.
+
   Device diagnostics use the device array index. `harmonics_spectrum
   {config?, freq_hz, level_dbfs, traces?}` runs the same path. The default
   `stage` trace measures the whole wiring. A `device` trace names the
@@ -839,3 +980,178 @@
   bass while their total stays exact. `BAD_STATE` without the audio
   engine. CLI: `avdsp ctl harmonics`; its `--help` has the layer, tilt, sag,
   bias, output, load and volume position options.
+
+## Custom circuits and offline fitting
+
+`harmonics_custom_import` accepts `{text, load?, solver_rate?, output_rate?, quick_fit?, expert?}` on the native daemon. It works on a draft. Sending another import on the same connection supersedes the current job. The call leaves the playing graph untouched. Check `diagnostics` before applying a result.
+
+- Omit `quick_fit` for live Circuit mode. The daemon checks the deck at the selected rate and twice that rate. Only a draft with an admitted gate can play as a circuit. The regular `harmonics_fit_start` job can fit this circuit in its wired graph. Applying the measured fit retains the source circuit. Switching back to Circuit requires live admission.
+- Send `quick_fit: true` for a standalone approximation. The worker parses the same Audivane deck language with larger limits and solves the loaded circuit offline. It returns `quick_fit`, `input`, `output`, size and limits. The gate stays `not_run` and `circuit` is absent. Require a populated `quick_fit` before applying. Store the supplied jacks and `quick_fit.approximation` on an amplifier in Approximation mode. Keep the original text to edit or refit later.
+- The fit uses the requested termination. Defaults are 100 kΩ for a line output and the default speaker load otherwise. The output reference is the full-scale fundamental in peak volts. Output impedance is zero because the fit already includes loading. Refit after changing the physical load or input calibration.
+- The result reports elapsed milliseconds, loaded gain in dB, maximum held-out gain deviation in dB, harmonic and two-tone residuals in dBc, post-burst gain error in dB and the load. The quick model is a static signed H2 through H9 curve. A single curve can miss reactive loading, frequency-dependent distortion and overload recovery. Check these residuals before applying. It supplies no measured protection threshold.
+
+A file contains one amplifier with `.in node ohms peak_volts`, `.out node line|speaker peak_volts`, its components and `.end`. Ground is `0`. Both paths accept up to 16 KiB, 256 lines and 256 bytes per line. The offline solver allocates a separate nodal system for each job. Its limits are returned on the draft. Oversized circuits cannot be activated directly.
+
+### Expert checks
+
+Omit `expert` for the original version 1 circuit. With `custom_circuit_expert` enabled on this machine, request `expert: "full"` for version 2. The policy travels with the circuit. The machine opt-in and timing results stay local. Expert playback requires a stereo channel worker and exactly one active circuit on the native main stereo path, outside blind comparisons and follower routes. Other devices can still use compatible approximation layers. Standard decks retain the eight-port limit. Expert decks support up to 24 nonlinear ports, 64 nodes, 64 parts, 48 couplings, 24 reactives and 16 sources. Quick fit remains a separate offline request.
+
+A draft can return `bounded_available: true` after a driven overload convergence failure above the protective ceiling. Absence means false. With explicit user agreement, retry with `expert: "bounded"`. This starts a smooth knee at the declared input peak and caps drive at 1.25 times that peak immediately before the solver. Both rates must pass the protected checks. The optional musical limiter is independent.
+
+The optional `machine_check` reports stereo block timing on this host. `normal_p99`, `stress_p99` and `worst` are fractions of the audio period (1.0 is a full period). `blocks` counts measured blocks, `misses` counts deadline misses and `late` counts late worker events. `warning` flags timing pressure. `extended` distinguishes the longer probe from the short screen, whose percentile is only an estimate. The probe measures the stereo solver after electrical admission. It excludes resampling and other DSP. Timing warnings and unavailable timing data are advisory. Applying the same deck, drive policy, load and rate can reuse the admission result.
+
+A missed worker block produces silence and the next successful block resumes on the correct resampling grid. Four consecutive missing worker blocks hold the affected Expert circuit until Resume. Losing the worker entirely also triggers a hold. A numerical fault follows the separate fault reset path. Quick fit requires explicit application and replaces the circuit with a standalone approximation. The editor keeps the most recently applied Quick fit source in local storage when available.
+
+### Semiconductor parameters
+
+The text form is `J1 drain gate source j113_v1 idss=16m vp=1.8 cgs=9p`. Values use SI units and engineering suffixes. Omit an override to reset it. Stored parts use the same keys in an optional `overrides` object with numeric SI values.
+
+| Parts | Models | Adjustable values |
+| --- | --- | --- |
+| JFET | `jfet_n`, `jfet_p`, `j113_v1` | `idss` 0.1 to 100 mA at 15 V, `vp` magnitude 0.2 to 8 V, `lambda` 0 to 0.2 per volt, `cgs` and `cgd` 0.1 to 1000 pF |
+| BJT | small, driver or power, N or P | `bf` 5 to 1000 |
+| Power MOSFET | `class_a_n`, `class_a_p` | `k` 0.001 to 100 A/V², `vt` magnitude 0.1 to 10 V, `lambda` 0 to 0.2 per volt |
+
+The nominal J113 profile follows the [onsemi characteristic curves](https://www.onsemi.com/pdf/datasheet/mmbfj113-d.pdf), figures 1, 3, 10 and 11 at 25 °C. Individual devices vary. The [JFET line example](../../crates/protocol/catalog/circuits/jfet-line.txt) uses the [H2 V2 topology](https://www.firstwatt.com/wp-content/uploads/2024/01/art_diy_preamp_h2v2.pdf) with the bias pot at midpoint. Its device is a nominal profile without selection or individual bias calibration.
+
+The [complementary headphone example](../../crates/protocol/catalog/circuits/complementary-headphone.txt) exercises offline fitting with dual complementary differential pairs, two drivers, four parallel output pairs and feedback. It uses ideal current sources and a fixed bias spreader and omits the slow servo. This is a reduced example inspired by [Kevin Gilmore's circuit](https://headwizememorial.wordpress.com/2018/03/11/a-pure-class-a-dynamic-headphone-amplifier/). To measure the example at 300 Ω without running the daemon, use `cargo run --release -p audivane-dsp-core --example harmonics_quick_fit`. Optional arguments are the file path and resistive load in ohms.
+
+## Custom circuits
+
+A Harmonics amplifier may run a file-defined circuit:
+`circuit.model = {"kind": "custom", "version": 1, "nodes": [...], "ports":
+{"input": {"node": "in"}, "output": {"node": "out"}}, "parts": [...]}`.
+`nodes` lists the non-ground nodes (ground is `"0"`). Each part is
+`{"kind", "id", "pins": {...}, ...values}`: `resistor` (`ohm`),
+`capacitor` (`farad`), `inductor` (`henry`), `voltage_source` (`volts`,
+pins `plus`/`minus`), `current_source` (`amps`, pins `from`/`to`), `pot`
+(`ohm`, `fraction`, pins `top`/`wiper`/`bottom`), and `diode`, `triode`,
+`pentode`, `bjt`, `mosfet` and `output_transformer` with a `model` named by
+its deck token (`high_mu`, `small_n`, `se_4k8`, ...) and the deck's
+terminals as pins (the transformer's grounded secondary has no pin).
+Values are SI. The deck's jack data stays in the device's jacks: `.in` is the
+input jack's resistor `impedance` and `nominal_peak_v`, `.out` the output
+jack's `level` and `nominal_peak_v`. No file path, source text or matrices
+are stored.
+
+- Storage: a config or preset with a custom circuit validates only if its deck
+  builds (version 1, node table, names, values, wiring and the size limits:
+  24 nodes, 8 nonlinear ports, 8 reactives, 8 sources, 64 parts). Version 1 rejects the `expert` field, including null.
+  Version 2 requires `expert` set to `"full"` or `"bounded"`. Its limits are
+  64 non-ground nodes, 24 nonlinear ports, 48 couplings, 24 reactives,
+  16 sources and 64 parts. Unknown versions fail closed.
+- Expert playback also requires the machine-local `EngineConfig.custom_circuit_expert`
+  opt-in (default false). A preset cannot enable it. See
+  [Expert checks](#expert-checks) for the timing
+  result and the bounded retry.
+- Playback: a custom circuit plays in Circuit mode only ("Custom circuits run
+  in Circuit mode only.", also for the alternative model) at Standard or a
+  higher solver rate ("Custom circuits require Standard or higher."; Auto and
+  the governor's reduced tier resolve to Standard; Match output is refused, as
+  it runs below Standard at 44.1 to 96 kHz). Every path that would
+  start one (`set_config`, `set_harmonics`, presets, A/B, followers, a
+  solver-rate or output-rate change) admits its deck into the load its output
+  drives at the solver rates the chain can land on, before the control locks;
+  verdicts are kept per deck, load and rate. A refused deck refuses the call
+  (`INVALID_PARAMS`) with the gate's wording. A saved config holding one loads
+  with its Harmonics skipped and a logged warning. With amp protection on and
+  no measured clip point the chain is refused: "No clip point measured. Amp
+  protection unavailable."
+- Guards: each channel's output is clamped to a fixed ceiling, 1.25 times
+  everything admission played (rest included); a deck whose ceiling passes
+  +18 dB over its `.out` peak is refused. Non-finite input plays as silence.
+  A `runaway` tick, or 128 solver ticks without output, is a fault: the lane
+  fades its last safe output over 1 ms, restores its settled state and
+  ramps back in. A runaway, or a second fault within 100 ms, latches every
+  lane of the device muted: "Circuit unstable. Muted until edited or reset."
+  (also `status.error` while nothing else is reported).
+- `status.custom_circuit_faults`: one `CustomCircuitLane` per device and
+  channel of the custom circuits heard (chain A, the A/B side selected,
+  followers; merged across them) (`device`, `channel`, `muted`, `reason`:
+  `overload` for a local timing hold, `runaway`, `repeated_fault`, or
+  `other_channel` for a lane muted with its
+  device; `revision`, the live edit the lane plays, 0 as built, the
+  oldest across the chains playing the device; `swap`,
+  `crossfade` or `serial` while a live edit swaps in). Empty without a
+  custom circuit.
+- `harmonics_custom_reset` clears every latch with the config unchanged; each
+  lane restarts from its settled state on its next tick. A held lane
+  fades back in over 1 ms. The reply gives the number
+  of devices that were latched. An edit to other values (live or rebuilt)
+  plays unlatched. The numerical fault latch belongs to the circuit that faulted (its
+  values, load and solver rate on that device): a stream reset (stop, idle,
+  resume) keeps it, and so does every chain that plays that circuit again
+  until the reset call, however it is installed (another stage's edit, a
+  moved volume control, a rate or channel count change, an edit back to
+  those values, a refused edit's restore), with each channel's own reason.
+  Followers and A/B sides playing the same circuit on the device latch
+  together; another device never inherits it.
+- Live edits: a `set_harmonics` that changes only values of custom circuits
+  chain A plays (resistance, capacitance, inductance, pot position or
+  resistance, source values, a model swap on the same pins), with DSP on and
+  no A/B pair, answers `null` at once and applies off the call. It is
+  compared with the latest live edit still queued, else the config, so a
+  return to the values the config holds queues too. Until the edit is
+  applied, `get_config` returns the committed values. Wiring,
+  pins, jack levels or the part count take the ordinary rebuild path, as
+  does a live edit whose output ceiling would rise above the one the playing
+  chain was planned with. With amp protection on, value edits also rebuild
+  the path so the limiter threshold matches the new circuit. Edits arriving while one is applied coalesce: the
+  latest wins and an older one still waiting is dropped, never played. Any
+  other config write (another call, a preset load, A/B setup, DSP off)
+  supersedes the live edits queued before it: they are dropped and report
+  only `superseded`, without a reason. The
+  new values are admitted at every rate the chain can land on (the same
+  verdicts as above); a refusal keeps the config and the playing values. An
+  admitted edit commits to the config without a rebuild and goes to each
+  lane at its next block boundary: the new values start from their own
+  settled state with their drive ramped in over 2 ms, warm for 5 ms
+  unheard, then crossfade over 10 ms. When the advisory CPU figure has no
+  room for both at once the lane fades out over 5 ms, swaps and fades in
+  over 5 ms (`serial`). The outgoing player is freed off the audio thread.
+  The edit rebuilds the chain instead (`rebuilt`) when a stage could not
+  take it live or a chain built from the older values could still land
+  (a pending resample or build, or followers playing). When that rebuild
+  fails the edit is `refused`; lanes it already reached are posted the
+  committed values back as a newer revision (`requested` and `applied` move
+  to it; values that had latched come back latched), and the reason says
+  so if they could not take them. An edit that another write superseded
+  reports `superseded` whatever stopped it, and never replaces the outcome
+  of a later edit.
+- `status.custom_circuit_edit` (absent until the first live edit):
+  `CustomCircuitEdit` with `requested` (the latest live edit accepted),
+  `applied` (the latest in the config and on its way to the lanes), `state`
+  (`pending`, `applied`, `rebuilt`, `refused` or `superseded`), the
+  `device` and `reason` of a refusal (the gate's wording) or rebuild, and
+  the `swap` an applied edit used. While a live edit crossfades,
+  `status.cpu_projection.load` adds the second revision's advisory price.
+- Readouts: a custom device reads through the generic voltage taps of
+  `harmonics_live`; stock internal meters (rail sag and the like) are absent.
+  `harmonics_readout` adds `custom_circuits`, one `CustomCircuitReadout` per
+  custom device on the path: `device`, `solver_rate_hz`, `ceiling_v`,
+  `rest_v`, `signed` (`CustomSignedPoint`: H2 to H15 relative to H1, signed
+  by their phase against H1, at 1 kHz and 40 Hz, 0 and -18 dBFS), `solver`
+  (`CustomSolverCounts` over those tones: `full`, `halves`, `failed`,
+  `skipped`, `faults`, `mean_evals`, `max_evals`) and `internal_meters`
+  ("Stock internal meters unavailable."). They are cached by the graph's
+  values, load and rate. `stale: true` marks a readout of the playing graph
+  while a live edit is queued, applied or swapping.
+- `harmonics_custom_import {text, solver_rate?, output_rate?, load?, quick_fit?, expert?}`
+  (slow call) parses deck text, builds it and runs the offline gate at the
+  solver rate and double rate (a fixed solver tick budget; a deck whose
+  probes would exceed it is refused) without touching the config. `solver_rate` defaults to Standard and must be Standard or higher;
+  the resolved rate must be 176.4 to 768 kHz, 44.1 or 48 kHz times a power of
+  two. `output_rate` defaults to the current output rate, else 48 kHz, and
+  must be a DAC rate (44.1 or 48 kHz times a power of two, up to 3072 kHz).
+  `load` is what `.out` drives (default 100 kOhm for a line output,
+  `ported_2way_8` for a speaker output; a resistor must be 0.1 Ohm to
+  1 MOhm). Shutdown stops a running import (`BAD_STATE`). Reply
+  `CustomCircuitDraft`:
+  `circuit`, `input` and `output` (the jacks to install) when the text
+  built, `size` and `limits`, `diagnostics` (`line`, `element`, `node`,
+  `message`, in line order: "Line 7, Q1 unknown model. Try small_n or
+  small_p."; gate refusals carry the line of the part or node they name),
+  `gate` (`not_run`, `refused {solver_rate_hz}` or `admitted
+  {solver_rate_hz, condition, probe_peak_v, output_peak_v, responses}`) and
+  `cost`, absent until playback measures the price. The output jack's `impedance_ohm` is 0
+  until playback derives it.

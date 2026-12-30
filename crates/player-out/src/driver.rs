@@ -199,8 +199,6 @@ fn wait_until(until: Instant, done: impl Fn() -> bool) -> bool {
     done()
 }
 
-// ------------------------------------------------------------------ section
-
 /// The engine's index and one endpoint's objects of its current run,
 /// opened by a player.
 struct Section {
@@ -345,8 +343,6 @@ impl Drop for Section {
         }
     }
 }
-
-// --------------------------------------------------------------- connection
 
 /// Outcomes of a rate change, for [`Shared::outcome`].
 const ACCEPTED: u32 = 1;
@@ -542,8 +538,6 @@ impl Shared {
         true
     }
 }
-
-// ---------------------------------------------------------------------- run
 
 /// The reset handlers running now, by dispatcher thread, across an
 /// instance's runs: a handler may stop and restart the instance, so it
@@ -751,8 +745,6 @@ impl Drop for Buffers {
         }
     }
 }
-
-// ------------------------------------------------------------- host thread
 
 /// Everything the host thread needs, moved into it at `start`.
 struct Stream {
@@ -995,8 +987,6 @@ impl Stream {
         OBJECTS.fetch_sub(1, AcqRel);
     }
 }
-
-// ------------------------------------------------------------------ driver
 
 /// Where an instance's run is.
 #[derive(Default)]
@@ -1455,8 +1445,6 @@ impl Drop for Driver {
     }
 }
 
-// ------------------------------------------------------------ vtable glue
-
 unsafe fn this<'a>(p: *mut Driver) -> &'a Driver {
     // SAFETY: COM passes the object it got from us.
     unsafe { &*p }
@@ -1802,8 +1790,6 @@ static DRIVER_VTBL: IAsioVtbl<Driver> = IAsioVtbl {
     future,
     output_ready,
 };
-
-// ----------------------------------------------------------- class factory
 
 #[repr(C)]
 struct FactoryVtbl {

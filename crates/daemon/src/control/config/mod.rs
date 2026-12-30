@@ -24,7 +24,9 @@
 mod bypass;
 mod design_check;
 mod devices;
+pub(crate) mod expert;
 mod normalize;
+mod preflight;
 mod rates;
 mod store;
 mod upsampler;
@@ -50,13 +52,16 @@ pub use devices::{
 pub use normalize::{
     normalize_ab, normalize_config, normalize_followers, normalize_rates, normalize_volume,
 };
+pub use preflight::{
+    custom_jobs, custom_jobs_in, preflight, preflight_custom, tunable_lists, tunable_lists_in,
+};
 pub use rates::{
     ChainAFailure, buildable_rate_pairs, chain_a_builds_at, chain_builds_at, design_builds_at,
     design_ratios, engine_buildable_rate_pairs, rational_ratios, reachable_rate_pairs,
     recommended_upsampler, runtime_outputs, upsampler_variants, worst_case_ratio,
 };
 pub use store::{ConfigStore, Loaded, first_run_config};
-pub(crate) use store::{drop_crossfeed_level, write_atomic};
+pub(crate) use store::{migrate_chain_fields, write_atomic};
 pub use upsampler::{
     chain_a_landings, chain_a_verdict, check_rational_at, falls_back_per_rate, rational_pipelines,
     validate_upsampler, validate_upsampler_at,
@@ -64,8 +69,8 @@ pub use upsampler::{
 pub use validate::{
     GUARD_RISE_MAX_DB_PER_S, allowed_rates_text, caps_view, suggested_max_followers, validate,
     validate_against_device, validate_chain, validate_chain_at, validate_crossfeed,
-    validate_dc_block, validate_followers_budget, validate_harmonics, validate_outputs,
-    validate_pitch, validate_varispeed, validate_varispeed_budget,
+    validate_followers_budget, validate_harmonics, validate_live_harmonics, validate_outputs,
+    validate_pitch, validate_stems, validate_varispeed, validate_varispeed_budget,
 };
 
 use audivane_dsp_core::upsampling::design::{

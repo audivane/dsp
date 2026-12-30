@@ -148,6 +148,7 @@ impl Probe {
                 } else {
                     stage.process(&mut [&mut left[block..end]]);
                 }
+                super::measure::check_reference(stage, &left[block..end])?;
             }
             if window == 0 {
                 continue;

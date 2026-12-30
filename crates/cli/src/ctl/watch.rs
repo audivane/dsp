@@ -22,8 +22,6 @@ pub enum WatchTopic {
     Devices,
 }
 
-// ---------------------------------------------------------------- watch
-
 pub(crate) fn watch(client: &mut Client, topic: Option<WatchTopic>, json: bool) -> CtlResult<i32> {
     let topics = match topic {
         Some(WatchTopic::Meters) => vec![Topic::Meters],

@@ -13,7 +13,7 @@ import { volumePosition } from "../../lib/harmonics/signalPath";
 import type { Edit } from "./HarmonicsEdit";
 
 /** A move as made: the config it moved from, where to, the coverage then and the device names. */
-export type PlacementMove = { before: HarmonicsConfig; to: HarmonicsVolumePosition; coverage: HeadroomCoverage; names: Record<number, string> };
+type PlacementMove = { before: HarmonicsConfig; to: HarmonicsVolumePosition; coverage: HeadroomCoverage; names: Record<number, string> };
 
 export type PlacementNote = {
   change: PlacementChange;
@@ -38,7 +38,7 @@ export type MainLevel = { db: number | null; pending: boolean };
  * every render: a refused or settled Main write changes the numbers, and
  * the note goes once the volume is elsewhere or nothing is left to say.
  */
-export function placementNote(moved: PlacementMove | null, stage: HarmonicsConfig, main: MainLevel): PlacementNote | null {
+function placementNote(moved: PlacementMove | null, stage: HarmonicsConfig, main: MainLevel): PlacementNote | null {
   if (!moved || !deepEqual(volumePosition(stage), moved.to)) return null;
   const path = pathFromConfig(moved.before);
   if (!path) return null;
@@ -77,7 +77,7 @@ export function usePlacement({ stage, latest, edit, main, coverage, learnedDb, n
 }
 
 /** The change in control offset a move makes at the final amplifier, in words (a control sum, not a measured level). */
-export function raiseText(change: PlacementChange, names: Record<number, string>): string | null {
+function raiseText(change: PlacementChange, names: Record<number, string>): string | null {
   if (!change.warn || change.amp === undefined) return null;
   const amp = names[change.amp] ?? "the final amplifier";
   if (change.raiseDb === null) return `Main volume is unknown, so the change in control offset at ${amp} cannot be calculated. Main volume was not changed.`;

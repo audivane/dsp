@@ -46,5 +46,5 @@ export function osdPayload(level: Pick<Level, "volume_db" | "muted">, vs: Pick<V
 export function osdText(p: OsdPayload, fmt: (db: number) => string): string {
   if (p.note) return p.note;
   if (p.volume_db === null) return "-";
-  return p.muted ? `Muted · ${fmt(p.volume_db)} dB` : `${fmt(p.volume_db)} dB`;
+  return p.muted ? `Muted / ${fmt(p.volume_db)} dB` : `${fmt(p.volume_db)} dB`;
 }

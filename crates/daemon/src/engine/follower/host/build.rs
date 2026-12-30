@@ -24,6 +24,14 @@ struct FollowerBuild {
     built: Option<Result<BuiltFollowerChain, ChainBuildError>>,
 }
 
+/// Status probe `caps` when it describes `cfg`'s output pair.
+fn caps_for<'a>(
+    caps: Option<&'a DeviceCapabilities>,
+    cfg: &EngineConfig,
+) -> Option<&'a DeviceCapabilities> {
+    caps.filter(|c| crate::control::follower_chain::probe_fits(c, cfg.output_channels))
+}
+
 impl FollowerBuild {
     fn validate_circuit(&self, ladder: &LadderFn) -> Result<(), String> {
         let Some(at) = self.landing else {
@@ -34,7 +42,9 @@ impl FollowerBuild {
             return Ok(());
         }
         let rate = at.graph_rate;
-        let caps = self.caps.as_deref();
+        // A probe taken for the old pair's width does not describe the new
+        // pair: the landing is checked without one, as before a probe.
+        let caps = caps_for(self.caps.as_deref(), cfg);
         let choices = |cfg: &EngineConfig| {
             let view =
                 caps.map(|c| crate::control::follower_chain::output_view(c, cfg.output_channels));
@@ -89,7 +99,7 @@ impl FollowerBuilds {
     ) {
         let private_plan = Mutex::new(new_plan.clone());
         for job in self.by_device.values_mut().filter(|job| job.configured) {
-            let caps = job.caps.as_deref();
+            let caps = caps_for(job.caps.as_deref(), &job.cfg);
             job.playable = caps.map(|c| playable_engine_rates(c, &job.cfg, &self.ladder));
             let Some(at) = job.landing else { continue };
             if !chain_inputs_differ(&job.old, &job.cfg)
@@ -222,6 +232,14 @@ impl FollowerHost {
                         .as_ref()
                         .is_none_or(|built| !built.matches(&mut fresh_irs)));
             let channels_changed = old.output_channels != cfg.output_channels;
+            // A probe taken for the old pair's width would grey rates and
+            // refuse landings the new pair plays: rates stay unknown until
+            // the reopen probes for it.
+            if channels_changed && h.status.forget_caps_unless_for(cfg.output_channels) {
+                log::info!("follower {device}: its probe was for the old output pair");
+            }
+            let reset_worker =
+                (reload || channels_changed || inputs_changed).then(|| request.worker.clone());
             let generation = if reload || channels_changed || inputs_changed {
                 request.convolution = None;
                 h.status
@@ -232,6 +250,9 @@ impl FollowerHost {
                 h.status.config_generation.load(Ordering::Acquire)
             };
             drop(request);
+            if let Some(worker) = reset_worker {
+                h.reset_panic_recovery(worker.as_ref());
+            }
             irs_changed |= reload;
             // A staged edit already priced the ladders. A follower that
             // opens with a new probe publishes its own playable rates.
@@ -320,6 +341,7 @@ impl FollowerHost {
                 && let Some(Ok(BuiltFollowerChain { chain, convolution })) = built.take()
             {
                 request.convolution = Some(convolution);
+                request.playing_config = Some(cfg.clone());
                 h.swaps.offer(
                     chain,
                     PlaybackIdentity {
@@ -388,6 +410,7 @@ impl FollowerHost {
                     h.solver = SolverGovernor::default();
                     h.status.clear_auto_solver_rate();
                     // The request slot serializes this generation with a new open.
+                    let mut offered = None;
                     if let Ok(mut request) = h.config.lock() {
                         let current_open = h
                             .opened
@@ -397,13 +420,18 @@ impl FollowerHost {
                             .map(|at| at.open_generation);
                         if current_open == Some(open) {
                             request.convolution = Some(convolution);
+                            request.playing_config = Some(cfg.clone());
                             let config = h
                                 .status
                                 .config_generation
                                 .fetch_add(1, Ordering::AcqRel)
                                 .wrapping_add(1);
-                            h.swaps.offer(chain, PlaybackIdentity { open, config });
+                            offered = Some(config);
                         }
+                    }
+                    if let Some(config) = offered {
+                        h.reset_panic_recovery(worker.as_ref());
+                        h.swaps.offer(chain, PlaybackIdentity { open, config });
                     }
                 }
                 Err(e) => {

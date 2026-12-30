@@ -1,5 +1,5 @@
-//! Test support for the filter fingerprint tests
-//! (`tests/filter_fingerprints.rs`); not part of the engine's interface.
+//! Capture upsampler construction data for filter fingerprints and design
+//! safety checks.
 //!
 //! While [`capture`] runs a closure, every upsampler runtime constructed on
 //! the calling thread records the data it was handed (the kernel and its
@@ -26,18 +26,15 @@ thread_local! {
 /// this thread) were built from, in construction order.
 pub fn capture<T>(f: impl FnOnce() -> T) -> (T, Vec<Record>) {
     /// Puts the enclosing capture back, also when `f` panics.
-    struct Restore(Option<Option<Vec<Record>>>);
+    struct Restore(Option<Vec<Record>>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            if let Some(outer) = self.0.take() {
-                RECORDS.with(|r| r.replace(outer));
-            }
+            RECORDS.set(self.0.take());
         }
     }
-    let mut restore = Restore(Some(RECORDS.with(|r| r.replace(Some(Vec::new())))));
+    let _restore = Restore(RECORDS.replace(Some(Vec::new())));
     let out = f();
-    let outer = restore.0.take().unwrap_or_default();
-    let records = RECORDS.with(|r| r.replace(outer)).unwrap_or_default();
+    let records = RECORDS.take().expect("capture installed a record buffer");
     (out, records)
 }
 

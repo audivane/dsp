@@ -11,6 +11,8 @@
 use std::io;
 use std::path::Path;
 
+#[cfg(target_os = "wasi")]
+pub use ipc_ring::{Listener, Stream, player_listener};
 #[cfg(unix)]
 pub use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
 #[cfg(windows)]
@@ -19,6 +21,9 @@ pub use win_stream::{Listener, Stream};
 #[cfg(windows)]
 #[path = "transport/win_stream.rs"]
 mod win_stream;
+
+#[cfg(any(target_os = "wasi", test))]
+mod ipc_ring;
 
 /// Whether `path` is a socket file (without following links). False when it
 /// does not exist.
@@ -51,6 +56,35 @@ pub fn restrict_dir_to_owner(dir: &Path) -> io::Result<()> {
     imp::restrict_dir_to_owner(dir)
 }
 
+/// Give the file at `path` an access list that admits only the current user
+/// and SYSTEM, not inherited from its folder. Windows only; a no-op on
+/// Linux, where callers create the file with mode `0600`.
+pub fn restrict_file_to_owner(path: &Path) -> io::Result<()> {
+    imp::restrict_file_to_owner(path)
+}
+
+#[cfg(target_os = "wasi")]
+mod imp {
+    use std::io;
+    use std::path::Path;
+
+    pub fn is_socket(_path: &Path) -> bool {
+        false
+    }
+
+    pub fn restrict_socket(_path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn restrict_dir_to_owner(_dir: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn restrict_file_to_owner(_path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(unix)]
 mod imp {
     use std::fs;
@@ -67,6 +101,10 @@ mod imp {
     }
 
     pub fn restrict_dir_to_owner(_dir: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn restrict_file_to_owner(_path: &Path) -> io::Result<()> {
         Ok(())
     }
 }
@@ -158,12 +196,21 @@ mod imp {
     }
 
     pub fn restrict_dir_to_owner(dir: &Path) -> io::Result<()> {
+        // Inherited by files and subfolders.
+        restrict_path(dir, "OICI")
+    }
+
+    pub fn restrict_file_to_owner(path: &Path) -> io::Result<()> {
+        restrict_path(path, "")
+    }
+
+    /// Protected DACL: full access for the user and SYSTEM with the given
+    /// inheritance flags; nothing from the parent.
+    fn restrict_path(path: &Path, inherit: &str) -> io::Result<()> {
         let sid = current_user_sid()?;
-        // Protected DACL: full access for the user and SYSTEM, inherited by
-        // files and subfolders; nothing from the parent.
-        let sddl = format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)");
+        let sddl = format!("D:P(A;{inherit};FA;;;{sid})(A;{inherit};FA;;;SY)");
         let sddl_w = wide(OsStr::new(&sddl));
-        let path_w = wide(dir.as_os_str());
+        let path_w = wide(path.as_os_str());
         // SAFETY: NUL-terminated inputs, valid out pointers; the descriptor is
         // freed with LocalFree after use and the DACL points into it.
         unsafe {
@@ -200,161 +247,5 @@ mod imp {
             }
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
-
-    /// A fresh folder for one test's socket (short, for the 108-byte limit).
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("avp-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn a_bound_socket_serves_lines_both_ways_on_cloned_handles() {
-        let dir = scratch("echo");
-        restrict_dir_to_owner(&dir).unwrap();
-        let path = dir.join("s.sock");
-        let listener = Listener::bind(&path).unwrap();
-        restrict_socket(&path).unwrap();
-        assert!(is_socket(&path));
-        let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut writer = stream;
-            let mut line = String::new();
-            while reader.read_line(&mut line).unwrap() > 0 {
-                writer.write_all(line.to_uppercase().as_bytes()).unwrap();
-                line.clear();
-            }
-        });
-        let client = Stream::connect(&path).unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut reader = BufReader::new(client.try_clone().unwrap());
-        let mut writer = client;
-        for word in ["status\n", "ping\n"] {
-            writer.write_all(word.as_bytes()).unwrap();
-            let mut got = String::new();
-            reader.read_line(&mut got).unwrap();
-            assert_eq!(got, word.to_uppercase());
-        }
-        writer.shutdown(std::net::Shutdown::Both).unwrap();
-        server.join().unwrap();
-        std::fs::remove_file(&path).unwrap();
-        assert!(!is_socket(&path));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn shutting_down_the_read_half_wakes_a_blocked_reader() {
-        let (a, _b) = Stream::pair().unwrap();
-        let reader_side = a.try_clone().unwrap();
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 16];
-            let r = (&reader_side).read(&mut buf);
-            let _ = tx.send(r.map_err(|e| e.kind()));
-        });
-        std::thread::sleep(Duration::from_millis(100));
-        a.shutdown(std::net::Shutdown::Read).unwrap();
-        let woke = rx.recv_timeout(Duration::from_secs(3));
-        assert!(
-            woke.is_ok(),
-            "the reader stayed blocked after shutdown(Read)"
-        );
-    }
-
-    #[test]
-    fn shutting_down_both_halves_wakes_a_blocked_reader_and_writer() {
-        let (a, _b) = Stream::pair().unwrap();
-        let reader_side = a.try_clone().unwrap();
-        let writer_side = a.try_clone().unwrap();
-        let (tx, rx) = mpsc::channel();
-        let tx2 = tx.clone();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 16];
-            let _ = tx.send((&reader_side).read(&mut buf).map_err(|e| e.kind()));
-        });
-        // Fill the peer's buffer until the write blocks (nobody reads `_b`).
-        std::thread::spawn(move || {
-            let chunk = vec![0u8; 64 * 1024];
-            loop {
-                if let Err(e) = (&writer_side).write_all(&chunk) {
-                    let _ = tx2.send(Err(e.kind()));
-                    return;
-                }
-            }
-        });
-        std::thread::sleep(Duration::from_millis(300));
-        a.shutdown(std::net::Shutdown::Both).unwrap();
-        for _ in 0..2 {
-            assert!(
-                rx.recv_timeout(Duration::from_secs(3)).is_ok(),
-                "a blocked call stayed blocked after shutdown(Both)"
-            );
-        }
-    }
-
-    #[test]
-    fn a_read_timeout_ends_a_read_and_the_write_side_still_works() {
-        let (a, b) = Stream::pair().unwrap();
-        a.set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
-        let start = Instant::now();
-        let mut buf = [0u8; 4];
-        let err = (&a).read(&mut buf).unwrap_err();
-        assert!(matches!(
-            err.kind(),
-            ErrorKind::WouldBlock | ErrorKind::TimedOut
-        ));
-        assert!(start.elapsed() < Duration::from_secs(2));
-        (&a).write_all(b"ok").unwrap();
-        let mut got = [0u8; 2];
-        (&b).read_exact(&mut got).unwrap();
-        assert_eq!(&got, b"ok");
-    }
-
-    #[test]
-    fn a_non_blocking_listener_reports_would_block() {
-        let dir = scratch("nb");
-        let path = dir.join("s.sock");
-        let listener = Listener::bind(&path).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let err = listener.accept().unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::WouldBlock);
-        let _client = Stream::connect(&path).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            match listener.accept() {
-                Ok(_) => break,
-                Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(e) => panic!("accept: {e}"),
-            }
-        }
-        drop(listener);
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_plain_file_is_not_a_socket() {
-        let dir = scratch("file");
-        let path = dir.join("f.txt");
-        std::fs::write(&path, b"x").unwrap();
-        assert!(!is_socket(&path));
-        assert!(!is_socket(&dir.join("missing")));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

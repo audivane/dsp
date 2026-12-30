@@ -96,6 +96,12 @@ fn run(args: Args) -> anyhow::Result<()> {
         log::warn!("{warning}");
     }
     let mut config = loaded.config;
+    use audivane_dsp_daemon::control::uploads;
+    if uploads::migrate_startup(&mut config, &uploads::default_root())
+        && let Err(err) = store.save(&config)
+    {
+        log::warn!("cannot save {}: {err}", store.path().display());
+    }
     // On Windows an empty device is waited for (an endpoint may come up
     // later); on Linux the config must name one.
     if config.device.is_empty() && HAS_OUTPUT_DRIVER && cfg!(target_os = "linux") {
@@ -286,7 +292,7 @@ fn watch_for_device(
                 let device = engine.device();
                 let present = config::device_present(&device);
                 let changed = device != start_device;
-                if present && (changed || !was_present || engine.retry_crossfeed()) {
+                if present && (changed || !was_present || engine.retry_profile()) {
                     log::info!("retrying engine startup on {device}");
                     restart.store(true, Ordering::Release);
                     shutdown.request();

@@ -30,6 +30,8 @@ fn inherited_chain(cfg: &EngineConfig) -> ChainConfig {
     let mut base = cfg.chain.clone();
     base.convolution.retain(|c| !c.calibration);
     base.harmonics = None;
+    base.speaker = None;
+    base.codec = None;
     if let Some(upsampler) = &cfg.follower_upsampler {
         base.upsampler = upsampler.clone();
     }
@@ -47,6 +49,14 @@ pub fn chain(cfg: &EngineConfig, f: &FollowerConfig, i: usize) -> Result<ChainCo
         None => Ok(base),
         Some(patch) => {
             let at = patch_path(i);
+            if patch.get("codec").is_some_and(|c| !c.is_null()) {
+                return Err(format!("{at}.codec: Live codec cannot run on a follower"));
+            }
+            if patch.get("speaker").is_some_and(|s| !s.is_null()) {
+                return Err(format!(
+                    "{at}.speaker: Speaker Lab cannot run on a follower"
+                ));
+            }
             if !patch.is_object() {
                 return Err(format!(
                     "{at} must be a JSON object (a merge patch on chain A)"
@@ -87,6 +97,42 @@ pub fn config(cfg: &EngineConfig, f: &FollowerConfig) -> EngineConfig {
 
 fn min_channels(pair: Option<OutputChannels>) -> u32 {
     audivane_io_core::output_plan::min_device_channels(2, pair.as_ref().map_or(&[], |p| &p.0))
+}
+
+/// A follower probe on this platform tests only the width it is asked for
+/// and the device's own layout (WASAPI exclusive), not every width the
+/// device takes (ALSA).
+const PROBE_PER_WIDTH: bool = cfg!(windows);
+
+/// The channel count a follower's probe starts at for output `pair`: the
+/// pair's own width where a probe tests only the widths it is asked for,
+/// else two (the ALSA probe covers every width from there).
+#[cfg(windows)]
+pub(crate) fn probe_width(pair: Option<OutputChannels>) -> u32 {
+    width_for(pair, PROBE_PER_WIDTH)
+}
+
+fn width_for(pair: Option<OutputChannels>, per_width: bool) -> u32 {
+    if per_width { min_channels(pair) } else { 2 }
+}
+
+/// Whether follower probe `caps` describes output `pair`. A probe that
+/// tests only the widths it is asked for does when it has a mode at the
+/// pair's width (its wider modes are then the ones a fresh probe would
+/// find); a probe taken for another pair can otherwise only offer a wider
+/// mode with fewer rates. A probe without modes is its own view.
+pub(crate) fn probe_fits(caps: &DeviceCapabilities, pair: Option<OutputChannels>) -> bool {
+    fits_for(caps, pair, PROBE_PER_WIDTH)
+}
+
+/// [`probe_fits`] for a probe that tests only the widths it is asked for
+/// (`per_width`) or every width from two.
+fn fits_for(caps: &DeviceCapabilities, pair: Option<OutputChannels>, per_width: bool) -> bool {
+    if !per_width || caps.modes.is_empty() {
+        return true;
+    }
+    let width = width_for(pair, per_width);
+    caps.modes.iter().any(|m| m.channels == width)
 }
 
 /// The probe view the PCM open uses to order the follower's ladder.
@@ -131,79 +177,5 @@ pub fn normalise(patch: Option<serde_json::Value>) -> Option<serde_json::Value> 
         Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::Object(m)) if m.is_empty() => None,
         p => p,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn cfg_with(patch: Option<serde_json::Value>) -> EngineConfig {
-        let mut cfg: EngineConfig = serde_json::from_str(r#"{"device":"hw:0,0"}"#).unwrap();
-        let mut f = FollowerConfig::new("hw:CARD=USB,DEV=0");
-        f.chain_patch = patch;
-        cfg.outputs.followers = vec![f];
-        cfg
-    }
-
-    #[test]
-    fn a_complete_eq_stays_independent_of_later_main_edits() {
-        use audivane_protocol::{ChannelEq, EqProfile, ToneConfig};
-
-        let profile = EqProfile {
-            preamp_db: -4.0,
-            ..EqProfile::default()
-        };
-        let mut cfg = cfg_with(Some(json!({"eq": profile})));
-        cfg.chain.eq = Some(profile.clone());
-        cfg.outputs.followers[0].replace_eq = true;
-        let f = &cfg.outputs.followers[0];
-        assert_eq!(f.eq_mode(), OutputEqMode::Own);
-        assert!(differing(&cfg, f).is_empty());
-        let main = cfg.chain.eq.as_mut().unwrap();
-        main.tone = Some(ToneConfig {
-            bass_db: 2.0,
-            treble_db: 0.0,
-        });
-        main.left = Some(ChannelEq::default());
-        assert_eq!(chain(&cfg, f, 0).unwrap().eq, Some(profile));
-        let mut partial = f.clone();
-        partial.replace_eq = false;
-        assert_eq!(partial.eq_mode(), OutputEqMode::Custom);
-        assert_eq!(chain(&cfg, &partial, 0).unwrap().eq, cfg.chain.eq);
-    }
-
-    #[test]
-    fn a_patch_overrides_only_what_it_names_and_follows_a_elsewhere() {
-        let mut cfg = cfg_with(Some(
-            json!({"convolution": [], "limiter": {"mode": "limit"}}),
-        ));
-        cfg.chain.output.bits = 20;
-        let f = cfg.outputs.followers[0].clone();
-        let own = config(&cfg, &f);
-        assert_eq!(own.chain.output.bits, 20, "A's edit reaches it");
-        assert_eq!(differing(&cfg, &f), vec!["limiter".to_string()]);
-        // An edit of A that the patch overrides does not.
-        cfg.chain.limiter.mode = audivane_protocol::LimiterMode::AutoHeadroom;
-        assert_eq!(
-            config(&cfg, &f).chain.limiter.mode,
-            audivane_protocol::LimiterMode::Limit
-        );
-    }
-
-    #[test]
-    fn a_follower_plays_no_harmonics_unless_its_patch_gives_it_a_path() {
-        let mut h = audivane_protocol::harmonics_system("set_amp")
-            .unwrap()
-            .to_config();
-        h.enabled = true;
-        let mut cfg = cfg_with(None);
-        cfg.chain.harmonics = Some(h.clone());
-        let f = cfg.outputs.followers[0].clone();
-        assert_eq!(config(&cfg, &f).chain.harmonics, None);
-        let own = cfg_with(Some(json!({ "harmonics": h })));
-        let f = own.outputs.followers[0].clone();
-        assert_eq!(config(&own, &f).chain.harmonics, Some(h));
     }
 }

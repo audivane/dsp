@@ -1,5 +1,7 @@
+import { modelNotice } from "../../lib/harmonics/modelNotice";
+import { trialIssue, liveStages } from "../../lib/ab/liveStages";
 import { useState } from "react";
-import { fmtDb, fmtMs } from "../../lib/format";
+import { fmtDb } from "../../lib/format";
 import { MEASURE_MAX_DEFAULT, MEASURE_MIN_SECONDS, MEASURE_STABLE_DB, MEASURE_STABLE_SECONDS, measuredText, measurePhase } from "../../lib/ab/abMeasure";
 import { abStoppedByOverload, describeB, levelText, oversText } from "../../lib/ab/abCompare";
 import type { AbConfig, LevelMatch } from "../../api/types";
@@ -9,6 +11,9 @@ import { NumField } from "../../components/StageParts";
 import { BlindRunPanel, BlindSetup } from "./BlindTest";
 import { AbCustomBuilder } from "./AbCustomBuilder";
 import { useHeadroomCovered } from "../../components/useLimiterMeter";
+import { Hint } from "../../components/Hint";
+import { ComparisonMode } from "./ComparisonMode";
+import { AbxNote } from "./AbxNote";
 
 const HEADROOM_MAX_DB = 12;
 const OFFSET_MAX_DB = 60;
@@ -19,43 +24,49 @@ export function AbView() {
   const ab = useApp((s) => s.status?.ab ?? null);
   const overload = useApp((s) => s.status?.overload ?? null);
   const active = useApp((s) => s.status?.preset?.name ?? s.config?.active_preset ?? null);
+  const issue = useApp((s) => s.config?.ab ? trialIssue(s.config, s.status) : null);
   const blindRun = useApp((s) => s.blindRun);
-  const covered = useHeadroomCovered();
+  // Your music: A is the passage as decoded, B its Harmonics render; nothing else to build or stop.
+  const music = useApp((s) => s.music);
   if (!cfg) return null;
   const abCfg: AbConfig | null = cfg.ab ?? null;
   const b = abCfg ? describeB(abCfg) : null;
   // A stage compare ("Crossfeed on"): say what each side has.
   const flip = b?.kind === "stage" ? /^(.*) (off|on)$/.exec(b.title) : null;
-  const aText = flip ? `${flip[1]} ${flip[2] === "on" ? "off" : "on"}` : (active ?? "Your settings");
+  const aText = music ? "Original" : flip ? `${flip[1]} ${flip[2] === "on" ? "off" : "on"}` : (active ?? "Your settings");
   const stopped = abStoppedByOverload(abCfg, overload);
+  const stages = liveStages(cfg);
   const live = !!abCfg && !stopped;
 
   return (
     <section className="view ab-page" aria-labelledby="ab-title">
       <div className="view-head">
         <h1 id="ab-title">A/B compare</h1>
+        <ComparisonMode />
         <span className={"tag" + (live ? " on" : "")}>{!abCfg ? "Off" : stopped ? "Stopped" : "On"}</span>
         <div className="spacer" />
-        {abCfg && blindRun?.phase !== "running" && (
+        {abCfg && !music && blindRun?.phase !== "running" && (
           <button type="button" className="btn small" title="Turn A/B off: only A plays, and B's CPU is freed." onClick={() => void st.setAbSource("off")}>
             Stop compare
           </button>
         )}
       </div>
+      {issue && <div className="notice warn" role="alert">{issue}</div>}
       {stopped && overload && (
         <div className="notice warn" role="status" title="Running both sides needed more CPU than real time allows. The engine keeps A playing; side B is kept, and choosing a new side B (a lighter filter, say) tries again.">
-          <span>{overload.message}</span>
+          <span>{modelNotice(overload.message)}</span>
         </div>
       )}
       {blindRun?.phase === "running" ? (
         <BlindRunPanel run={blindRun} />
       ) : (
         <>
+          {blindRun && <BlindRunPanel run={blindRun} />}
           <div className="ab-top">
             <div className="ab-switch" role="group" aria-label="Side playing">
               {(["a", "b"] as const).map((side) => {
                 const on = live && (ab?.current ?? "a") === side;
-                const gain = ab && live ? (side === "a" ? ab.gain_a_db : ab.gain_b_db) : null;
+                const name = side === "a" ? aText : (b?.title ?? (music ? "Circuit Lab pending" : "Choose side B"));
                 return (
                   <button
                     key={side}
@@ -63,46 +74,56 @@ export function AbView() {
                     className="ab-side"
                     aria-pressed={on}
                     disabled={!live}
-                    title={side === "a" ? "Listen to A, your settings (key A)" : "Listen to B (key B)"}
+                    title={`Listen to ${name} (key ${side.toUpperCase()})`}
+                    aria-keyshortcuts={side}
                     onClick={() => void st.abSelect(side)}
                   >
-                    <span className="ab-side-key" aria-hidden>
-                      {side.toUpperCase()}
-                    </span>
-                    <span className="ab-side-text">
-                      <span className="ab-side-name">{side === "a" ? aText : (b?.title ?? "Not set")}</span>
-                      <span className="ab-side-meta">
-                        {gain !== null && ab && (
-                          <span className="ab-side-cuts mono" title={`What side ${side.toUpperCase()} is turned down by now: its level match ${fmtDb(gain, 2)} dB, plus the shared virtual DAC headroom ${fmtDb(-ab.headroom_db, 1)} dB (the same on both sides, ${covered ? "given back by the volume" : "a cut at any volume while a Harmonics side's volume sits after its Source point"}).`}>
-                            <span>Level {fmtDb(gain, 2)}</span>
-                            <span>Headroom {fmtDb(-ab.headroom_db, 1)}</span>
-                            <span className="sum">Cut {fmtDb(gain - ab.headroom_db, 2)} dB</span>
-                          </span>
-                        )}
-                        {on && <span className="ab-side-playing">Playing</span>}
-                      </span>
-                    </span>
+                    <span className="ab-side-key">{side.toUpperCase()}</span>
+                    <span className="ab-side-name">{name}</span>
+                    {on && <span className="ab-side-playing">Playing</span>}
                   </button>
                 );
               })}
             </div>
-            <p
-              className="ab-keys"
-              title="Compare on a stage's page makes B the same as A with only that stage flipped: off if A has it on, on with that page's settings if A has it off."
-            >
-              <kbd>A</kbd> <kbd>B</kbd> pick a side · <kbd>`</kbd> flip · or press <b>Compare</b> on any stage's page
-            </p>
+            {live && <span className="ab-keys ab-kbd-only"><kbd>`</kbd> Flip</span>}
           </div>
+          {music && !abCfg && (
+            <div className="notice" role="status">
+              {music.snap?.render ? "Side B is rendering in Your music. Side A plays meanwhile." : "Side B is not ready. Choose a passage and a system in Your music."}{" "}
+              <button type="button" className="btn small" onClick={() => st.setView("music")}>
+                Your music
+              </button>
+            </div>
+          )}
           <div className="ab-layout">
-            <AbCustomBuilder />
+            {music ? <MusicSideB /> : <AbCustomBuilder />}
             <div className="ab-side-col">
+              {live && (stages.codec || stages.speaker) && abCfg?.level.mode !== "measured" &&
+                <p className="hint">Use Match to this track for nonlinear stages. Analytic matching can miss changes in loudness.</p>}
               <LevelPanel />
-              {blindRun ? <BlindRunPanel run={blindRun} /> : <BlindSetup disabled={!live} sideA={aText} sideB={b?.title ?? "B"} />}
+              {!blindRun && <BlindSetup disabled={!live || !!issue} sideA={aText} sideB={b?.title ?? "B"} />}
             </div>
           </div>
         </>
       )}
     </section>
+  );
+}
+
+/** Your music: what side B is, and where a validated result comes from. */
+function MusicSideB() {
+  const st = store();
+  return (
+    <div className="panel">
+      <h2>Side B</h2>
+      <p className="lede">B is the Circuit Lab render of your passage through the stock system, at full drive. Change the system or the passage in Your music.</p>
+      <div className="row">
+        <button type="button" className="btn small" onClick={() => st.setView("music")}>
+          Your music
+        </button>
+      </div>
+      <AbxNote />
+    </div>
   );
 }
 
@@ -112,7 +133,8 @@ function LevelPanel() {
   const cfg = useApp((s) => s.config);
   const ab = useApp((s) => s.status?.ab ?? null);
   const overload = useApp((s) => s.status?.overload ?? null);
-  const filterLatency = useApp((s) => s.status?.filter_latency_ms ?? null);
+  const music = useApp((s) => !!s.music);
+  const covered = useHeadroomCovered();
   const [callErr, setCallErr] = useState<string | null>(null);
   if (!cfg) return null;
   const abCfg: AbConfig | null = cfg.ab ?? null;
@@ -120,7 +142,7 @@ function LevelPanel() {
   const level: LevelMatch = abCfg?.level ?? { mode: "analytic", weighting: "k" };
   const weighting = level.mode === "analytic" ? level.weighting : "k";
   const headroom = abCfg?.headroom ?? { mode: "auto" as const };
-  const overs = ab ? oversText(ab.overs) : null;
+  const overs = ab ? (music ? musicOversText(ab.overs) : oversText(ab.overs)) : null;
   // Measured matching ("Match to this track") comes with an engine that
   // reports a measurement in its A/B status; older engines leave it out.
   const canMeasure = !!ab && "measuring" in ab;
@@ -131,13 +153,15 @@ function LevelPanel() {
   return (
     <div className="panel ab-level">
       <div className="ab-panel-head">
-        <h2 title="How B's level is matched to A's so the louder side does not win. Nothing is ever boosted: the louder side is turned down.">Level</h2>
+        <Hint as="h2" text="How B's level is matched to A's so the louder side does not win. Nothing is ever boosted: the louder side is turned down." name="About Level">
+          Levels
+        </Hint>
       </div>
       <div className="ab-tools">
         <span className="ab-tool">
-          <span className="k" title="How B's level is matched to A's so the louder side does not win. Nothing is ever boosted: the louder side is turned down.">
+          <Hint className="k" text="How B's level is matched to A's so the louder side does not win. Nothing is ever boosted: the louder side is turned down." name="About Match">
             Match
-          </span>
+          </Hint>
           <Seg
             label="Level match"
             value={level.mode}
@@ -148,8 +172,12 @@ function LevelPanel() {
                 : void st.setLevelMatch(md === "manual" ? { mode: "manual", offset_db: ab ? Math.round(ab.offset_db * 10) / 10 : 0 } : md === "off" ? { mode: "off" } : { mode: "analytic", weighting })
             }
             options={[
-              ["analytic", "Analytic", "Matches loudness from the stages' frequency responses, on pink noise. Instant, and right for most music."],
-              ...(canMeasure || level.mode === "measured"
+              ...(music
+                ? []
+                : [["analytic", "Analytic", "Matches loudness from the stages' frequency responses, on pink noise. Instant, and right for most music."] as ["analytic", string, string]]),
+              ...(music
+                ? [["measured", "Measured", "K-weighted loudness of both sides over the whole passage, gated on A (as LUFS), measured when side B was rendered."] as ["measured", string, string]]
+                : canMeasure || level.mode === "measured"
                 ? [["measured", "Measured", "Measures both sides on the music playing now and locks the offset (Match to this track). Picking it starts a measurement."] as ["measured", string, string]]
                 : []),
               ["manual", "Manual", `Your own offset for B, ±${OFFSET_MAX_DB} dB`],
@@ -180,26 +208,27 @@ function LevelPanel() {
               onCommit={(v) => v !== null && void st.setLevelMatch({ mode: "manual", offset_db: v })}
             />
           )}
-          {m && m.phase !== "running" && (
+          {m && !music && m.phase !== "running" && (
             <button type="button" className="btn small" disabled={!abCfg} title={startTitle} onClick={() => void measure("start")}>
               {m.phase === "idle" ? "Match to this track" : m.phase === "locked" ? "Measure again" : "Try again"}
             </button>
           )}
         </span>
         <span className="ab-tool">
-          <span
+          <Hint
             className="k"
-            title="A cut on both sides, after level matching, so the limiter or clipping never acts on one side only (B's bass shelf, say). It never changes the comparison, only how loud both play."
+            text="A cut on both sides, after level matching, so the limiter or clipping never acts on one side only (B's bass shelf, say). It never changes the comparison, only how loud both play."
+            name="About Headroom"
           >
             Headroom
-          </span>
+          </Hint>
           <Seg
             label="Shared headroom"
             value={headroom.mode}
             disabled={!abCfg}
             onChange={(md) => void st.setAbHeadroom(md === "auto" ? { mode: "auto" } : { mode: "fixed", db: ab ? Math.round(ab.headroom_db * 10) / 10 : 3 })}
             options={[
-              ["auto", "Auto", `The output's one virtual DAC headroom, learnt from the music on either side where its virtual DAC is (a Harmonics side's Source point, a plain side's end), the same cut on both sides, up to ${HEADROOM_MAX_DB} dB. Starts at 0 on each new stream. The volume gives it back, unless a Harmonics side's volume sits at a pot or after its Source point: then it is a cut at any volume. Recommended.`],
+              ["auto", "Auto", music ? `One cut on both sides that keeps the louder side's peaks at or below -1 dBFS over the whole passage, up to ${HEADROOM_MAX_DB} dB. Recommended.` : `The output's one virtual DAC headroom, learnt from the music on either side where its virtual DAC is (a Circuit Lab side's Source point, a plain side's end), the same cut on both sides, up to ${HEADROOM_MAX_DB} dB. Starts at 0 on each new stream. The volume gives it back, unless a Circuit Lab side's volume sits at a pot or after its Source point: then it is a cut at any volume. Recommended.`],
               ["fixed", "Fixed", `Your own cut, 0 to ${HEADROOM_MAX_DB} dB`],
             ]}
           />
@@ -244,22 +273,27 @@ function LevelPanel() {
           <span className="hint">Measuring: the current offset stays in force until the measurement locks.</span>
         </div>
       )}
-      {ab && live ? (
-        <p
+      {ab && live && (
+        <Hint
+          as="div"
           className="ab-result"
-          title={`The gains the engine applies now. Both are 0 dB or below: the louder side is cut, and the shared headroom cuts both sides equally.${ab.headroom_bound_db == null ? "" : ` Worst case at full volume (a sine through each chain): ${fmtDb(-ab.headroom_bound_db, 2)} dB.`}`}
+          name="About these gains"
+          text={`The gains the engine applies now. Both are 0 dB or below: the louder side is cut, and the shared headroom cuts both sides equally.${ab.headroom_bound_db == null ? "" : ` Worst case at full volume (a sine through each chain): ${fmtDb(-ab.headroom_bound_db, 2)} dB.`}`}
         >
           {levelText(ab)}
-        </p>
-      ) : (
-        <p className="ab-result hint">The level match is shown while A/B is on.</p>
+          <span className="ab-cuts mono" title={music ? "Level match plus shared headroom" : `Level match plus shared headroom. ${covered ? "Volume restores the headroom." : "Headroom reduces the level at any volume."}`}>
+            Total cut · A {fmtDb(ab.gain_a_db - ab.headroom_db, 2)} dB · B {fmtDb(ab.gain_b_db - ab.headroom_db, 2)} dB
+          </span>
+        </Hint>
       )}
-      {level.mode === "measured" && (
-        <span className="hint" title="The offset the last measurement locked. It stays until you change the level match or measure again.">
-          {measuredText(level)}.{m?.phase === "locked" ? " Measure again after a change of track or of side B." : ""}
-        </span>
-      )}
-      {m?.phase === "idle" && level.mode !== "measured" && <span className="hint">Match to this track measures both sides on the music playing now, then locks the offset.</span>}
+      {level.mode === "measured" &&
+        (music ? (
+          <span className="hint">Measured on the whole passage: B {fmtDb(level.offset_db, 2)} dB, K-weighted and gated on A.</span>
+        ) : (
+          <span className="hint" title="The offset the last measurement locked. It stays until you change the level match or measure again.">
+            {measuredText(level)}.{m?.phase === "locked" ? " Measure again after a change of track or of side B." : ""}
+          </span>
+        ))}
       {m?.phase === "failed" && (
         <span className="inline-err" role="alert">
           <span>{m.text}</span>
@@ -278,17 +312,21 @@ function LevelPanel() {
       {overs && (
         <span className="ab-overs">
           <span className="inline-err" role="status">
-            <span>{overs} since the last switch.</span>
+            <span>{music ? `${overs}.` : `${overs} since the last switch.`}</span>
           </span>
-          <span className="hint">The limiter acted on that side, so the comparison is not clean: you may hear the limiter, not the change. Raise the headroom (Fixed) and switch again.</span>
+          <span className="hint">
+            {music
+              ? "Those samples clip in your browser on that side only, so the comparison is not clean. Use Auto headroom or a larger Fixed cut."
+              : "The limiter acted on that side, so the comparison is not clean: you may hear the limiter, not the change. Raise the headroom (Fixed) and switch again."}
+          </span>
         </span>
       )}
-      <span
-        className="hint"
-        title="The two sides can have different delays (a longer filter on B, say). The engine delays the faster side so both line up and a switch does not jump in time."
-      >
-        {abCfg && filterLatency !== null ? `Latency: both sides aligned to the slower one, ${fmtMs(filterLatency)} of filter delay.` : "Latency: both sides are aligned to the slower one."}
-      </span>
     </div>
   );
+}
+
+/** Your music: samples over full scale after the gains, per side, over the whole passage. */
+function musicOversText(overs: { a: number; b: number }): string | null {
+  const parts = [overs.a > 0 && `A ${Math.round(overs.a)}`, overs.b > 0 && `B ${Math.round(overs.b)}`].filter(Boolean);
+  return parts.length ? `Samples that would clip in your browser: ${parts.join(", ")}` : null;
 }

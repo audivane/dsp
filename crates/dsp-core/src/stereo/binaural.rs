@@ -1,7 +1,7 @@
 //! Measured binaural responses: four impulse responses (left speaker to left
 //! ear, left to right, right to left, right to right) run through the matrix
-//! convolver, with the same level rule and width step as the filter-model
-//! crossfeed.
+//! convolver, with the same level rule and side step (width and mono bass)
+//! as the filter-model crossfeed.
 //!
 //! - **Paths:** index 0 is `LL` (left speaker, left ear), 1 `LR` (left
 //!   speaker, right ear), 2 `RL` (right speaker, left ear), 3 `RR` (right
@@ -15,8 +15,8 @@
 //!   ears at equal weight (their mean power). A centred mono signal then
 //!   plays at the loudness it has with crossfeed off. The four responses are
 //!   scaled by it at build. Width and ear trims follow, without compensation.
-//! - **Peak:** each output's two path L1 norms bound its peak. The width's
-//!   side contribution adds to that bound before each ear's trim scales it.
+//! - **Peak:** each output's two path L1 norms bound its peak. The side
+//!   step's contribution adds to that bound before each ear's trim scales it.
 //!
 //! No cut for safety: the limiter and the output headroom catch what a
 //! worst-case signal does, as for every stage. Everything is built off the
@@ -24,8 +24,8 @@
 
 use crate::Stage as _;
 use crate::convolution::matrix::{ConvIrs, FilterMatrix, MatrixConvolver};
-use crate::eq::biquad::Coeffs;
 use crate::math::fft::RealFftPair;
+use crate::stereo::crossfeed::SideStep;
 use crate::upsampling::resample::resample_ir;
 use crate::{
     Complex64,
@@ -126,10 +126,8 @@ pub struct Binaural {
     paths: [Vec<f64>; 4],
     conv: MatrixConvolver,
     level_db: f64,
-    /// `(width - 1) / 2`.
-    width_g: f64,
-    side_hp: Option<Coeffs>,
-    side: f64,
+    /// Width and mono bass on the side.
+    side: SideStep,
     /// Linear ear gains applied after width, outside the convolver.
     ear_gain: [f64; 2],
     /// Exact worst-case per output before width and trim.
@@ -226,24 +224,20 @@ impl Binaural {
             paths: irs,
             conv,
             level_db: lin_to_db(scale),
-            width_g: 0.0,
-            side_hp: None,
-            side: 0.0,
+            side: SideStep::new(1.0, None, None),
             ear_gain: [1.0; 2],
             row_peak,
-            // `with_width` builds it (the stage always sets its width).
+            // `with_side` builds it (the stage always sets its side step).
             power: None,
             conv_inherited: false,
             conv_dirty: false,
         })
     }
 
-    /// Attach the stereo width the stage was built with (`g =
-    /// (width - 1)/2`, and the `above_bass` high-pass on the side).
-    pub fn with_width(mut self, width: f64, side_hp: Option<Coeffs>) -> Self {
-        self.width_g = (width - 1.0) / 2.0;
-        self.side_hp = side_hp;
-        self.power = PowerGrid::of(&self.paths, self.sample_rate, self.width_g, self.side_hp);
+    /// Attach the side step (width and mono bass) the stage was built with.
+    pub(crate) fn with_side(mut self, side: SideStep) -> Self {
+        self.side = side;
+        self.power = PowerGrid::of(&self.paths, self.sample_rate, &self.side);
         self
     }
 
@@ -282,15 +276,12 @@ impl Binaural {
 
     fn width_path(&self, output: usize, input: usize, f_hz: f64) -> Complex64 {
         let base = self.raw_path(output, input, f_hz);
-        if self.width_g == 0.0 {
+        if self.side.is_identity() {
             return base;
         }
         let other = self.raw_path(1 - output, input, f_hz);
-        let g = match &self.side_hp {
-            Some(hp) => hp.response(f_hz, self.sample_rate) * self.width_g,
-            None => Complex64::new(self.width_g, 0.0),
-        };
-        // L' = (1 + gH) yL - gH yR; R' = (1 + gH) yR - gH yL.
+        let g = self.side.gain(f_hz, self.sample_rate);
+        // L' = (1 + G) yL - G yR; R' = (1 + G) yR - G yL.
         base * (1.0 + g) - g * other
     }
 
@@ -335,15 +326,7 @@ impl Binaural {
     /// Per-ear peak bounds after width, before trim.
     pub(crate) fn untrimmed_peak_bounds(&self) -> [f64; 2] {
         let [left, right] = self.row_peak;
-        let side_bound = if self.width_g == 0.0 {
-            0.0
-        } else {
-            let side_l1 = self
-                .side_hp
-                .as_ref()
-                .map_or(1.0, crate::stereo::crossfeed::l1_norm);
-            self.width_g.abs() * side_l1 * (left + right)
-        };
+        let side_bound = self.side.l1() * (left + right);
         [left + side_bound, right + side_bound]
     }
 
@@ -368,7 +351,7 @@ impl Binaural {
         {
             return None;
         }
-        Some(self.width_g == from.width_g && self.side_hp == from.side_hp)
+        Some(self.side.same_design(&from.side))
     }
 
     /// Move compatible histories at a silent boundary when the output
@@ -379,7 +362,9 @@ impl Binaural {
         }
         std::mem::swap(&mut self.conv, &mut from.conv);
         std::mem::swap(&mut self.conv_dirty, &mut from.conv_dirty);
-        std::mem::swap(&mut self.side, &mut from.side);
+        let side = self.side;
+        self.side.take_state(&from.side);
+        from.side.take_state(&side);
         self.conv_inherited = true;
         from.conv_inherited = false;
         true
@@ -393,7 +378,7 @@ impl Binaural {
             return false;
         };
         if same_width {
-            self.side = from.side;
+            self.side.take_state(&from.side);
         }
         let conv = self.conv.inherit_state(&from.conv);
         self.conv_inherited = conv;
@@ -420,16 +405,9 @@ impl Binaural {
         let mut chans: [&mut [f64]; 2] = [l, r];
         self.conv_dirty = true;
         self.conv.process(&mut chans);
-        if self.width_g != 0.0 {
+        if !self.side.is_identity() {
             for i in 0..n {
-                let d = chans[0][i] - chans[1][i];
-                let d = match &self.side_hp {
-                    Some(hp) => step(&mut self.side, hp, d),
-                    None => d,
-                };
-                let u = self.width_g * d;
-                chans[0][i] += u;
-                chans[1][i] -= u;
+                (chans[0][i], chans[1][i]) = self.side.apply(chans[0][i], chans[1][i]);
             }
         }
         for (channel, gain) in chans.into_iter().zip(self.ear_gain) {
@@ -447,7 +425,7 @@ impl Binaural {
             self.conv.reset();
         }
         self.conv_inherited = false;
-        self.side = 0.0;
+        self.side.reset();
     }
 
     /// The width-off stage with trim, for the convolution guards' row gains.
@@ -477,12 +455,7 @@ impl PowerGrid {
     /// One FFT per path (build time), then the width applied bin by bin.
     /// `None` for a response longer than the grid (the A/B terms then use
     /// the direct sum; rare and only at build).
-    fn of(
-        irs: &[Vec<f64>; 4],
-        sample_rate: f64,
-        width_g: f64,
-        side_hp: Option<Coeffs>,
-    ) -> Option<Self> {
+    fn of(irs: &[Vec<f64>; 4], sample_rate: f64, side: &SideStep) -> Option<Self> {
         let max_len = irs.iter().map(Vec::len).max().unwrap_or(0);
         if max_len > 1 << 20 {
             return None;
@@ -504,13 +477,10 @@ impl PowerGrid {
         for k in 0..bins {
             let get = |i: usize| Complex64::new(specs[i].0[k], specs[i].1[k]);
             let (ll, lr, rl, rr) = (get(LL), get(LR), get(RL), get(RR));
-            let g = if width_g == 0.0 {
+            let g = if side.is_identity() {
                 Complex64::new(0.0, 0.0)
             } else {
-                let h = side_hp.map_or(Complex64::new(1.0, 0.0), |hp| {
-                    hp.response(k as f64 * bin_hz, sample_rate)
-                });
-                h * width_g
+                side.gain(k as f64 * bin_hz, sample_rate)
             };
             let one = Complex64::new(1.0, 0.0);
             // L' = (1+g) yL - g yR, R' = (1+g) yR - g yL.
@@ -553,19 +523,6 @@ fn interp(v: &[f64], pos: f64) -> f64 {
     }
     let t = pos - k as f64;
     v[k] * (1.0 - t) + v[k + 1] * t
-}
-
-/// Denormal flush threshold, as in `crossfeed` (2^-100 ≈ −602 dBFS).
-const FLUSH_BELOW: f64 = 7.888_609_052_210_118e-31;
-
-#[inline]
-fn step(state: &mut f64, c: &Coeffs, x: f64) -> f64 {
-    let y = c.b0 * x + *state;
-    *state = c.b1 * x - c.a1 * y;
-    if state.abs() < FLUSH_BELOW {
-        *state = 0.0;
-    }
-    y
 }
 
 /// Complex response of one FIR at `f_hz` (direct sum; build time only).
@@ -673,467 +630,4 @@ pub fn ear_balance_db(irs: &[Vec<f64>; 4], sample_rate: f64) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::Stage;
-    use crate::stereo::crossfeed::Crossfeed;
-    use audivane_protocol::{CrossfeedConfig, CrossfeedMode};
-
-    fn pos(az: f64) -> BinauralPosition {
-        BinauralPosition {
-            azimuth_deg: az,
-            elevation_deg: 0.0,
-            requested_azimuth_deg: az,
-            requested_elevation_deg: 0.0,
-            distance_deg: 0.0,
-            distance_m: 1.4,
-        }
-    }
-
-    fn short(seed: u64, len: usize) -> Vec<f64> {
-        let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-        (0..len)
-            .map(|n| {
-                s ^= s << 13;
-                s ^= s >> 7;
-                s ^= s << 17;
-                let x = ((s >> 11) as f64 / (1u64 << 53) as f64) - 0.5;
-                x * (-(n as f64) / 24.0).exp()
-            })
-            .collect()
-    }
-
-    fn set(rate: u32) -> BinauralSet {
-        BinauralSet {
-            irs: [short(1, 96), short(2, 80), short(3, 90), short(4, 70)],
-            sample_rate: rate,
-            left: pos(30.0),
-            right: pos(-30.0),
-            source: "test".into(),
-            note: None,
-        }
-    }
-
-    fn binaural(rate: f64, max_block: usize) -> Crossfeed {
-        let s = set(rate as u32);
-        let cfg = CrossfeedConfig {
-            enabled: true,
-            mode: CrossfeedMode::Binaural,
-            ..CrossfeedConfig::default()
-        };
-        Crossfeed::try_new_with(&cfg, rate, 2, max_block, Some(&s)).unwrap()
-    }
-
-    fn convolve(x: &[f64], h: &[f64]) -> Vec<f64> {
-        let mut y = vec![0.0; x.len()];
-        for (n, yn) in y.iter_mut().enumerate() {
-            let k = h.len().min(n + 1);
-            let mut acc = 0.0;
-            for j in 0..k {
-                acc += h[j] * x[n - j];
-            }
-            *yn = acc;
-        }
-        y
-    }
-
-    fn run(cf: &mut Crossfeed, l: &mut [f64], r: &mut [f64], max_block: usize) {
-        let mut i = 0;
-        let mut b = 1;
-        while i < l.len() {
-            let e = (i + b).min(l.len());
-            cf.process(&mut [&mut l[i..e], &mut r[i..e]]);
-            i = e;
-            b = (b * 7 + 3) % max_block + 1;
-        }
-    }
-
-    #[test]
-    fn level_rule_is_the_centred_mono_match() {
-        // A perfect bypass on one ear: mean power 1/2, so the rule lifts
-        // the centre by sqrt(2).
-        let mut irs: [Vec<f64>; 4] = std::array::from_fn(|_| vec![0.0; 8]);
-        irs[LL][0] = 1.0;
-        let scale = level_scale(&irs, 48_000.0);
-        assert!((scale - 2f64.sqrt()).abs() < 0.01, "{scale}");
-        // Both ears identical: no change.
-        irs[RR][0] = 1.0;
-        let scale = level_scale(&irs, 48_000.0);
-        assert!((scale - 1.0).abs() < 0.01, "{scale}");
-    }
-
-    #[test]
-    fn rendering_matches_naive_matrix_convolution_at_every_rate() {
-        for rate in [44_100.0, 48_000.0, 96_000.0] {
-            let max_block = 64;
-            let mut cf = binaural(rate, max_block);
-            let native = set(rate as u32);
-            let staged = Binaural::try_new(&native, rate, max_block)
-                .unwrap()
-                .with_width(1.0, None);
-            let paths = staged.paths().clone();
-            let lat = cf.latency_frames();
-            let n = 4096;
-            let mut l: Vec<f64> = (0..n).map(|i| 0.5 * (i as f64 * 0.031).sin()).collect();
-            let mut r: Vec<f64> = (0..n).map(|i| 0.4 * (i as f64 * 0.017).cos()).collect();
-            let (in_l, in_r) = (l.clone(), r.clone());
-            run(&mut cf, &mut l, &mut r, max_block);
-            // The stage's paths are after resampling and the level rule; the
-            // naive reference convolves them exactly.
-            let ll = convolve(&in_l, &paths[LL]);
-            let rl = convolve(&in_r, &paths[RL]);
-            let lr = convolve(&in_l, &paths[LR]);
-            let rr = convolve(&in_r, &paths[RR]);
-            let mut peak = 0.0f64;
-            let mut err = 0.0f64;
-            for i in 0..n {
-                let want_l = ll[i] + rl[i];
-                let want_r = lr[i] + rr[i];
-                if i + lat < n {
-                    err = err.max((l[i + lat] - want_l).abs());
-                    err = err.max((r[i + lat] - want_r).abs());
-                }
-                peak = peak.max(want_l.abs()).max(want_r.abs());
-            }
-            assert!(
-                err <= 1e-12 * peak.max(1e-6),
-                "{rate}: err {err:e}, peak {peak}"
-            );
-        }
-    }
-
-    #[test]
-    fn channels_map_through_the_measured_paths_asymmetrically() {
-        // Only LL and RR: left input stays on the left, right on the right.
-        let mut s = set(48_000);
-        for ir in s.irs.iter_mut() {
-            ir.fill(0.0);
-        }
-        s.irs[LL][3] = 1.0;
-        s.irs[RR][7] = 0.5;
-        let cfg = CrossfeedConfig {
-            enabled: true,
-            mode: CrossfeedMode::Binaural,
-            ..CrossfeedConfig::default()
-        };
-        let mut cf = Crossfeed::try_new_with(&cfg, 48_000.0, 2, 32, Some(&s)).unwrap();
-        let lat = cf.latency_frames();
-        let n = 256;
-        let mut l = vec![0.0; n];
-        let mut r = vec![0.0; n];
-        l[0] = 1.0;
-        r[1] = 1.0;
-        run(&mut cf, &mut l, &mut r, 32);
-        // Level scale only shifts everything; the relationship holds.
-        let scale = db_to_lin(cf.level_db());
-        assert!((l[lat + 3] / scale - 1.0).abs() < 1e-12);
-        assert!((r[lat + 8] / scale - 0.5).abs() < 1e-12);
-        assert!(r[lat + 3].abs() < 1e-12);
-        assert!(l[lat + 8].abs() < 1e-12);
-    }
-
-    #[test]
-    fn peak_bound_holds_and_is_the_row_l1_without_width() {
-        let cf = binaural(48_000.0, 64);
-        let bound = cf.peak_gain_bound();
-        let staged = Binaural::try_new(&set(48_000), 48_000.0, 64)
-            .unwrap()
-            .with_width(1.0, None);
-        let p = staged.paths();
-        let l1 = |v: &[f64]| v.iter().map(|x| x.abs()).sum::<f64>();
-        let exact = (l1(&p[LL]) + l1(&p[RL])).max(l1(&p[LR]) + l1(&p[RR]));
-        assert!((bound / exact - 1.0).abs() < 1e-12);
-
-        // The input that reaches the bound: L = sign(LL[N-1-n]),
-        // R = sign(RL[N-1-n]).
-        // Drive the louder output's row at its own bound.
-        let (direct, cross) = if l1(&p[LL]) + l1(&p[RL]) >= l1(&p[LR]) + l1(&p[RR]) {
-            (LL, RL)
-        } else {
-            (LR, RR)
-        };
-        let sign = |x: f64| if x < 0.0 { -1.0 } else { 1.0 };
-        let tap = |ir: usize, n: usize| {
-            let h = &p[ir];
-            if n < h.len() { h[n] } else { 0.0 }
-        };
-        let taps = p[direct].len().max(p[cross].len());
-        let mut cf = binaural(48_000.0, 64);
-        let lat = cf.latency_frames();
-        let n = taps + lat;
-        let mut l: Vec<f64> = (0..n)
-            .map(|i| {
-                if i < taps {
-                    sign(tap(direct, taps - 1 - i))
-                } else {
-                    0.0
-                }
-            })
-            .collect();
-        let mut r: Vec<f64> = (0..n)
-            .map(|i| {
-                if i < taps {
-                    sign(tap(cross, taps - 1 - i))
-                } else {
-                    0.0
-                }
-            })
-            .collect();
-        run(&mut cf, &mut l, &mut r, 64);
-        let out = if direct == LL { &l } else { &r };
-        assert!(
-            out[taps - 1 + lat].abs() > bound * (1.0 - 2e-9),
-            "{} of {bound}",
-            out[taps - 1 + lat].abs()
-        );
-    }
-
-    #[test]
-    fn cached_power_matches_the_direct_response_with_width() {
-        for width in [1.0, 0.6, 1.4] {
-            let s = set(48_000);
-            let cfg = CrossfeedConfig {
-                enabled: true,
-                mode: CrossfeedMode::Binaural,
-                width,
-                width_shape: audivane_protocol::StereoWidthShape::AboveBass,
-                ..CrossfeedConfig::default()
-            };
-            let cf = Crossfeed::try_new_with(&cfg, 48_000.0, 2, 64, Some(&s)).unwrap();
-            for f in [20.0, 100.0, 700.0, 3000.0, 12_000.0, 20_000.0] {
-                for rho in [0.0, 0.5, 1.0] {
-                    let p = |o: usize| {
-                        let d = cf.path_response(o, 0, f);
-                        let c = cf.path_response(o, 1, f);
-                        d.norm_sqr() + c.norm_sqr() + 2.0 * rho * (d * c.conj()).re
-                    };
-                    let want = 0.5 * (p(0) + p(1));
-                    let got = cf.stereo_power_response(f, rho);
-                    assert!(
-                        (got / want - 1.0).abs() < 2e-3,
-                        "width {width} at {f} Hz rho {rho}: {got} vs {want}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_b_level_matches_each_trim_to_its_room_channel() {
-        use crate::level::ab_level::{ConvTerm, SideTerms};
-
-        let mut set = set(48_000);
-        set.irs = [vec![1.0], vec![0.0], vec![0.0], vec![1.0]];
-        let build = |left, right| {
-            let cfg = CrossfeedConfig {
-                mode: CrossfeedMode::Binaural,
-                binaural_left_trim_db: left,
-                binaural_right_trim_db: right,
-                ..Default::default()
-            };
-            Crossfeed::try_new_with(&cfg, 48_000.0, 2, 64, Some(&set)).unwrap()
-        };
-        let a = build(6.0, -6.0);
-        let b = build(-6.0, 6.0);
-        let mut matrix = crate::convolution::matrix::FilterMatrix::new(2);
-        matrix.set(0, 0, vec![1.0]);
-        matrix.set(1, 1, vec![0.1]);
-        let measure = |crossfeed, conv| {
-            SideTerms {
-                sample_rate: 48_000.0,
-                dc: None,
-                crossfeed: Some(crossfeed),
-                eq: None,
-                eq_profile: None,
-                conv,
-                upsampler: None,
-                harmonics_gain: 1.0,
-                harmonics_peaks: &[],
-                harmonics_l1: 1.0,
-            }
-            .power(1_000.0)
-        };
-        let expected = (db_to_lin(12.0) + 0.01 * db_to_lin(-12.0))
-            / (db_to_lin(-12.0) + 0.01 * db_to_lin(12.0));
-        for room in [
-            crate::convolution::matrix::ConvIrs::Channels(vec![vec![1.0], vec![0.1]]),
-            crate::convolution::matrix::ConvIrs::Matrix(matrix),
-        ] {
-            let conv = ConvTerm::of_conv(&room, 48_000.0);
-            let ratio = measure(&a, conv.clone()) / measure(&b, conv);
-            assert!((ratio - expected).abs() < 1e-10, "{ratio} vs {expected}");
-        }
-    }
-
-    #[test]
-    fn ear_trim_scales_the_width_output_and_its_power() {
-        let set = set(48_000);
-        let cfg = CrossfeedConfig {
-            mode: CrossfeedMode::Binaural,
-            width: 1.5,
-            width_shape: audivane_protocol::StereoWidthShape::AboveBass,
-            ..Default::default()
-        };
-        let build = |cfg: &CrossfeedConfig| {
-            Crossfeed::try_new_with(cfg, 48_000.0, 2, 64, Some(&set)).unwrap()
-        };
-        let mut unity = build(&cfg);
-        let mut explicit_zero = build(&CrossfeedConfig {
-            binaural_left_trim_db: 0.0,
-            binaural_right_trim_db: -0.0,
-            ..cfg.clone()
-        });
-        let mut trimmed = build(&CrossfeedConfig {
-            binaural_left_trim_db: 6.0,
-            binaural_right_trim_db: -3.0,
-            ..cfg
-        });
-        let gains = [db_to_lin(6.0), db_to_lin(-3.0)];
-        assert_eq!(trimmed.binaural_paths(), unity.binaural_paths());
-        assert_eq!(trimmed.latency_frames(), unity.latency_frames());
-        assert_eq!(trimmed.ir_tail_frames(), unity.ir_tail_frames());
-        assert_eq!(trimmed.level_db(), unity.level_db());
-
-        let input = [
-            (0..2048)
-                .map(|i| (f64::from(i) * 0.031).sin())
-                .collect::<Vec<_>>(),
-            (0..2048)
-                .map(|i| (f64::from(i) * 0.017).cos())
-                .collect::<Vec<_>>(),
-        ];
-        let render = |stage: &mut Crossfeed| {
-            let [mut l, mut r] = input.clone();
-            run(stage, &mut l, &mut r, 64);
-            [l, r]
-        };
-        let base = render(&mut unity);
-        let zero = render(&mut explicit_zero);
-        let output = render(&mut trimmed);
-        for ear in 0..2 {
-            for ((&base, &zero), &out) in base[ear].iter().zip(&zero[ear]).zip(&output[ear]) {
-                assert_eq!(zero.to_bits(), base.to_bits());
-                assert!((out - base * gains[ear]).abs() < 1e-12);
-                assert!(out.abs() <= trimmed.peak_gain_bound());
-            }
-        }
-        for f in [20.0, 700.0, 3_000.0, 20_000.0] {
-            let rho = 0.5;
-            let mut want = 0.0;
-            for (ear, gain) in gains.into_iter().enumerate() {
-                let left = unity.path_response(ear, 0, f);
-                let right = unity.path_response(ear, 1, f);
-                assert!((trimmed.path_response(ear, 0, f) - left * gain).norm() < 1e-12);
-                assert!((trimmed.path_response(ear, 1, f) - right * gain).norm() < 1e-12);
-                want += 0.5
-                    * gain
-                    * gain
-                    * (left.norm_sqr() + right.norm_sqr() + 2.0 * rho * (left * right.conj()).re);
-            }
-            assert!((trimmed.stereo_power_response(f, rho) / want - 1.0).abs() < 2e-3);
-        }
-    }
-
-    #[test]
-    fn boosted_ear_reaches_the_flat_width_peak_bound() {
-        let mut set = set(48_000);
-        set.irs = [vec![1.0], vec![0.0], vec![0.0], vec![1.0]];
-        for width in [1.0, 1.5] {
-            let cfg = CrossfeedConfig {
-                mode: CrossfeedMode::Binaural,
-                width,
-                binaural_left_trim_db: -6.0,
-                binaural_right_trim_db: 12.0,
-                ..Default::default()
-            };
-            let mut stage = Crossfeed::try_new_with(&cfg, 48_000.0, 2, 64, Some(&set)).unwrap();
-            let mut l = vec![-1.0; 256];
-            let mut r = vec![1.0; 256];
-            run(&mut stage, &mut l, &mut r, 64);
-            let peak = r.into_iter().map(f64::abs).fold(0.0, f64::max);
-            assert!((peak - width * db_to_lin(12.0)).abs() < 1e-12);
-            assert!((peak - stage.peak_gain_bound()).abs() < 1e-12);
-        }
-    }
-
-    #[test]
-    fn a_width_change_keeps_the_convolution_history() {
-        let s = set(48_000);
-        let cfg = |width: f64| CrossfeedConfig {
-            enabled: true,
-            mode: CrossfeedMode::Binaural,
-            width,
-            ..CrossfeedConfig::default()
-        };
-        let mut old = Crossfeed::try_new_with(&cfg(1.0), 48_000.0, 2, 1024, Some(&s)).unwrap();
-        let mut l = vec![0.0; 1024];
-        let mut r = vec![0.0; 1024];
-        l[0] = 1.0;
-        old.process(&mut [&mut l, &mut r]);
-        let mut new = Crossfeed::try_new_with(&cfg(1.5), 48_000.0, 2, 1024, Some(&s)).unwrap();
-        // Not the same stage state (the width moved), so the swap fades...
-        assert!(!new.inherit_state(&old, true));
-        // ...but the four convolvers' history is there: silence rings on.
-        let mut zl = vec![0.0; 256];
-        let mut zr = vec![0.0; 256];
-        new.process(&mut [&mut zl, &mut zr]);
-        assert!(
-            zl.iter().chain(&zr).any(|x| x.abs() > 1e-9),
-            "the tail was lost"
-        );
-    }
-
-    #[test]
-    fn non_finite_taps_are_refused() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            for path in 0..4 {
-                let mut s = set(48_000);
-                s.irs[path][7] = bad;
-                let err = Binaural::try_new(&s, 48_000.0, 64).err().expect("refused");
-                assert_eq!(err, BinauralError::NonFiniteIr(path), "{bad}");
-            }
-        }
-        // The stage's guard is the loader's too: a set that reached it any
-        // other way cannot run NaN taps for good.
-        let mut s = set(48_000);
-        s.irs[LR][0] = f64::NAN;
-        let cfg = CrossfeedConfig {
-            enabled: true,
-            mode: CrossfeedMode::Binaural,
-            ..CrossfeedConfig::default()
-        };
-        let err = Crossfeed::try_new_with(&cfg, 48_000.0, 2, 64, Some(&s)).unwrap_err();
-        assert!(err.to_string().contains("non-finite"), "{err}");
-    }
-
-    #[test]
-    fn ear_balance_is_the_two_ears_centred_mono_levels() {
-        // Symmetric responses: balanced.
-        let s = set(48_000);
-        let mut irs = s.irs.clone();
-        irs[RR] = irs[LL].clone();
-        irs[LR] = irs[RL].clone();
-        assert!(ear_balance_db(&irs, 48_000.0).abs() < 1e-9);
-
-        // One ear 6 dB down: the balance moves by 6.02 dB (the level rule
-        // scales both ears alike, so it never changes the balance).
-        let mut irs = s.irs.clone();
-        let base = ear_balance_db(&irs, 48_000.0);
-        for i in [LR, RR] {
-            for x in irs[i].iter_mut() {
-                *x *= 0.5;
-            }
-        }
-        let balance = ear_balance_db(&irs, 48_000.0);
-        assert!(
-            (balance - base - 6.02).abs() < 0.01,
-            "{balance} from {base}"
-        );
-
-        // A silent ear: infinite.
-        let mut irs = s.irs.clone();
-        irs[LR].iter_mut().for_each(|x| *x = 0.0);
-        irs[RR].iter_mut().for_each(|x| *x = 0.0);
-        assert_eq!(ear_balance_db(&irs, 48_000.0), f64::INFINITY);
-    }
-}
+mod tests;

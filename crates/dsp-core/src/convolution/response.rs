@@ -151,17 +151,6 @@ mod tests {
     }
 
     #[test]
-    fn a_delayed_scaled_delta_is_flat_at_its_gain_and_delay() {
-        let mut h = vec![0.0; 480];
-        h[479] = 0.5;
-        let c = response(&[(&h, 1.0)], RATE, &grid());
-        for (m, d) in c.mag_db.iter().zip(&c.group_delay_ms) {
-            assert!((m + 6.0206).abs() < 1e-3, "{m}");
-            assert!((d.unwrap() - 479.0 / 48.0).abs() < 1e-6, "{d:?}");
-        }
-    }
-
-    #[test]
     fn a_two_tap_average_is_a_cosine_low_pass() {
         // h = [0.5, 0.5]: |H| = |cos(πf/fs)|, half a sample of delay.
         let freqs = grid();

@@ -16,9 +16,11 @@ import { store, useApp } from "../../store/store";
 import { Seg } from "../../components/Seg";
 import { CompareButton, InlineError, MissingNotice, NumField, StageHead, useStageMissing } from "../../components/StageParts";
 import { ValueSlider } from "../../components/ValueSlider";
+import { TuningPanel } from "./TuningPanel";
 import { VarispeedPanel } from "./VarispeedPanel";
+import { Hint } from "../../components/Hint";
 
-const DEFAULT_PITCH: PitchConfig = { enabled: false, cents: 0, quality: "high" };
+const DEFAULT_PITCH: PitchConfig = { enabled: false, cents: 0, quality: "high", preserve_formants: false };
 
 const TUNINGS: [number, number, string][] = [
   [440, 432, "440 → 432 Hz"],
@@ -48,7 +50,7 @@ export function PitchView() {
   const setCents = (v: number, mode: "drag" | "commit" = "commit") => edit((c) => pitchWithCents(c, v), mode);
   const powerTitle = on ? "Turn pitch and varispeed off (settings are kept)" : "Turn pitch and varispeed on";
   return (
-    <section className="view" aria-labelledby="pitch-title">
+    <section className="view stack-rows" aria-labelledby="pitch-title">
       <StageHead
         id="pitch-title"
         title="Pitch"
@@ -59,13 +61,12 @@ export function PitchView() {
       >
         {!missing && <CompareButton stage="pitch" />}
       </StageHead>
-      <p className="lede">Shifts the pitch and keeps the tempo.</p>
       {missing && <MissingNotice id="pitch" />}
       <div className="panel">
         <div className="row">
-          <span className="k" title="In cents (100 = one semitone) or as a tuning change">
+          <Hint className="k" text="In cents (100 = one semitone) or as a tuning change" name="About Shift by">
             Shift by
-          </span>
+          </Hint>
           <Seg<"cents" | "tuning">
             label="How to set the shift"
             value={tuning ? "tuning" : "cents"}
@@ -124,9 +125,9 @@ export function PitchView() {
           </>
         ) : (
           <div className="row">
-            <span className="k" title="The recording's A and the A you want to hear">
+            <Hint className="k" text="The recording's A and the A you want to hear" name="About Tuning">
               Tuning
-            </span>
+            </Hint>
             <NumField label="Reference A in Hz" value={p.reference_hz ?? 440} unit="Hz" disabled={missing} onCommit={(v) => v !== null && v > 0 && edit((c) => pitchWithTuning(c, v, c.target_hz ?? 432))} />
             <span aria-hidden="true">→</span>
             <NumField label="Target A in Hz" value={p.target_hz ?? 432} unit="Hz" disabled={missing} onCommit={(v) => v !== null && v > 0 && edit((c) => pitchWithTuning(c, c.reference_hz ?? 440, v))} />
@@ -143,15 +144,15 @@ export function PitchView() {
           </div>
         )}
         <div className="row">
-          <span className="k" title="Higher quality: smoother tone, more delay">
+          <Hint className="k" text="Higher quality: smoother tone, more delay" name="About Quality">
             Quality
-          </span>
+          </Hint>
           <Seg<PitchQuality>
             label="Pitch quality"
             value={p.quality}
             disabled={missing}
             onChange={(quality) => edit((c) => ({ ...c, quality }))}
-            options={(["low", "high", "max"] as const).map((q) => [q, `${PITCH_QUALITY[q].label} · ${PITCH_QUALITY[q].latencyMs} ms`, PITCH_QUALITY[q].title] as [PitchQuality, string, string])}
+            options={(["low", "high", "max"] as const).map((q) => [q, `${PITCH_QUALITY[q].label} / ${PITCH_QUALITY[q].latencyMs} ms`, PITCH_QUALITY[q].title] as [PitchQuality, string, string])}
           />
           {eff !== p.quality && (
             <span className="hint">
@@ -159,8 +160,24 @@ export function PitchView() {
             </span>
           )}
         </div>
+        <div className="row">
+          <Hint className="k" text="Keeps the formants, the resonances that make a voice sound like itself, where they were while the pitch moves." name="About Character">
+            Character
+          </Hint>
+          <label className={"ups-check" + (missing ? " disabled" : "")} title="Shifted voices keep their tone instead of sounding smaller or larger">
+            <input
+              type="checkbox"
+              checked={!!p.preserve_formants}
+              disabled={missing}
+              onChange={(e) => edit((c) => ({ ...c, preserve_formants: e.target.checked }))}
+            />
+            <span>Keep vocal character</span>
+          </label>
+          <span className="hint">Uses a little more CPU.</span>
+        </div>
         <InlineError slot="pitch" />
       </div>
+      <TuningPanel p={p} missing={missing} edit={edit} />
       <VarispeedPanel />
     </section>
   );

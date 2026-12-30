@@ -29,6 +29,7 @@ impl Calibration {
             Amp::SsFeedback(_) => (ss_feedback::DRIVE_V, ss_feedback::SPEAKER_V),
             Amp::Mosfet(a) => a.jack_calibration(),
             Amp::LineStage(a) => a.jack_calibration(),
+            Amp::Custom(a) => a.jack_calibration(),
         };
         Self {
             input: input_ref.map_or(1.0, |v| v / input_v),

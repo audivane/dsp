@@ -11,6 +11,11 @@ export type {
   ArithmeticPath,
   BlockSize,
   CascadeStage,
+  TunableCascade,
+  TunablePhase,
+  TunableStage,
+  TunableReport,
+  TunableStageReport,
   Decimation,
   DesignAdvice,
   DesignCheck,
@@ -47,6 +52,7 @@ export type {
   CalibrationConfig,
   CalibrationStatus,
   ChainConfig,
+  LiveCodec,
   ChannelEq,
   ConvolutionConfig,
   ConvolutionSafety,
@@ -59,7 +65,6 @@ export type {
   CrossfeedMode,
   Cutoff,
   CutoffMode,
-  DcBlockConfig,
   DeviceCapabilities,
   DeviceAssignment,
   DeviceIdentity,
@@ -71,6 +76,7 @@ export type {
   EngineState,
   EqProfile,
   FilterDesign,
+  LeadMode,
   FilterErrorBudget,
   FilterPhase,
   FilterPreset,
@@ -98,7 +104,6 @@ export type {
   HarmonicsPreset,
   HarmonicsSystem,
   CircuitPreset,
-  CircuitSolverRate,
   HarmonicsCircuitModel,
   PpPentodeCircuit,
   PpTriodeCircuit,
@@ -219,17 +224,42 @@ export type {
   SourceLanding,
   UpsamplerConfig,
   UpsamplerResponse,
+  UploadEntry,
+  UploadKind,
+  UploadsList,
+  UploadUse,
+  UploadUseKind,
   VarispeedConfig,
   VarispeedStatus,
+  StemControl,
+  StemCrossfeed,
+  StemDynamics,
+  StemName,
+  StemStereo,
+  StemsConfig,
+  StemsEngineInfo,
+  StemsEngineKind,
+  StemsFallback,
+  StemsImport,
+  StemsLayout,
+  StemsModelInfo,
+  StemsPrecision,
+  StemsState,
+  StemsStatus,
+  TuningState,
+  TuningStatus,
   VolumeConfig,
   VolumeGuard,
   VolumeStatus,
   Window,
   WindowKind,
-  WindowsDriverState,
+  WindowsRates,
   WindowsInput,
   WindowsInputSource,
 } from "./generated";
+
+/** `set_stems` params: each field optional, omitted ones keep their value. */
+export type SetStemsParams = Extract<G.Call, { method: "set_stems" }>["params"];
 
 /** `set_varispeed` params: each field optional, omitted ones keep their value. */
 export type SetVarispeedParams = Extract<G.Call, { method: "set_varispeed" }>["params"];
@@ -250,7 +280,3 @@ export type DaemonEvent = G.Event;
 export const VOLUME_MIN_DB = -120;
 export const VOLUME_MAX_DB = 0;
 export const BALANCE_MAX_DB = 24;
-
-/** Mirrors `DC_BLOCK_CUTOFF_MIN_HZ` / `DC_BLOCK_CUTOFF_MAX_HZ` in crates/protocol/src/lib.rs (`dc_block` validation). */
-export const DC_BLOCK_CUTOFF_MIN_HZ = 1;
-export const DC_BLOCK_CUTOFF_MAX_HZ = 20;

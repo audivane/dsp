@@ -37,6 +37,13 @@ function timeTicks(t0: number, t1: number): number[] {
   return out;
 }
 
+/** Every k-th time label, so labels (up to about 90 px with AM or PM) do not overlap on a narrow chart. */
+function thinTicks(ticks: number[], plotW: number): number[] {
+  const fit = Math.max(2, Math.floor(plotW / 96));
+  const k = Math.ceil(ticks.length / fit);
+  return k <= 1 ? ticks : ticks.filter((_, i) => i % k === 0);
+}
+
 const clock = (t: number) => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
 /** The buckets' values as runs of points at their centres, broken at gaps. */
@@ -97,7 +104,11 @@ function useHidden(): [Set<number>, (k: number) => void] {
  * The nonlinear residual over time, with music and sag on separate scales.
  * The legend shows current levels when the chart is pinned above the cards.
  */
-export function LiveHistoryChart({ frame, version, g, height, resize, head, onTop = false }: { frame: HarmonicsLive | null; version: number; g: LiveGraphs; height?: number; resize?: ReactNode; head?: ReactNode; onTop?: boolean }) {
+/**
+ * `narrow` (the compact and medium layouts): a tap shows the readout, in a
+ * line under the chart, and the time labels thin out to fit.
+ */
+export function LiveHistoryChart({ frame, version, g, height, resize, head, onTop = false, narrow = false }: { frame: HarmonicsLive | null; version: number; g: LiveGraphs; height?: number; resize?: ReactNode; head?: ReactNode; onTop?: boolean; narrow?: boolean }) {
   const [wrap, w] = usePlotWidth(240);
   const { range, setRange } = g;
   const [hover, setHover] = useState<number | null>(null);
@@ -186,7 +197,7 @@ export function LiveHistoryChart({ frame, version, g, height, resize, head, onTo
             label: "Sag",
             value: onTop && cur ? `${fmtDb(-cur.layers.reduce((m, l) => Math.max(m, l.sag_db), 0), 1)} dB` : "",
             colour: "var(--bad)",
-            title: "How far the supply rail sags (the deepest approximation): its own strip at the bottom, in dB.",
+            title: "How far the supply rail sags (the largest sag across models): its own strip at the bottom, in dB.",
           },
         ]
       : []),
@@ -214,7 +225,7 @@ export function LiveHistoryChart({ frame, version, g, height, resize, head, onTo
         {head}
       </div>
       <div className="harm-live-chart">
-        <svg width={w} height={h} role="img" aria-label="Nonlinear residual over time" onMouseMove={onMove} onMouseLeave={() => setHover(null)}>
+        <svg width={w} height={h} role="img" aria-label="Nonlinear residual over time" onMouseMove={onMove} onMouseLeave={() => setHover(null)} onClick={narrow ? onMove : undefined}>
           <rect x={PAD_L} y={top} width={plotW} height={mainH} className="mp-bg" />
           {yTicks.map((v) => (
             <g key={"y" + v}>
@@ -224,7 +235,7 @@ export function LiveHistoryChart({ frame, version, g, height, resize, head, onTo
               </text>
             </g>
           ))}
-          {timeTicks(t0, t1).map((t) => (
+          {(narrow ? thinTicks(timeTicks(t0, t1), plotW) : timeTicks(t0, t1)).map((t) => (
             <g key={"t" + t}>
               <line x1={x(t)} x2={x(t)} y1={top} y2={axisTop} className="mp-grid minor" />
               <text x={x(t)} y={h - 5} className="mp-text" textAnchor="middle">
@@ -269,7 +280,7 @@ export function LiveHistoryChart({ frame, version, g, height, resize, head, onTo
           {hb && hb.n > 0 && <line x1={tipX} x2={tipX} y1={top} y2={axisTop} className="harm-live-cursor" />}
         </svg>
         {resize}
-        {hb && hb.n > 0 && (
+        {!narrow && hb && hb.n > 0 && (
           <div className="harm-live-tip" style={tipX > w / 2 ? { right: w - tipX + 8 } : { left: tipX + 8 }}>
             <div className="hint">{clock((hb.t0 + hb.t1) / 2)}</div>
             <div>Nonlinear residual {hb.residual === null ? "unavailable" : `${fmtDb(hb.residual, 1)} dB`}</div>
@@ -278,6 +289,13 @@ export function LiveHistoryChart({ frame, version, g, height, resize, head, onTo
           </div>
         )}
       </div>
+      {narrow && (
+        <p className="harm-tap-readout" aria-live="polite">
+          {hb && hb.n > 0
+            ? `${clock((hb.t0 + hb.t1) / 2)}  residual ${hb.residual === null ? "unavailable" : `${fmtDb(hb.residual, 1)} dB`}${hasSag ? `  sag ${fmtDb(-(hb.sag ?? 0), 2)} dB` : ""}  music ${fmtDb(hb.music ?? -160, 1)} dBFS`
+            : "Tap the chart for a reading."}
+        </p>
+      )}
       <div className="legend mp-legend">
         {items.map((c) => (
           <button key={c.k} type="button" className="legend-toggle" aria-pressed={!hidden.has(c.k)} title={(hidden.has(c.k) ? `Show ${c.label}. ` : `Hide ${c.label}. `) + c.title} onClick={() => toggle(c.k)}>
@@ -285,7 +303,7 @@ export function LiveHistoryChart({ frame, version, g, height, resize, head, onTo
             {c.label} {c.value && <span className="mono harm-live-val">{c.value}</span>}
           </button>
         ))}
-        <span className="hint">dB relative to the quiet prediction{showMusic ? " · music level in dBFS" : ""}</span>
+        <span className="hint">dB relative to the quiet prediction</span>
       </div>
     </div>
   );

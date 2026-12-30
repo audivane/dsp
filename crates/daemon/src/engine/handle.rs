@@ -44,10 +44,6 @@ pub struct RealEngine {
     driver: PlatformDriver,
     device_name: Mutex<String>,
     reaper_stop: Arc<AtomicBool>,
-    #[cfg(test)]
-    reaper_paused: Arc<AtomicBool>,
-    #[cfg(test)]
-    rt_drain_paused: Arc<AtomicBool>,
     reaper_thread: Mutex<Option<JoinHandle<()>>>,
     /// What the varispeed stage applies (the RT thread publishes it).
     varispeed_applied: Arc<varispeed::VarispeedApplied>,
@@ -253,23 +249,6 @@ impl RealEngine {
         }
         result
     }
-
-    /// Test hook: pause or resume dropping recycled chains off-RT.
-    #[cfg(test)]
-    #[doc(hidden)]
-    pub fn set_reaper_paused(&self, paused: bool) {
-        self.reaper_paused.store(paused, Ordering::Release);
-    }
-
-    /// Test hook: pause or resume draining `swap_rx` on the ALSA RT thread.
-    #[cfg(test)]
-    #[doc(hidden)]
-    pub fn set_rt_drain_paused(&self, paused: bool) {
-        self.rt_drain_paused.store(paused, Ordering::Release);
-        if !paused {
-            self.driver.wake_rt();
-        }
-    }
 }
 
 struct EngineChainEdit<'a> {
@@ -318,8 +297,35 @@ impl StagedChainEdit for EngineChainEdit<'_> {
 }
 
 impl Engine for RealEngine {
+    #[cfg(target_os = "wasi")]
+    fn set_lead_mode(&self, mode: audivane_protocol::ipc::LeadMode) -> Result<(), EngineError> {
+        audivane_io_web::set_lead_mode(crate::api::io_web_lead(mode));
+        let mut st = self
+            .builder
+            .lock()
+            .map_err(|_| EngineError::new(RpcError::INTERNAL, "engine builder lock poisoned"))?;
+        // A fresh output request supersedes any open in flight and forces
+        // the driver through its close/reopen path; the new ring reads the
+        // lead mode set above.
+        st.output_request = st.output_request.wrapping_add(1);
+        st.awaiting_output = true;
+        st.landing.key = None;
+        let mut drv_cfg = to_driver_config(&st.cfg);
+        drv_cfg.output_request = st.output_request;
+        self.driver.update_config(drv_cfg, true);
+        Ok(())
+    }
+
     fn take_stage_load(&self, chain_swap_seq: u64) -> Option<crate::api::StageLoad> {
         self.meters.take_stage_load(chain_swap_seq)
+    }
+
+    fn custom_hold_token(&self) -> u64 {
+        self.meters.custom_hold.token()
+    }
+
+    fn hold_custom_overload(&self, token: u64) {
+        self.meters.custom_hold.request(token);
     }
 
     fn class_ab_cap_feedback(
@@ -414,6 +420,14 @@ impl Engine for RealEngine {
         Ok(())
     }
 
+    fn apply_live_custom(&self, cfg: &EngineConfig) -> Result<bool, EngineError> {
+        let mut st = self
+            .builder
+            .lock()
+            .map_err(|_| EngineError::new(RpcError::INTERNAL, "engine builder lock poisoned"))?;
+        Ok(st.apply_live_custom(cfg, &self.mirror))
+    }
+
     fn can_ramp_ab_offset(&self, cfg: &EngineConfig) -> bool {
         self.builder
             .lock()
@@ -441,6 +455,10 @@ impl Engine for RealEngine {
 
     fn apply(&self, cfg: &EngineConfig) -> Result<(), EngineError> {
         self.apply_inner(cfg, None, ApplyKind::Edit)
+    }
+
+    fn apply_speaker_reload(&self, cfg: &EngineConfig) -> Result<(), EngineError> {
+        self.apply_inner(cfg, None, ApplyKind::SpeakerReload)
     }
 
     fn apply_calibration_reload(&self, cfg: &EngineConfig) -> Result<(), EngineError> {
@@ -562,6 +580,14 @@ impl Engine for RealEngine {
         self.meters.limiter_held_db()
     }
 
+    fn codec_fault(&self) -> Option<String> {
+        self.meters.codec_fault().map(str::to_owned)
+    }
+
+    fn speaker_fault(&self) -> Option<String> {
+        self.meters.speaker_fault().map(str::to_owned)
+    }
+
     fn stage_overlap_delay_out_frames(&self) -> u32 {
         self.meters.stage_overlap_delay()
     }
@@ -583,6 +609,23 @@ impl Engine for RealEngine {
             .ok()
             .and_then(|slot| slot.as_ref().map(SpectrumWorker::generation))
             .unwrap_or(0)
+    }
+
+    fn detect_tuning(&self) -> Result<u64, EngineError> {
+        self.spectrum
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(SpectrumWorker::detect_tuning))
+            .ok_or_else(|| {
+                EngineError::new(RpcError::BAD_STATE, "the analysis thread is not running")
+            })
+    }
+
+    fn tuning_status(&self) -> Option<audivane_protocol::ipc::TuningStatus> {
+        self.spectrum
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().and_then(SpectrumWorker::tuning_status))
     }
 
     fn harmonics_live(&self) -> Option<audivane_protocol::ipc::HarmonicsLive> {
@@ -758,6 +801,30 @@ impl Engine for RealEngine {
         RealEngine::set_varispeed(self, cfg)
     }
 
+    fn set_stems(
+        &self,
+        cfg: audivane_protocol::ipc::StemsConfig,
+        retry: bool,
+    ) -> Result<(), EngineError> {
+        let mut st = self
+            .builder
+            .lock()
+            .map_err(|_| EngineError::new(RpcError::INTERNAL, "engine builder lock poisoned"))?;
+        let waker = self.driver.waker();
+        st.set_stems_cfg(cfg, retry, Some(&waker));
+        Ok(())
+    }
+
+    #[cfg(feature = "stems")]
+    fn stems_status(&self) -> Option<audivane_protocol::ipc::StemsStatus> {
+        self.builder.lock().ok().map(|st| st.stems.status())
+    }
+
+    #[cfg(feature = "stems")]
+    fn stems_models(&self) -> Option<audivane_stems::catalog::Models> {
+        self.builder.lock().ok().map(|st| st.stems.models().clone())
+    }
+
     fn varispeed_request(&self) -> crate::api::VarispeedRequest {
         let driver = self.driver.snapshot().varispeed;
         let applied = self.varispeed_applied.snapshot();
@@ -914,6 +981,8 @@ impl Engine for RealEngine {
             let st = &mut *st;
             st.reconcile_alignment_shrink(st.alignment_time(), true);
             st.followers.stop_all(&mut st.tee);
+            // A clean stop: the stems crash marker goes.
+            st.stems.shutdown();
             // Stopped here, joined below without the builder lock its
             // landing callback takes.
             load_cal = st.load_cal.stop();

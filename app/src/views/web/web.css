@@ -1,0 +1,87 @@
+/* Web gateway only: the pairing page, Devices, uploaded files, upload
+   progress and the copy dialog. Built on the shared tokens and controls. */
+
+.web-pair .down-card { width: min(420px, 100%); }
+.web-pair-field { display: flex; flex-direction: column; gap: 6px; width: 100%; color: var(--muted); }
+.web-pair-field .text-input { height: 44px; font-size: 16px; color: var(--fg); width: 100%; }
+.web-pair .web-code { font-family: var(--mono); font-size: 24px; letter-spacing: .12em; text-align: center; }
+.web-pair .btn.primary { height: 44px; min-width: 120px; }
+.web-pair-help ul { margin: 6px 0 0; padding-left: 18px; color: var(--muted); }
+.web-pair-help li { margin: 4px 0; }
+
+.web-device-list, .web-file-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.web-device, .web-file {
+  display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap;
+  padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2);
+}
+.web-device-name { display: flex; align-items: center; gap: 8px; flex: 1 1 180px; min-width: 0; }
+.web-device-name .n, .web-file .n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.web-file .n { flex: 1 1 160px; }
+.web-device-name .text-input { flex: 1; }
+.web-device-actions { display: flex; gap: 6px; margin-left: auto; }
+.web-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--faint); margin-right: 6px; vertical-align: middle; }
+.web-dot.on { background: var(--ok); }
+.web-devices .err, .web-files .err { color: var(--bad); margin: 0; }
+.web-devices > .hint, .web-files > .hint { margin: 0; color: var(--faint); font-size: 12px; }
+.web-files .web-folder { font-family: var(--mono); overflow-wrap: anywhere; }
+.web-files .web-file-group { display: flex; flex-direction: column; gap: 6px; }
+.web-files .web-file-group h3 { margin: 4px 0 0; font-size: 13px; font-weight: 600; color: var(--muted); }
+.web-file.busy { opacity: .65; }
+.web-files .web-file-upload { align-items: center; flex-wrap: wrap; }
+.web-files .web-file-upload .hint { margin: 0; color: var(--faint); font-size: 12px; }
+.web-file-actions { margin-left: auto; display: flex; gap: 6px; }
+.web-file-confirm { display: flex; align-items: center; gap: 6px 8px; flex-wrap: wrap; flex-basis: 100%; }
+.web-file-confirm .text { flex: 1 1 220px; min-width: 0; font-size: 13px; }
+.web-file > .err { flex-basis: 100%; font-size: 12px; }
+
+.web-invite { display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-start; }
+.web-qr { width: 200px; max-width: 100%; padding: 8px; background: #fff; border-radius: 8px; flex: none; }
+.web-qr svg { display: block; width: 100%; height: auto; }
+.web-invite-text { display: flex; flex-direction: column; gap: 8px; flex: 1 1 220px; min-width: 0; }
+.web-invite-text p { margin: 0; }
+.web-link { font-family: var(--mono); font-size: 12px; word-break: break-all; user-select: all; }
+.web-code-big { font-family: var(--mono); font-size: 18px; letter-spacing: .08em; }
+
+.web-upload {
+  position: fixed; left: 50%; bottom: 112px; transform: translateX(-50%); z-index: 61;
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  background: var(--raised); border: 1px solid var(--line-strong); box-shadow: var(--shadow);
+  padding: 8px 14px; border-radius: 8px; max-width: min(560px, calc(100vw - 32px));
+}
+.web-upload .text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 200px; }
+.web-upload progress { width: 120px; accent-color: var(--accent); }
+
+.web-scrim { position: fixed; inset: 0; z-index: 70; display: grid; place-items: center; padding: 16px; background: rgba(0, 0, 0, .35); }
+.web-dialog {
+  width: min(560px, 100%); max-height: calc(100vh - 32px); display: flex; flex-direction: column; gap: 10px;
+  background: var(--raised); border: 1px solid var(--line-strong); box-shadow: var(--shadow); border-radius: 10px; padding: 16px;
+}
+.web-dialog h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.web-dialog .hint { margin: 0; color: var(--muted); }
+.web-copy-text {
+  width: 100%; min-height: 160px; flex: 1; resize: vertical; font-family: var(--mono); font-size: 12px;
+  background: var(--panel-2); color: var(--fg); border: 1px solid var(--line); border-radius: 8px; padding: 8px;
+}
+
+/* Devices and Uploaded files in the compact layout. A paired browser: its
+   name and state on the first line, Rename and Unpair (confirmed, at the far
+   end) on the second. A file: its name wrapped, then type, size and use. */
+.app.compact .web-device { gap: 6px 10px; }
+.app.compact .web-device-name { flex: 1 1 140px; }
+.app.compact .web-device-name .n { white-space: normal; overflow-wrap: anywhere; }
+.app.compact .web-device-name .tag { flex: none; white-space: nowrap; }
+.app.compact .web-device > .hint { flex: none; }
+.app.compact .web-device-actions { flex-basis: 100%; justify-content: space-between; margin-left: 0; }
+.app.compact .web-device-name:is(form) { flex-basis: 100%; flex-wrap: wrap; }
+.app.compact .web-device-name:is(form) .text-input { flex: 1 1 100%; }
+.app.compact .web-file { gap: 4px 8px; }
+.app.compact .web-file .n { flex: 1 1 100%; white-space: normal; overflow-wrap: anywhere; }
+/* An invite: QR, link, code, expiry and close, one under another. */
+.app.compact .web-invite { flex-direction: column; align-items: stretch; }
+.app.compact .web-qr { align-self: center; width: min(240px, 100%); }
+.app.compact .web-invite-text { flex: none; }
+@media (pointer: coarse) {
+  .app:is(.compact, .medium) :is(.web-device, .web-invite) .btn { min-height: 40px; padding-inline: 14px; }
+  .app:is(.compact, .medium) .web-device-name .text-input { min-height: 40px; font-size: 16px; }
+}
+.app.compact .web-code-big { white-space: nowrap; }

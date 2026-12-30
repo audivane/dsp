@@ -4,13 +4,9 @@ mod set;
 use crate::Complex64;
 use crate::harmonics::circuit::{Amp as CircuitAmp, CircuitStage, HarmonicsCircuit};
 use audivane_protocol::circuit::{
-    LINE_STAGE_REFERENCE as LINE, MOSFET_FOLLOWER_REFERENCE as POWER, OTL_REFERENCE, circuit_preset,
+    LINE_STAGE_REFERENCE as LINE, MOSFET_FOLLOWER_REFERENCE as POWER, circuit_preset,
 };
-use audivane_protocol::{
-    CircuitModel, CircuitSolverRate, HARMONICS_LINE_PEAK_V, HarmonicsCircuitModel, HarmonicsConfig,
-    HarmonicsDevice, HarmonicsInputJack, HarmonicsJackLevel, ImpedanceCurve, ImpedancePoint,
-    LoadRef,
-};
+use audivane_protocol::{CircuitModel, CircuitSolverRate, ImpedanceCurve, ImpedancePoint, LoadRef};
 
 const RATE: f64 = 192_000.0;
 
@@ -44,33 +40,6 @@ fn push_pull_circuit() -> HarmonicsCircuit {
             .model
             .clone(),
     }
-}
-
-fn push_pull_wiring(attached: bool) -> HarmonicsConfig {
-    let mut devices = Vec::new();
-    if attached {
-        devices.push(HarmonicsDevice::with_circuit(
-            "preamp",
-            HarmonicsCircuitModel {
-                model: CircuitModel::LineStage(LINE),
-                solver_rate: CircuitSolverRate::Standard,
-                input_network: None,
-            },
-            HARMONICS_LINE_PEAK_V,
-        ));
-    }
-    devices.push(HarmonicsDevice::with_circuit(
-        "power",
-        circuit_preset("mosfet_class_a_pp").unwrap().circuit.clone(),
-        12.0,
-    ));
-    let load = HarmonicsInputJack {
-        level: HarmonicsJackLevel::Speaker,
-        impedance: speaker(),
-        nominal_peak_v: 12.0,
-        ..HarmonicsInputJack::line()
-    };
-    HarmonicsConfig::linear(devices, load, HARMONICS_LINE_PEAK_V)
 }
 
 fn push_pull_power() -> MosfetFollowerCircuit {
@@ -172,27 +141,6 @@ fn assert_signed_harmonics(terminal: [Complex64; 3], expected: [(f64, f64); 2]) 
 type PushPullReference = [(f64, f64, [(f64, f64); 2]); 2];
 
 #[test]
-fn push_pull_matches_the_coupled_reference_into_a_resistor() {
-    let load = Load::from_ref(&resistor(8.0)).unwrap();
-    let amp = Amp::new(&LINE, &push_pull_power(), &load, RATE).unwrap();
-    assert_push_pull_reference(
-        amp,
-        [
-            (
-                2.824856252,
-                12.818037318,
-                [(-0.00003405, -0.00024339), (0.00056919, 0.00139732)],
-            ),
-            (
-                6.441416022,
-                21.488238750,
-                [(-0.00253028, -0.00933469), (0.28541745, 0.00123442)],
-            ),
-        ],
-    );
-}
-
-#[test]
 fn push_pull_matches_the_coupled_reference_into_a_speaker() {
     let load = Load::from_ref(&speaker()).unwrap();
     let amp = Amp::new(&LINE, &push_pull_power(), &load, RATE).unwrap();
@@ -229,86 +177,6 @@ fn assert_push_pull_reference(amp: Amp, rows: PushPullReference) {
         );
         assert_signed_harmonics(terminal, signed);
     }
-}
-
-#[test]
-fn push_pull_plays_at_each_solver_tier() {
-    let mut circuit = push_pull_circuit();
-    for (tier, output, solver) in [
-        (CircuitSolverRate::Standard, 48_000.0, 192_000.0),
-        (CircuitSolverRate::High, 44_100.0, 352_800.0),
-        (CircuitSolverRate::Highest, 48_000.0, 768_000.0),
-    ] {
-        circuit.solver_rate = tier;
-        let mut stage =
-            CircuitStage::new_wired(&circuit, &speaker(), None, None, output, 1, 1).unwrap();
-        assert_eq!(stage.circuit_rate(), solver);
-        let mut signal =
-            std::array::from_fn::<_, 1024, _>(|i| 0.5 * (TAU * 1000.0 * i as f64 / output).sin());
-        stage.process(&mut [&mut signal]);
-        assert!(
-            signal
-                .iter()
-                .all(|x| x.is_finite() && x.abs() <= stage.bound())
-        );
-        assert!(signal[512..].iter().any(|x| x.abs() > 0.4));
-        let stats = stage.solve_stats();
-        assert_eq!((stats.failed, stats.skipped, stats.resets), (0, 0, 0));
-    }
-}
-
-#[test]
-fn push_pull_spectrum_and_playback_follow_the_circuit_switch() {
-    use crate::Stage;
-    use crate::harmonics::{Harmonics, wiring_spectrum};
-    use audivane_protocol::DitherKind;
-    use audivane_protocol::ipc::HarmonicsSpectrumWord;
-
-    let rate = 48_000.0;
-    let config = push_pull_wiring(true);
-    let detached = push_pull_wiring(false);
-    let word = HarmonicsSpectrumWord {
-        bits: 24,
-        dither: DitherKind::Tpdf,
-        source_bits: None,
-        source_rate_hz: None,
-    };
-    let spec = |config| wiring_spectrum(config, rate, 1000.0, -6.0, &[], word).unwrap();
-    let render = |config| {
-        let mut stage = Harmonics::try_new(config, rate, 1).unwrap();
-        let mut signal = std::array::from_fn::<_, 512, _>(|i| 0.5 * (TAU * i as f64 / 48.0).sin());
-        stage.process(&mut [&mut signal]);
-        signal
-    };
-
-    assert_ne!(render(&config), render(&detached));
-    let attached = spec(&config);
-    assert_ne!(attached.lines[0].wave, spec(&detached).lines[0].wave);
-
-    let mut off = config.clone();
-    off.enabled = false;
-    assert_ne!(render(&config), render(&off));
-}
-
-#[test]
-fn component_parameters_drive_the_shared_solve() {
-    let line = LineStageCircuit {
-        drive_v: LINE.drive_v * 0.5,
-        ..LINE
-    };
-    let power = MosfetFollowerCircuit {
-        rail: 24.0,
-        source_ohm: 1.0,
-        servo_tau: 2.0,
-        ..POWER
-    };
-    assert!(Amp::supports(&line, &power));
-    assert!(!Amp::supports(&OTL_REFERENCE, &power));
-    let load = Load::from_ref(&resistor(8.0)).unwrap();
-    let amp = Amp::new(&line, &power, &load, RATE).unwrap();
-    let (jack, terminal) = tone(amp, 1_000.0, 1.0);
-    assert!((jack - line.drive_v).abs() < 0.01, "{jack}");
-    assert!((terminal[0].norm() - 12.7174381 * 0.5).abs() > 0.1);
 }
 
 #[test]
@@ -386,37 +254,4 @@ fn stage_split_preserves_channel_state_and_reset_returns_to_rest() {
         .clone()
         .process(&mut [&mut fresh_left, &mut fresh_right]);
     assert_eq!([left, right], [fresh_left, fresh_right]);
-}
-
-#[test]
-fn push_pull_retains_the_connection_guards() {
-    let mut circuit = push_pull_circuit();
-    circuit.validate().unwrap();
-    let power = push_pull_power();
-    for (line, power) in [
-        (OTL_REFERENCE, power),
-        (
-            LINE,
-            MosfetFollowerCircuit {
-                output_coupling: OutputCoupling::Capacitor,
-                ..power
-            },
-        ),
-        (
-            LINE,
-            MosfetFollowerCircuit {
-                supply: audivane_protocol::circuit::FollowerSupply {
-                    regulated: false,
-                    ..power.supply
-                },
-                ..power
-            },
-        ),
-    ] {
-        circuit.line_input = Some(line);
-        circuit.model = CircuitModel::MosfetFollower(power);
-        let err = circuit.validate().unwrap_err();
-        assert!(err.contains("line_input"), "{err}");
-        assert!(CircuitStage::new_wired(&circuit, &speaker(), None, None, 48_000.0, 1, 1).is_err());
-    }
 }

@@ -5,8 +5,6 @@ use super::stream_volume::{guarded_channels, guarded_level_db, level_for_guard, 
 use super::*;
 
 impl Graph {
-    // -------------------------------------------------------- volume guard
-
     /// A stream linked to one of our sinks.
     pub(super) fn on_our_sink(&self, id: u32) -> bool {
         self.links

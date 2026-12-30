@@ -15,7 +15,7 @@ pub(crate) const FEEDBACK_CLIP_DRIVE: f64 = 1.33;
 /// Sustained drive the budget acts on: 1.25 dB over the amp's clip. A
 /// sine charges the envelope from about 2 dB over this, so the amp solves
 /// every sample up to 3 dB over its clip on bass and midrange tones and
-/// music (the owner's bar is 2 dB at Standard), a 1 kHz tone falls to the
+/// music (target is 2 dB at Standard), a 1 kHz tone falls to the
 /// floor from 3.5 dB over it, and the clip probe's drive never qualifies.
 /// A modest clipping tail can qualify release with ordinary credit. Read
 /// both the source and the solver input so an upstream stage's attenuation

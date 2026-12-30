@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { HarmonicsLive } from "../../api/types";
-import { errorText, store } from "../../store/store";
+import { errorText } from "../../store/shared";
+import { store } from "../../store/store";
 import { liveHistory } from "./harmonicsLive";
 
 /** How often the panel asks the engine for a frame, ms. */

@@ -3,18 +3,16 @@
 
 use super::*;
 
-// ---------------------------------------------------------------- defaults
-
 /// First `hw:` playback device that is not HDMI, named by card id
 /// (`hw:CARD=<id>,DEV=<n>`) so it survives card numbers moving between boots.
 /// Loopback cards are only chosen when nothing else is available (the test
 /// rig uses them heavily).
 pub fn default_playback_device() -> Option<String> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "wasi"))]
     {
         crate::platform::devices::default_device()
     }
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(target_os = "wasi")))]
     {
         let pcm = fs::read_to_string("/proc/asound/pcm").ok()?;
         let cards = fs::read_to_string("/proc/asound/cards").unwrap_or_default();
@@ -77,15 +75,13 @@ pub fn device_present(device: &str) -> bool {
     mark_active(&mut devices, device) && crate::platform::devices::device_present(device)
 }
 
-// ---------------------------------------------------------------- devices
-
 /// Every ALSA playback device, from `/proc/asound` only.
 ///
 /// Nothing is opened to enumerate: `/proc/asound/pcm` lists the PCM devices
 /// and `/proc/asound/cards` maps card indexes to the card ids that `hw:CARD=`
 /// names use.
 pub fn playback_devices() -> Vec<DeviceInfo> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "wasi"))]
     return crate::platform::devices::playback_devices();
     #[allow(unreachable_code)]
     let pcm = fs::read_to_string("/proc/asound/pcm").unwrap_or_default();

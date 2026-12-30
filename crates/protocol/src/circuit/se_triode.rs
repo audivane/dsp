@@ -117,6 +117,10 @@ pub struct SeCathodeNetwork {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct SeTriodeCircuit {
+    /// Each channel has its own supply loaded by that channel alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub dual_mono: bool,
     /// The power grid's peak swing for a 0 dBFS 1 kHz sine at the drive
     /// follow's reference (or at any volume without it), V (1..=300): how
     /// hard the source drives the amp.
@@ -226,6 +230,7 @@ pub const SET_PRIMARY_H: f64 = 9.92;
 /// transformer, regulated B+. Small-signal response and operating levels
 /// those of the `set_amp` layers.
 pub const SE_TRIODE_REFERENCE: SeTriodeCircuit = SeTriodeCircuit {
+    dual_mono: false,
     drive_v: 39.9,
     driver: TriodeStage {
         tube: TriodeType::MediumMu,

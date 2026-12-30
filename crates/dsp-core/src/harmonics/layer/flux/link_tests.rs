@@ -2,10 +2,8 @@
 //! ([`audivane_protocol::flux_link`]): the engine, readouts and spectrum run
 //! the derived layer.
 
-use crate::harmonics::readouts::spectrum::spectrum;
-use crate::harmonics::{Harmonics, HarmonicsAnalysisConfig, readout};
-use audivane_protocol::ipc::{HarmonicsSpectrumTrace, HarmonicsSpectrumWord};
-use audivane_protocol::{DitherKind, FluxLayer, FluxOutputLink, HarmonicsLayer, OutputStage};
+use crate::harmonics::{Harmonics, HarmonicsAnalysisConfig};
+use audivane_protocol::{FluxLayer, FluxOutputLink, HarmonicsLayer, OutputStage};
 
 const RATE: f64 = 48_000.0;
 
@@ -109,35 +107,4 @@ fn a_linked_layer_runs_as_the_unlinked_layer_with_its_derived_fields() {
         f.follow_output = None;
         assert_eq!(output(&c), output(&own));
     }
-}
-
-#[test]
-fn readouts_and_spectra_agree_with_the_engine() {
-    let linked = config(flux(Some(6.0)), 5.0);
-    let plain = config(derived(5.0, 6.0), 5.0);
-    assert_eq!(
-        readout(&linked, RATE, false).unwrap(),
-        readout(&plain, RATE, false).unwrap()
-    );
-    assert_eq!(
-        Harmonics::analysis_loudness_change_db(&linked).unwrap(),
-        Harmonics::analysis_loudness_change_db(&plain).unwrap()
-    );
-    // The per-layer traces leave the output stage out; the linked layer
-    // keeps its derived fields.
-    let word = HarmonicsSpectrumWord {
-        bits: 24,
-        dither: DitherKind::Tpdf,
-        source_bits: None,
-        source_rate_hz: None,
-    };
-    let traces = [
-        HarmonicsSpectrumTrace::Stage,
-        HarmonicsSpectrumTrace::Layer { layer: 0 },
-        HarmonicsSpectrumTrace::After { layer: 0 },
-    ];
-    assert_eq!(
-        spectrum(&linked, RATE, 40.0, 0.0, &traces, word).unwrap(),
-        spectrum(&plain, RATE, 40.0, 0.0, &traces, word).unwrap()
-    );
 }

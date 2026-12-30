@@ -5,7 +5,11 @@ import type { HarmonicsSpectrumTrace } from "./HarmonicsSpectrumTrace";
 /**
  * One line of [`HarmonicsSpectrum`].
  */
-export type HarmonicsSpectrumLine = { trace: HarmonicsSpectrumTrace, 
+export type HarmonicsSpectrumLine = { 
+/**
+ * When present, the measurement is unavailable. Ignore its numerical placeholders.
+ */
+failure?: string, trace: HarmonicsSpectrumTrace, 
 /**
  * The fundamental out over in, dB.
  */

@@ -11,6 +11,7 @@ import { onWindows } from "../../lib/platform";
 import { setAutostart, setUiSettings, useShell } from "../../store/shell";
 import { ZOOM_LEVELS, zoomLabel } from "../../lib/appZoom";
 import { store, useApp } from "../../store/store";
+import { FoldPanel } from "./FoldPanel";
 
 const ACTION_NAME = { up: "Volume up", down: "Volume down", mute: "Mute" } as const;
 
@@ -63,7 +64,7 @@ function KeysStatus({ keys }: { keys: KeysState }) {
       return (
         <span className="keys-status" role="status">
           <span className="hint">
-            On, {via}: {keys.bound.map((b) => `${ACTION_NAME[b.action]} → ${b.trigger || "no key"}`).join(" · ")}
+            On, {via}: {keys.bound.map((b) => `${ACTION_NAME[b.action]} → ${b.trigger || "no key"}`).join(" / ")}
           </span>
           {missing.length > 0 && !hideMissing && (
             <span className="notice warn keys-missing">
@@ -92,7 +93,7 @@ function EngineAtLogin() {
         title={
           onWindows()
             ? "Turns on the logon start of the engine's scheduled task (Task Scheduler, your user only), so it starts every time you log in."
-            : "Enables the engine's user service (systemctl --user enable audivane-dsp), so it starts every time you log in."
+            : "Starts the engine automatically when you log in."
         }
       >
         <input type="checkbox" checked={atLogin === true} disabled={atLogin === null} onChange={(e) => void store().setEngineAtLogin(e.target.checked)} />
@@ -111,8 +112,7 @@ export function TraySettings() {
   const keysOn = s.volume_keys;
   const win = onWindows();
   return (
-    <div className="panel tray-panel" aria-labelledby="tray-title">
-      <h2 id="tray-title">Tray and volume keys</h2>
+    <FoldPanel titleId="tray-title" title="Tray and volume keys" className="tray-panel" open={!!error}>
       <div className="row">
         <span className="k" title="What a left click on the Audivane tray icon does. A right click always opens the menu, and the menu has Volume… too.">
           Tray icon click
@@ -215,7 +215,7 @@ export function TraySettings() {
           <span>{error}</span>
         </div>
       )}
-    </div>
+    </FoldPanel>
   );
 }
 
@@ -225,8 +225,7 @@ export function WindowSettings() {
   if (!view) return null;
   const zoom = view.settings.zoom ?? 1;
   return (
-    <div className="panel" aria-labelledby="window-title">
-      <h2 id="window-title">Window</h2>
+    <FoldPanel titleId="window-title" title="Window">
       <div className="row">
         <span className="k" title="How large the whole window draws, as a browser's zoom. Kept for the next start.">
           Zoom
@@ -239,6 +238,6 @@ export function WindowSettings() {
         />
         <span className="hint">Ctrl+= and Ctrl+− step it and Ctrl+0 resets it. Ctrl+wheel works too, except over a plot, where it zooms the plot.</span>
       </div>
-    </div>
+    </FoldPanel>
   );
 }

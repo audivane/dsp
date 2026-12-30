@@ -51,7 +51,9 @@ export const presetsMethods = {
     const part = this.presetPart(p.part);
     const pr = this.presets.get(presetKey(part, this.presetName(p.name)));
     if (!pr) this.bad(`no preset named "${String(p.name)}"`);
-    cfg.chain = applyPreset(cfg.chain, pr);
+    const chain = applyPreset(cfg.chain, pr);
+    this.validateLiveStages({ ...cfg, chain });
+    cfg.chain = chain;
     this.setActiveName(part, pr.name);
     // A global preset replaces its parts: their pages' names go, like the daemon.
     if (!part) for (const covered of presetCovers(pr)) this.setActiveName(covered, null);

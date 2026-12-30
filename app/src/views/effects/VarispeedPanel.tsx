@@ -68,7 +68,6 @@ export function VarispeedPanel() {
       <div className="varispeed-head">
         <h2 id="varispeed-title">Varispeed</h2>
       </div>
-      <p className="varispeed-note">Changes speed and pitch together.</p>
       <div className="row">
         <span className="k" title="How far the slider reaches">
           Range

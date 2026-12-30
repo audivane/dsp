@@ -1,4 +1,3 @@
-/* ---------- top bar ---------- */
 .top {
   grid-area: top;
   display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px;

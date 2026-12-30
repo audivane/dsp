@@ -17,7 +17,11 @@ mod device;
 mod handle;
 mod messages;
 mod pcm;
-mod pw;
+mod pw {
+    pub(super) mod r#loop;
+    pub(super) mod registry;
+    pub(super) mod session;
+}
 mod rt;
 mod state;
 #[cfg(feature = "pipewire-test-faults")]

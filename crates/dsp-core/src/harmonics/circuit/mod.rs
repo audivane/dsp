@@ -76,8 +76,12 @@ pub mod channel;
 mod chassis;
 mod connected_pair;
 mod construction;
+#[cfg(feature = "offline-coupled-load")]
+pub mod coupled;
+pub mod custom;
 pub use construction::clear_cache;
 pub(crate) mod devices;
+pub(in crate::harmonics) use admission::Admission;
 pub(crate) use admission::FeedbackWork;
 pub(crate) mod line_stage;
 mod line_worker;
@@ -114,7 +118,9 @@ use audivane_protocol::circuit::{
 };
 use audivane_protocol::output_stage::DEFAULT_LOAD;
 use audivane_protocol::{CircuitModel, CircuitSolverRate, LoadRef};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::sync::Mutex;
 
 /// Solver adapter for a wired circuit amplifier (standalone or line-coupled).
 #[derive(Clone, Debug, PartialEq)]
@@ -203,9 +209,11 @@ pub(crate) enum Amp {
     SeTriode(Box<se_triode::Amp>),
     PpTriode(Box<pp_triode::Amp>),
     PpPentode(Box<pp_pentode::Amp>),
-    SsFeedback(Box<ss_feedback::FeedbackAmp>),
+    SsFeedback(ss_feedback::FeedbackAmp),
     Mosfet(Box<mosfet::Amp>),
     LineStage(Box<line_stage::Amp>),
+    /// A file-defined deck ([`custom::play`]).
+    Custom(Box<custom::play::Player>),
 }
 
 #[derive(Clone, Debug)]
@@ -217,6 +225,8 @@ pub(crate) enum Snapshot {
     SsFeedback(Box<ss_feedback::Snapshot>),
     Mosfet(Box<mosfet::Snapshot>),
     LineStage(Box<line_stage::Snapshot>),
+    /// A custom deck restores to its own settled rest.
+    Custom,
 }
 
 impl Amp {
@@ -239,6 +249,10 @@ impl Amp {
             }
             Amp::Mosfet(a) => a.tick(x, lag, cap, limit),
             Amp::LineStage(a) => a.tick(x, lag, cap, limit),
+            Amp::Custom(a) => {
+                let (y, _) = a.sample(x);
+                (Some(y), 0)
+            }
         }
     }
 
@@ -253,6 +267,7 @@ impl Amp {
             Amp::SsFeedback(_) => ss_feedback::ITER,
             Amp::Mosfet(_) => mosfet::ITER,
             Amp::LineStage(_) => line_stage::ITER,
+            Amp::Custom(_) => custom::TICK_EVALS,
         }
     }
 
@@ -263,9 +278,10 @@ impl Amp {
             Amp::SeTriode(a) => a.stats,
             Amp::PpTriode(a) => a.stats,
             Amp::PpPentode(a) => a.stats,
-            Amp::SsFeedback(a) => a.stats,
+            Amp::SsFeedback(a) => a.stats(),
             Amp::Mosfet(a) => a.stats,
             Amp::LineStage(a) => a.stats,
+            Amp::Custom(a) => a.stats,
         }
     }
 
@@ -275,9 +291,13 @@ impl Amp {
             Amp::SeTriode(a) => a.stats = Default::default(),
             Amp::PpTriode(a) => a.stats = Default::default(),
             Amp::PpPentode(a) => a.stats = Default::default(),
-            Amp::SsFeedback(a) => a.stats = Default::default(),
+            Amp::SsFeedback(a) => a.set_stats(Default::default()),
             Amp::Mosfet(a) => a.stats = Default::default(),
             Amp::LineStage(a) => a.stats = Default::default(),
+            Amp::Custom(a) => {
+                a.stats = Default::default();
+                a.clear_drive_stats();
+            }
         }
     }
 
@@ -291,6 +311,7 @@ impl Amp {
             Amp::SsFeedback(a) => a.held(),
             Amp::Mosfet(a) => a.y,
             Amp::LineStage(a) => a.y,
+            Amp::Custom(a) => a.held(),
         }
     }
 
@@ -303,6 +324,7 @@ impl Amp {
             Amp::SsFeedback(a) => Snapshot::SsFeedback(Box::new(a.snapshot())),
             Amp::Mosfet(a) => Snapshot::Mosfet(Box::new(a.snapshot())),
             Amp::LineStage(a) => Snapshot::LineStage(Box::new(a.snapshot())),
+            Amp::Custom(_) => Snapshot::Custom,
         }
     }
 
@@ -315,6 +337,9 @@ impl Amp {
             (Amp::SsFeedback(a), Snapshot::SsFeedback(s)) => a.restore(s),
             (Amp::Mosfet(a), Snapshot::Mosfet(s)) => a.restore(s),
             (Amp::LineStage(a), Snapshot::LineStage(s)) => a.restore(s),
+            // A stream reset (stop, idle, resume) keeps a latch: only the
+            // reset call or a rebuild clears it.
+            (Amp::Custom(a), Snapshot::Custom) => a.restart_stream(),
             _ => {}
         }
     }
@@ -329,7 +354,8 @@ impl Amp {
             Self::PpPentode(amp) => amp.require_full_residual(required),
             Self::Mosfet(amp) => amp.require_full_residual(required),
             Self::LineStage(amp) => amp.require_full_residual(required),
-            Self::SsFeedback(_) => {}
+            // Every custom trial checks its full residual.
+            Self::SsFeedback(_) | Self::Custom(_) => {}
         }
     }
 
@@ -422,19 +448,28 @@ pub(crate) fn follow_plan(config: &HarmonicsAnalysisConfig) -> Option<FollowPlan
     })
 }
 
-/// Threads for build-time and readout simulations: half the machine (the
-/// rest stays with playback), at least 1, at most 16.
+/// Threads for build-time and readout simulations: the `AUDIVANE_CPUS`
+/// budget when it is set, otherwise half the machine (the rest stays with
+/// playback), at least 1, at most 16. Only scheduling depends on it: jobs
+/// are independent and results come back in order.
 pub(crate) fn sim_threads() -> usize {
     #[cfg(feature = "classab-research")]
     if let Some(n) = research::build().build_threads {
         return n.max(1);
     }
-    std::thread::available_parallelism()
-        .map_or(2, |n| n.get() / 2)
-        .clamp(1, 16)
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::env::var("AUDIVANE_CPUS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 2))
+            .clamp(1, 16)
+    })
 }
 
 /// Run `jobs` on [`sim_threads`] threads, results in order.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn par_map<T: Send, F: Fn(usize) -> T + Sync>(n: usize, f: F) -> Vec<T> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let slots: Vec<Mutex<Option<T>>> = (0..n).map(|_| Mutex::new(None)).collect();
@@ -460,6 +495,14 @@ pub(crate) fn par_map<T: Send, F: Fn(usize) -> T + Sync>(n: usize, f: F) -> Vec<
                 .expect("every job ran")
         })
         .collect()
+}
+
+/// [`par_map`] in the browser build, which has no threads: every job on the
+/// caller's thread in index order. The jobs are independent, so the results
+/// are those of the threaded version.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) fn par_map<T: Send, F: Fn(usize) -> T + Sync>(n: usize, f: F) -> Vec<T> {
+    (0..n).map(f).collect()
 }
 
 /// The follow's running state (module docs, "Drive follow").
@@ -524,6 +567,58 @@ impl CircuitStage {
         channels: usize,
         chassis_channels: usize,
     ) -> Result<Self, String> {
+        Self::new_wired_at(
+            circuit,
+            load,
+            downstream_input,
+            follow,
+            rate,
+            (channels, chassis_channels),
+            false,
+        )
+    }
+
+    /// The jack volts between a connected pair's stages on the first
+    /// channel (`None`: not a connected pair).
+    #[cfg(test)]
+    pub(crate) fn connected_jack_volts(&self) -> Option<f64> {
+        match &self.chans.first()?.solver.amp {
+            Amp::ConnectedPair(amp) => Some(amp.voltages()[0]),
+            _ => None,
+        }
+    }
+
+    /// [`Self::new_wired`] for a connected line stage (`circuit.line_input`)
+    /// whose output is its jack into the amp, loaded as playback loads it:
+    /// the readout of a trace that ends at the line stage.
+    pub(crate) fn new_line_jack(
+        circuit: &HarmonicsCircuit,
+        load: &LoadRef,
+        downstream_input: Option<&LoadRef>,
+        rate: f64,
+        channels: usize,
+        chassis_channels: usize,
+    ) -> Result<Self, String> {
+        Self::new_wired_at(
+            circuit,
+            load,
+            downstream_input,
+            None,
+            rate,
+            (channels, chassis_channels),
+            true,
+        )
+    }
+
+    fn new_wired_at(
+        circuit: &HarmonicsCircuit,
+        load: &LoadRef,
+        downstream_input: Option<&LoadRef>,
+        follow: Option<audivane_protocol::DriveFollow>,
+        rate: f64,
+        (channels, chassis_channels): (usize, usize),
+        jack_tap: bool,
+    ) -> Result<Self, String> {
         let analyzer = HarmonicsAnalysisConfig {
             enabled: true,
             dc_block: true,
@@ -548,6 +643,7 @@ impl CircuitStage {
             rate,
             gains,
             shared.then_some(chassis_channels),
+            jack_tap,
         )?;
         let policy = policy?;
         let mut stage = Self::from_built(built, plan, rate, channels, policy, None);
@@ -555,6 +651,101 @@ impl CircuitStage {
         stage.new_chassis();
         stage.calibrate_jacks(Some(1.0), Some(1.0));
         Ok(stage)
+    }
+
+    /// A stage playing the custom `deck` at `tier` into `load` (the next
+    /// device's input or the terminal load) for output rate `rate`: the
+    /// policy's solver rate (Standard or higher), the kept admission
+    /// verdict there (admitted now on a miss), the deck's ceiling as the
+    /// bound and one latch shared by the lanes ([`custom::play`]). Input
+    /// and output are calibrated in volts at the jacks, as
+    /// [`Self::new_wired`].
+    pub(crate) fn new_custom(
+        device: &str,
+        deck: &custom::Deck,
+        tier: CircuitSolverRate,
+        load: &LoadRef,
+        rate: f64,
+        channels: usize,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Self, String> {
+        let policy = CircuitPolicy::custom(tier, rate)?;
+        let terminal = custom::terminal_load(load)?;
+        let ready = custom::play::verdict_until(deck, &terminal, policy.solver_hz, cancel)?;
+        Self::from_ready(device, deck, &ready, policy, load, rate, channels)
+    }
+
+    /// [`Self::new_custom`] from a ready deck at `policy`'s rate.
+    pub(crate) fn from_ready(
+        device: &str,
+        deck: &custom::Deck,
+        ready: &custom::play::Ready,
+        policy: CircuitPolicy,
+        load: &LoadRef,
+        rate: f64,
+        channels: usize,
+    ) -> Result<Self, String> {
+        let built = construction::built_custom(deck, ready, load, rate, policy.rate())?;
+        let terminal = custom::terminal_load(load)?;
+        let mut stage = Self::from_built(built, None, rate, channels, policy, None);
+        // Live edits reach the stage through its latch ([`custom::play::live`]),
+        // checked against what it plays and the bound it was planned with.
+        let latch = custom::play::Latch::playing(
+            device,
+            channels,
+            deck,
+            terminal,
+            policy.solver_hz,
+            stage.built.bound,
+        );
+        for (i, channel) in stage.chans.iter_mut().enumerate() {
+            if let Amp::Custom(player) = &mut channel.solver.amp {
+                player.share_latch(&latch, i);
+            }
+        }
+        stage.calibrate_jacks(Some(1.0), Some(1.0));
+        Ok(stage)
+    }
+
+    /// Tests: the live revision the line worker's job plays.
+    #[cfg(test)]
+    pub(crate) fn line_job_custom_revision(&mut self) -> Option<u64> {
+        self.line_worker.job_custom_revision()
+    }
+
+    /// Tests: the live revision each lane plays.
+    #[cfg(test)]
+    pub(crate) fn custom_revisions(&self) -> Vec<u64> {
+        self.chans
+            .iter()
+            .filter_map(|c| match &c.solver.amp {
+                Amp::Custom(p) => Some(p.revision()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// At a block boundary: each custom lane retires a finished live swap
+    /// and takes the latest revision posted once its own swap is done (the
+    /// lanes of a stereo stage take a post in the same block: it lands on
+    /// both mailboxes before either boundary sees it, or one block apart);
+    /// a finished swap's line worker copy replaces the job's player
+    /// ([`custom::play::live`]). Real-time safe.
+    fn poll_custom_live(&mut self) {
+        for (i, channel) in self.chans.iter_mut().enumerate() {
+            let Amp::Custom(player) = &mut channel.solver.amp else {
+                continue;
+            };
+            player.poll_live();
+            if player.spare_waiting().is_some() {
+                // The right channel of a stereo stage hands its copy to the
+                // line worker's job; any other lane has no job.
+                let handed = i == 1 && self.line_worker.adopt_custom_spare(player);
+                if handed || !self.line_worker.attached() || i != 1 {
+                    player.spare_handled();
+                }
+            }
+        }
     }
 
     pub(crate) fn new_rectified_layers(
@@ -625,7 +816,7 @@ impl CircuitStage {
 
     pub(crate) fn is_rectified_set(&self) -> bool {
         self.rectified_layers.is_some()
-            || (self.shared_rail_channels > 1 && matches!(self.built.amp, Amp::SeTriode(_)))
+            || matches!(&self.built.amp, Amp::SeTriode(amp) if amp.supply_voltage().is_some())
     }
 
     pub(crate) fn inherit_rectified_state(&mut self, old: &Self) {
@@ -722,6 +913,7 @@ impl CircuitStage {
             Amp::SsFeedback(_) => (ss_feedback::DRIVE_V, ss_feedback::SPEAKER_V),
             Amp::Mosfet(a) => a.jack_calibration(),
             Amp::LineStage(a) => a.jack_calibration(),
+            Amp::Custom(a) => a.jack_calibration(),
         }
     }
 
@@ -737,6 +929,31 @@ impl CircuitStage {
                 (self.built.rest_hum_pos + sample as f64 * hum.step).rem_euclid(HUM_TABLE as f64);
             hum.at(phase) * self.calibration.output
         })
+    }
+
+    pub(crate) fn is_custom(&self) -> bool {
+        matches!(self.built.amp, Amp::Custom(_))
+    }
+
+    /// Total protected ticks and greatest input reduction across channels.
+    /// Read off the audio thread for test-tone reports.
+    pub fn custom_drive_stats(&self) -> (u64, f64) {
+        self.chans.iter().fold((0, 0.0), |(ticks, db), ch| {
+            if let Amp::Custom(player) = &ch.solver.amp {
+                (
+                    ticks.saturating_add(player.bounded_ticks()),
+                    db.max(player.peak_attenuation_db()),
+                )
+            } else {
+                (ticks, db)
+            }
+        })
+    }
+
+    pub(crate) fn custom_muted(&self) -> bool {
+        self.chans
+            .iter()
+            .any(|channel| matches!(&channel.solver.amp, Amp::Custom(player) if player.latched()))
     }
 
     /// The solver's counts over every channel since the build.
@@ -788,7 +1005,7 @@ impl CircuitStage {
                 let [pos, neg] = amp.rail();
                 Some((pos + neg) / 2.0)
             }
-            Amp::ConnectedPair(_) => None,
+            Amp::ConnectedPair(_) | Amp::Custom(_) => None,
         }
     }
 
@@ -887,6 +1104,9 @@ impl CircuitStage {
         chans: &mut [&mut [f64]],
         allow_circuit_workers: bool,
     ) {
+        if matches!(self.built.amp, Amp::Custom(_)) {
+            self.poll_custom_live();
+        }
         for channel in &mut self.chans {
             channel.solver.begin_callback();
         }
@@ -899,11 +1119,37 @@ impl CircuitStage {
         self.publish_counts();
     }
 
+    /// A clone's custom lanes on a latch of their own, unregistered (off
+    /// the audio thread): a readout's render latches and resets alone.
+    pub(crate) fn detach_custom_latch(&mut self) {
+        let channels = self.chans.len();
+        let mut latch = None;
+        for (i, channel) in self.chans.iter_mut().enumerate() {
+            if let Amp::Custom(player) = &mut channel.solver.amp {
+                let latch = latch.get_or_insert_with(|| {
+                    custom::play::Latch::new(player.latch().device(), channels)
+                });
+                player.share_latch(latch, i);
+            }
+        }
+    }
+
     /// Share `counts` with this stage (off the audio thread): its clip and
     /// fallback counts from now on add to them.
     pub(crate) fn share_counts(&mut self, counts: &Arc<CircuitCounts>) {
         self.counts = counts.clone();
         self.reported = CircuitTotals::of(self.solve_stats());
+        // A chain plays this stage: its custom latch shows in status, and
+        // its lanes share the device's fault record for their circuit
+        // (registered first, so a reset call from here on reaches them).
+        if let Some(Amp::Custom(player)) = self.chans.first().map(|c| &c.solver.amp) {
+            custom::play::register(player.latch(), counts);
+        }
+        for channel in &mut self.chans {
+            if let Amp::Custom(player) = &mut channel.solver.amp {
+                player.enlist();
+            }
+        }
     }
 
     /// Add the counts since the last call to the shared totals. Real-time
@@ -1016,20 +1262,35 @@ impl CircuitStage {
     }
 
     /// Keep the completed line-jack history across edits with the same
-    /// netlists, voltage references, and conversion boundary.
+    /// netlists, voltage references, and conversion boundary. A custom
+    /// lane latched on `old` stays latched whenever the rebuild plays the
+    /// same circuit, history or not ([`Self::carry_custom_latches`]).
     pub(crate) fn inherit_line_state(&mut self, old: &Self) {
-        if !Arc::ptr_eq(&self.built, &old.built)
-            || self.calibration != old.calibration
-            || self.calibration == Calibration::default()
-            || self.follow.as_ref().map(|f| f.plan) != old.follow.as_ref().map(|f| f.plan)
+        if Arc::ptr_eq(&self.built, &old.built)
+            && self.calibration == old.calibration
+            && self.calibration != Calibration::default()
+            && self.follow.as_ref().map(|f| f.plan) == old.follow.as_ref().map(|f| f.plan)
         {
-            return;
+            for (next, previous) in self.chans.iter_mut().zip(&old.chans) {
+                if next.copy_line_history(previous)
+                    && let (Some(a), Some(b)) = (&mut self.follow, &old.follow)
+                {
+                    a.g = b.g.clamp(a.plan.lo, a.plan.hi);
+                }
+            }
         }
+        self.carry_custom_latches(old);
+    }
+
+    /// Each custom lane latched on `old` stays latched with its reason
+    /// when this stage plays the same deck into the same load at the same
+    /// solver rate, at any live revision: after a live edit the rebuild's
+    /// stage is another build at revision 0, so the history above is not
+    /// taken ([`custom::play::Player::carry_latch`]). Real-time safe.
+    fn carry_custom_latches(&mut self, old: &Self) {
         for (next, previous) in self.chans.iter_mut().zip(&old.chans) {
-            if next.copy_line_history(previous)
-                && let (Some(a), Some(b)) = (&mut self.follow, &old.follow)
-            {
-                a.g = b.g.clamp(a.plan.lo, a.plan.hi);
+            if let (Amp::Custom(a), Amp::Custom(b)) = (&mut next.solver.amp, &previous.solver.amp) {
+                a.carry_latch(b);
             }
         }
     }

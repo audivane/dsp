@@ -3,9 +3,6 @@
 use crate::engine::processor::ActiveChain;
 use std::f64::consts::PI;
 
-// ---------------------------------------------------------------------------
-// The follower's audio path.
-
 /// The device open and the requested chain used for one build.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PlaybackIdentity {

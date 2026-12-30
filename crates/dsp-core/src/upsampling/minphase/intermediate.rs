@@ -21,8 +21,6 @@ const INTERMEDIATE_CUT_STEP_DB: f64 = 10.0;
 /// Cut attempts per intermediate-phase design before giving up (down to
 /// 110 dB under the first cut level).
 const INTERMEDIATE_CUT_TRIES: usize = 12;
-// ---------------------------------------------------------------------------
-// Intermediate phase
 
 /// Intermediate-phase twin of the linear-phase `h`: the same magnitude, and
 /// a phase `mix * phase_linear + (1 - mix) * phase_minimum` (pure delay

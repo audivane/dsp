@@ -7,17 +7,19 @@ import { parseNumber } from "../lib/format";
 import { nudge } from "../lib/numberStep";
 import { NUDGE_HINT, useWheelNudge } from "./NumberInput";
 import { WHEEL_IDLE_MS } from "./sliderWheel";
-import { STAGE_NAME, store, useApp, type ErrorSlot, type StageId } from "../store/store";
+import { STAGE_NAME } from "../store/shared";
+import type { ErrorSlot, StageId } from "../store/types";
+import { store, useApp } from "../store/store";
 import { Close, Power } from "./Icons";
 import { PresetControl } from "./PresetMenu";
 import type { PresetPart } from "../api/types";
 import { COMPARE_STAGE_NAME, comparing, stagePatch, type CompareStage } from "../lib/ab/abCompare";
 
-export function StageHead({ id, title, on, onPower, powerTitle, part, children }: { id: string; title: string; on: boolean; onPower?: () => void; powerTitle?: string; part?: PresetPart; children?: ReactNode }) {
+export function StageHead({ id, title, on, onPower, powerDisabled, powerTitle, part, children }: { id: string; title: string; on: boolean; onPower?: () => void; powerDisabled?: boolean; powerTitle?: string; part?: PresetPart; children?: ReactNode }) {
   return (
     <div className="view-head">
       {onPower && (
-        <button className="pwr stage-pwr" aria-pressed={on} aria-label={`${title} on`} title={powerTitle ?? (on ? `Turn ${title} off` : `Turn ${title} on`)} onClick={onPower}>
+        <button className="pwr stage-pwr" disabled={powerDisabled} aria-pressed={on} aria-label={`${title} on`} title={powerTitle ?? (on ? `Turn ${title} off` : `Turn ${title} on`)} onClick={onPower}>
           <Power />
         </button>
       )}
@@ -179,7 +181,7 @@ export function CompareButton({ stage }: { stage: CompareStage }) {
       ? made.error
       : active
         ? `Stop comparing: turns A/B off and plays A (${name.toLowerCase()} as you set it).`
-        : `Compare A with B = ${made.label.toLowerCase().replace(/^eq/, "EQ").replace(/^dc/, "DC")}: turns A/B on, everything else stays as in A. Switch sides with A, B or the \` key. Costs about one more chain of CPU while on.` +
+        : `Compare A with B = ${made.label.toLowerCase().replace(/^eq/, "EQ")}: turns A/B on, everything else stays as in A. Switch sides with A, B or the \` key. Costs about one more chain of CPU while on.` +
           (cfg.ab ? " Replaces the current side B." : "");
   return (
     <button

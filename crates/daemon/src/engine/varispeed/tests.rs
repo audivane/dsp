@@ -69,7 +69,7 @@ fn tone(i: u64) -> f32 {
 struct Rig {
     proc: DaemonProcessor,
     vs_tx: rtrb::Producer<VarispeedRtCmd>,
-    #[allow(dead_code)] // held so the other end stays connected
+    #[allow(dead_code, reason = "held so the other end stays connected")]
     vs_recycle: rtrb::Consumer<Box<Varispeed>>,
     recycle: rtrb::Consumer<ActiveChain>,
     /// Source frames consumed.

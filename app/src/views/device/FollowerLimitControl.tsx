@@ -2,7 +2,8 @@ import { useId, useState, type Ref } from "react";
 import type { EngineConfig } from "../../api/types";
 import { nameOf } from "../../lib/device/devices";
 import { blockingCalibration, DEFAULT_MAX_FOLLOWERS, followerLimitKey, parseFollowerLimit } from "../../lib/device/followers";
-import { errorText, store, useApp } from "../../store/store";
+import { errorText } from "../../store/shared";
+import { store, useApp } from "../../store/store";
 import { adviceBelowUsage } from "./followerAdvice";
 
 /** `suggested`: the Device page's shared estimate (see `useFollowerAdvice`). */
@@ -62,7 +63,7 @@ export function FollowerLimitControl({ cfg, suggested, ref }: { cfg: EngineConfi
             Apply
           </button>
           <span className="hint" role="status">
-            {next === null ? "Enter a whole number from 0 to 4294967295." : `${Math.min(followers.length, limit)} of ${limit} in use · Default ${DEFAULT_MAX_FOLLOWERS}`}
+            {next === null ? "Enter a whole number from 0 to 4294967295." : `${Math.min(followers.length, limit)} of ${limit} in use / Default ${DEFAULT_MAX_FOLLOWERS}`}
           </span>
         </div>
       </div>

@@ -31,28 +31,54 @@ impl Supervisor {
         } = t;
         let why = trip.predicate();
         let upsampling = requested.chain.upsampler.target != RateTarget::Off;
-        let stage = if level.is_varispeed() {
-            "varispeed"
-        } else if level == Level::AbOff {
-            "ab"
-        } else if matches!(
-            level,
+        let stage = match &level {
+            #[cfg(target_os = "wasi")]
+            Level::RaiseLead { .. } => "output",
+            l if l.is_varispeed() => "varispeed",
+            Level::AbOff => "ab",
             Level::SameRate {
-                solver_hz: Some(_),
-                ..
-            }
-        ) {
-            "harmonics"
-        } else if matches!(level, Level::SameRate { .. }) || (upsampling && level != Level::Bypass)
-        {
-            "upsampler"
-        } else {
-            "chain"
+                solver_hz: Some(_), ..
+            } => "harmonics",
+            Level::SameRate { .. } => "upsampler",
+            Level::Bypass => "chain",
+            _ if upsampling => "upsampler",
+            _ => "chain",
         };
         let vs = self
             .last
             .map_or_else(VarispeedRequest::default, |l| l.varispeed);
         let (action, mut message, done) = match &level {
+            #[cfg(target_os = "wasi")]
+            Level::RaiseLead { to } => {
+                let label = match to {
+                    audivane_protocol::ipc::LeadMode::Live => "Live (60 ms)".to_string(),
+                    audivane_protocol::ipc::LeadMode::Safe => "Safe (200 ms)".to_string(),
+                    audivane_protocol::ipc::LeadMode::RenderAhead { ms } if ms % 1000 == 0 => {
+                        format!("Render ahead ({} s)", ms / 1000)
+                    }
+                    audivane_protocol::ipc::LeadMode::RenderAhead { ms } => {
+                        format!("Render ahead ({ms} ms)")
+                    }
+                };
+                let done = match to {
+                    audivane_protocol::ipc::LeadMode::Live => {
+                        "raised the browser output lead to Live"
+                    }
+                    audivane_protocol::ipc::LeadMode::Safe => {
+                        "raised the browser output lead to Safe (200 ms)"
+                    }
+                    audivane_protocol::ipc::LeadMode::RenderAhead { .. } => {
+                        "raised the browser output lead to Render ahead"
+                    }
+                };
+                (
+                    OverloadAction::RaiseLead,
+                    format!(
+                        "The engine raised the browser output lead to {label}: the chain {why}. Your settings are kept."
+                    ),
+                    done,
+                )
+            }
             Level::VarispeedBudget => (
                 OverloadAction::VarispeedBudget,
                 format!(

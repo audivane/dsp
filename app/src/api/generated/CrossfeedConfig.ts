@@ -25,6 +25,17 @@ width_shape: StereoWidthShape,
  */
 width_corner_hz: number, 
 /**
+ * Mono bass: remove the side (L − R) below `mono_bass_hz` with a
+ * second-order Butterworth high-pass; the centre is untouched.
+ * Independent of `width` and `width_shape`, and not loudness
+ * compensated.
+ */
+mono_bass: boolean, 
+/**
+ * Corner of the mono bass high-pass in Hz (40..=300).
+ */
+mono_bass_hz: number, 
+/**
  * The SOFA or HeSuVi/Impulcifer WAV file the `binaural` mode loads.
  */
 binaural_path?: string, 

@@ -132,6 +132,7 @@ impl Service {
         self.sync_rate_plan(cfg);
         let applied = match kind {
             ApplyKind::Edit => self.engine.apply(&effective),
+            ApplyKind::SpeakerReload => self.engine.apply_speaker_reload(&effective),
             ApplyKind::CalibrationReload => self.engine.apply_calibration_reload(&effective),
             ApplyKind::Internal => self.engine.apply_internal(&effective),
         };
@@ -238,6 +239,10 @@ impl Service {
             snap.graph_rate,
             snap.output_rate,
         );
+        // Read the target on both sides of the timing. A replacement can
+        // invalidate a sample, never charge an old period to the new deck.
+        let target = self.engine.custom_hold_token();
+        let stage_load = self.engine.take_stage_load(snap.chain_swap_seq);
         let sample = crate::control::overload::Sample {
             running: snap.state == EngineState::Playing
                 && snap.active_sink != Some(SinkChoice::Direct),
@@ -245,7 +250,12 @@ impl Service {
             switching: snap.state == EngineState::Switching,
             wanted: snap.gaps.dsp_wanted != 0,
             load: snap.dsp_load,
-            stage_load: self.engine.take_stage_load(snap.chain_swap_seq),
+            stage_load,
+            custom_hold_token: if target != 0 && target == self.engine.custom_hold_token() {
+                target
+            } else {
+                0
+            },
             class_ab_cap: self.engine.class_ab_cap_feedback(cap_landing),
             xrun_events: snap.gaps.xrun_events,
             periods: snap.gaps.processed_periods,
@@ -263,6 +273,8 @@ impl Service {
             varispeed: self.engine.varispeed_request(),
             substituted: false,
             source_rate: snap.graph_rate,
+            #[cfg(target_os = "wasi")]
+            lead: crate::api::protocol_lead(audivane_io_web::lead_mode()),
         };
         if sample.running && !requested.outputs.playing().is_empty() {
             self.engine.govern_follower_solver_rates(sample.source_rate);
@@ -301,6 +313,11 @@ impl Service {
                 }
                 crate::control::overload::Step::CircuitFloor { log } => {
                     log::warn!("{log}");
+                    self.overload_gen.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                crate::control::overload::Step::HoldCustom { token } => {
+                    self.engine.hold_custom_overload(token);
                     self.overload_gen.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
@@ -364,6 +381,30 @@ impl Service {
                         }
                     }
                     return;
+                }
+                #[cfg(target_os = "wasi")]
+                crate::control::overload::Step::Try(t) if t.lead_mode().is_some() => {
+                    let mode = t
+                        .lead_mode()
+                        .unwrap_or(audivane_protocol::ipc::LeadMode::Live);
+                    match self.engine.set_lead_mode(mode) {
+                        Ok(()) => {
+                            let generation = self.engine.applied_generation();
+                            let (log, _) = self.lock_overload().commit(t, &requested, generation);
+                            log::warn!("{log}");
+                            self.overload_gen.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        Err(err) => {
+                            log::error!(
+                                "overload fallback step refused by the engine ({}); trying the \
+                                 next one",
+                                err.message
+                            );
+                            step = self.lock_overload().rejected(t, &requested, &plays);
+                            continue;
+                        }
+                    }
                 }
                 crate::control::overload::Step::Try(t) if t.varispeed_hold().is_some() => {
                     // A varispeed step leaves the config alone: the hold
@@ -481,6 +522,10 @@ pub(super) struct RatePlanKey {
     /// [`crate::control::cpu_budget::room_convolution_load`]), its EQ: both price into the
     /// plan.
     pub(super) convolution: Vec<audivane_protocol::ConvolutionConfig>,
+    pub(super) speaker: bool,
+    // B is already keyed by its materialized chain. A needs its own
+    // cost class even when the same stage is active on B.
+    pub(super) codec: Option<audivane_protocol::LiveCodec>,
     pub(super) matrix_eq: Option<audivane_protocol::EqProfile>,
     pub(super) rate: audivane_protocol::ipc::RatePolicy,
     pub(super) quantum: u32,
@@ -505,6 +550,8 @@ impl RatePlanKey {
             output: cfg.chain.output,
             ab: cfg.ab.as_ref().map(|ab| ab.chain_b.clone()),
             convolution: cfg.chain.convolution.clone(),
+            speaker: crate::engine::speaker::active(&cfg.chain),
+            codec: cfg.chain.codec.filter(|c| c.enabled).map(|c| c.kind),
             matrix_eq: cfg
                 .chain
                 .convolution
@@ -521,5 +568,28 @@ impl RatePlanKey {
             last_good,
             tripped,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use audivane_protocol::{CodecConfig, LiveCodec, ipc::AbConfig};
+
+    #[test]
+    fn reprices_a_when_b_keeps_the_same_active_codec() {
+        let key = |cfg: &EngineConfig| RatePlanKey::of(cfg, None, None, vec![]);
+        let mut cfg = EngineConfig::default();
+        cfg.chain.codec = Some(CodecConfig {
+            enabled: true,
+            kind: LiveCodec::Opus,
+            kbps: 128,
+        });
+        cfg.ab = Some(AbConfig::chain(cfg.chain.clone()));
+        let opus_pair = key(&cfg);
+        cfg.chain.codec.as_mut().unwrap().kind = LiveCodec::Lc3;
+        assert_ne!(key(&cfg), opus_pair);
+        cfg.chain.codec = None;
+        assert_ne!(key(&cfg), opus_pair);
     }
 }

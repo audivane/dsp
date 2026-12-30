@@ -1,38 +1,44 @@
+import { modelNotice } from "../../lib/harmonics/modelNotice";
 // The effect stages: drafts, throttled edits, capabilities, power and the limiter's clip warning.
 
 import type { AppStore } from "../store";
 import { isUnknownMethod } from "../../api/transport";
 import type { ChainConfig, EngineConfig, VolumeConfig } from "../../api/types";
+import { CODECS } from "../../lib/liveCodec";
 import { deepEqual } from "../../lib/chain";
 import { defaultCrossfeed, defaultHarmonics, defaultLimiter } from "../../lib/effects";
 import { throttleLatest } from "../../lib/throttle";
-import { EQ_INTERVAL_MS, errorText, STAGE_NAME } from "../shared";
+import { EQ_INTERVAL_MS, errorText, STAGE_NAME, stash } from "../shared";
 import type { AppState, ErrorSlot, StageEdit, StageId, StageValues } from "../types";
 
 const STAGE_METHOD: Record<StageId, string> = {
-  dc_block: "set_dc_block",
+  opus: "set_codec",
   pitch: "set_pitch",
   crossfeed: "set_crossfeed",
   harmonics: "set_harmonics",
   limiter: "set_limiter",
 };
 
+function stageKey(id: StageId): keyof ChainConfig {
+  return id === "opus" ? "codec" : id;
+}
+
 function readStage<K extends StageId>(chain: ChainConfig, id: K): StageValues[K] {
-  return ((chain as unknown as Record<string, unknown>)[id] ?? null) as StageValues[K];
+  return (chain[stageKey(id)] ?? null) as StageValues[K];
 }
 
 export const stagesMethods = {
   /**
    * What a config tells about the stages: a field the engine sent is a
-   * stage it has. The optional ones (DC block, crossfeed, harmonics) are
+   * stage it has. The optional ones (Codec, crossfeed, harmonics) are
    * left out while off, so their absence says nothing.
    */
   stageCapsFromConfig(config: EngineConfig): AppState["stageCaps"] | null {
     const cur = this.state.stageCaps;
     const next = { ...cur };
-    const chain = config.chain as unknown as Record<string, unknown>;
+    const chain = config.chain;
     for (const id of Object.keys(STAGE_METHOD) as StageId[]) {
-      if (chain[id] !== undefined && chain[id] !== null) next[id] = true;
+      if (chain[stageKey(id)] != null) next[id] = true;
     }
     // Pitch and the limiter are always in a config from an engine that has
     // them; without the field the engine predates the stage.
@@ -103,7 +109,7 @@ export const stagesMethods = {
         this.set({ stageCaps: { ...this.state.stageCaps, [id]: false } });
         this.setStageError(id, `This engine version has no ${STAGE_NAME[id].toLowerCase()}. Update the engine to use it.`);
       } else {
-        this.setStageError(id, errorText(e));
+        this.setStageError(id, id === "harmonics" ? modelNotice(errorText(e)) : errorText(e));
       }
       if (this.stageBusy(id)) return;
       this.setStageDraft(id, undefined);
@@ -162,8 +168,8 @@ export const stagesMethods = {
   /** Turn a stage on or off, keeping its settings for the next time it is on. */
   setStageEnabled(id: StageId, on: boolean) {
     switch (id) {
-      case "dc_block":
-        this.editStage("dc_block", (c) => ({ enabled: on, cutoff_hz: c?.cutoff_hz ?? 5 }));
+      case "opus":
+        this.editStage("opus", (c) => ({ kbps: CODECS.opus.def, ...c, enabled: on }));
         break;
       case "pitch":
         this.setPitchPageEnabled(on);
@@ -174,13 +180,13 @@ export const stagesMethods = {
       case "harmonics":
         this.editStage("harmonics", (c) => ({ ...(c ?? defaultHarmonics()), enabled: on }));
         break;
-      case "limiter":
-        if (this.state.stageCaps.limiter === false) return;
-        // The output limiter always runs: it can only be turned on (an
-        // older config's `off`).
-        if (!on) return;
-        this.editStage("limiter", (c) => (c && c.mode === "off" ? { ...c, mode: "limit" } : c));
+      case "limiter": {
+        const mode = this.stage("limiter")?.mode;
+        if (!mode || this.state.stageCaps.limiter === false || on === (mode !== "off")) return;
+        if (!on) stash("limiter-mode", mode);
+        this.setLimiterMode(on ? (stash("limiter-mode") === "limit" ? "limit" : "auto_headroom") : "off");
         break;
+      }
     }
   },
 
@@ -191,7 +197,7 @@ export const stagesMethods = {
    */
   setPitchPageEnabled(on: boolean) {
     if (!this.state.config) return;
-    if (this.stage("pitch")?.enabled !== on) this.editStage("pitch", (c) => ({ ...(c ?? { cents: 0, quality: "high" as const }), enabled: on }));
+    if (this.stage("pitch")?.enabled !== on) this.editStage("pitch", (c) => ({ ...(c ?? { cents: 0, quality: "high" as const, preserve_formants: false }), enabled: on }));
     if (this.varispeed().enabled !== on) this.editVarispeed({ enabled: on });
   },
 
@@ -210,10 +216,23 @@ export const stagesMethods = {
     this.set({ clipNoLimiter: false });
   },
 
-  /** The limiter's mode, from its view (it never turns off). */
   setLimiterMode(mode: ChainConfig["limiter"]["mode"]) {
-    if (mode === "off") return;
     this.editStage("limiter", (c) => (c ? { ...c, mode } : c));
+  },
+
+  /**
+   * Start (or restart) a tuning scan of what plays. Its progress and result
+   * arrive in `status.tuning`; nothing is applied. Resolves to the
+   * engine's message when the call fails.
+   */
+  async detectTuning(): Promise<string | null> {
+    try {
+      await this.call<number>("detect_tuning");
+    } catch (e) {
+      return errorText(e);
+    }
+    await this.refreshStatusNow();
+    return null;
   },
 
   /** Clear an inline error (the person dismissed it). */

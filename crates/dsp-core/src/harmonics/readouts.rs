@@ -13,8 +13,6 @@ use crate::level::loudness::STAGE_LOUDNESS_RATE;
 use audivane_protocol::HarmonicsLayer;
 use audivane_protocol::ipc::{HarmonicsBiasLimit, HarmonicsCleanRate, HarmonicsReadout};
 
-// ---------------------------------------------------------------- readouts
-
 /// Input levels of the readout points, dBFS: full scale and typical music.
 pub const READOUT_LEVELS_DBFS: [f64; 2] = [0.0, -18.0];
 /// Test tones of the readout points, Hz: mid band, and low bass (where flux
@@ -501,6 +499,8 @@ fn readout_tones(
         None => Vec::new(),
     };
     Ok(HarmonicsReadout {
+        small_signal_failure: None,
+        level_failure: None,
         solver_rate_hz: None,
         rate_hz: output_rate,
         level_vs_off_db: 0.0,
@@ -542,6 +542,9 @@ fn readout_tones(
             .flatten(),
         amp_protection_db: None,
         amp_clip_db: None,
+        clip_probe: None,
+        custom_circuits: Vec::new(),
+        stale: false,
     })
 }
 

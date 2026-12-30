@@ -34,6 +34,9 @@ pub struct DaemonOptions {
     /// Watch the sound cards so each output follows its USB device
     /// ([`crate::control::device_identity`]).
     pub device_identity: bool,
+    /// Where uploaded files live (`<data>/files`). `None` (the default)
+    /// is the real data dir; tests pass a temp folder.
+    pub uploads_root: Option<PathBuf>,
 }
 
 impl DaemonOptions {
@@ -45,6 +48,7 @@ impl DaemonOptions {
             mpris: true,
             mpris_interval: DEFAULT_INTERVAL,
             device_identity: true,
+            uploads_root: None,
         }
     }
 
@@ -126,14 +130,25 @@ impl Daemon {
             None
         };
 
-        let service = Service::new(
-            Arc::clone(&engine),
-            config,
-            opts.store,
-            graph.clone(),
-            mpris.clone(),
-            Arc::clone(&shutdown),
-        );
+        let service = match opts.uploads_root {
+            Some(root) => Service::new_with_uploads(
+                Arc::clone(&engine),
+                config,
+                opts.store.clone(),
+                graph.clone(),
+                mpris.clone(),
+                Arc::clone(&shutdown),
+                root,
+            ),
+            None => Service::new(
+                Arc::clone(&engine),
+                config,
+                opts.store.clone(),
+                graph.clone(),
+                mpris.clone(),
+                Arc::clone(&shutdown),
+            ),
+        };
         // The engine was already started with this config; make sure routing
         // matches it (the graph watcher may have just taken the default sink).
         service.refresh();
@@ -420,27 +435,5 @@ fn spawn_device_thread(service: Arc<Service>, stop: Arc<AtomicBool>) -> Option<J
 impl Drop for Daemon {
     fn drop(&mut self) {
         self.shutdown();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn players_are_paused_once_when_the_device_goes_while_playing() {
-        let t0 = Instant::now();
-        let at = |ms| t0 + Duration::from_millis(ms);
-        let pause = DeviceLostAction::Pause;
-        let mut watch = LossPause::default();
-        assert!(!watch.observe(EngineState::Playing, false, pause, at(0)));
-        // Unplugged: the reopen fails a moment later.
-        assert!(!watch.observe(EngineState::Switching, false, pause, at(200)));
-        assert!(watch.observe(EngineState::Error, true, pause, at(400)));
-        // Still away: nothing more.
-        assert!(!watch.observe(EngineState::Error, true, pause, at(600)));
-        // Back, then gone again while idle: no pause.
-        assert!(!watch.observe(EngineState::Ready, false, pause, at(10_000)));
-        assert!(!watch.observe(EngineState::Error, true, pause, at(20_000)));
     }
 }

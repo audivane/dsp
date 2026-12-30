@@ -13,6 +13,32 @@
 pub use audivane_io_core::identity::{CardFacts, Pin, card_token};
 use audivane_protocol::ipc::DeviceIdentity;
 
+/// One active render endpoint as the control plane binds outputs to it
+/// (Windows): its exact id, its friendly name, and whether it is one of
+/// Audivane's own virtual inputs (never a destination).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderEndpoint {
+    pub id: String,
+    pub name: String,
+    pub ours: bool,
+}
+
+/// Every active render endpoint, ours included, from one enumeration.
+/// `None` where there are none to enumerate (not Windows) or the
+/// enumeration failed. Control threads only, never the audio thread.
+#[cfg(not(windows))]
+pub fn render_endpoints() -> Option<Vec<RenderEndpoint>> {
+    None
+}
+
+/// Whether a follower's device is there to open now. On Windows only the
+/// exact active endpoint id counts (a follower never opens another
+/// endpoint by its friendly name) and never one of our own inputs.
+#[cfg(target_os = "linux")]
+pub fn follower_present(device: &str) -> bool {
+    device_present(device)
+}
+
 #[cfg(target_os = "linux")]
 pub use audivane_io_alsa::device_present;
 #[cfg(target_os = "linux")]
@@ -170,8 +196,69 @@ pub fn set_hardware_volume(
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(target_os = "wasi")))]
 pub use none::*;
+
+#[cfg(target_os = "wasi")]
+pub use wasi::*;
+
+#[cfg(target_os = "wasi")]
+mod wasi {
+    pub use super::none::{
+        Roots, follower_present, hardware_volume, mixer_card, playback_switch, scan_cards,
+        set_hardware_volume, set_pins,
+    };
+    use audivane_protocol::ipc::DeviceInfo;
+
+    #[derive(serde::Deserialize)]
+    struct HostDevice {
+        id: String,
+        label: String,
+        #[serde(default)]
+        default: bool,
+    }
+
+    fn host_devices() -> Vec<HostDevice> {
+        let Some(text) = audivane_platform::host::devices_json() else {
+            return Vec::new();
+        };
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    /// The browser audio outputs the host enumerated (`devices_json`):
+    /// `{id,label,default}` becomes a `DeviceInfo` with the id as its name.
+    pub fn playback_devices() -> Vec<DeviceInfo> {
+        host_devices()
+            .into_iter()
+            .map(|d| DeviceInfo {
+                card: String::new(),
+                index: None,
+                name: d.label,
+                hdmi: false,
+                loopback: false,
+                active: d.default,
+                suffix: None,
+                identity: None,
+                channels: Vec::new(),
+                id: d.id,
+            })
+            .collect()
+    }
+
+    /// The host's default output, else the first one it lists.
+    pub fn default_device() -> Option<String> {
+        let devices = host_devices();
+        devices
+            .iter()
+            .find(|d| d.default)
+            .or_else(|| devices.first())
+            .map(|d| d.id.clone())
+    }
+
+    pub fn device_present(device: &str) -> bool {
+        !device.is_empty() && host_devices().iter().any(|d| d.id == device)
+    }
+}
 
 #[cfg(not(target_os = "linux"))]
 mod none {
@@ -187,8 +274,13 @@ mod none {
 
     pub fn set_pins(_pins: impl IntoIterator<Item = (String, Pin)>) {}
 
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(target_os = "wasi")))]
     pub fn device_present(_device: &str) -> bool {
+        false
+    }
+
+    #[cfg(not(windows))]
+    pub fn follower_present(_device: &str) -> bool {
         false
     }
 
@@ -232,6 +324,34 @@ mod wasapi {
     /// name) is active now.
     pub fn device_present(device: &str) -> bool {
         audivane_io_wasapi::resolve_output(device).is_ok()
+    }
+
+    /// See [`super::RenderEndpoint`]: one enumeration, ours included.
+    pub fn render_endpoints() -> Option<Vec<super::RenderEndpoint>> {
+        match audivane_io_wasapi::list_endpoints() {
+            Ok(all) => Some(
+                all.into_iter()
+                    .map(|e| super::RenderEndpoint {
+                        ours: e.audivane.is_some(),
+                        id: e.id,
+                        name: e.name,
+                    })
+                    .collect(),
+            ),
+            Err(e) => {
+                log::warn!("cannot list the output endpoints: {e}");
+                None
+            }
+        }
+    }
+
+    /// The exact endpoint id (any case) is active and not one of ours.
+    pub fn follower_present(device: &str) -> bool {
+        let device = device.trim();
+        render_endpoints().is_some_and(|all| {
+            all.iter()
+                .any(|e| !e.ours && e.id.eq_ignore_ascii_case(device))
+        })
     }
 
     /// The active render endpoints, the default one marked active.

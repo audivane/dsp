@@ -195,8 +195,6 @@ pub(crate) fn run_pw_loop(
     shutdown(&state);
 }
 
-// ------------------------------------------------------ PipeWire loop phases
-
 /// Finish a session's teardown and do what it was for.
 fn complete_teardown(
     st_rc: &Rc<RefCell<PwLoopState>>,

@@ -1,7 +1,11 @@
 import { useState } from "react";
 import { NumberInput } from "../../components/NumberInput";
 import type { CrossfeedConfig } from "../../api/types";
-import { errorText, store } from "../../store/store";
+import { fileName } from "../../lib/chain";
+import { errorText } from "../../store/shared";
+import { canEditSpeaker } from "../../lib/speaker";
+import { store, useApp } from "../../store/store";
+import { LibrarySelect, OpenCompanion, useDesktopLibrary } from "./DesktopLibrary";
 
 export function BinauralEditor({ config, disabled, onApply }: {
   config: CrossfeedConfig;
@@ -9,9 +13,17 @@ export function BinauralEditor({ config, disabled, onApply }: {
   onApply: (path: string, azimuth: number, elevation: number) => void;
 }) {
   const st = store();
+  const desktop = useApp((s) => canEditSpeaker(s.transport));
+  const speaker = useApp((s) => s.config?.chain.speaker?.enabled);
+  const conflict = speaker && config.enabled;
   const azimuth = config.speaker_azimuth_deg ?? 30;
   const elevation = config.speaker_elevation_deg ?? 0;
-  const [path, setPath] = useState(config.binaural_path ?? "");
+  const library = useDesktopLibrary();
+  const responses = library ? [...library.brir, ...library.hrtf] : [];
+  const [file, setFile] = useState(config.binaural_path ?? "");
+  const [selection, setSelection] = useState("");
+  const removed = !!selection && !responses.includes(selection);
+  const path = removed ? "" : selection || file;
   const [az, setAz] = useState(String(azimuth));
   const [el, setEl] = useState(String(elevation));
   const [picking, setPicking] = useState(false);
@@ -26,7 +38,8 @@ export function BinauralEditor({ config, disabled, onApply }: {
     try {
       const chosen = await st.transport.pickBinauralResponse();
       if (chosen) {
-        setPath(chosen);
+        setSelection("");
+        setFile(chosen);
         st.setStageError("crossfeed", null);
       }
     } catch (err) {
@@ -37,17 +50,26 @@ export function BinauralEditor({ config, disabled, onApply }: {
   }
 
   return (
-    <form aria-label="Binaural response" onSubmit={(event) => {
+    <form className="binaural-editor" aria-label="Binaural response" onSubmit={(event) => {
       event.preventDefault();
-      if (path && valid && !unchanged && !disabled && !picking) onApply(path, a, e);
+      if (path && valid && !unchanged && !disabled && !conflict && !picking) onApply(path, a, e);
     }}>
       <div className="row">
         <span className="k">Response file</span>
-        <button type="button" className="btn small" disabled={disabled || picking} onClick={() => void choose()}>
+        {responses.length > 0 && (
+          <LibrarySelect label="Binaural library" paths={responses} value={path} disabled={disabled || picking}
+            onChange={(chosen) => {
+              setSelection(chosen);
+              st.setStageError("crossfeed", null);
+            }} />
+        )}
+        <button type="button" className="btn" disabled={disabled || picking} onClick={() => void choose()}>
           {path ? "Change file…" : "Choose file…"}
         </button>
-        {path && <span className="hint" title={path}>{path.split(/[\\/]/).pop()}</span>}
+        {path && !responses.includes(path) && <span className="hint" title={path}>{fileName(path)}</span>}
+        {library?.roomcal && <OpenCompanion app="roomcal" label="Open Roomcal" />}
       </div>
+      {removed && <div className="notice warn" role="alert">That response is no longer in the library. Choose another file.</div>}
       {!wav && (
         <div className="row">
           <span className="k">Speaker angles</span>
@@ -64,10 +86,16 @@ export function BinauralEditor({ config, disabled, onApply }: {
         </div>
       )}
       <div className="row">
-        <button type="submit" className="btn small" disabled={disabled || picking || !path || !valid || unchanged}>Apply binaural</button>
-        {!path && <span className="hint">SOFA or a HeSuVi/Impulcifer WAV.</span>}
+        <button type="submit" className="btn" disabled={disabled || conflict || picking || !path || !valid || unchanged}>Apply binaural</button>
+        {!path && <span className="hint">SOFA, four-channel WAV (LL, LR, RL, RR), HeSuVi or Impulcifer.</span>}
         {wav && <span className="hint">WAV responses use the recorded front speaker pair.</span>}
       </div>
+      {desktop && (
+        <div className="row">
+          <button type="button" className="link-btn" onClick={() => st.setView("speaker")}>Virtual speaker</button>
+          <span className="hint">{speaker ? "Turn off the virtual speaker before enabling binaural playback." : "Binaural playback and the virtual speaker cannot run together."}</span>
+        </div>
+      )}
     </form>
   );
 }

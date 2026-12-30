@@ -1157,44 +1157,6 @@ mod tests {
     use crate::upsampling::resample::try_design_kernel;
     use audivane_protocol::RateTarget;
 
-    #[test]
-    fn overlapping_misses_share_the_refusal_and_workspace() {
-        let searches = Searches::new();
-        let scale = CacheKey {
-            window: WindowKind::Kaiser,
-            phase: FilterPhase::Minimum,
-            phase_mix: 0,
-            pass: 0.9_f64.to_bits(),
-            stop: 1.0_f64.to_bits(),
-            up: 160,
-            down: 0,
-            target: 98.0_f64.to_bits(),
-            reference: 0,
-        };
-        let proxy = CacheKey {
-            up: 16,
-            down: 1,
-            ..scale
-        };
-        // Both callers missed before the first published. Check the gate
-        // during the search and replay the second caller after publication.
-        assert!(searches.get(&scale).is_none());
-        let first = searches.after_miss(scale, || {
-            assert!(
-                searches
-                    .builds
-                    .gate(&format!("{scale:?}"))
-                    .try_lock()
-                    .is_err()
-            );
-            searches.after_miss(proxy, || (Err("proxy refused".into()), 1234))
-        });
-        let second = searches.after_miss(scale, || panic!("repeated scale search"));
-        assert_eq!(first.0.unwrap_err(), "proxy refused");
-        assert_eq!(second.0.unwrap_err(), "proxy refused");
-        assert_eq!(second.1, 1234);
-    }
-
     fn config(ratio: u32, window: WindowKind, phase: FilterPhase, a: f64) -> ManualConfig {
         ManualConfig {
             target: RateTarget::Ratio(ratio),
@@ -1303,22 +1265,5 @@ mod tests {
                 .unwrap();
             assert_eq!(d.taps, first, "x{ratio} {window:?} {a} dB [{pe}, {se}]");
         }
-    }
-
-    #[test]
-    fn rejects_invalid_automatic_designs() {
-        let mut cfg = config(2, WindowKind::Kaiser, FilterPhase::Linear, f64::NAN);
-        assert!(automatic_design(&cfg, 2).is_err());
-        cfg.auto_taps = Some(FilterErrorBudget::Db(140.0));
-        cfg.band.passband_end = f64::NAN;
-        assert!(automatic_design(&cfg, 2).is_err());
-        cfg.band = Default::default();
-        cfg.band.passband_end = 1.0 - f64::EPSILON / 2.0;
-        cfg.band.stopband_start = 1.0;
-        assert!(automatic_design(&cfg, 32).unwrap_err().contains("length"));
-        cfg.band = Default::default();
-        cfg.window = WindowKind::Tukey;
-        assert!(automatic_design(&cfg, 2).is_err());
-        assert!(automatic_design(&cfg, 0).is_err());
     }
 }

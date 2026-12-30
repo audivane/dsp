@@ -7,8 +7,6 @@ use super::snapshot::{
 use super::*;
 
 impl Graph {
-    // -------------------------------------------------------- default sink
-
     /// Write one `default` key from a raw JSON value (`None` deletes it) and
     /// keep the tracked facts in step without waiting for the echo.
     fn write_raw_default(&mut self, key: &str, raw: Option<String>) {

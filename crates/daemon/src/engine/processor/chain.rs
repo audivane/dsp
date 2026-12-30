@@ -93,6 +93,26 @@ pub(crate) struct SerialHandover<'a> {
 }
 
 impl ActiveChain {
+    pub(super) fn stage_faulted(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        match self {
+            Self::Single(chain) if chain.speaker_fault().is_some() => return true,
+            Self::Ab(pair) if pair.speaker_fault().is_some() => return true,
+            _ => {}
+        }
+        match self {
+            Self::Single(chain) => chain.codec_fault(),
+            Self::Ab(pair) => pair.codec_fault(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn expert_active(&self) -> bool {
+        matches!(self, Self::Single(c) if c.harmonics_uses_solver()
+            && c.harmonics_tap_config().harmonics.as_ref()
+                .is_some_and(crate::control::config::expert::active))
+    }
+
     /// The chain's circuit clip and fallback totals since its build
     /// (`None`: no circuit). Real-time safe.
     pub(crate) fn circuit_totals(
@@ -342,6 +362,14 @@ impl ActiveChain {
         }
     }
 
+    pub(crate) fn pre_mute_out_frames(&self) -> usize {
+        match self {
+            Self::Bypass => 0,
+            Self::Single(c) | Self::Resample(c) => c.pre_mute_out_frames(),
+            Self::Ab(ab) => ab.pre_mute_out_frames(),
+        }
+    }
+
     /// Read and learn the output's virtual DAC headroom `store` from the
     /// next block on ([`audivane_dsp_core::output::dac_headroom`]): the output
     /// attaches it to every chain it plays, so a swap keeps the need
@@ -351,45 +379,6 @@ impl ActiveChain {
             Self::Bypass => {}
             Self::Single(c) | Self::Resample(c) => c.attach_headroom(store),
             Self::Ab(ab) => ab.attach_headroom(store),
-        }
-    }
-
-    /// Carry DC-blocker filter history over from `from` when cutoff, sample
-    /// rate, and channel count match (single chain or matching A/B sides), so
-    /// an EQ-only edit does not restart the filter from zero.
-    pub(crate) fn inherit_dc_block_state(&mut self, from: &ActiveChain) {
-        match (self, from) {
-            (Self::Single(dst), Self::Single(src)) => {
-                if let (Some(d), Some(s)) = (dst.dc_block_mut(), src.dc_block()) {
-                    d.inherit_state(s);
-                }
-            }
-            (Self::Ab(dst), Self::Ab(src)) => {
-                if let (Some(d), Some(s)) = (dst.dc_block_a_mut(), src.dc_block_a()) {
-                    d.inherit_state(s);
-                }
-                if let (Some(d), Some(s)) = (dst.dc_block_b_mut(), src.dc_block_b()) {
-                    d.inherit_state(s);
-                }
-            }
-            (Self::Ab(dst), Self::Single(src)) => {
-                if let Some(s) = src.dc_block() {
-                    if let Some(d) = dst.dc_block_a_mut() {
-                        d.inherit_state(s);
-                    }
-                    if let Some(d) = dst.dc_block_b_mut() {
-                        d.inherit_state(s);
-                    }
-                }
-            }
-            (Self::Single(dst), Self::Ab(src)) => {
-                // Disabling A/B builds the single chain from chain A, so always
-                // carry outgoing side A's state regardless of which side was audible.
-                if let (Some(d), Some(s)) = (dst.dc_block_mut(), src.dc_block_a()) {
-                    d.inherit_state(s);
-                }
-            }
-            _ => {}
         }
     }
 
@@ -818,6 +807,13 @@ impl ActiveChain {
         mut tap: Option<&mut [f32]>,
         mut live: Option<(&mut HarmonicsLiveRt, u32)>,
     ) -> ClipStats {
+        // All audible, warm-up and swap paths pass through here. Arm the
+        // actual chain even while it has no audible hold token.
+        if self.expert_active()
+            && let Self::Single(c) = self
+        {
+            c.require_custom_worker();
+        }
         let in_frames = input.frames(channels);
         #[cfg(test)]
         crate::engine::processor::tests::pp_swap::RENDERED_FRAMES

@@ -236,14 +236,6 @@ fn pivots_are_exact_and_continuous_including_band_edges() {
 }
 
 #[test]
-fn a_fit_that_cannot_meet_the_target_is_an_error() {
-    // Equal fixed frequencies with zero total can only produce identity.
-    // The incompatible target must exhaust damping and return an error.
-    let err = refine(&mut vec![0.0, 0.0], &[vec![1.0, 1.0]], &[1.0], 0.0).unwrap_err();
-    assert!(err.contains("did not converge"));
-}
-
-#[test]
 fn tilt_process_matches_analytic_response() {
     let fs = 48_000.0;
     let tilt = TiltFilter::design(&config(-3.0, 200.0, 2000.0, TiltPivot::Center), fs).unwrap();

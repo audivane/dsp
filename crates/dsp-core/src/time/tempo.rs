@@ -1,6 +1,6 @@
 //! Tempo: the key-locked speed stage (route B). It plays the source at speed
 //! `s` and keeps the pitch, by running the
-//! vendored Signalsmith Stretch (the pitch stage's library) as a
+//! Rust Signalsmith Stretch port (the pitch stage's engine) as a
 //! time-stretch: every call consumes about `s · n` source frames for the
 //! `n` frames it writes, with no transposition.
 //!
@@ -212,8 +212,8 @@ pub struct TempoStretch {
     quiet: [i64; 2],
 }
 
-// SAFETY: `SignalsmithStretch<double>` has no thread-local or global mutable
-// state; the stage owns the heap-allocated C++ object exclusively.
+// SAFETY: `SignalsmithStretch` has no thread-local or global mutable state;
+// the stage owns the heap-allocated Rust object exclusively.
 unsafe impl Send for TempoStretch {}
 
 impl Drop for TempoStretch {

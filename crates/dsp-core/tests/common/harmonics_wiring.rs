@@ -1,4 +1,8 @@
-#![allow(dead_code, unused_imports)]
+#![allow(
+    dead_code,
+    unused_imports,
+    reason = "shared test wiring; each test binary uses part of it"
+)]
 
 use audivane_dsp_core::harmonics::HarmonicsAnalysisConfig;
 use audivane_protocol::*;
@@ -75,7 +79,9 @@ pub fn native(model: CircuitModel, solver_rate: CircuitSolverRate) -> HarmonicsC
         solver_rate,
         input_network: None,
     };
-    load.level = circuit.output_level();
+    load.level = circuit
+        .output_level()
+        .expect("a stock circuit fixes its output level");
     if load.level == HarmonicsJackLevel::Speaker {
         load.impedance = LoadRef::Archetype {
             id: output_stage::DEFAULT_LOAD.into(),

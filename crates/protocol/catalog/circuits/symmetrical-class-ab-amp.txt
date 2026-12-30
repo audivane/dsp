@@ -1,0 +1,51 @@
+* Symmetrical dual-differential Class AB power amplifier with parallel output stage. Generic device parameters.
+.in in 47k 1.0
+.out out speaker 22
+Vpos pos 0 dc 35
+Vneg neg 0 dc -35
+Cin in b1a 2.2u
+Rin b1a 0 22k
+Rstop b1a b1 1k
+Ip pos tailp dc 2m
+In tailn neg dc 2m
+Q1 cp1 b1 ep1 small_p
+Q2 cp2 b2 ep2 small_p
+Rep1 tailp ep1 100
+Rep2 tailp ep2 100
+Rcp1 cp1 neg 1k
+Rcp2 cp2 neg 1k
+Q3 cn1 b1 en1 small_n
+Q4 cn2 b2 en2 small_n
+Ren1 en1 tailn 100
+Ren2 en2 tailn 100
+Rcn1 pos cn1 1k
+Rcn2 pos cn2 1k
+Rfb out b2 22k
+Rfg b2 fb 1k
+Cfb fb 0 100u
+Q5 bn cp1 evasn driver_n
+Revasn evasn neg 100
+Cdomn bn cp1 100p
+Q6 bp cn1 evasp driver_p
+Revasp pos evasp 100
+Cdomp bp cn1 100p
+Q7 bp vb bn small_n
+Rvbe1 bp vb 2.2k
+Rvbe2 vb bn 1k
+Rdrv1 bp b8 100
+Rdrv2 bn b9 100
+Q8 pos b8 e8 driver_n
+Q9 neg b9 e9 driver_p
+Rbe8 e8 out 220
+Rbe9 e9 out 220
+Q10 pos e8 e10 power_n
+Q11 pos e8 e11 power_n
+Q12 neg e9 e12 power_p
+Q13 neg e9 e13 power_p
+Re10 e10 out 0.22
+Re11 e11 out 0.22
+Re12 e12 out 0.22
+Re13 e13 out 0.22
+Rz out z 10
+Cz z 0 100n
+.end

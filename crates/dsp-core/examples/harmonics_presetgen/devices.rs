@@ -1,7 +1,5 @@
 use super::projection::dct;
 
-// --------------------------------------------------------------- device models
-
 /// Koren triode parameters for a tube archetype.
 #[derive(Clone, Copy)]
 pub(super) struct Triode {
@@ -197,7 +195,7 @@ where
 
 /// EKV FET model (`i = K [F(v_gs - V_t) - F(v_gd - V_t)] (1 + lambda |v_ds|)`),
 /// smooth across square-law saturation, triode and subthreshold (Enz,
-/// Krummenacher and Vittoz, 1995), matching `examples/harm_circuit_mosfet`.
+/// Krummenacher and Vittoz, 1995).
 #[derive(Clone, Copy)]
 pub(super) struct EkvFet {
     pub(super) k: f64,

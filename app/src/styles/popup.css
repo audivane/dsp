@@ -1,4 +1,3 @@
-/* ---------- tray popup and on-screen display (their own small windows) ---------- */
 html[data-window="popup"], html[data-window="osd"] { overflow: hidden; }
 html[data-window="popup"] body, html[data-window="osd"] body { background: var(--panel); }
 .popup {

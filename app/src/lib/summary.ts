@@ -62,10 +62,10 @@ function rateSummary(t: RateTarget, running: RunningUpsampling | null): string {
 export function upsamplingSummary(u: UpsamplerConfig, running: RunningUpsampling | null = null): string {
   if (u.target === "off") return "Off";
   const rate = rateSummary(u.target, running);
-  if (isRecommendedUpsampler(u)) return `${RECOMMENDED_LABEL} · ${rate}`;
-  if (u.preset === RECOMMENDED_PRESET || (u.preset === null && u.design === null)) return `${RECOMMENDED_LABEL} · ${rate}`;
-  if (u.preset) return `${presetSummary(u.preset as FilterPreset)} · ${rate}`;
-  return `Custom ${designSummary(u.design!)} · ${rate}`;
+  if (isRecommendedUpsampler(u)) return `${RECOMMENDED_LABEL} / ${rate}`;
+  if (u.preset === RECOMMENDED_PRESET || (u.preset === null && u.design === null)) return `${RECOMMENDED_LABEL} / ${rate}`;
+  if (u.preset) return `${presetSummary(u.preset as FilterPreset)} / ${rate}`;
+  return `Custom ${designSummary(u.design!)} / ${rate}`;
 }
 
 /**
@@ -107,7 +107,7 @@ export const DITHER_TEXT: Record<string, string> = {
 
 export function outputSummary(cfg: EngineConfig, negotiated: string | null | undefined): string {
   const fmt = fmtSampleFormat(negotiated ?? cfg.formats[0]);
-  return `${fmt} · ${DITHER_TEXT[cfg.chain.output.dither] ?? cfg.chain.output.dither}`;
+  return `${fmt} / ${DITHER_TEXT[cfg.chain.output.dither] ?? cfg.chain.output.dither}`;
 }
 
 /** Taps of one IR (a matrix: its longest entry), if known. */
@@ -138,7 +138,7 @@ export function convSummary(cfg: EngineConfig, info: Record<string, IrInfo | nul
   const list = convList(cfg.chain);
   if (list.length === 0) return "No filters";
   const on = list.filter((c) => c.enabled).length;
-  if (on === 0) return `Off · ${list.length} ${list.length === 1 ? "filter" : "filters"}`;
+  if (on === 0) return `Off / ${list.length} ${list.length === 1 ? "filter" : "filters"}`;
   const t = combinedTaps(list, info);
-  return `${on} of ${list.length} ${list.length === 1 ? "filter" : "filters"}${t ? ` · ${fmtTaps(t)} taps` : ""}`;
+  return `${on} of ${list.length} ${list.length === 1 ? "filter" : "filters"}${t ? ` / ${fmtTaps(t)} taps` : ""}`;
 }

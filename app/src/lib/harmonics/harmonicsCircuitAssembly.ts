@@ -7,7 +7,9 @@ import systemData from "../../../../crates/protocol/catalog/harmonics_systems.js
 import topologyData from "../../../../crates/protocol/catalog/harmonics_circuit_topology.json";
 import tubePoints from "../../../../crates/protocol/catalog/harmonics_tube_points.json";
 
-export type CircuitFamily = CircuitModel["kind"];
+/** The stock circuits the assembly editor builds. Custom circuits get their rows from their parts (a later step). */
+export type CircuitFamily = Exclude<CircuitModel["kind"], "custom">;
+export type StockCircuitModel = Extract<CircuitModel, { kind: CircuitFamily }>;
 
 export type CircuitField = {
   id: string;
@@ -26,7 +28,7 @@ export type PartDefinition = {
   fieldDefinitions: readonly CircuitField[];
 };
 
-export type CircuitWire = { from: string; to: string; kind: "signal" | "supply" };
+type CircuitWire = { from: string; to: string; kind: "signal" | "supply" };
 
 export type CircuitAssembly = {
   family: CircuitFamily;
@@ -64,6 +66,8 @@ const gridBias = number("bias_v", "Grid bias", "V", -300, -0.1);
 const tubeDrive = number("drive_v", "Drive", "V peak", 1, 300);
 const gridCurrent = toggle("grid_current", "Grid current");
 const mains = number("mains_hz", "Mains frequency", "Hz", 40, 70, true);
+const independentRails = (component: PartDefinition) => part(component.id, component.label,
+  ...component.fieldDefinitions, { ...toggle("dual_mono", "Independent rails (dual mono)"), optional: true });
 const tubeSupply = part("supply", "B+ supply",
   choice("kind", "Rectifier", { regulated: "Regulated", tube_rectifier: "Vacuum tube", silicon_rectifier: "Silicon" }),
   choice("filter", "Supply filter", { capacitor_input: "Capacitor input", choke_input: "Choke input" }), mains,
@@ -107,7 +111,7 @@ const ppTransformer = part("transformer", "Ungapped output transformer",
   number("primary_h", "Primary inductance", "H", 10, 200),
   number("leakage_mh", "Leakage inductance", "mH", 1, 50),
   number("winding_nf", "Winding capacitance", "nF", 0.05, 2),
-  number("saturation_vs", "Saturation flux", "V·s", 1, 15),
+  number("saturation_vs", "Saturation flux", "V s", 1, 15),
 );
 
 const definitions: Record<CircuitFamily, readonly PartDefinition[]> = {
@@ -132,11 +136,13 @@ const definitions: Record<CircuitFamily, readonly PartDefinition[]> = {
       number("primary_h", "Primary inductance", "H", 1, 500), number("gap_share", "Gap share", "", 0.05, 1),
       number("dc_flux", "DC flux", "", 0, 0.8), number("leakage_mh", "Leakage inductance", "mH", 0.1, 500),
       number("winding_nf", "Winding capacitance", "nF", 0.01, 20)),
-    tubeSupply,
+    independentRails(tubeSupply),
   ],
   pp_triode: [
     part("driver", "High-mu driver triode", tubeDrive),
-    part("phase_splitter", "Long-tailed phase splitter"),
+    part("phase_splitter", "Phase splitter", {
+      ...choice("phase_splitter", "Topology", { long_tail: "Long-tailed pair", cathodyne: "Cathodyne" }), optional: true,
+    }),
     part("coupling_left", "Left grid coupling network"),
     part("power_left", "Left power triode", number("bias_v", "Fixed grid bias", "V", -120, -20)),
     part("coupling_right", "Right grid coupling network"),
@@ -150,7 +156,7 @@ const definitions: Record<CircuitFamily, readonly PartDefinition[]> = {
     part("power_right", "Right power pentode"),
     ppTransformer,
     part("feedback", "Global feedback network"),
-    ...ppSupplyParts,
+    ...ppSupplyParts.map(component => component.id === "mains_transformer" ? independentRails(component) : component),
     part("screen_feed", "Screen feed resistor", number("screen_feed_ohm", "Screen feed resistance", "Ω", 100, 10000)),
   ],
   ss_feedback: [
@@ -159,6 +165,7 @@ const definitions: Record<CircuitFamily, readonly PartDefinition[]> = {
     part("input_bias", "Input bias resistor",
       number("input_bias_ohm", "Input bias resistance", "Ω", 1000, 100000)),
     part("differential", "Differential input pair",
+      choice("front_end", "Front end", { reference: "Reference (buffered mirror)", vintage: "Vintage (classic Lin)" }),
       number("input_emitter_ohm", "Emitter degeneration per transistor", "Ω", 10, 1000)),
     part("tail_source", "Tail current source",
       number("tail_ma", "Tail current", "mA", 1, 10)),
@@ -271,7 +278,7 @@ const referenceSystems: Record<CircuitFamily, string> = {
   line_stage: "tube_output_stage",
 };
 type CircuitDevice = Extract<HarmonicsDevice, { kind: "amplifier" }> & {
-  circuit: NonNullable<Extract<HarmonicsDevice, { kind: "amplifier" }>["circuit"]>;
+  circuit: NonNullable<Extract<HarmonicsDevice, { kind: "amplifier" }>["circuit"]> & { model: StockCircuitModel };
 };
 
 function catalogCircuit(system: string, family: CircuitFamily): CircuitDevice {
@@ -366,7 +373,7 @@ type SolverParts = {
     coupling: GridNetwork;
     power: TriodeStage & Pick<SeTriodeCircuit, "bias">;
     transformer: SeTransformer;
-    supply: CircuitSupply;
+    supply: CircuitSupply & Pick<SeTriodeCircuit, "dual_mono">;
   };
   pp_triode: {
     driver: Pick<PpTriodeCircuit, "drive_v">;
@@ -381,7 +388,7 @@ type SolverParts = {
   ss_feedback: {
     input_coupling: Pick<FeedbackAmpCircuit, "input_cap_uf">;
     input_bias: Pick<FeedbackAmpCircuit, "input_bias_ohm">;
-    differential: Pick<FeedbackAmpCircuit, "input_emitter_ohm">;
+    differential: Pick<FeedbackAmpCircuit, "front_end" | "input_emitter_ohm">;
     tail_source: Pick<FeedbackAmpCircuit, "tail_ma">;
     vas_source: Pick<FeedbackAmpCircuit, "vas_ma">;
     miller: Pick<FeedbackAmpCircuit, "miller_pf">;
@@ -414,23 +421,26 @@ type SolverParts = {
   };
 };
 
-function splitPpSupply(supply: Partial<PpSupply>): CircuitAssembly["parts"] {
+function splitPpSupply(supply: Partial<PpSupply>, dualMono?: boolean): CircuitAssembly["parts"] {
   return Object.fromEntries(ppSupplyParts.map(({ id, fields }) => [
-    id, Object.fromEntries(Object.entries(supply).filter(([field]) => fields.includes(field))),
+    id, {
+      ...Object.fromEntries(Object.entries(supply).filter(([field]) => fields.includes(field))),
+      ...(id === "mains_transformer" && dualMono !== undefined ? { dual_mono: dualMono } : {}),
+    },
   ]));
 }
 
 function assemblePpSupply(parts: CircuitAssembly["parts"]): PpSupply {
-  const { mains_transformer, rectifier, reservoir, choke, filter } = parts;
+  const { mains_transformer: { dual_mono: _dualMono, ...mains_transformer }, rectifier, reservoir, choke, filter } = parts;
   return { ...mains_transformer, ...rectifier, ...reservoir, ...choke, ...filter } as PpSupply;
 }
 
-function solverParts(model: CircuitModel): CircuitAssembly["parts"] {
+function solverParts(model: StockCircuitModel): CircuitAssembly["parts"] {
   switch (model.kind) {
     case "se_triode": return {
       driver: { ...model.driver, drive_v: model.drive_v }, driver_load: { ...model.driver_load },
       coupling: { ...model.grid }, power: { ...model.power, bias: model.bias },
-      transformer: { ...model.transformer }, supply: { ...model.supply },
+      transformer: { ...model.transformer }, supply: { ...model.supply, dual_mono: model.dual_mono ?? false },
       ...(model.cathode ? {
         driver_cathode: { driver_ohm: model.cathode.driver_ohm },
         driver_bypass: { driver_bypass_uf: model.cathode.driver_bypass_uf },
@@ -439,17 +449,18 @@ function solverParts(model: CircuitModel): CircuitAssembly["parts"] {
       } : {}),
     } satisfies SolverParts["se_triode"];
     case "pp_triode": return {
-      driver: { drive_v: model.drive_v }, phase_splitter: {}, coupling_left: {}, power_left: { bias_v: model.bias_v }, coupling_right: {},
+      driver: { drive_v: model.drive_v }, phase_splitter: { phase_splitter: model.phase_splitter ?? "long_tail" },
+      coupling_left: {}, power_left: { bias_v: model.bias_v }, coupling_right: {},
       power_right: { mismatch_db: model.mismatch_db }, transformer: { ...model.transformer }, ...splitPpSupply(model.supply),
     };
     case "pp_pentode": return {
       phase_splitter: {}, power_left: {}, power_right: {}, transformer: { ...model.transformer }, feedback: {},
-      ...splitPpSupply(model.supply), screen_feed: { screen_feed_ohm: model.screen_feed_ohm },
+      ...splitPpSupply(model.supply, model.dual_mono ?? false), screen_feed: { screen_feed_ohm: model.screen_feed_ohm },
     };
     case "ss_feedback": return {
       input_coupling: { input_cap_uf: model.input_cap_uf },
       input_bias: { input_bias_ohm: model.input_bias_ohm },
-      differential: { input_emitter_ohm: model.input_emitter_ohm },
+      differential: { front_end: model.front_end ?? "reference", input_emitter_ohm: model.input_emitter_ohm },
       tail_source: { tail_ma: model.tail_ma },
       vas: {},
       vas_source: { vas_ma: model.vas_ma },
@@ -484,12 +495,12 @@ function solverParts(model: CircuitModel): CircuitAssembly["parts"] {
   }
 }
 
-export function circuitPart(model: CircuitModel, id: string): Record<string, unknown> {
+export function circuitPart(model: StockCircuitModel, id: string): Record<string, unknown> {
   const parts = solverParts(model);
   return Object.hasOwn(parts, id) ? parts[id] : {};
 }
 
-export function splitCircuit(model: CircuitModel): CircuitAssembly {
+export function splitCircuit(model: StockCircuitModel): CircuitAssembly {
   const parts = solverParts(model);
   return { family: model.kind, parts, wires: circuitTopology(model.kind, parts).wires.map((wire) => ({ ...wire })),
     ...(model.kind === "line_stage" ? { lineLoad: model.load } : {}) };
@@ -506,7 +517,7 @@ function wireKey({ from, to, kind }: CircuitWire): string {
 }
 
 /** Compile only a complete, explicitly connected instance of a supported solver model. */
-export function assembleCircuit({ family, parts, wires, lineLoad = DEFAULT_CIRCUIT_LINE_LOAD }: CircuitAssembly): CircuitModel | undefined {
+export function assembleCircuit({ family, parts, wires, lineLoad = DEFAULT_CIRCUIT_LINE_LOAD }: CircuitAssembly): StockCircuitModel | undefined {
   if (!Object.hasOwn(topology, family)) return;
   const expected = circuitTopology(family, parts);
   if (Object.keys(parts).length !== expected.parts.length || expected.parts.some((part) => !validPart(parts[part.id], part))) return;
@@ -516,7 +527,7 @@ export function assembleCircuit({ family, parts, wires, lineLoad = DEFAULT_CIRCU
   // The topology definitions above establish the shape of each solver's parts.
   switch (family) {
     case "se_triode": {
-      const { driver, driver_load, coupling: grid, power, transformer, supply } = parts as SolverParts["se_triode"];
+      const { driver, driver_load, coupling: grid, power, transformer, supply: { dual_mono, ...supply } } = parts as SolverParts["se_triode"];
       const { drive_v, ...driverTube } = driver;
       const { bias, ...powerTube } = power;
       if (transformer.primary_ohm > transformer.plate_load_ohm / 2) return;
@@ -531,19 +542,21 @@ export function assembleCircuit({ family, parts, wires, lineLoad = DEFAULT_CIRCU
         ? { ...driver_cathode, ...driver_bypass, ...power_cathode, ...power_bypass } as NonNullable<SeTriodeCircuit["cathode"]>
         : undefined;
       return { kind: family, drive_v, driver: driverTube, driver_load: driverLoad, grid: { ...grid },
-        power: powerTube, bias, transformer: { ...transformer }, supply: { ...supply }, ...(cathode ? { cathode } : {}) };
+        power: powerTube, bias, transformer: { ...transformer }, supply, ...(dual_mono ? { dual_mono } : {}), ...(cathode ? { cathode } : {}) };
     }
     case "pp_triode": {
       const { driver, power_left, power_right, transformer } = parts as SolverParts["pp_triode"];
       const supply = assemblePpSupply(parts);
       if (ppSupplyProblem(supply)) return;
-      return { kind: family, ...driver, ...power_left, ...power_right, transformer, supply };
+      return { kind: family, ...driver, ...power_left, ...power_right, transformer, supply,
+        ...(parts.phase_splitter.phase_splitter === "cathodyne" ? { phase_splitter: "cathodyne" } : {}) };
     }
     case "pp_pentode": {
       const { transformer, screen_feed } = parts as SolverParts["pp_pentode"];
       const supply = assemblePpSupply(parts);
       if (ppSupplyProblem(supply)) return;
-      return { kind: family, transformer, supply, ...screen_feed };
+      return { kind: family, transformer, supply, ...screen_feed,
+        ...(parts.mains_transformer.dual_mono ? { dual_mono: true } : {}) };
     }
     case "ss_feedback": {
       const { input_coupling, input_bias, differential, tail_source, vas_source, miller, bias, drivers, emitter_resistors, feedback, zobel, output_coil, mains_transformer, rectifier, reservoir } = parts as SolverParts["ss_feedback"];

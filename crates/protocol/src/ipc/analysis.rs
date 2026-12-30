@@ -33,6 +33,74 @@ pub struct Spectrum {
     pub post: Vec<f32>,
     /// Graph (source) rate.
     pub rate: u32,
+    /// Synchronized output channels, omitted without a fresh stereo window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub stereo: Option<StereoAnalysis>,
+}
+
+/// DC-removed left and right signals from the latest 4096 post-tap frames
+/// at the base FFT analysis rate. Only aggregate values leave the analyser.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct StereoAnalysis {
+    /// Pearson correlation in [-1, 1], null if either channel is silent.
+    pub correlation: Option<f64>,
+    /// Side energy divided by mid plus side energy, null in silence.
+    pub side_fraction: Option<f64>,
+    /// 32 × 32 row-major intensities (0..255). Positive L+R points up,
+    /// positive R-L points right. Both axes use the same gain.
+    pub density: Vec<u8>,
+    /// Post tap continuity tag. Clear visual history when it changes.
+    pub epoch: u32,
+}
+
+/// Tonal source seconds a tuning scan needs for a result.
+pub const TUNING_TONAL_SECONDS: f64 = 8.0;
+/// Source seconds a tuning scan listens before it settles for what it has.
+pub const TUNING_WINDOW_SECONDS: f64 = 20.0;
+
+/// Where a tuning scan ([`Call::DetectTuning`]) stands.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum TuningState {
+    /// Collecting tonal frames (`seconds` of the 8 needed so far). A
+    /// reset, gap, rate change, measurement or about 2 s of silence
+    /// starts the collection again.
+    Listening,
+    /// Finished with an estimate: `cents` is set.
+    Found,
+    /// Finished without a usable estimate: too little tonal material in
+    /// 20 source seconds, weak or split evidence, or a tuning near ±50
+    /// cents (between two semitones, so the direction is ambiguous).
+    Unclear,
+    /// A finished result no longer describes what plays (a reset, gap,
+    /// rate change or measurement since, or 30 s passed), or a scan heard
+    /// nothing for 30 s. `cents` keeps the old estimate for display only.
+    Stale,
+}
+
+/// The latest tuning scan ([`Call::DetectTuning`]): how far the source's
+/// tuning sits from A = 440 Hz equal temperament, folded to ±50 cents
+/// (whole semitones are ambiguous).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct TuningStatus {
+    /// The scan's id, as [`Call::DetectTuning`] returned it.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub scan: u64,
+    pub state: TuningState,
+    /// Tonal source seconds collected (8 are needed).
+    pub seconds: f64,
+    /// Source seconds listened to since the collection last started (a
+    /// scan ends after 20).
+    pub source_seconds: f64,
+    /// 0..=1: how concentrated, unambiguous and steady the evidence is.
+    pub confidence: f64,
+    /// The estimate, cents from A = 440 Hz (A = 440 × 2^(cents / 1200)).
+    /// `None` while listening, when unclear, or withheld.
+    pub cents: Option<f64>,
 }
 
 /// The result of [`Call::ConvResponse`]: curves on a log grid (about 1/24
@@ -195,6 +263,12 @@ pub struct UpsamplerResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub plan: Option<crate::design::DesignPlan>,
+    /// The tunable cascade stage measured alone (`stage` of the call):
+    /// [`Self::source_rate`] and [`Self::output_rate`] are then that
+    /// stage's input and output rates, and [`Self::design`] the whole list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub stage: Option<u32>,
     /// Where the engine plays each `rate.allowed_rates` source rate (and
     /// [`Self::source_rate`]) with this design's target on the open device,
     /// as a fresh open decides it. The response is measured at the entry

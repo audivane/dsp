@@ -1,0 +1,31 @@
+{
+  "schema": "harmonics-wasm-v1",
+  "artifact": "harmonics-2-3598832c.wasm",
+  "commit": "3598832cd02d6a5d5dc4c437165572bd9ab179ea",
+  "dirty": false,
+  "abi": 2,
+  "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)\nbinary: rustc\ncommit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a\ncommit-date: 2026-11-09\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.0\nLLVM version: 23.1.5",
+  "target": "wasm32-unknown-unknown",
+  "rustflags": "--remap-path-prefix=<checkout>=/src/audivane-dsp --remap-path-prefix=<cargo-home>/registry=/cargo/registry --remap-path-prefix=<cargo-home>/git=/cargo/git --remap-path-prefix=<cargo-home>=/cargo --remap-path-prefix=<sysroot>=/toolchain",
+  "size": 4830232,
+  "sha256": "4fdd5f947690fe2f16d4b5fac9fb891f055655bb98523cfed50a3dc22ef3ec0d",
+  "systems": [
+    "set_amp",
+    "class_a_ss_amp"
+  ],
+  "rates": [
+    44100,
+    48000
+  ],
+  "block_size": 1024,
+  "latency_frames": {
+    "set_amp": {
+      "44100": 78,
+      "48000": 78
+    },
+    "class_a_ss_amp": {
+      "44100": 78,
+      "48000": 78
+    }
+  }
+}

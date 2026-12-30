@@ -138,7 +138,7 @@ export function ResizeHandle({
       aria-valuemax={max}
       aria-valuenow={currentForAria}
       tabIndex={0}
-      title={`Drag to resize ${axis === "x" ? "width" : "height"} · double-click to reset · Arrow keys adjust`}
+      title={`Drag to resize ${axis === "x" ? "width" : "height"} / double-click to reset / Arrow keys adjust`}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={finishDrag}

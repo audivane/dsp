@@ -46,12 +46,12 @@ const SECTION: Record<string, string> = {
 
 const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
-export function exactUnit(key: string): string {
+function exactUnit(key: string): string {
   return SUFFIX.find(([re]) => re.test(key))?.[1] ?? "";
 }
 
 /** A field's label: its section, then its name ("Positive clip: headroom", "H4 level"). */
-export function exactLabel(path: readonly Step[]): string {
+function exactLabel(path: readonly Step[]): string {
   const last = path[path.length - 1];
   const keys = path.filter((s): s is string => typeof s === "string");
   if (keys[0] === "levels_db" && typeof last === "number") return `H${last + 2} level`;

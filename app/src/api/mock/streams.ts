@@ -19,10 +19,10 @@ export const streamsMethods = {
       this.bad(`volume_db must be between ${VOLUME_MIN_DB} and ${VOLUME_MAX_DB} dB (got ${db})`);
     }
     const s = this.streams.find((x) => x.node === node);
-    if (!s) this.bad(`no stream with node id ${node} (see \`avdsp ctl streams\`)`);
+    if (!s) this.bad(`Stream ${node} is no longer available.`);
     if (s.sink === null) {
       this.conflict(
-        `stream ${node} (${s.app_name ?? s.binary ?? "unknown app"}) is not playing on an Audivane sink; only streams on Audivane DSP or Audivane Direct can be set here (move it with \`avdsp ctl route\`)`,
+        `stream ${node} (${s.app_name ?? s.binary ?? "unknown app"}) is playing on another output. Choose Audivane DSP or Audivane Direct in Routing.`,
       );
     }
     const cap = Math.min(this.config.volume.guard?.stream_max_db ?? 0, 0);

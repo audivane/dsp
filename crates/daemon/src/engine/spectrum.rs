@@ -28,6 +28,10 @@
 //! subscribes to [`audivane_protocol::ipc::Topic::Spectrum`]: the RT thread
 //! stops copying and the analyser drains its rings and reports nothing, as
 //! with fewer than one complete frame.
+//!
+//! The same thread runs the tuning scan ([`tuning`]) on a third ring, the
+//! source frames the DSP path consumes, gated by its own flag while a scan
+//! listens and independent of display subscriptions.
 
 mod bands;
 mod decimate;
@@ -35,6 +39,7 @@ mod grid;
 mod resolution;
 mod tap;
 mod tap_analyzer;
+mod tuning;
 mod worker;
 
 pub(crate) use bands::{LogBand, band_power, log_band, tonal_peaks};

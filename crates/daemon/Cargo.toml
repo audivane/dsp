@@ -8,12 +8,15 @@ authors.workspace = true
 publish.workspace = true
 
 [features]
+# Stem separation (including tract) is opt-in.
+default = []
+stems = ["dep:audivane-stems"]
 # Synthetic stalls and device unplugging for the Linux audio rig.
 pipewire-test-faults = ["audivane-io-pw/pipewire-test-faults"]
-# Exhaustive analyzer test matrices.
+# Long-running follower drift and lock tests.
 qualification = []
 # Builds `tests/graph_it.rs`, the live PipeWire default-sink test (still
-# `#[ignore]`d: it needs a running session, see tests/README.md).
+# `#[ignore]`d: it needs a running session, see tests/graph_it.rs).
 live-pipewire = []
 # The paced Class AB work-cap measurement: the `classab-measure` example
 # (`engine/processor/class_ab_adaptive_measure.rs`, docs/classab-research.md).
@@ -22,9 +25,10 @@ classab-research = ["audivane-io-alsa/classab-research", "audivane-io-pw/classab
 
 [dependencies]
 sha2 = "0.10"
-audivane-dsp-core.workspace = true
+audivane-dsp-core = { workspace = true, features = ["coupled-fit"] }
 audivane-dsp-brir.workspace = true
 audivane-protocol.workspace = true
+audivane-stems = { workspace = true, optional = true }
 audivane-io-core.workspace = true
 audivane-platform.workspace = true
 serde.workspace = true
@@ -38,23 +42,32 @@ env_logger.workspace = true
 rtrb = "0.4"
 
 [dev-dependencies]
+# Workspace DSP core render tests use synchronized worker hand-back.
 audivane-dsp-core = { workspace = true, features = ["test-worker-sync"] }
+audivane-stems = { workspace = true, features = ["fixtures"] }
 
 [[test]]
 name = "graph_it"
 required-features = ["live-pipewire"]
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # The Linux engine: ALSA output, PipeWire sinks and graph, D-Bus (MPRIS).
 [target.'cfg(target_os = "linux")'.dependencies]
 audivane-io-alsa.workspace = true
 audivane-io-pw.workspace = true
-libc = "0.2"
 pipewire = { version = "0.10", features = ["v1_0_0"] }
 zbus = "6"
 
 # Process lifecycle (console and end-of-session handlers) and machine facts;
 # audio sessions, routing and media sessions (`windows`, whose COM
 # `implement` macro names `windows-core`).
+# Browser wasm output: the AudioWorklet ring behind the shared io-win driver.
+[target.'cfg(target_os = "wasi")'.dependencies]
+audivane-io-web.workspace = true
+audivane-io-win.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 audivane-io-wasapi.workspace = true
 audivane-io-win.workspace = true
@@ -78,6 +91,7 @@ windows = { version = "0.62", features = [
 windows-core = "0.62"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_Console",

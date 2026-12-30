@@ -40,7 +40,9 @@ pub struct Sample {
     pub wanted: bool,
     /// Callback time over period time (1.0 = all of real time).
     pub load: f64,
-    /// Fresh stage wall time for this generation, when Auto was running.
+    /// Main circuit revision eligible for a timing hold, or zero.
+    pub custom_hold_token: u64,
+    /// Fresh stage wall time for this generation.
     pub stage_load: Option<StageLoad>,
     pub class_ab_cap: Option<super::class_ab::CapFeedback>,
     /// Cumulative underruns, across reopens.
@@ -88,6 +90,9 @@ pub struct Sample {
     pub substituted: bool,
     /// The source (graph) rate, Hz; 0 when unknown.
     pub source_rate: u32,
+    /// Current browser output lead mode (wasm only).
+    #[cfg(target_os = "wasi")]
+    pub lead: audivane_protocol::ipc::LeadMode,
 }
 
 impl Sample {
@@ -104,6 +109,7 @@ impl Default for Sample {
             switching: false,
             wanted: false,
             load: 0.0,
+            custom_hold_token: 0,
             stage_load: None,
             class_ab_cap: None,
             xrun_events: 0,
@@ -122,6 +128,8 @@ impl Default for Sample {
             varispeed: VarispeedRequest::default(),
             substituted: false,
             source_rate: 0,
+            #[cfg(target_os = "wasi")]
+            lead: audivane_protocol::ipc::LeadMode::Live,
         }
     }
 }

@@ -25,6 +25,16 @@ impl DaemonProcessor {
         self.meters.set_stage_overlap_delay(delay);
     }
 
+    /// The stem stage's delay on `sink` (it runs on the DSP sink only),
+    /// graph frames.
+    fn stems_delay(&self, sink: SinkChoice) -> usize {
+        if sink == SinkChoice::Dsp {
+            self.stems.delay_frames()
+        } else {
+            0
+        }
+    }
+
     /// The output path's DSP delay, output frames: the chain and the stage,
     /// and the multi-device alignment ahead of them (`0, 0` on Direct or
     /// bypass).
@@ -42,7 +52,8 @@ impl DaemonProcessor {
             };
             // The alignment delay (multi-device), source frames ahead of
             // the stage: at its speed, at the output rate.
-            let align = self.tee.delay_frames();
+            // The stem stage's delay is source delay ahead of the tee too.
+            let align = self.tee.delay_frames() + self.stems_delay(active_sink);
             let align = if align > 0 && self.mode(active_sink, self.running_ratio) == PlayMode::Full
             {
                 let s = if stage > 0 {
@@ -95,7 +106,7 @@ impl EngineAudioProcessor for DaemonProcessor {
         self.sync_volume_state(out_rate(self.active_rate, actual_ratio), is_streaming);
         self.flush_recycle_stash();
 
-        // Always drain lightweight control commands even when swaps are paused.
+        // Drain lightweight control commands before processing swaps.
         // A DSP toggle is decided with the swaps below (latest wins).
         let mut toggle = None;
         while let Ok(cmd) = self.cmd_rx.pop() {
@@ -151,17 +162,17 @@ impl EngineAudioProcessor for DaemonProcessor {
         // Varispeed stages (install, retire) before the chains.
         let full = self.mode(active_sink, actual_ratio) == PlayMode::Full;
         self.vs.poll_cmds(is_streaming, full);
+        // The stem stage: installs, edits, retirement.
+        self.stems.poll(is_streaming);
         // The tee: followers' rings, the alignment. Nothing streams (a
         // prime, a pause): the master's map restarts.
-        if self.multi_device_hooks() {
-            self.tee.set_measuring(!self.measure.idle());
-            self.tee.poll_cmds(self.active_rate);
-            self.vs.set_command_lead(self.tee.command_lead_frames());
-            self.vs.set_followed(self.tee.is_active());
-            // After the stretch the alignment delay holds this much of its
-            // output: a stop of the stretch lets it play out first.
-            self.vs.set_post_delay(self.tee.post_delay_frames());
-        }
+        self.tee.set_measuring(!self.measure.idle());
+        self.tee.poll_cmds(self.active_rate);
+        self.vs.set_command_lead(self.tee.command_lead_frames());
+        self.vs.set_followed(self.tee.is_active());
+        // After the stretch the alignment delay holds this much of its
+        // output: a stop of the stretch lets it play out first.
+        self.vs.set_post_delay(self.tee.post_delay_frames());
         if !is_streaming && self.tee.is_active() {
             self.tee.note_block(None, 0, (1.0, 1.0), false);
         }
@@ -170,21 +181,19 @@ impl EngineAudioProcessor for DaemonProcessor {
         // is paused, in passthrough, or running a different ratio.
         self.clear_unadvanceable_swap_phase(active_sink, actual_ratio, is_streaming);
 
-        if !self.swap_drain_paused.load(Ordering::Acquire) {
-            // Coalesce first, including requests whose replacement still
-            // waits off RT for calibration.
-            self.take_swaps();
-            let requested = self.requested_swap();
-            self.discard_superseded_swap(actual_ratio);
-            if self.recycle_capacity() >= 2
-                && self
-                    .held_swap
-                    .as_ref()
-                    .is_some_and(|s| requested > s.swap_seq)
-                && let Some(old) = self.held_swap.take()
-            {
-                self.push_recycle(old.chain);
-            }
+        // Coalesce first, including requests whose replacement still
+        // waits off RT for calibration.
+        self.take_swaps();
+        let requested = self.requested_swap();
+        self.discard_superseded_swap(actual_ratio);
+        if self.recycle_capacity() >= 2
+            && self
+                .held_swap
+                .as_ref()
+                .is_some_and(|s| requested > s.swap_seq)
+            && let Some(old) = self.held_swap.take()
+        {
+            self.push_recycle(old.chain);
         }
         if self.active_swap_seq != self.requested_swap() {
             self.active_chain.freeze_load();
@@ -202,8 +211,7 @@ impl EngineAudioProcessor for DaemonProcessor {
             self.complete_transition(true, actual_ratio);
         }
         self.plan_transition(toggle, active_sink, actual_ratio, is_streaming);
-        if !self.swap_drain_paused.load(Ordering::Acquire)
-            && !matches!(self.transition, Transition::FadingOut { .. })
+        if !matches!(self.transition, Transition::FadingOut { .. })
             && self.can_accept_swap()
             && !(is_streaming && self.active_chain.upstream_fading())
             && self
@@ -260,14 +268,21 @@ impl EngineAudioProcessor for DaemonProcessor {
             Some((_, n_src)) => &dsp_in[..(n_src * ch).min(dsp_in.len())],
             None => dsp_in,
         };
-        let hooks = self.multi_device_hooks();
+        // The tuning scan hears the source the DSP sink consumes, ahead of
+        // Stems and speed; anything else (another sink, a measurement)
+        // breaks its run.
+        if let Some(spectrum) = self.spectrum.as_mut() {
+            if active_sink == SinkChoice::Dsp && self.measure.idle() {
+                spectrum.push_source(dsp_in, graph_rate);
+            } else {
+                spectrum.break_source();
+            }
+        }
         // A measurement: arm or check it, and mute the other streams
         // before the tee (the followers hear the mute too), on either
         // branch (Keep pitch faults it here).
-        let measuring = hooks && !self.measure.idle();
-        if hooks {
-            self.tee.set_measuring(measuring);
-        }
+        let measuring = !self.measure.idle();
+        self.tee.set_measuring(measuring);
         let mut inject = false;
         let mut mute_buf = Vec::new();
         if measuring {
@@ -283,6 +298,7 @@ impl EngineAudioProcessor for DaemonProcessor {
                 delay_fading: self.tee.delay_fading(),
                 chain_latency: self.active_chain.latency_out_frames(),
                 chain_tail: self.active_chain.tail_out_frames(),
+                pre_mute: self.active_chain.pre_mute_out_frames(),
                 chain_installs: self.chain_installs,
                 chain_swapping: self.chain_swapping(),
                 chain_ready: self.is_chain_ready(active_sink, ratio, Some(self.requested_swap()))
@@ -295,6 +311,19 @@ impl EngineAudioProcessor for DaemonProcessor {
             });
             mute_buf = std::mem::take(&mut self.measure.mute_buf);
         }
+        // Stems: the shared stage remixes the source ahead of the tee, the
+        // alignment and varispeed. While a measurement runs it plays
+        // neutral with its delay held, and the mute follows it, so the
+        // other streams go quiet on time whatever its delay.
+        let mut stage = self.stems.take();
+        let dsp_in = crate::engine::stems::run_stage(
+            &mut stage,
+            dsp_in,
+            ch,
+            graph_rate,
+            full && active_sink == SinkChoice::Dsp,
+            measuring,
+        );
         let muted_len = if measuring && self.measure.mute_source(dsp_in, &mut mute_buf) {
             dsp_in.len()
         } else {
@@ -305,6 +334,7 @@ impl EngineAudioProcessor for DaemonProcessor {
         } else {
             dsp_in
         };
+        self.meter_after_injection = inject;
         let stopped = match planned {
             // Keep pitch: the stretch runs first, and the tee takes its
             // output.
@@ -332,16 +362,23 @@ impl EngineAudioProcessor for DaemonProcessor {
                 in_pos,
             ),
         };
+        self.stems.put(stage);
         if measuring {
             self.measure
                 .clamp_output(out, self.dac_bits.load(Ordering::Relaxed));
+        }
+        if inject {
+            // Roomcal bypass and keepalive are mixed after the normal
+            // meter tap. Accumulate the final guarded PCM exactly once.
+            self.meters.record_measurement_output(out, channels);
+            self.meter_after_injection = false;
         }
         self.measure
             .end_block(out.len() / ch, self.active_chain.worker_late_blocks());
         if measuring {
             self.measure.mute_buf = mute_buf;
         }
-        if hooks && self.vs.take_switched() {
+        if self.vs.take_switched() {
             // The stage kind changed (Keep pitch): the tee's frames are
             // source frames or stretched ones, so its map, its epoch and
             // the alignment's history restart, and followers re-sync.
@@ -413,9 +450,16 @@ impl EngineAudioProcessor for DaemonProcessor {
         self.measure.dac_read(delay, time_ns);
     }
 
+    fn dac_read_fitted(&mut self, delay: i64, time_ns: u64, sync_ns: Option<u64>) {
+        if let Some(sync_ns) = sync_ns {
+            self.tee.dac_read(delay, sync_ns);
+        }
+        self.measure.dac_read(delay, time_ns);
+    }
+
     fn alignment_frames(&self, active_sink: SinkChoice) -> usize {
         if self.mode(active_sink, self.running_ratio) == PlayMode::Full {
-            self.tee.delay_frames()
+            self.tee.delay_frames() + self.stems_delay(active_sink)
         } else {
             0
         }
@@ -423,7 +467,12 @@ impl EngineAudioProcessor for DaemonProcessor {
 
     fn alignment_max_frames(&self, active_sink: SinkChoice) -> usize {
         if self.mode(active_sink, self.running_ratio) == PlayMode::Full {
-            self.tee.max_delay_frames()
+            let stems = if active_sink == SinkChoice::Dsp {
+                self.stems.max_delay_frames()
+            } else {
+                0
+            };
+            self.tee.max_delay_frames() + stems
         } else {
             0
         }
@@ -440,6 +489,7 @@ impl EngineAudioProcessor for DaemonProcessor {
     }
 
     fn stream_prepared(&mut self) {
+        self.break_tuning_source();
         self.restart_measurement_output();
         self.tee.new_stream();
     }
@@ -450,7 +500,20 @@ impl EngineAudioProcessor for DaemonProcessor {
         self.measure.output_restarted();
     }
 
+    fn output_gap(&mut self, frames: usize) {
+        self.break_tuning_source();
+        // Driver-inserted silence also advances the measurement clock.
+        if frames > 0 {
+            self.measure
+                .end_block(frames, self.active_chain.worker_late_blocks());
+        }
+        // A block that played nothing a follower can follow: the device
+        // count stays exact and the master's map restarts (a new epoch).
+        self.tee.note_block(None, frames, (1.0, 1.0), false);
+    }
+
     fn device_reopened(&mut self) {
+        self.break_tuning_source();
         self.restart_measurement_output();
         // A new stream on the device (the same rate too): the output
         // forgets the music's need. It plays from the reopen's fade-in.
@@ -458,6 +521,7 @@ impl EngineAudioProcessor for DaemonProcessor {
     }
 
     fn reset_dsp_state(&mut self) {
+        self.clear_custom_target();
         self.settle_swap_phase();
         // A transition ends here (the driver's own fade covers the reset):
         // its toggle applies and a swap it held installs.
@@ -470,8 +534,12 @@ impl EngineAudioProcessor for DaemonProcessor {
         // A new stream: the output forgets the music's need.
         self.dac_headroom.reset();
         self.meters.clear_ab_headroom();
+        self.meters.clear_speaker_fault();
+        self.meters.set_codec_fault(false);
         self.vs.reset_all();
         self.tee.reset();
+        self.stems.reset();
+        self.break_tuning_source();
         self.measure.interrupted();
         self.next_pos = 0;
         self.meters.set_bypass_muted(false);
@@ -524,6 +592,13 @@ impl EngineAudioProcessor for DaemonProcessor {
 }
 
 impl DaemonProcessor {
+    /// A tuning scan's source run ends here (a reset, a gap, a reopen).
+    fn break_tuning_source(&mut self) {
+        if let Some(spectrum) = self.spectrum.as_mut() {
+            spectrum.break_source();
+        }
+    }
+
     fn restart_measurement_output(&mut self) {
         if self.measure.take_reset_on_restart() {
             self.reset_dsp_state();

@@ -3,6 +3,7 @@
 
 use super::chain::{DspIn, SerialHandover, warm_ring_cap};
 use super::cmd::SelfTestJob;
+use super::meters::CustomTarget;
 use super::swap::{SerialFadeIn, SwapPhase};
 use super::{ActiveChain, DaemonProcessor, PlayMode};
 use crate::control::overload::class_ab::CapLanding;
@@ -74,6 +75,17 @@ impl DaemonProcessor {
 }
 
 impl DaemonProcessor {
+    fn meter_block(&self, out: &[i32], channels: usize, stats: ClipStats) {
+        // Keep limiter and clipping diagnostics from the chain even when
+        // the measurement path supplies the actual PCM later in this call.
+        let pcm = if self.meter_after_injection {
+            &[][..]
+        } else {
+            out
+        };
+        self.meters.record_i32_output(pcm, channels, stats);
+    }
+
     /// The block after the stage (if it ran): `input` is what the chains
     /// get, `input_tap` the same block interleaved (for the input meter
     /// and the pre spectrum; the source itself when no chain runs).
@@ -100,8 +112,42 @@ impl DaemonProcessor {
         let mode = self.mode(active_sink, ratio);
         let bypass = mode == PlayMode::Bypass;
         let plays_active = self.plays_active(active_sink, ratio);
+        // Only the audible, steady main chain can receive this request.
+        // Both lanes see the same mute before the worker is dispatched.
+        if plays_active
+            && !bypass
+            && active_sink == SinkChoice::Dsp
+            && matches!(self.swap_phase, SwapPhase::Idle)
+            && let ActiveChain::Single(chain) = &self.active_chain
+        {
+            let target = match chain.custom_hold_token() {
+                0 if chain.custom_overload_held() => CustomTarget::Held,
+                0 => CustomTarget::Inactive,
+                token
+                    if (self.custom_hold_target == CustomTarget::Ready(token)
+                        && self.meters.custom_hold.requested())
+                        || (self.active_chain.expert_active()
+                            && !chain.custom_worker_attached()) =>
+                {
+                    if chain.hold_custom_overload(token) {
+                        CustomTarget::Held
+                    } else {
+                        CustomTarget::Inactive
+                    }
+                }
+                token => CustomTarget::Ready(token),
+            };
+            if target != self.custom_hold_target {
+                self.custom_hold_target = target;
+                self.meters.change_custom_target(target);
+            }
+        } else {
+            self.clear_custom_target();
+        }
         if bypass || !plays_active || active_sink != SinkChoice::Dsp {
             self.meters.class_ab_cap.inactive();
+            self.meters.clear_speaker_fault();
+            self.meters.set_codec_fault(false);
         }
         if (bypass || !plays_active)
             && let Some(live) = &mut self.harmonics_live
@@ -116,8 +162,7 @@ impl DaemonProcessor {
         self.meters.set_bypass_muted(muted);
         if muted {
             out.fill(0);
-            self.meters
-                .record_i32_output(out, channels, ClipStats::default());
+            self.meter_block(out, channels, ClipStats::default());
             self.tap_spectrum_i32(input_tap, out, graph_rate, ratio);
             return;
         }
@@ -146,8 +191,7 @@ impl DaemonProcessor {
                 // Not reached: bypass plays only at x1.
                 None => out.fill(0),
             }
-            self.meters
-                .record_i32_output(out, channels, ClipStats::default());
+            self.meter_block(out, channels, ClipStats::default());
             self.tap_spectrum_i32(src, out, graph_rate, ratio);
             return;
         }
@@ -160,8 +204,7 @@ impl DaemonProcessor {
         // graph rate; mute output until a chain that fits is installed.
         if !plays_active {
             out.fill(0);
-            self.meters
-                .record_i32_output(out, channels, ClipStats::default());
+            self.meter_block(out, channels, ClipStats::default());
             self.tap_spectrum_i32(input_tap, out, graph_rate, ratio);
             return;
         }
@@ -308,7 +351,7 @@ impl DaemonProcessor {
                         self.max_block,
                         &mut warm_gain,
                     );
-                    if warmed_frames >= target_frames {
+                    if warmed_frames >= target_frames || new_chain.stage_faulted() {
                         self.promote_warmed_chain(new_chain, generation, swap_seq, crossfade);
                     } else {
                         self.swap_phase = SwapPhase::Warming {
@@ -327,7 +370,9 @@ impl DaemonProcessor {
                 mut fade_pos,
                 fade_len,
             } => {
-                if fading_old.ratio() != ratio {
+                // Preserve the pair's own fault boundary, including a
+                // speaker's valid prefix. Never blend across the mute.
+                if fading_old.ratio() != ratio || self.active_chain.stage_faulted() {
                     self.push_recycle(fading_old);
                 } else {
                     fading_old.align_to(in_pos);
@@ -454,11 +499,12 @@ impl DaemonProcessor {
                         done_out += out_frames;
                     }
 
-                    if switched {
+                    let faulted = pending_new.stage_faulted();
+                    if switched || faulted {
                         let old = self.install_chain(pending_new);
                         self.set_active_swap(generation, swap_seq);
                         self.push_recycle(old);
-                        if in_fade_pos < fade_len {
+                        if !faulted && in_fade_pos < fade_len {
                             self.swap_phase = SwapPhase::FadeInNew(
                                 super::OutFade::new(fade_len, 0.0).after_frames(in_fade_pos),
                             );
@@ -526,8 +572,23 @@ impl DaemonProcessor {
         // headroom is the outgoing pair's, not the one now playing.
         if self.chain_installs != installs {
             stats.ab_headroom_db = None;
+            // This block still contains outgoing samples. Silence them
+            // before publishing a fault from the chain just installed.
+            if self.active_chain.stage_faulted() {
+                out.fill(0);
+                if spectrum_on {
+                    self.post_scratch[..tap_len].fill(0.0);
+                }
+            }
         }
-        self.meters.record_i32_output(out, channels, stats);
+        #[cfg(not(target_family = "wasm"))]
+        self.meters.record_speaker_fault(&self.active_chain);
+        self.meters.set_codec_fault(match &self.active_chain {
+            super::ActiveChain::Single(chain) => chain.codec_fault(),
+            super::ActiveChain::Ab(pair) => pair.codec_fault(),
+            _ => false,
+        });
+        self.meter_block(out, channels, stats);
         if spectrum_on && let Some(spectrum) = self.spectrum.as_mut() {
             spectrum.push_pre(input_tap, graph_rate);
             spectrum.push_post_f32(&self.post_scratch[..tap_len], out_rate(graph_rate, ratio));
@@ -573,17 +634,12 @@ impl DaemonProcessor {
     ) -> Option<StopKind> {
         let ch = channels.max(1);
         let src_frames = dsp_in.len() / ch;
-        let hooks = self.multi_device_hooks();
-        let index = if hooks {
-            self.tee.begin_block(src_frames)
-        } else {
-            0
-        };
-        let teeing = hooks && self.tee.is_active();
+        let index = self.tee.begin_block(src_frames);
+        let teeing = self.tee.is_active();
         if teeing && full {
             self.tee.write(index, dsp_in, channels);
         }
-        if hooks && self.tee.has_delay() {
+        if self.tee.has_delay() {
             // The alignment cap is in playback time: at the slowest speed
             // the stage plays until it settles.
             let (slowest, fastest, ramping) = match (planned, full) {
@@ -598,7 +654,7 @@ impl DaemonProcessor {
         }
         // (Read before the line is taken out: the tee reads 0 without it.)
         let delay_frames = self.tee.delay_frames();
-        let mut delay = if hooks { self.tee.take_delay() } else { None };
+        let mut delay = self.tee.take_delay();
         let dsp_in = match delay.as_deref_mut() {
             Some(d) => d.process(dsp_in, channels, full),
             None => dsp_in,
@@ -703,9 +759,7 @@ impl DaemonProcessor {
             );
         }
         // Commands a plan placed go to the log above, or nowhere.
-        if hooks {
-            self.vs.drain_issued(|_, _| {});
-        }
+        self.vs.drain_issued(|_, _| {});
         stopped
     }
 
@@ -727,23 +781,22 @@ impl DaemonProcessor {
         in_pos: u64,
     ) -> Option<StopKind> {
         let ch = channels.max(1);
-        let hooks = self.multi_device_hooks();
         let mut bufs = self.vs.take_buffers();
         let ran = self.vs.run(planned, dsp_in, channels, &mut bufs);
         let stopped = self.vs.take_stopped();
         let n = ran.unwrap_or(planned.0);
-        let index = if hooks { self.tee.begin_block(n) } else { 0 };
-        let teeing = hooks && self.tee.is_active();
+        let index = self.tee.begin_block(n);
+        let teeing = self.tee.is_active();
         match ran {
             Some(n) => {
                 let tap = &bufs.tap[..n * channels];
                 if teeing {
                     self.tee.write(index, tap, channels);
                 }
-                if hooks && self.tee.has_delay() {
+                if self.tee.has_delay() {
                     self.tee.bound_speed(1.0, false, n);
                 }
-                let mut delay = if hooks { self.tee.take_delay() } else { None };
+                let mut delay = self.tee.take_delay();
                 match delay.as_deref_mut() {
                     Some(d) => {
                         let x = d.process(tap, channels, true);
@@ -797,9 +850,7 @@ impl DaemonProcessor {
                 None => self.tee.note_block(None, out_frames, (1.0, 1.0), false),
             }
         }
-        if hooks {
-            self.vs.drain_issued(|_, _| {});
-        }
+        self.vs.drain_issued(|_, _| {});
         stopped
     }
 }

@@ -1,15 +1,13 @@
 //! Bounded nodal solves and their initial voltage guesses.
 
-use super::components::{
-    self, Bjt, DRIVER_N, DRIVER_P, POWER_N, POWER_P, SMALL_N, SMALL_P, limit_junction,
-};
+use super::components::{self, Bjt, DRIVER_N, DRIVER_P, POWER_N, POWER_P, SMALL_P, limit_junction};
 #[cfg(feature = "classab-research-solver")]
 use super::research;
 use super::{
-    BIAS_BASE, BIAS_COLLECTOR, BIAS_TOP, BJTS, CLIP_SOURCE_STEP, DIFF_E_FB, DIFF_E_IN,
+    BIAS_BASE, BIAS_COLLECTOR, BIAS_TOP, BJTS, BUFFERED, CLIP_SOURCE_STEP, DIFF_E_FB, DIFF_E_IN,
     DRIVER_N_BASE, DRIVER_N_EMITTER, DRIVER_P_BASE, DRIVER_P_EMITTER, EN, EP, FEEDBACK,
-    FeedbackAmp, INPUT, ITER, M, MILLER_IN, MIRROR, MIRROR_EN, MIRROR_EP, N, NEG, OUT,
-    OVERLOAD_ITER, POS, SLEW_RETRY_ITER, SOURCE, SPEAKER, TAIL, VAS, VAS_BUFFER, Vector, Voltages,
+    FEEDBACK_COLLECTOR, FeedbackAmp, INPUT, ITER, M, MILLER_IN, N, NEG, OUT, OVERLOAD_ITER, POS,
+    RAIL_NODES, SLEW_RETRY_ITER, SOURCE, SPEAKER, TAIL, VAS, VAS_BASE, Vector, Voltages,
     matrix::{self, Matrix},
     step::{Frame, History, LimitVoltages, Point, Step},
 };
@@ -53,8 +51,8 @@ impl Step {
     #[cold]
     fn project_bias_top(&self, volts: &mut Voltages, history: &History, knee: f64) {
         let standing = self.parts.vas_ma * 0.001;
-        let top = self.fixed[6].g;
-        let compensation = self.fixed[8].g;
+        let top = self.fixed[super::BIAS_TOP_RESISTOR].g;
+        let compensation = self.fixed[super::BIAS_TOP_RESISTOR + 2].g;
         let bypass = self.reactive[3].g;
         let g = top + compensation + bypass + components::SOURCE_GO;
         let free =
@@ -303,25 +301,27 @@ impl Step {
             // Its Newton tangent can cross the conducting branch by
             // volts, even when the requested source barely changed.
             // Seed that branch as a pair and check the full KCL next.
-            let below_bias = self.damp_miller
+            let below_bias = BUFFERED
+                && self.damp_miller
                 && !(leaving_vas_saturation && reseeded_conducting_vas)
                 && volts[OUT] < 0.0
                 && volts[INPUT] < volts[FEEDBACK]
-                && volts[VAS_BUFFER] - volts[NEG] > 0.45;
-            let wake_vas = self.damp_miller
+                && volts[VAS_BASE] - volts[NEG] > 0.45;
+            let wake_vas = BUFFERED
+                && self.damp_miller
                 && !woke_vas
-                && volts[VAS_BUFFER] - volts[NEG] < 0.40
+                && volts[VAS_BASE] - volts[NEG] < 0.40
                 && delta[MILLER_IN] > 0.18
                 && volts[MILLER_IN] + delta[MILLER_IN] - volts[NEG] > 1.05;
             volts = next(scale);
             if below_bias && volts[MILLER_IN] - volts[NEG] < 1.10 {
                 // Reapplying this projection during release can undo
                 // progress toward a root between conduction and cutoff.
-                volts[VAS_BUFFER] = volts[NEG] + 0.66;
+                volts[VAS_BASE] = volts[NEG] + 0.66;
                 volts[MILLER_IN] = volts[NEG] + 1.25;
                 reseeded_conducting_vas = true;
             } else if wake_vas {
-                volts[VAS_BUFFER] = volts[NEG] + 0.62;
+                volts[VAS_BASE] = volts[NEG] + 0.62;
                 volts[MILLER_IN] = volts[NEG] + 1.22;
                 woke_vas = true;
             }
@@ -430,15 +430,22 @@ impl FeedbackAmp {
             );
         let vf = volts[FEEDBACK]
             + feedback * re
-            + SMALL_P.forward_voltage(feedback, volts[FEEDBACK] - volts[MIRROR], step.charge_g);
+            + SMALL_P.forward_voltage(
+                feedback,
+                volts[FEEDBACK] - volts[FEEDBACK_COLLECTOR],
+                step.charge_g,
+            );
         let tail_v = vi + (vf - vi) * (feedback / tail);
         volts[TAIL] = tail_v;
         volts[DIFF_E_IN] = tail_v - input_current * re;
         volts[DIFF_E_FB] = tail_v - feedback * re;
-        let mirror_e = volts[NEG] + 68.0 * feedback;
-        volts[MIRROR] = mirror_e + SMALL_N.forward_voltage(feedback, 0.0, step.charge_g);
-        volts[MIRROR_EP] = mirror_e;
-        volts[MIRROR_EN] = mirror_e;
+        if let Some([base, en, ep]) = super::MIRROR_NODES {
+            let mirror_e = volts[NEG] + 68.0 * feedback;
+            volts[base] =
+                mirror_e + components::SMALL_N.forward_voltage(feedback, 0.0, step.charge_g);
+            volts[ep] = mirror_e;
+            volts[en] = mirror_e;
+        }
     }
 
     /// Seed the Newton solve from the linearized differential pair and
@@ -505,6 +512,8 @@ impl FeedbackAmp {
             return volts;
         }
         let gm = (parts.input_emitter_ohm + 0.052 / (parts.tail_ma * 0.001)).recip();
+        // A single collector contributes half the mirrored pair current.
+        let gm = if !BUFFERED { 0.5 * gm } else { gm };
         let miller = step.reactive[2];
         let dv = (gm * delta_source + miller.g * d_neg - (1.0 - miller.next_i) * point.current[2])
             / (miller.g + gm / gain);
@@ -541,7 +550,7 @@ impl FeedbackAmp {
         for node in OUTPUT_STACK {
             volts[node] += dv;
         }
-        for node in [MIRROR_EN, MIRROR_EP, MIRROR, MILLER_IN, VAS_BUFFER] {
+        for node in RAIL_NODES {
             volts[node] += d_neg;
         }
         volts[INPUT] += delta_source;
@@ -645,7 +654,9 @@ impl FeedbackAmp {
 
     pub(super) fn seed_conducting_vas(&self, volts: &mut Voltages) {
         let rail_change = volts[NEG] - self.idle.volts[NEG];
-        volts[VAS_BUFFER] = self.idle.volts[VAS_BUFFER] + rail_change;
+        if BUFFERED {
+            volts[VAS_BASE] = self.idle.volts[VAS_BASE] + rail_change;
+        }
         volts[MILLER_IN] = self.idle.volts[MILLER_IN] + rail_change;
     }
 
@@ -688,9 +699,10 @@ impl FeedbackAmp {
             old_headroom < 0.75 && change > 0.0 && predicted_error > release_margin;
         // Reverse collector charge can keep the VAS in saturation for
         // the first sample of a release, with its buffer already cutting off.
-        let stored_charge = recovering_low
+        let stored_charge = BUFFERED
+            && recovering_low
             && (change < 0.4 || predicted_error < 0.32)
-            && prev[VAS_BUFFER] - prev[NEG] > 0.70
+            && prev[VAS_BASE] - prev[NEG] > 0.70
             && prev[MILLER_IN] - prev[NEG] > 1.30;
         let mut warm = if recovering_low && !stored_charge {
             free()
@@ -705,7 +717,7 @@ impl FeedbackAmp {
                 } else {
                     rails[0] - warm[POS]
                 };
-                for node in [MILLER_IN, VAS_BUFFER, MIRROR, MIRROR_EN, MIRROR_EP] {
+                for node in RAIL_NODES {
                     warm[node] += d_neg;
                 }
                 self.shift_output_guess(&mut warm, d_rail);
@@ -727,7 +739,9 @@ impl FeedbackAmp {
         if changing_region {
             let error = warm[INPUT] - warm[FEEDBACK];
             if warm[OUT] > 0.8 * rails[0] && error > 0.16 {
-                warm[VAS_BUFFER] = warm[NEG] + 0.04;
+                if BUFFERED {
+                    warm[VAS_BASE] = warm[NEG] + 0.04;
+                }
                 warm[MILLER_IN] = warm[NEG] + 0.36;
             } else if !recovering_low && warm[OUT] < -0.8 * rails[1] && warm[VAS] - warm[NEG] < 1.0
             {
@@ -740,17 +754,23 @@ impl FeedbackAmp {
                     // collector-current voltage, a few millivolts above NEG.
                     let shift = warm[NEG] + 0.006 - warm[VAS];
                     self.shift_output_guess(&mut warm, shift);
-                    warm[VAS_BUFFER] = warm[NEG] + 0.75;
-                    warm[MILLER_IN] = warm[NEG] + 1.46;
+                    warm[VAS_BASE] = warm[NEG] + 0.75;
+                    if BUFFERED {
+                        warm[MILLER_IN] = warm[NEG] + 1.46;
+                    }
                 } else {
-                    warm[VAS_BUFFER] = warm[NEG] + 0.71;
-                    warm[MILLER_IN] = warm[NEG] + 1.38;
+                    warm[VAS_BASE] = warm[NEG] + 0.71;
+                    if BUFFERED {
+                        warm[MILLER_IN] = warm[NEG] + 1.38;
+                    }
                 }
             }
         }
         if recovering_low {
             if stored_charge {
-                warm[VAS_BUFFER] = warm[NEG] + 0.66;
+                if BUFFERED {
+                    warm[VAS_BASE] = warm[NEG] + 0.66;
+                }
                 warm[MILLER_IN] = warm[NEG] + 0.18;
             } else {
                 self.seed_conducting_vas(&mut warm);

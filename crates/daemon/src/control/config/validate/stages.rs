@@ -5,10 +5,10 @@ use audivane_protocol::ipc::{VOLUME_MAX_DB, VOLUME_MIN_DB};
 use audivane_protocol::{
     BINAURAL_AZIMUTH_MAX_DEG, BINAURAL_AZIMUTH_MIN_DEG, BINAURAL_ELEVATION_MAX_DEG,
     BINAURAL_ELEVATION_MIN_DEG, CROSSFEED_CUTOFF_MAX_HZ, CROSSFEED_CUTOFF_MIN_HZ,
-    CROSSFEED_FEED_MAX_DB, CROSSFEED_FEED_MIN_DB, CrossfeedConfig, DC_BLOCK_CUTOFF_MAX_HZ,
-    DC_BLOCK_CUTOFF_MIN_HZ, DcBlockConfig, HarmonicsConfig, PitchConfig,
-    STEREO_WIDTH_CORNER_MAX_HZ, STEREO_WIDTH_CORNER_MIN_HZ, STEREO_WIDTH_MAX, STEREO_WIDTH_MIN,
-    TILT_MAX_HZ, TILT_MIN_HZ, TiltConfig, TiltPivot,
+    CROSSFEED_FEED_MAX_DB, CROSSFEED_FEED_MIN_DB, CrossfeedConfig, HarmonicsConfig,
+    MONO_BASS_MAX_HZ, MONO_BASS_MIN_HZ, PitchConfig, STEREO_WIDTH_CORNER_MAX_HZ,
+    STEREO_WIDTH_CORNER_MIN_HZ, STEREO_WIDTH_MAX, STEREO_WIDTH_MIN, TILT_MAX_HZ, TILT_MIN_HZ,
+    TiltConfig, TiltPivot,
 };
 
 /// Validate varispeed parameters (`speed` and `ramp_ms`). Small quanta stay
@@ -29,6 +29,195 @@ pub fn validate_varispeed(v: &audivane_protocol::ipc::VarispeedConfig) -> Result
         ));
     }
     Ok(())
+}
+
+/// Stem band frequencies accepted, Hz (inside every supported rate's band).
+pub const STEMS_BAND_MIN_HZ: f64 = 20.0;
+pub const STEMS_BAND_MAX_HZ: f64 = 20_000.0;
+/// Stem band Q accepted.
+pub const STEMS_BAND_Q_MIN: f64 = 0.1;
+pub const STEMS_BAND_Q_MAX: f64 = 10.0;
+
+/// The model id check without the stems crate (`audivane_stems::manifest::check_id`).
+#[cfg(not(feature = "stems"))]
+fn check_model_id(id: &str) -> Result<(), String> {
+    let ok = !id.is_empty()
+        && id.len() <= 64
+        && !id.starts_with('.')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("invalid model id {id:?}"))
+    }
+}
+
+/// Validate stem playback settings: the model id's form, and each bank's
+/// stems, levels and bands. The model itself is checked when it loads.
+pub fn validate_stems(s: &audivane_protocol::ipc::StemsConfig) -> Result<(), String> {
+    use audivane_protocol::ipc::{
+        STEMS_EQ_MAX_BANDS, STEMS_EQ_MAX_GAIN_DB, STEMS_GAIN_MAX_DB, STEMS_GAIN_MIN_DB, StemsLayout,
+    };
+    if let Some(id) = &s.model {
+        #[cfg(feature = "stems")]
+        audivane_stems::manifest::check_id(id).map_err(|e| format!("stems.model: {e}"))?;
+        #[cfg(not(feature = "stems"))]
+        check_model_id(id).map_err(|e| format!("stems.model: {e}"))?;
+    }
+    if let Some(r) = &s.residual {
+        if !r.gain_db.is_finite() || !(STEMS_GAIN_MIN_DB..=STEMS_GAIN_MAX_DB).contains(&r.gain_db) {
+            return Err(format!(
+                "stems.residual.gain_db must be between {STEMS_GAIN_MIN_DB} and {STEMS_GAIN_MAX_DB} dB (got {})",
+                r.gain_db
+            ));
+        }
+        if !r.eq.is_empty() || r.stereo.is_some() || r.dynamics.is_some() {
+            return Err("stems.residual takes gain and mute only".into());
+        }
+    }
+    for layout in [StemsLayout::Four, StemsLayout::Six] {
+        let name = match layout {
+            StemsLayout::Four => "four",
+            StemsLayout::Six => "six",
+        };
+        for (stem, c) in s.bank(layout) {
+            let at = format!("stems.{name}.{}", stem.as_str());
+            if !layout.stems().contains(stem) {
+                return Err(format!("{at}: not a stem of the {name}-stem layout"));
+            }
+            if !c.gain_db.is_finite()
+                || !(STEMS_GAIN_MIN_DB..=STEMS_GAIN_MAX_DB).contains(&c.gain_db)
+            {
+                return Err(format!(
+                    "{at}.gain_db must be between {STEMS_GAIN_MIN_DB} and {STEMS_GAIN_MAX_DB} dB (got {})",
+                    c.gain_db
+                ));
+            }
+            if c.eq.len() > STEMS_EQ_MAX_BANDS {
+                return Err(format!(
+                    "{at}.eq: {} bands is more than the {STEMS_EQ_MAX_BANDS} supported",
+                    c.eq.len()
+                ));
+            }
+            for (i, b) in c.eq.iter().enumerate() {
+                if !b.freq_hz.is_finite()
+                    || !(STEMS_BAND_MIN_HZ..=STEMS_BAND_MAX_HZ).contains(&b.freq_hz)
+                {
+                    return Err(format!(
+                        "{at}.eq[{i}].freq_hz must be between {STEMS_BAND_MIN_HZ} and {STEMS_BAND_MAX_HZ} Hz (got {})",
+                        b.freq_hz
+                    ));
+                }
+                if !b.q.is_finite() || !(STEMS_BAND_Q_MIN..=STEMS_BAND_Q_MAX).contains(&b.q) {
+                    return Err(format!(
+                        "{at}.eq[{i}].q must be between {STEMS_BAND_Q_MIN} and {STEMS_BAND_Q_MAX} (got {})",
+                        b.q
+                    ));
+                }
+                if !b.gain_db.is_finite() || b.gain_db.abs() > STEMS_EQ_MAX_GAIN_DB {
+                    return Err(format!(
+                        "{at}.eq[{i}].gain_db must be between -{STEMS_EQ_MAX_GAIN_DB} and {STEMS_EQ_MAX_GAIN_DB} dB (got {})",
+                        b.gain_db
+                    ));
+                }
+            }
+            if let Some(st) = &c.stereo {
+                validate_stem_stereo(&at, st)?;
+            }
+            if let Some(d) = &c.dynamics {
+                validate_stem_dynamics(&at, d)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A stem's stereo controls (`{at}.stereo`), within the chain stage's
+/// width and corner ranges.
+fn validate_stem_stereo(at: &str, st: &audivane_protocol::ipc::StemStereo) -> Result<(), String> {
+    use audivane_protocol::ipc::{STEMS_PAN_MAX, STEMS_PAN_MIN};
+    use audivane_protocol::{
+        STEREO_WIDTH_CORNER_MAX_HZ, STEREO_WIDTH_CORNER_MIN_HZ, STEREO_WIDTH_MAX, STEREO_WIDTH_MIN,
+    };
+    let check = |field: &str, v: f64, lo: f64, hi: f64, unit: &str| {
+        if v.is_finite() && (lo..=hi).contains(&v) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{at}.stereo.{field} must be between {lo} and {hi}{unit} (got {v})"
+            ))
+        }
+    };
+    check("width", st.width, STEREO_WIDTH_MIN, STEREO_WIDTH_MAX, "")?;
+    check(
+        "width_corner_hz",
+        st.width_corner_hz,
+        STEREO_WIDTH_CORNER_MIN_HZ,
+        STEREO_WIDTH_CORNER_MAX_HZ,
+        " Hz",
+    )?;
+    check("pan", st.pan, STEMS_PAN_MIN, STEMS_PAN_MAX, "")
+}
+
+/// A stem's compressor (`{at}.dynamics`). Checked when off too, so
+/// turning it on cannot fail.
+fn validate_stem_dynamics(
+    at: &str,
+    d: &audivane_protocol::ipc::StemDynamics,
+) -> Result<(), String> {
+    use audivane_protocol::ipc::{
+        STEMS_DYN_ATTACK_MAX_MS, STEMS_DYN_ATTACK_MIN_MS, STEMS_DYN_KNEE_MAX_DB,
+        STEMS_DYN_MAKEUP_MAX_DB, STEMS_DYN_RATIO_MAX, STEMS_DYN_RATIO_MIN,
+        STEMS_DYN_RELEASE_MAX_MS, STEMS_DYN_RELEASE_MIN_MS, STEMS_DYN_THRESHOLD_MAX_DB,
+        STEMS_DYN_THRESHOLD_MIN_DB,
+    };
+    let check = |field: &str, v: f64, lo: f64, hi: f64, unit: &str| {
+        if v.is_finite() && (lo..=hi).contains(&v) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{at}.dynamics.{field} must be between {lo} and {hi}{unit} (got {v})"
+            ))
+        }
+    };
+    check(
+        "threshold_db",
+        d.threshold_db,
+        STEMS_DYN_THRESHOLD_MIN_DB,
+        STEMS_DYN_THRESHOLD_MAX_DB,
+        " dB",
+    )?;
+    check(
+        "ratio",
+        d.ratio,
+        STEMS_DYN_RATIO_MIN,
+        STEMS_DYN_RATIO_MAX,
+        "",
+    )?;
+    check(
+        "attack_ms",
+        d.attack_ms,
+        STEMS_DYN_ATTACK_MIN_MS,
+        STEMS_DYN_ATTACK_MAX_MS,
+        " ms",
+    )?;
+    check(
+        "release_ms",
+        d.release_ms,
+        STEMS_DYN_RELEASE_MIN_MS,
+        STEMS_DYN_RELEASE_MAX_MS,
+        " ms",
+    )?;
+    check("knee_db", d.knee_db, 0.0, STEMS_DYN_KNEE_MAX_DB, " dB")?;
+    check(
+        "makeup_db",
+        d.makeup_db,
+        0.0,
+        STEMS_DYN_MAKEUP_MAX_DB,
+        " dB",
+    )
 }
 
 /// Fastest guard rise accepted, dB per second.
@@ -223,19 +412,6 @@ pub fn validate_pitch(field: &str, pitch: &PitchConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate DC-blocking high-pass filter parameters.
-pub fn validate_dc_block(field: &str, dc: &DcBlockConfig) -> Result<(), String> {
-    if !dc.cutoff_hz.is_finite()
-        || !(DC_BLOCK_CUTOFF_MIN_HZ..=DC_BLOCK_CUTOFF_MAX_HZ).contains(&dc.cutoff_hz)
-    {
-        return Err(format!(
-            "{field}.cutoff_hz must be between {DC_BLOCK_CUTOFF_MIN_HZ} and {DC_BLOCK_CUTOFF_MAX_HZ} Hz (got {})",
-            dc.cutoff_hz
-        ));
-    }
-    Ok(())
-}
-
 /// Validate crossfeed parameters.
 pub fn validate_crossfeed(field: &str, cf: &CrossfeedConfig) -> Result<(), String> {
     if !cf.cutoff_hz.is_finite()
@@ -268,6 +444,14 @@ pub fn validate_crossfeed(field: &str, cf: &CrossfeedConfig) -> Result<(), Strin
             cf.width_corner_hz
         ));
     }
+    if !cf.mono_bass_hz.is_finite()
+        || !(MONO_BASS_MIN_HZ..=MONO_BASS_MAX_HZ).contains(&cf.mono_bass_hz)
+    {
+        return Err(format!(
+            "{field}.mono_bass_hz must be between {MONO_BASS_MIN_HZ} and {MONO_BASS_MAX_HZ} Hz (got {})",
+            cf.mono_bass_hz
+        ));
+    }
     if !cf.speaker_azimuth_deg.is_finite()
         || !(BINAURAL_AZIMUTH_MIN_DEG..=BINAURAL_AZIMUTH_MAX_DEG).contains(&cf.speaker_azimuth_deg)
     {
@@ -293,17 +477,32 @@ pub fn validate_crossfeed(field: &str, cf: &CrossfeedConfig) -> Result<(), Strin
             ));
         }
     }
-    if cf.mode == audivane_protocol::CrossfeedMode::Binaural
-        && cf.binaural_path.as_os_str().is_empty()
-    {
-        return Err(format!(
-            "{field}.binaural_path must name a SOFA or HeSuVi/Impulcifer WAV file for the binaural mode"
-        ));
+    if cf.mode == audivane_protocol::CrossfeedMode::Binaural {
+        if cf.binaural_path.as_os_str().is_empty() {
+            return Err(format!(
+                "{field}.binaural_path must name a SOFA or HeSuVi/Impulcifer WAV file for the binaural mode"
+            ));
+        }
+        if let Ok(meta) = std::fs::metadata(&cf.binaural_path)
+            && !meta.is_file()
+        {
+            return Err(format!("{field}.binaural_path must name a regular file"));
+        }
     }
     Ok(())
 }
 
 /// Validate the Harmonics wiring and all of its fitted implementations.
+/// A custom circuit passes when its deck builds: presets may store it.
 pub fn validate_harmonics(field: &str, h: &HarmonicsConfig) -> Result<(), String> {
     audivane_dsp_core::harmonics::validate_wiring(h).map_err(|e| format!("{field}: {e}"))
+}
+
+/// [`validate_harmonics`] for a chain that plays: every custom circuit it
+/// plays is admitted at every solver rate it can land on, into the load
+/// it drives (kept verdicts after the dispatch preflight, [`preflight`]),
+/// or the chain is refused with the gate's diagnostic.
+pub fn validate_live_harmonics(field: &str, h: &HarmonicsConfig) -> Result<(), String> {
+    validate_harmonics(field, h)?;
+    audivane_dsp_core::harmonics::check_custom_admissions(h).map_err(|e| format!("{field}: {e}"))
 }

@@ -159,7 +159,7 @@ fn describe(e: zbus::Error) -> String {
     let text = e.to_string();
     if text.contains("NoSuchUnit") || text.contains("not found") {
         format!(
-            "The {UNIT} user service is not installed. Install the audivane-dsp package, then run `systemctl --user daemon-reload`."
+            "The {UNIT} user service is missing. Install Audivane DSP, then sign out and back in."
         )
     } else if text.contains("ServiceUnknown")
         || text.contains("systemd1") && text.contains("not provided")

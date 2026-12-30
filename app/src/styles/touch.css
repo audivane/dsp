@@ -1,0 +1,41 @@
+/* Touch in the compact and medium layouts (lib/layoutClass.ts; App.tsx puts
+   `.app.compact` or `.app.medium` on the root). Nothing here applies in the
+   wide layout. Imported by the sliders and components/Hint.tsx. */
+
+/* Sliders let the page scroll: a vertical swipe over a horizontal slider
+   scrolls, and the slider moves only by a drag that starts on its thumb
+   (lib/touch/sliderPointer.ts). This overrides `touch-action: none` on
+   `.fine-slider` in topbar.css. Vertical sliders take `pan-x`. */
+.app:is(.compact, .medium) :is(.fine-slider, input[type="range"]) { touch-action: pan-y; }
+.app:is(.compact, .medium) :is(.fine-slider, input[type="range"])[aria-orientation="vertical"] { touch-action: pan-x; }
+
+/* Touch targets, for a touch screen only: a narrow window with a mouse
+   keeps the desktop's density. */
+@media (pointer: coarse) {
+  .app:is(.compact, .medium) .fine-slider,
+  .app:is(.compact, .medium) input[type="range"] { height: 44px; }
+  .app:is(.compact, .medium) button:not(.hint-i, .vslider-detents button) { min-height: 40px; }
+  .app:is(.compact, .medium) .seg button { min-width: 48px; }
+}
+
+/* The (i) of a components/Hint.tsx label. Drawn small, tapped through a
+   40 px area around it. */
+.hint-i {
+  position: relative; display: inline-grid; place-items: center; flex: none;
+  width: 16px; height: 16px; margin-left: 5px; padding: 0; vertical-align: middle;
+  border-radius: 50%; border: 1px solid var(--line-strong); background: none;
+  color: var(--muted); font: italic 600 10.5px/1 Georgia, serif; text-transform: none; letter-spacing: 0;
+  cursor: pointer;
+}
+.hint-i::after { content: ""; position: absolute; inset: -12px; }
+.hint-i[aria-expanded="true"] { color: var(--accent); border-color: var(--accent); }
+.hint-i:focus-visible { outline: 1.5px solid var(--accent); outline-offset: 2px; }
+
+/* The bubble from components/Why.tsx, opened by a tap (placed by Hint.tsx). */
+.why-tip.open {
+  clip: auto; width: max-content; max-width: min(360px, calc(100vw - 16px)); height: auto; margin: 0; overflow: visible; white-space: normal;
+  z-index: 60; padding: 6px 9px; border-radius: 7px;
+  background: var(--raised); color: var(--fg); border: 1px solid var(--line-strong); box-shadow: 0 6px 18px rgb(0 0 0 / .22);
+  font-size: 12px; font-weight: 400; font-style: normal; line-height: 1.4; text-align: left; text-transform: none; letter-spacing: 0;
+  pointer-events: none;
+}

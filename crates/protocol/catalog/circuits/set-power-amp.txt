@@ -1,0 +1,20 @@
+* Single-ended triode (SET) power amp with SE output transformer. Generic device parameters.
+.in in 100k 2.5
+.out out speaker 10
+V1 b 0 dc 380
+Cin in g1a 0.22u
+Rg1 g1a 0 220k
+Rs1 g1a g1 1k
+T1 p1 g1 k1 medium_mu
+Rk1 k1 0 820
+Ck1 k1 0 100u
+I1 b p1 dc 6m
+Rccs b p1 1meg
+C1 p1 g2a 0.47u
+Rg2 g2a 0 150k
+Rs2 g2a g2 1k
+T2 p2 g2 k2 low_mu_power
+Rk2 k2 0 1k
+Ck2 k2 0 100u
+X1 p2 b out 0 se_4k8
+.end

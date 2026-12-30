@@ -455,10 +455,9 @@ fn sweep(presets: &[&str], tier: Option<CircuitSolverRate>, clean_up_to: f64) ->
 
 #[test]
 fn feedback_clipping_playback_sweep() {
-    // The owner's bar is clean convergence up to +3 dBFS. The realistic
-    // device law still misses from +1.5 dBFS (known limitation,
-    // "Feedback amp release"): raise `clean_up_to` to 3 when the release
-    // solve lands.
+    // Target is clean convergence up to +3 dBFS. The realistic device law
+    // still misses from +1.5 dBFS (known limitation, "Feedback amp release"):
+    // raise `clean_up_to` to 3 when the release solve lands.
     let failures: usize = [CircuitSolverRate::Standard, CircuitSolverRate::High]
         .into_iter()
         .map(|tier| sweep(&["class_ab_ss_amp", "tube_pre_ss_power"], Some(tier), 0.0))

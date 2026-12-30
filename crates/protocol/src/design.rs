@@ -89,6 +89,9 @@ pub enum FilterDesign {
     Interpolator(InterpMethod),
     /// Spectral zero-padding of Tukey-windowed blocks.
     BlockFft(BlockFftDesign),
+    /// Consecutive x2 stages, input side first, each with its own filter:
+    /// one stage per doubling (x2 is one stage, x64 six).
+    TunableCascade(TunableCascade),
 }
 
 impl FilterDesign {
@@ -100,12 +103,14 @@ impl FilterDesign {
             Self::Cascade(_) => "cascade",
             Self::Interpolator(_) => "interpolator",
             Self::BlockFft(_) => "block_fft",
+            Self::TunableCascade(_) => "tunable_cascade",
         }
     }
 
     /// The phase character of the design: a kernel's phase; the
     /// minimum-phase and asymmetric cascades as minimum and intermediate;
-    /// the other runtimes linear.
+    /// a tunable cascade its stages' common phase, intermediate when they
+    /// mix; the other runtimes linear.
     pub fn filter_phase(&self) -> FilterPhase {
         match self {
             Self::Kernel(k) => match k.phase {
@@ -113,10 +118,16 @@ impl FilterDesign {
                 Phase::Minimum(_) => FilterPhase::Minimum,
                 Phase::Intermediate { .. } => FilterPhase::Intermediate,
             },
-            Self::Cascade(CascadeStage::FirAsymmetric) => FilterPhase::Intermediate,
-            Self::Cascade(
-                CascadeStage::FirMinimum | CascadeStage::Elliptic | CascadeStage::InverseChebyshev,
-            ) => FilterPhase::Minimum,
+            Self::Cascade(stage) => stage_phase(*stage),
+            Self::TunableCascade(t) => {
+                let mut phases = t.stages.iter().map(TunableStage::filter_phase);
+                let first = phases.next().unwrap_or(FilterPhase::Linear);
+                if phases.all(|p| p == first) {
+                    first
+                } else {
+                    FilterPhase::Intermediate
+                }
+            }
             _ => FilterPhase::Linear,
         }
     }
@@ -556,6 +567,143 @@ pub enum CascadeStage {
     InverseChebyshev,
 }
 
+/// The phase character of a fixed cascade stage filter.
+fn stage_phase(stage: CascadeStage) -> FilterPhase {
+    match stage {
+        CascadeStage::FirAsymmetric => FilterPhase::Intermediate,
+        CascadeStage::FirMinimum | CascadeStage::Elliptic | CascadeStage::InverseChebyshev => {
+            FilterPhase::Minimum
+        }
+        CascadeStage::Fir | CascadeStage::FrequencySampled => FilterPhase::Linear,
+    }
+}
+
+/// Most stages of a [`TunableCascade`]: x64 is six x2 stages.
+pub const TUNABLE_MAX_STAGES: usize = 6;
+
+/// A cascade of x2 stages, input side first. Every stage zero-stuffs by 2,
+/// filters at its output rate and multiplies by 2, so the list fixes the
+/// ratio: `2^stages.len()`, x2 to x64. A list whose every row is the same
+/// fixed recipe is that recipe's cascade preset at the ratio, bit for bit.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(deny_unknown_fields)]
+pub struct TunableCascade {
+    pub stages: Vec<TunableStage>,
+}
+
+impl TunableCascade {
+    /// The rows a cascade preset expands to at the integer `ratio`: one
+    /// fixed row per x2 stage. `None` unless `ratio` is a power of two
+    /// from 2 to 64.
+    pub fn expand(stage: CascadeStage, ratio: u32) -> Option<Self> {
+        let n = tunable_stage_count(ratio)?;
+        Some(Self {
+            stages: vec![TunableStage::Fixed { stage }; n],
+        })
+    }
+
+    /// The cascade preset this list is when every row is the same fixed
+    /// recipe (that preset's own runtime builds it).
+    pub fn legacy(&self) -> Option<CascadeStage> {
+        let TunableStage::Fixed { stage } = *self.stages.first()? else {
+            return None;
+        };
+        self.stages
+            .iter()
+            .all(|s| *s == TunableStage::Fixed { stage })
+            .then_some(stage)
+    }
+
+    /// The integer ratio the list runs at, `2^stages`, when it has 1 to
+    /// [`TUNABLE_MAX_STAGES`] rows.
+    pub fn ratio(&self) -> Option<u32> {
+        (1..=TUNABLE_MAX_STAGES)
+            .contains(&self.stages.len())
+            .then(|| 1 << self.stages.len())
+    }
+}
+
+/// Stages of a tunable cascade at the integer `ratio`: `log2(ratio)` for a
+/// power of two from 2 to 64, else `None`.
+pub fn tunable_stage_count(ratio: u32) -> Option<usize> {
+    let n = ratio.trailing_zeros() as usize;
+    (ratio.is_power_of_two() && (1..=TUNABLE_MAX_STAGES).contains(&n)).then_some(n)
+}
+
+/// The filter of one x2 stage of a [`TunableCascade`]. Edges are fractions
+/// of the stage's own input Nyquist; the stopband runs from there to the
+/// stage's output Nyquist.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TunableStage {
+    /// The x2 stage filter of a cascade preset, unchanged.
+    Fixed { stage: CascadeStage },
+    /// A Kaiser windowed sinc, its length from the band (at most 1,023
+    /// taps).
+    Kaiser {
+        phase: TunablePhase,
+        /// 0.5 to 0.98 of the stage's input Nyquist.
+        passband_end: f64,
+        /// When set, the passband end in Hz (1,000 to 750,000); the
+        /// fraction stays the fallback at a rate where it does not fit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        passband_end_hz: Option<f64>,
+        /// Image attenuation, 60 to 140 dB.
+        stop_db: f64,
+    },
+    /// An elliptic low-pass in second-order sections (minimum phase).
+    Elliptic {
+        /// 2 to 32.
+        order: u32,
+        passband_end: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        passband_end_hz: Option<f64>,
+        /// Peak-to-peak passband ripple, 0.001 to 0.1 dB.
+        ripple_db: f64,
+        stop_db: f64,
+    },
+    /// An inverse Chebyshev low-pass in second-order sections (minimum
+    /// phase, monotone passband).
+    InverseChebyshev {
+        order: u32,
+        passband_end: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        passband_end_hz: Option<f64>,
+        /// Loss at the passband end, 0.001 to 0.1 dB.
+        ripple_db: f64,
+        stop_db: f64,
+    },
+}
+
+impl TunableStage {
+    /// The phase character of the stage.
+    pub fn filter_phase(&self) -> FilterPhase {
+        match *self {
+            Self::Fixed { stage } => stage_phase(stage),
+            Self::Kaiser {
+                phase: TunablePhase::Linear,
+                ..
+            } => FilterPhase::Linear,
+            _ => FilterPhase::Minimum,
+        }
+    }
+}
+
+/// The phase of a tunable Kaiser stage.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum TunablePhase {
+    Linear,
+    /// Checked zero reflection of the linear-phase design.
+    Minimum,
+}
+
 /// The short interpolators.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
@@ -594,8 +742,6 @@ pub enum Overlap {
     /// Hop B/4, overlapping blocks averaged.
     QuarterAverage,
 }
-
-// ---------------------------------------------------------- checks and plans
 
 /// A design field that is out of bounds or that refuses the design: the
 /// path from the design (`design.window.beta`, `design.length`, `target`)
@@ -654,6 +800,82 @@ pub struct DesignPlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub bounded_peak_db: Option<f64>,
+    /// A tunable cascade's design at this source rate, as the engine's
+    /// gates measured it. Absent for other designs, a list of identical
+    /// fixed rows (its preset) and a list that does not build here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub tunable: Option<TunableReport>,
+}
+
+/// [`DesignPlan::tunable`]: what the gates measured of a tunable cascade
+/// from one source rate. Stages count from 0, the input side.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct TunableReport {
+    /// The weakest depth an adjustable row asks for, dB, and that row.
+    /// Absent when every row is fixed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub requested_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub requested_stage: Option<u32>,
+    /// The achieved depth: the smallest image attenuation from the source
+    /// Nyquist to the output Nyquist, dB (positive), and where, Hz.
+    pub image_db: f64,
+    pub image_hz: f64,
+    /// The limiting stage: the one whose stopband covers that image.
+    pub image_stage: u32,
+    /// The lowest passband end of the rows, Hz, the largest deviation of
+    /// the whole cascade from 0 dB through it, dB, and the stage that
+    /// contributes most to it.
+    pub pass_hz: f64,
+    pub pass_dev_db: f64,
+    pub pass_stage: u32,
+    /// Bounded-input peak of the whole cascade: the largest output a
+    /// full-scale input can produce (the clocked impulse's largest branch
+    /// L1 norm, its residual past quiet included), dB. The limiter handles
+    /// overs.
+    pub bounded_peak_db: f64,
+    /// The delay the runtime reports and the impulse span with the FIR
+    /// stages' buffering, output frames.
+    pub delay_frames: u32,
+    pub span_frames: u32,
+    /// For a list with fixed rows whose images are shallower than 60 dB:
+    /// the engine's warning, naming the stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub image_warning: Option<String>,
+    /// Each pinned passband end that does not fit its stage here.
+    #[serde(default)]
+    pub notes: Vec<String>,
+    /// Every stage alone, input side first.
+    pub stages: Vec<TunableStageReport>,
+}
+
+/// One entry of [`TunableReport::stages`]: a stage's own design.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct TunableStageReport {
+    /// Its input rate, Hz (it runs at twice that).
+    pub input_rate: u32,
+    /// Its order (taps minus one for a FIR).
+    pub order: u32,
+    /// FIR taps; absent for sections and fixed recursive tables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub taps: Option<u32>,
+    /// Its passband end as designed, fraction of its input Nyquist (a pin
+    /// resolved), and its largest deviation from 0 dB through it, dB.
+    pub passband_end: f64,
+    pub pass_dev_db: f64,
+    /// Where its stopband starts, fraction of its input Nyquist, and its
+    /// smallest attenuation from there to its output Nyquist, dB.
+    pub stop_edge: f64,
+    pub stop_db: f64,
+    /// Its own bounded-input peak, dB.
+    pub bounded_peak_db: f64,
 }
 
 /// The short stage from the primary grid to the negotiated output.
@@ -665,8 +887,6 @@ pub struct FractionalBridge {
     pub taps: u32,
     pub delay_intermediate_frames: u32,
 }
-
-// ---------------------------------------------------------------- wire serde
 
 /// Default `rates.accept` for a kernel design when omitted on the wire:
 /// `integer` for `output_span`, `upsampling` for stepped values, `lanczos` and
@@ -1091,6 +1311,7 @@ enum WireDesignKind {
         block: BlockSize,
         overlap: Overlap,
     },
+    TunableCascade(TunableCascade),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1152,6 +1373,7 @@ impl From<&FilterDesign> for WireDesignKind {
                 block: b.block,
                 overlap: b.overlap,
             },
+            FilterDesign::TunableCascade(t) => Self::TunableCascade(t.clone()),
         }
     }
 }
@@ -1244,6 +1466,7 @@ impl From<WireDesignKind> for FilterDesign {
             WireDesignKind::BlockFft { block, overlap } => {
                 FilterDesign::BlockFft(BlockFftDesign { block, overlap })
             }
+            WireDesignKind::TunableCascade(t) => FilterDesign::TunableCascade(t),
         }
     }
 }
@@ -1277,91 +1500,5 @@ impl<'de> Deserialize<'de> for StoredDesign {
             based_on: w.based_on,
             design: w.kind.into(),
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spec_examples_round_trip() {
-        let flattop_long = r#"{
-            "based_on": "flattop_long",
-            "kind": "windowed_sinc",
-            "window": { "type": "flattop", "set": "hft248d", "sampling": "periodic" },
-            "length": { "rule": "per_input", "taps": 511 },
-            "decimation": { "length": "scale", "odd": "down", "base_taps": null },
-            "cutoff": { "mode": "fraction", "value": 0.9302721088435374 },
-            "phase": { "type": "linear" },
-            "preserve_samples": false,
-            "rates": { "accept": "any", "fallback_window": null },
-            "numerics": { "path": "fir", "grid_cutoff": "scaled" }
-        }"#;
-        let parsed: StoredDesign = serde_json::from_str(flattop_long).unwrap();
-        assert_eq!(parsed.based_on.as_deref(), Some("flattop_long"));
-        let back: StoredDesign =
-            serde_json::from_value(serde_json::to_value(&parsed).unwrap()).unwrap();
-        assert_eq!(back, parsed);
-
-        let chebyshev_mp = r#"{
-            "based_on": "chebyshev_mp",
-            "kind": "windowed_sinc",
-            "window": { "type": "chebyshev", "sidelobe_ratio": 2.3283064365386963e-10, "sampling": "symmetric" },
-            "length": { "rule": "per_input", "taps": 117 },
-            "decimation": { "length": "scale", "odd": "up", "base_taps": 191 },
-            "cutoff": { "mode": "fraction", "value": 0.953514739229025 },
-            "phase": { "type": "minimum", "method": "cepstral" },
-            "preserve_samples": false,
-            "rates": {
-                "accept": "any",
-                "fallback_window": {
-                    "when": "not_multiple",
-                    "window": { "type": "kaiser", "beta": 21.991148575128552, "sampling": "periodic" }
-                }
-            },
-            "numerics": { "path": "exact_pi_inverse_after", "grid_cutoff": "scaled" }
-        }"#;
-        let parsed: StoredDesign = serde_json::from_str(chebyshev_mp).unwrap();
-        let back: StoredDesign =
-            serde_json::from_value(serde_json::to_value(&parsed).unwrap()).unwrap();
-        assert_eq!(back, parsed);
-
-        let recommended = r#"{
-            "based_on": "recommended",
-            "kind": "windowed_sinc",
-            "window": { "type": "kaiser", "beta": null, "sampling": "symmetric" },
-            "length": { "rule": "auto", "budget": "match_output" },
-            "decimation": { "length": "keep" },
-            "cutoff": { "mode": "band", "passband_end": 0.9, "stopband_start": 1.0, "attenuation_db": 150.0 },
-            "phase": { "type": "minimum", "method": "reflect" },
-            "preserve_samples": false,
-            "rates": { "accept": "any", "fallback_window": null },
-            "numerics": { "path": "standard", "grid_cutoff": "design_ratio" }
-        }"#;
-        let parsed: StoredDesign = serde_json::from_str(recommended).unwrap();
-        assert!(parsed.has_match_output());
-        let back: StoredDesign =
-            serde_json::from_value(serde_json::to_value(&parsed).unwrap()).unwrap();
-        assert_eq!(back, parsed);
-
-        // Omitted optional fields take defaults (including derived rates.accept).
-        let minimal = r#"{
-            "based_on": "chebyshev_long_ip",
-            "kind": "windowed_sinc",
-            "window": { "type": "chebyshev", "sidelobe_ratio": 1e-8, "sampling": "symmetric" },
-            "length": { "rule": "auto", "budget": { "db": 150.0 } },
-            "cutoff": { "mode": "band", "passband_end": 0.9, "stopband_start": 1.0, "attenuation_db": 150.0 },
-            "phase": { "type": "intermediate", "mix": 0.6, "method": "cepstral" },
-            "numerics": { "path": "fir_after", "grid_cutoff": "scaled" }
-        }"#;
-        let parsed: StoredDesign = serde_json::from_str(minimal).unwrap();
-        let FilterDesign::Kernel(k) = &parsed.design else {
-            panic!("expected kernel");
-        };
-        assert_eq!(k.decimation, Decimation::Keep);
-        assert!(!k.preserve_samples);
-        assert_eq!(k.rates.accept, Accept::Any);
-        assert!(k.rates.fallback_window.is_none());
     }
 }

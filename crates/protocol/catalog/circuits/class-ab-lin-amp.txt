@@ -1,0 +1,38 @@
+* Classic three-stage Lin-topology Class AB speaker amplifier. Generic device parameters.
+.in in 47k 1.0
+.out out speaker 22
+Vpos pos 0 dc 35
+Vneg neg 0 dc -35
+Cin in b1a 2.2u
+Rin b1a 0 22k
+Rstop b1a b1 1k
+I1 pos tail dc 2m
+Q1 c1 b1 e1 small_p
+Q2 c2 b2 e2 small_p
+Re1 tail e1 100
+Re2 tail e2 100
+Rc1 c1 neg 1k
+Rc2 c2 neg 1k
+Rfb out b2 22k
+Rfg b2 fb 1k
+Cfb fb 0 100u
+Q3 bn c1 evas driver_n
+Revas evas neg 47
+Cdom bn c1 100p
+Ivas pos bp dc 6m
+Q4 bp vb bn small_n
+Rvbe1 bp vb 2.2k
+Rvbe2 vb bn 1k
+Rdrv1 bp b5 100
+Rdrv2 bn b6 100
+Q5 pos b5 e5 driver_n
+Q6 neg b6 e6 driver_p
+Rbe5 e5 out 220
+Rbe6 e6 out 220
+Q7 pos e5 e7 power_n
+Q8 neg e6 e8 power_p
+Re7 e7 out 0.22
+Re8 e8 out 0.22
+Rz out z 10
+Cz z 0 100n
+.end

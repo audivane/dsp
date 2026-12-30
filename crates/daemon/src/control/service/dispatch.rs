@@ -5,11 +5,89 @@ use super::helpers::*;
 use super::*;
 
 impl Service {
-    // ------------------------------------------------------------ dispatch
-
     pub fn dispatch(&self, call: Call) -> Result<Dispatch, RpcError> {
         let _active = self.enter_dispatch()?;
+        self.preflight(&call);
         self.dispatch_inner(call)
+    }
+
+    /// [`Self::dispatch`] for a call the caller may cancel by setting
+    /// `cancel` (a newer call superseding it). Only a custom circuit import
+    /// stops early; other calls run to the end.
+    pub fn dispatch_cancellable(
+        &self,
+        call: Call,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Dispatch, RpcError> {
+        let _active = self.enter_dispatch()?;
+        match call {
+            Call::HarmonicsCustomImport {
+                expert,
+                quick_fit,
+                text,
+                solver_rate,
+                output_rate,
+                load,
+            } => self
+                .import_custom_circuit(
+                    &text,
+                    solver_rate,
+                    output_rate,
+                    load,
+                    quick_fit.unwrap_or(false),
+                    expert,
+                    cancel,
+                )
+                .map(Dispatch::Value),
+            call => {
+                self.preflight(&call);
+                self.dispatch_inner(call)
+            }
+        }
+    }
+
+    /// The tunable cascade preflight ([`config::preflight`]) and the custom
+    /// circuit admissions ([`config::preflight_custom`]) for `call`, before
+    /// it takes any lock the control path shares: those of the current
+    /// config (cheap when their verdicts are kept), the ones the call
+    /// carries, and a preset it loads by name. A cold design or admission
+    /// then blocks only this call, never the mutation or engine locks.
+    pub(super) fn preflight(&self, call: &Call) {
+        if reads_only(call) || matches!(call, Call::UploadsRemove { .. }) {
+            return;
+        }
+        // A live custom circuit edit admits on its own worker and answers
+        // at once ([`Self::queue_live_custom_edit`]).
+        if let Call::SetHarmonics(Some(harmonics)) = call
+            && self.queues_live(harmonics)
+        {
+            return;
+        }
+        let current = self.config();
+        let mut lists = config::tunable_lists(&current);
+        let mut custom = config::custom_jobs(&current);
+        if let Ok(v) = serde_json::to_value(call) {
+            config::tunable_lists_in(&v, &mut lists);
+            config::custom_jobs_in(&v, &mut custom);
+        }
+        if let Call::LoadPreset { name, part } = call
+            && let Ok(store) = self.preset_store()
+            && let Ok(name) = presets::normalize_name(name)
+            && let Ok(preset) = store.scoped(*part).load(&name)
+            && let Ok(v) = serde_json::to_value(&preset)
+        {
+            config::tunable_lists_in(&v, &mut lists);
+            config::custom_jobs_in(&v, &mut custom);
+        }
+        if custom.is_empty() {
+            config::preflight(&lists);
+        } else {
+            // Side by side: neither waits on the other's cold work.
+            std::thread::scope(|s| {
+                s.spawn(|| config::preflight_custom(&custom));
+                config::preflight(&lists);
+            });
+        }
     }
 
     pub(super) fn dispatch_inner(&self, call: Call) -> Result<Dispatch, RpcError> {
@@ -17,21 +95,50 @@ impl Service {
             Call::Status => to_value(&self.status()),
             Call::GetConfig => to_value(&self.config()),
             Call::SetConfig(cfg) => self.on_set_config(cfg),
-            Call::SetDcBlock(dc_block) => {
-                self.edit_chain(|cfg| cfg.chain.dc_block = dc_block)?;
+            Call::SetCodec(codec) => {
+                self.edit_chain(|cfg| cfg.chain.codec = codec)?;
                 Ok(Value::Null)
             }
-            Call::SetCrossfeed(crossfeed) => {
-                self.edit_chain(|cfg| cfg.chain.crossfeed = crossfeed)?;
+            Call::SetSpeaker(speaker) => {
+                self.set_speaker(speaker)?;
                 Ok(Value::Null)
+            }
+            Call::SetCrossfeed(mut crossfeed) => {
+                let mut tracker = self.snapshot_tracker();
+                if let Err(e) =
+                    crate::control::uploads::snapshot_crossfeed(&mut tracker, &mut crossfeed)
+                {
+                    self.rollback_snapshot(tracker);
+                    return Err(e);
+                }
+                match self.edit_chain(|cfg| cfg.chain.crossfeed = crossfeed) {
+                    Ok(_) => Ok(Value::Null),
+                    Err(e) => {
+                        self.rollback_snapshot(tracker);
+                        Err(e)
+                    }
+                }
             }
             Call::SetEq(eq) => {
                 self.edit_chain(|cfg| cfg.chain.eq = eq)?;
                 Ok(Value::Null)
             }
-            Call::SetConvolution(conv) => self
-                .edit_chain(|cfg| cfg.chain.convolution = conv)
-                .map(conv_notes),
+            Call::SetConvolution(mut conv) => {
+                let mut tracker = self.snapshot_tracker();
+                if let Err(e) =
+                    crate::control::uploads::snapshot_convolutions(&mut tracker, &mut conv)
+                {
+                    self.rollback_snapshot(tracker);
+                    return Err(e);
+                }
+                match self.edit_chain(|cfg| cfg.chain.convolution = conv) {
+                    Ok(warnings) => Ok(conv_notes(warnings)),
+                    Err(e) => {
+                        self.rollback_snapshot(tracker);
+                        Err(e)
+                    }
+                }
+            }
             Call::SetConvolutionSafety(safety) => self
                 .edit_chain(|cfg| cfg.convolution_safety = safety)
                 .map(conv_notes),
@@ -43,7 +150,12 @@ impl Service {
                 self.edit_chain(|cfg| cfg.chain.pitch = pitch)?;
                 Ok(Value::Null)
             }
+            Call::DetectTuning => to_value(&self.engine.detect_tuning().map_err(engine_error)?),
             Call::SetHarmonics(harmonics) => {
+                // Only custom circuit values changed: swap them in live.
+                if let Some(queued) = self.queue_live_custom_edit(&harmonics) {
+                    return queued.map(Dispatch::Value);
+                }
                 self.edit_chain(|cfg| cfg.chain.harmonics = harmonics)?;
                 Ok(Value::Null)
             }
@@ -83,12 +195,37 @@ impl Service {
             Call::HarmonicsFitPoll { job } => self.poll_harmonics_fit(&job),
             Call::HarmonicsFitCancel { job } => self.cancel_harmonics_fit(&job),
             Call::HarmonicsFitApply { job } => self.apply_harmonics_fit(&job),
+            Call::HarmonicsCustomReset => to_value(
+                &u32::try_from(
+                    audivane_dsp_core::harmonics::circuit::custom::play::reset_latches(),
+                )
+                .unwrap_or(u32::MAX),
+            ),
+            Call::HarmonicsCustomImport {
+                expert,
+                quick_fit,
+                text,
+                solver_rate,
+                output_rate,
+                load,
+            } => self.import_custom_circuit(
+                &text,
+                solver_rate,
+                output_rate,
+                load,
+                quick_fit.unwrap_or(false),
+                expert,
+                &Arc::new(AtomicBool::new(false)),
+            ),
             Call::HarmonicsReadout {
                 config,
+                clip_only,
                 sweep,
                 sweep_freq_hz,
                 sweep_level_dbfs,
-            } => self.on_harmonics_readout(config, sweep, sweep_freq_hz, sweep_level_dbfs),
+            } => {
+                self.on_harmonics_readout(config, clip_only, sweep, sweep_freq_hz, sweep_level_dbfs)
+            }
             Call::HarmonicsSpectrum {
                 config,
                 freq_hz,
@@ -118,6 +255,7 @@ impl Service {
                 self.edit(|cfg| cfg.outputs.keep_dac_awake = enabled)?;
                 Ok(Value::Null)
             }
+            Call::SetLeadMode(mode) => self.set_lead_mode(mode),
             Call::SetRate(rate) => {
                 self.edit(|cfg| cfg.rate = rate)?;
                 Ok(Value::Null)
@@ -178,6 +316,37 @@ impl Service {
                 ramp_ms,
                 keep_pitch,
             } => self.set_varispeed(enabled, speed, ramp_ms, keep_pitch),
+            Call::SetStems {
+                enabled,
+                model,
+                layout,
+                precision,
+                bank,
+                controls,
+                reset,
+                residual,
+                fallback,
+                retry,
+            } => self.set_stems(stems::StemsEdit {
+                enabled,
+                model,
+                layout,
+                precision,
+                bank,
+                controls,
+                reset,
+                residual,
+                fallback,
+                retry,
+            }),
+            Call::ListStemsModels => self.list_stems_models(),
+            Call::ImportStemsModel { path } => self.import_stems_model(&path),
+            Call::RemoveStemsModel { id } => self.remove_stems_model(&id),
+            Call::UploadsList => self.uploads_list(),
+            Call::UploadsRemove {
+                path,
+                ignore_presets,
+            } => self.uploads_remove(&path, ignore_presets),
             Call::GetOutputEq => self.get_output_eq(),
             Call::SetOutputEq {
                 output_id,
@@ -289,7 +458,8 @@ impl Service {
                 config,
                 source_rate,
                 window,
-            } => self.on_upsampler_response(config, source_rate, window),
+                stage,
+            } => self.on_upsampler_response(config, source_rate, window, stage),
             Call::ResolveDesign { preset } => {
                 let design = audivane_dsp_core::upsampling::design::catalogue::by_name(&preset)
                     .ok_or_else(|| invalid_params(format!("unknown filter preset {preset:?}")))?;
@@ -339,8 +509,6 @@ impl Service {
         Ok(Dispatch::Value(value))
     }
 
-    // ------------------------------------------------- calls with a body
-
     /// [`Call::SetConfig`]: a whole config from a client.
     fn on_set_config(&self, mut cfg: EngineConfig) -> Result<Value, RpcError> {
         if cfg.device.trim().is_empty()
@@ -355,17 +523,17 @@ impl Service {
 
     /// `config` with the output calibration the playing side takes it at
     /// for the load in use ([`crate::api::Engine::load_level_db`]).
-    fn load_calibrated(&self, mut config: HarmonicsConfig) -> HarmonicsConfig {
-        if let Some(db) = self.engine.load_level_db(&config) {
-            audivane_dsp_core::harmonics::calibration::trim_to_load(&mut config, db);
-        }
-        config
+    fn load_calibrated(&self, mut config: HarmonicsConfig) -> (HarmonicsConfig, f64) {
+        let level = self.engine.load_level_db(&config).unwrap_or(0.0);
+        audivane_dsp_core::harmonics::calibration::trim_to_load(&mut config, level);
+        (config, level)
     }
 
     /// [`Call::HarmonicsReadout`]: the stage's measured and simulated figures.
     fn on_harmonics_readout(
         &self,
         config: Option<HarmonicsConfig>,
+        clip_only: bool,
         sweep: bool,
         sweep_freq_hz: Option<f64>,
         sweep_level_dbfs: Option<f64>,
@@ -374,6 +542,7 @@ impl Service {
         // and simulates the stage's slow layers (milliseconds when
         // cached; a few hundred milliseconds for a tape layer not
         // seen yet, on up to four threads).
+        let playing = config.is_none() || config.as_ref() == self.config().chain.harmonics.as_ref();
         let config = match config {
             Some(c) => {
                 config::validate_harmonics("config", &c).map_err(invalid_params)?;
@@ -384,18 +553,27 @@ impl Service {
                 ..HarmonicsConfig::blank()
             }),
         };
-        // At the volume now, with the drive following it, calibrated for
-        // the load in use as it plays.
-        let config = audivane_dsp_core::harmonics::at_wiring_volume(
-            &self.load_calibrated(config),
-            self.master_level_db(&self.config()),
-        );
         let snap = self.engine.snapshot();
         let rate = if snap.output_rate > 0 {
             f64::from(snap.output_rate)
         } else {
             96_000.0
         };
+        if clip_only {
+            // Trials share the requested wiring's reference. No live load
+            // correction or master level can change it between requests.
+            let mut clip = audivane_dsp_core::harmonics::wiring_clip_readout(&config, rate)
+                .map_err(|e| invalid_params(e.to_string()))?;
+            clip.stale = self.custom_live_settling();
+            return to_value(&clip);
+        }
+        // At the volume now, with the drive following it, calibrated for
+        // the load in use as it plays.
+        let (config, load_level) = self.load_calibrated(config);
+        let config = audivane_dsp_core::harmonics::at_wiring_volume(
+            &config,
+            self.master_level_db(&self.config()),
+        );
         let readout = if sweep {
             audivane_dsp_core::harmonics::wiring_readout(
                 &config,
@@ -409,6 +587,20 @@ impl Service {
             audivane_dsp_core::harmonics::wiring_readout(&config, rate, None)
         }
         .map_err(|e| invalid_params(e.to_string()))?;
+        // The playing graph while a live custom circuit edit settles: the
+        // revision playing until then, marked stale (B19).
+        let mut readout = readout;
+        // A pending correction can land between calibration trials.
+        // Undo only the exact output attenuation used for this readout,
+        // keeping the physical load and explicit compensation in the gain.
+        if let Some(gain) = readout
+            .clip_probe
+            .as_mut()
+            .and_then(|p| p.quiet_gain_db.as_mut())
+        {
+            *gain += load_level;
+        }
+        readout.stale = playing && self.custom_live_settling();
         to_value(&readout)
     }
 
@@ -436,7 +628,7 @@ impl Service {
             }),
         };
         let config = audivane_dsp_core::harmonics::at_wiring_volume(
-            &self.load_calibrated(config),
+            &self.load_calibrated(config).0,
             self.master_level_db(&cfg),
         );
         let snap = self.engine.snapshot();
@@ -551,12 +743,14 @@ impl Service {
     }
 
     /// [`Call::UpsamplerResponse`]: the engine upsampler's measured response
-    /// for a design at a source rate, optionally zoomed to a window.
+    /// for a design at a source rate, optionally zoomed to a window, or one
+    /// stage of a tunable cascade alone.
     fn on_upsampler_response(
         &self,
         config: Option<UpsamplerConfig>,
         source_rate: Option<u32>,
         window: Option<ResponseWindowRequest>,
+        stage: Option<u32>,
     ) -> Result<Value, RpcError> {
         // Deliberately runs without the mutation lock: building and
         // flushing a long kernel can take a while, and this only reads
@@ -587,6 +781,9 @@ impl Service {
             config::rational_pipelines(active.ab.is_some()),
         )
         .map_err(invalid_params)?;
+        if let Some(stage) = stage {
+            return self.on_tunable_stage_response(&active, &config, source_rate, window, stage);
+        }
         // On a probed device, measure where the engine would open it
         // for this source rate (1:1 when PipeWire converts it first).
         let mut rates = active.rate.allowed_rates.clone();
@@ -642,7 +839,14 @@ impl Service {
                 .map_err(|e| invalid_params(e.to_string()))?
                 .bridge
         };
-        let key = (config.clone(), source_rate, max_block, pipelines, bridge);
+        let key = (
+            config.clone(),
+            source_rate,
+            max_block,
+            pipelines,
+            bridge,
+            None,
+        );
         let measured = match self.cached_upsampler_response(&key) {
             Some(measured) => measured,
             None => {
@@ -674,6 +878,63 @@ impl Service {
         }
         response.device_landings = device_landings;
         to_value(&response)
+    }
+
+    /// [`Call::UpsamplerResponse`] with `stage`: that stage of the tunable
+    /// cascade `config` designs, alone, as the whole list from
+    /// `source_rate` uses it, at its own rates; cached with the stage in
+    /// the key, its zoom window up to the stage's output Nyquist.
+    fn on_tunable_stage_response(
+        &self,
+        active: &EngineConfig,
+        config: &UpsamplerConfig,
+        source_rate: u32,
+        window: Option<ResponseWindowRequest>,
+        stage: u32,
+    ) -> Result<Value, RpcError> {
+        use audivane_dsp_core::upsampling::design::{self, FilterDesign};
+        let named = design::Named::of(config).map_err(|e| invalid_params(e.to_string()))?;
+        let FilterDesign::TunableCascade(t) = &named.design else {
+            return Err(invalid_params(
+                "stage needs a tunable cascade design".to_string(),
+            ));
+        };
+        if stage as usize >= t.stages.len() {
+            return Err(invalid_params(format!(
+                "stage must be below {} (got {stage})",
+                t.stages.len()
+            )));
+        }
+        let nyquist_out = f64::from(source_rate) * f64::from(1u32 << (stage + 1)) / 2.0;
+        if let Some(window) = &window {
+            validate_response_window(window, nyquist_out).map_err(invalid_params)?;
+        }
+        let max_block = audivane_protocol::chain_max_block(active.quantum, source_rate);
+        let pipelines = config::rational_pipelines(active.ab.is_some());
+        let key = (
+            config.clone(),
+            source_rate,
+            max_block,
+            pipelines,
+            None,
+            Some(stage),
+        );
+        let measured = match self.cached_upsampler_response(&key) {
+            Some(measured) => measured,
+            None => {
+                let measured = Arc::new(
+                    audivane_dsp_core::upsampling::resample::measure_tunable_stage(
+                        config,
+                        source_rate,
+                        stage as usize,
+                    )
+                    .map_err(invalid_params)?,
+                );
+                self.store_upsampler_response(key, Arc::clone(&measured));
+                measured
+            }
+        };
+        to_value(&measured.with_window(window))
     }
 
     /// [`Call::CheckDesign`]: whether a stored design can play at a target.
@@ -738,4 +999,83 @@ pub(super) fn validate_response_window(
         ));
     }
     Ok(())
+}
+
+/// Calls that change nothing, often polled, or that design only what they
+/// report and hold no control lock: no preflight.
+fn reads_only(call: &Call) -> bool {
+    matches!(
+        call,
+        // Off the control locks already: a response designs at the one
+        // rate it measures, a check at the rates it reports.
+        Call::UpsamplerResponse { .. }
+            | Call::CheckDesign { .. }
+            | Call::ResolveDesign { .. }
+            | Call::Status
+            | Call::GetConfig
+            | Call::Meters
+            | Call::HarmonicsLive
+            | Call::HarmonicsPresets
+            | Call::HarmonicsSystems
+            | Call::HarmonicsCircuitPresets
+            | Call::HarmonicsCustomReset
+            | Call::HarmonicsFitPoll { .. }
+            | Call::NowPlaying
+            | Call::MeasureStatus
+            | Call::ListStreams
+            | Call::ListDevices
+            | Call::ListPresets
+            | Call::GetPreset { .. }
+            | Call::ListStemsModels
+            | Call::UploadsList
+            | Call::GetFollowerLimit
+            | Call::GetOutputEq
+            | Call::GetHardwareVolume
+            | Call::BundleShow
+            | Call::Subscribe { .. }
+    )
+}
+
+#[cfg(test)]
+mod calibration_tests {
+    use super::*;
+    use crate::engine::waiting::WaitingEngine;
+    use audivane_protocol::ipc::{HarmonicsClipReadout, HarmonicsClipStatus};
+
+    #[test]
+    fn clip_only_dispatch_skips_grids_and_keeps_the_trial_off_the_playing_path() {
+        let cfg = EngineConfig::default();
+        let service = Service::new(
+            Arc::new(WaitingEngine::new(cfg.clone(), "offline".into())),
+            cfg,
+            None,
+            None,
+            None,
+            ShutdownFlag::new(),
+        );
+        let run = |post_gain_db: f64| {
+            let config = HarmonicsConfig {
+                post_gain_db,
+                ..HarmonicsConfig::blank()
+            };
+            let call: Call = serde_json::from_value(serde_json::json!({
+                "method": "harmonics_readout",
+                "params": { "config": config, "clip_only": true }
+            }))
+            .unwrap();
+            let Dispatch::Value(reply) = service.dispatch(call).unwrap() else {
+                panic!()
+            };
+            assert!(reply.get("points").is_none());
+            let readout: HarmonicsClipReadout = serde_json::from_value(reply).unwrap();
+            assert_eq!(readout.rate_hz, 96_000.0);
+            assert_eq!(readout.amp_clip_db, None);
+            let probe = readout.clip_probe.unwrap();
+            assert_eq!(probe.status, HarmonicsClipStatus::NoCrossing);
+            probe.quiet_gain_db.unwrap()
+        };
+        let before = service.config();
+        assert!((run(3.0) - run(0.0) - 3.0).abs() < 1e-9);
+        assert_eq!(service.config(), before);
+    }
 }

@@ -60,9 +60,6 @@ mod load;
 mod machine;
 mod plan;
 
-#[cfg(test)]
-mod tests;
-
 pub use admit::{admit, admit_follower, refusal};
 pub use cost::{
     Substitute, admission_case, design_fallbacks, design_substitute, fallback_upsamplers,

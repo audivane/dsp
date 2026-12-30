@@ -3,6 +3,9 @@
 mod ab;
 mod class_ab;
 mod dc_handover;
+mod dual_mono;
+mod fitted_supply;
+mod mixed_workers;
 mod rational_grid;
 
 use super::*;
@@ -28,6 +31,62 @@ fn quiet_output() -> OutputConfig {
         bits: 32,
         dither: DitherKind::None,
     }
+}
+
+#[test]
+fn pre_mute_keeps_all_filter_history_after_handover_and_on_both_ab_sides() {
+    let notch = |q| ChainConfig {
+        eq: Some(EqProfile {
+            bands: vec![Band {
+                kind: FilterType::Notch,
+                freq_hz: 100.0,
+                gain_db: 0.0,
+                q,
+                enabled: true,
+            }],
+            ..Default::default()
+        }),
+        ..ChainConfig::neutral()
+    };
+    let make = |cfg| Chain::new(spec(cfg, 2, 512));
+    let (fast_eq, slow_eq) = (notch(12.0), notch(22.0));
+    let mut old = make(fast_eq.clone());
+    let mut next = make(fast_eq.clone());
+    let history = next.pre_mute_out_frames();
+    assert!(history > 10_000 && history > next.tail_out_frames());
+    assert!(next.inherit_filter_state(&mut old, usize::MAX));
+    assert_eq!(next.pre_mute_out_frames(), history);
+    let slow = make(slow_eq.clone()).pre_mute_out_frames();
+    assert!(slow > history);
+    for (a, b) in [(slow_eq.clone(), fast_eq.clone()), (fast_eq, slow_eq)] {
+        let pair = AbChain::new(spec(a, 2, 512), spec(b, 2, 512), AbLevel::fixed(0.0)).unwrap();
+        assert_eq!(pair.pre_mute_out_frames(), slow);
+        assert!(pair.tail_out_frames() < slow);
+    }
+}
+
+#[test]
+fn pre_mute_covers_minimum_phase_impulse_beyond_twice_its_delay() {
+    let mut cfg = ChainConfig::neutral();
+    cfg.upsampler = crate::upsampling::resample::ManualConfig {
+        target: RateTarget::Ratio(4),
+        taps: 8192,
+        phase: audivane_protocol::FilterPhase::Minimum,
+        ..Default::default()
+    }
+    .into_upsampler_config()
+    .unwrap();
+    // Keep the processing block short compared with the FIR so that
+    // FIFO latency cannot dominate the minimum-phase impulse.
+    let mut c = Chain::new(spec(cfg, 2, 128));
+    let span = c.upsampler_runtime_mut().unwrap().impulse_span_out_frames();
+    assert!(
+        span > 2 * c.latency_out_frames(),
+        "span={span}, delay={}",
+        c.latency_out_frames()
+    );
+    assert!(c.pre_mute_out_frames() >= span);
+    assert_eq!(c.tail_out_frames(), c.latency_out_frames());
 }
 
 /// The planar f64 entry points (the processor's one-block handoff)
@@ -320,58 +379,6 @@ fn the_output_limiter_keeps_intersample_overs_from_clipping() {
 }
 
 #[test]
-fn harmonics_tap_captures_the_loaded_output_on_each_render_path() {
-    use crate::Stage;
-    use crate::harmonics::Harmonics;
-    let h = audivane_protocol::harmonics_system("set_amp")
-        .unwrap()
-        .to_config();
-    let input: Vec<f32> = (0..128).map(|i| 0.2 * (i as f32 * 0.13).sin()).collect();
-    let mut expected = input.iter().map(|&x| f64::from(x)).collect::<Vec<_>>();
-    let mut harmonics = Harmonics::try_new(&h, 48_000.0, 1).unwrap();
-    let aligned: Vec<_> = std::iter::repeat_n(0.0, harmonics.latency_frames())
-        .chain(input.iter().copied())
-        .take(input.len())
-        .collect();
-    harmonics.process(&mut [&mut expected]);
-    let expected: Vec<f32> = expected.into_iter().map(|x| x as f32).collect();
-    assert_ne!(expected, input);
-
-    let pool = crate::chain::workers::LanePool::spawn(1, |_| {}).unwrap();
-    let wait = std::time::Duration::from_secs(5);
-    assert!(pool.wait_started(wait));
-    pool.set_min_wait(wait);
-    let stereo: Vec<_> = input.iter().flat_map(|&x| [x, x]).collect();
-    for workers in [false, true] {
-        let mut chain = Chain::new(spec(
-            ChainConfig {
-                harmonics: Some(h.clone()),
-                output: quiet_output(),
-                ..ChainConfig::neutral()
-            },
-            2,
-            128,
-        ));
-        if workers {
-            assert!(chain.attach_workers(&pool));
-        }
-        chain.set_harmonics_tap(true);
-        let mut output = [0; 256];
-        chain.process_f32(&stereo, &mut output);
-        let tap = chain.harmonics_tap().unwrap();
-        assert_eq!(tap.input, aligned);
-        assert_eq!(tap.input0, aligned);
-        assert_eq!(tap.input1, aligned);
-        assert!(tap.output.iter().zip(&expected).all(|(a, b)| a == b));
-        for (&sample, pcm) in tap.output.iter().zip(output.as_chunks::<2>().0) {
-            assert_eq!(pcm[0], pcm[1]);
-            let normalized = (f64::from(pcm[0]) / 2f64.powi(31)) as f32;
-            assert!((normalized - sample).abs() <= f32::EPSILON);
-        }
-    }
-}
-
-#[test]
 fn passthrough_is_bit_exact_and_reports_zero_latency() {
     let ints: Vec<i32> = (0..256)
         .map(|i| {
@@ -394,60 +401,84 @@ fn passthrough_is_bit_exact_and_reports_zero_latency() {
 }
 
 #[test]
-#[should_panic(expected = "max_block")]
-fn rejects_blocks_larger_than_max_block() {
-    let mut chain = Chain::new(spec(ChainConfig::neutral(), 1, 4));
-    let mut out = vec![0i32; 8];
-    chain.process_f32(&[0.0; 8], &mut out);
-}
-
-#[test]
-fn quantizer_counts_clips_on_the_f64_path() {
-    let mut config = ChainConfig::neutral();
-    config.upsampler.target = RateTarget::Ratio(1); // not passthrough
-    config.output = OutputConfig {
-        bits: 16,
-        dither: DitherKind::None,
+fn speaker_never_falls_through_unprepared_paths() {
+    let mut config = ChainConfig {
+        speaker: Some(audivane_protocol::SpeakerConfig {
+            enabled: true,
+            path: "test.json".into(),
+            drive_db: 0.,
+            trim_db: 0.,
+            woofer_db: 0.0,
+            tweeter_db: 0.0,
+            compensated: false,
+        }),
+        ..ChainConfig::neutral()
     };
-    let mut chain = Chain::new(spec(config, 1, 8));
-    let input = [1.5f32, -1.5, 0.0, 0.25, -0.25, 0.5, -0.5, 0.0];
-    let mut out = vec![0i32; input.len()];
-    let stats = chain.process_f32(&input, &mut out);
-    assert_eq!(stats.clipped, 2, "1.5 and -1.5 saturate");
-    assert!((stats.peak - 1.5).abs() < 1e-12);
-    // 16-bit target: the low 16 bits of the left-justified output are zero.
-    assert!(out[2..].iter().all(|s| s & 0xffff == 0));
+    let requested = spec(config.clone(), 2, 64);
+    let plain = spec(ChainConfig::neutral(), 2, 64);
+    assert!(matches!(
+        Chain::try_new(requested.clone()),
+        Err(ChainError::Speaker(_))
+    ));
+    assert!(Chain::try_new_resample_only(requested.clone()).is_err());
+    assert!(Chain::try_new_with_binaural(requested.clone(), None).is_err());
+    assert!(AbChain::estimate_gains(&config, &plain.config, 48000, AbLevel::fixed(0.)).is_ok());
+    assert!(AbChain::new(plain.clone(), requested.clone(), AbLevel::fixed(0.)).is_err());
+    assert!(AbChain::new(requested, plain, AbLevel::fixed(0.)).is_err());
+
+    config.speaker.as_mut().unwrap().enabled = false;
+    let mut off = Chain::try_new(spec(config, 1, 64)).unwrap();
+    assert!(off.is_bit_transparent());
+    assert_eq!(off.latency_out_frames(), 0);
+    let mut out = [0; 2];
+    off.process_f32(&[0.5, -0.25], &mut out);
+    assert_eq!(out, [1 << 30, -(1 << 29)]);
 }
 
 #[test]
-fn eq_stage_runs_before_the_quantizer() {
-    let config = ChainConfig {
-        eq: Some(EqProfile {
-            name: "boost".into(),
-            preamp_db: 0.0,
-            bands: vec![Band {
-                kind: FilterType::Peaking,
-                freq_hz: 1000.0,
-                gain_db: 6.0,
-                q: 1.0,
-                enabled: true,
-            }],
-            ..Default::default()
+fn opus_latency_reset_and_incompatible_paths() {
+    let cfg = ChainConfig {
+        codec: Some(audivane_protocol::CodecConfig {
+            kind: audivane_protocol::LiveCodec::Opus,
+            enabled: true,
+            kbps: 96,
         }),
         output: quiet_output(),
         ..ChainConfig::neutral()
     };
-    let mut chain = Chain::new(spec(config, 1, 4096));
+    let enabled = spec(cfg.clone(), 2, 512);
+    let mut wrong = enabled.clone();
+    wrong.sample_rate = 44100;
+    assert!(Chain::try_new(wrong).is_err());
+    assert!(Chain::try_new(spec(cfg.clone(), 1, 512)).is_err());
+    let mut chain = Chain::try_new(enabled).unwrap();
+    assert_eq!(chain.latency_out_frames(), 360);
     assert!(!chain.is_bit_transparent());
-    let frames = 4096;
-    let rate = 48_000.0;
-    let input: Vec<f32> = (0..frames)
-        .map(|i| (0.25 * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / rate).sin()) as f32)
-        .collect();
-    let mut out = vec![0i32; frames];
-    chain.process_f32(&input, &mut out);
-    // Sine at the +6 dB band centre settles to about 2x amplitude.
-    let tail = &out[frames / 2..];
-    let peak = tail.iter().map(|&s| (s as f64).abs()).fold(0.0, f64::max) / 2_147_483_648.0;
-    assert!((peak - 0.5).abs() < 0.02, "expected ~0.5 peak, got {peak}");
+    let mut src = [0f32; 2 * 2048];
+    src[2 * 601] = 0.5;
+    let render = |chain: &mut Chain, frames| {
+        let mut out = [0i32; 4096];
+        for (a, b) in src
+            .chunks(frames * 2usize)
+            .zip(out.chunks_mut(frames * 2usize))
+        {
+            chain.process_f32(a, b);
+        }
+        out
+    };
+    let y = render(&mut chain, 512usize);
+    assert_eq!(
+        y.as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, f)| f[0].unsigned_abs())
+            .unwrap()
+            .0,
+        601 + 360
+    );
+    chain.reset();
+    assert_eq!(render(&mut chain, 17usize), y);
+    let mut next = Chain::new(spec(cfg, 2, 512));
+    assert!(!next.inherit_filter_state(&mut chain, usize::MAX));
 }

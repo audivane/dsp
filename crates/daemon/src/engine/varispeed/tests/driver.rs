@@ -82,11 +82,11 @@ struct Drv {
     ratio: RateRatio,
     proc: DaemonProcessor,
     cmd_tx: rtrb::Producer<RtDspCmd>,
-    #[allow(dead_code)] // held so the other end stays connected
+    #[allow(dead_code, reason = "held so the other end stays connected")]
     swap_tx: rtrb::Producer<PendingSwap>,
     vs_tx: rtrb::Producer<VarispeedRtCmd>,
     _vs_recycle: rtrb::Consumer<Box<Varispeed>>,
-    #[allow(dead_code)] // held so the other end stays connected
+    #[allow(dead_code, reason = "held so the other end stays connected")]
     stretch_recycle: rtrb::Consumer<Box<TempoStretch>>,
     recycle: rtrb::Consumer<ActiveChain>,
     vs: VarispeedDriver,

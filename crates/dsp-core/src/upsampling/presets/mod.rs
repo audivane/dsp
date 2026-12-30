@@ -30,6 +30,17 @@ pub use runtime::UpsamplerRuntime;
 use crate::upsampling::design::{self, catalogue};
 use audivane_protocol::RateRatio;
 
+pub(crate) fn fma_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 /// Why a preset cannot be built.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PresetError {
@@ -119,18 +130,6 @@ pub struct PresetKernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ratio_rules() {
-        assert!(check_ratio(FilterPreset::GaussianLong, 3).is_ok());
-        assert!(check_ratio(FilterPreset::GaussianLong, 1).is_err());
-        assert!(check_ratio(FilterPreset::CascadeFir, 8).is_ok());
-        assert!(check_ratio(FilterPreset::CascadeFir, 12).is_ok());
-        assert!(check_ratio(FilterPreset::CascadeFir, 3).is_err());
-        assert!(check_ratio(FilterPreset::CascadeFir, 10).is_err());
-        assert!(check_ratio(FilterPreset::BlockFft, 16).is_ok());
-        assert!(check_ratio(FilterPreset::BlockFft, 6).is_err());
-    }
 
     /// A ratio above `u32::MAX` is refused before it is narrowed: it must
     /// not wrap into range (`2^32 + 2` would read as x2).

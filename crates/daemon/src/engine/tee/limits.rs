@@ -1,7 +1,7 @@
 //! The tee's limits: alignment, compensation and ring sizes.
 
 /// The most the master is delayed for alignment, ms: what a follower at
-/// the default quantum needs (up to about 60 ms, three periods queued on
+/// a 1024-frame quantum needs (up to about 60 ms, three periods queued on
 /// both sides) and the whole negative trim range on top.
 pub const MAX_ALIGN_MS: f64 = 120.0;
 /// The most chain latency the devices' compensation evens out, ms: the
@@ -14,8 +14,8 @@ pub const MAX_COMP_MS: f64 = 1000.0;
 pub const MAX_LEAD_MS: f64 = 200.0;
 
 /// The silence a shrink of the alignment waits for beyond the delay
-/// line's own history, ms: the master's device queue (about 64 ms at the
-/// default quantum) and the followers' read points behind the tee, so the
+/// line's own history, ms: the master's device queue (about 64 ms at a
+/// 1024-frame quantum) and the followers' read points behind the tee, so the
 /// step the followers take for it lands in silence too.
 pub const QUIET_MARGIN_MS: f64 = 150.0;
 /// The highest graph rate the delay line and the rings are sized for.

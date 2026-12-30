@@ -1,5 +1,6 @@
 /** Supply sag and bias shift: the operating point moving with the music. */
 
+import { Hint } from "../../components/Hint";
 import type { ChebyshevLayer, HarmonicsBiasKind, HarmonicsBiasLimit, HarmonicsLayer, HarmonicsPreset, HarmonicsSupply, HarmonicsTopology } from "../../api/types";
 import { ValueSlider } from "../../components/ValueSlider";
 import { BIAS_DEPTH, ENVELOPE_MS, SAG_DB, SUPPLY_TYPICAL, defaultBias, defaultSag, defaultScreen, layerName, withBias, withLayer, withSag } from "../../lib/effects";
@@ -45,12 +46,12 @@ export function DynamicsEditor({ index, layer, layers, presets, disabled, edit, 
   const id = (n: string) => `harm-${index}-${n}`;
   return (
     <div className="harm-tilt">
-      <div className="side-label" title="The operating point on the curve moves with the music, as a tube stage's supply and bias do. Off at depth 0.">
+      <Hint as="div" className="side-label" text="The operating point on the curve moves with the music, as a tube stage's supply and bias do. Off at depth 0.">
         Under load
-      </div>
+      </Hint>
       {(link || (!suppliesOtherLayer && donors.length > 0)) && (
         <div className="row">
-          <label className="k" htmlFor={id("plate-feed")} title="Feed this stage's plate from another approximation's B+ through a decoupling RC. If that approximation is bypassed or at 0% amount, this stage uses its own supply.">
+          <label className="k" htmlFor={id("plate-feed")} title="Feed this stage's plate from another model's B+ through a decoupling RC. If that model is bypassed or at 0% amount, this stage uses its own supply.">
             Plate feed
           </label>
           <select id={id("plate-feed")} className="plain" disabled={disabled} value={link?.donor_layer ?? ""} onChange={(e) => {
@@ -100,7 +101,7 @@ export function DynamicsEditor({ index, layer, layers, presets, disabled, edit, 
         </select>
       </div>
       <div className="row">
-        <label className="k" htmlFor={id("sag")} title="Plate sag on this approximation’s own supply, scaled by the approximation amount. The detector follows effective drive and, for a load-following stage, the output current. A shared plate feed uses its donor's sag instead.">
+        <label className="k" htmlFor={id("sag")} title="Plate sag on this model’s own supply, scaled by the model amount. The detector follows effective drive and, for a load-following stage, the output current. A shared plate feed uses its donor's sag instead.">
           Sag
         </label>
         <ValueSlider id={id("sag")} label="Sag depth" value={sag.depth_db} min={SAG_DB.min} max={SAG_DB.max} step={0.1} disabled={disabled || regulated || linked} format={(x) => (x === 0 || regulated ? "off" : `${minus("-")}${x.toFixed(1)} dB`)} onChange={(x, mode) => edit((c) => withSag(c, index, (s) => ({ ...s, depth_db: x })), mode)} onEnd={end} />

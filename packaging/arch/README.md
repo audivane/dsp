@@ -25,14 +25,22 @@ for local testing only; the resulting tarball is not reproducible.
 - `/usr/bin/audivane-dsp`: DSP engine daemon
 - `/usr/bin/avdsp`: CLI for offline processing and daemon control
 - `/usr/bin/audivane-dsp-ui`: desktop app
+- `/usr/bin/audivane-web`: web gateway (off until `avdsp web setup`)
 - `/usr/lib/systemd/user/audivane-dsp.service`: user unit
   (`ExecStart=/usr/bin/audivane-dsp --foreground`)
+- `/usr/lib/systemd/user/audivane-web.service`: the gateway's user unit
+- `/usr/share/audivane-dsp/web/`: the built UI the gateway serves
+- `/usr/lib/audivane-dsp/audivane-web-firewall`: the gateway's firewall
+  helper, run as root through `sudo` or `pkexec` to open or close its port
+- `/usr/share/polkit-1/actions/org.audivane.dsp.web-firewall.policy`: the
+  helper's polkit action (an administrator's password each time)
 - `/usr/share/applications/audivane-dsp-ui.desktop`: desktop entry
 - `/usr/share/icons/hicolor/`: scalable `audivane-dsp.svg` and pre-rendered
   PNGs from `assets/brand/icons/`
 - `/usr/share/licenses/audivane-dsp/`: `LICENSE`, `THIRD_PARTY_LICENSES.txt`,
   font licenses and target curve source records
-- `/usr/share/doc/audivane-dsp/`: `DEV.md` and `control-plane.md`
+- `/usr/share/doc/audivane-dsp/`: `DEV.md`, `control-plane.md` and
+  `web-gateway.md`
 
 Runtime dependencies are PipeWire, WirePlumber, `alsa-lib`, `webkit2gtk-4.1`,
 `gtk3`, `dbus`, `gcc-libs` and `glibc`. The tray uses StatusNotifierItem over
@@ -54,16 +62,20 @@ While running, the engine owns the PipeWire sink and holds the output DAC
 exclusively. Run `systemctl --user disable --now audivane-dsp` to release the
 DAC.
 
+For a computer without a screen, controlled from a phone or another computer,
+run `avdsp web setup` as the user who plays the music instead. See
+[web-gateway.md](../../docs/web-gateway.md#setting-up-a-box).
+
 ## Uninstall
 
 ```sh
 pacman -Rns audivane-dsp
 ```
 
-The package `pre_remove` hook stops and disables `audivane-dsp.service`, closes
-any running `audivane-dsp-ui` and `audivane-dsp` processes, removes per-user
-settings, presets, cache, state and autostart files under each user's home
-directory, and clears KDE global shortcuts registered by the app.
+The package `pre_remove` hook stops and disables `audivane-web.service` and
+`audivane-dsp.service`, closes any running `audivane-dsp-ui`, `audivane-web`
+and `audivane-dsp` processes, and keeps your settings, presets, imported models
+and backups. Switching between full and minimal packages also keeps these files.
 
 ## Clean build artifacts
 

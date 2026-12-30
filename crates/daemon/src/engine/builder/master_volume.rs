@@ -3,11 +3,6 @@
 use super::*;
 
 impl BuilderState {
-    /// Publish the knob, balance and mute.
-    pub(crate) fn sync_volume(&mut self, mirror: &SharedMirror, waker: Option<&DriverWaker>) {
-        self.publish_volume(mirror, waker);
-    }
-
     /// On every open, reopen or acquire: read (never write) the master
     /// DAC's playback switch, so status can say when it is off (an older
     /// engine's mute, or the user's), then publish.
@@ -24,17 +19,17 @@ impl BuilderState {
 
     pub(crate) fn publish_volume(&mut self, mirror: &SharedMirror, waker: Option<&DriverWaker>) {
         // Where the playing amps clip, for the slider's marker (measured in
-        // the background when the sides' Harmonics change).
-        self.amp_clip.request(&self.cfg);
+        // the background when the sides or the negotiated rate change).
+        let rate = self
+            .landing
+            .ratio
+            .output_rate(self.landing.graph_rate)
+            .unwrap_or(0);
+        self.amp_clip.request(&self.cfg, rate);
         let vol = self.cfg.volume;
-        let knob = volume::target_db(&vol);
+        let target = volume::target(&vol);
+        let knob = target.knob_db;
         self.software_db = knob;
-        let target = VolumeTarget {
-            volume_db: knob,
-            balance_db: vol.balance_db,
-            muted: vol.muted,
-            knob_db: knob,
-        };
         self.shared_volume.store(target);
         // The followers follow the knob, its balance and its mute.
         self.tee.shared().master_level.store(target);

@@ -1,46 +1,8 @@
 //! A/B gains, crossfades, taps and latency alignment.
 
-use super::{AbChain, Chain, ChainConfig, ChainSpec, RateRatio, Side, quiet_output, spec};
-use crate::level::ab_level::{AbLevel, AbOffset};
-use crate::stereo::binaural::{BinauralPosition, BinauralSet};
-use audivane_protocol::{CrossfeedMode, RateTarget};
-
-#[test]
-fn ab_live_tap_keeps_the_side_with_harmonics() {
-    let with = ChainConfig {
-        harmonics: Some(audivane_protocol::HarmonicsConfig {
-            enabled: true,
-            ..Default::default()
-        }),
-        ..ChainConfig::neutral()
-    };
-    let mut without = ChainConfig::neutral();
-    // Not passthrough, so both sides run the f64 path.
-    without.upsampler.target = RateTarget::Ratio(1);
-    let x: Vec<f32> = (0..128).map(|n| 0.5 * ((n as f32) * 0.37).sin()).collect();
-    let mut out = vec![0i32; 128];
-    // (A, B, side selected) -> the side tapped (`None`: no stage).
-    let cases = [
-        (&with, &without, Side::A, Some(0u8)),
-        (&with, &without, Side::B, Some(0)),
-        (&without, &with, Side::A, Some(1)),
-        (&with, &with, Side::B, Some(1)),
-        (&without, &without, Side::B, None),
-    ];
-    for (a, b, side, want) in cases {
-        let mut ab = AbChain::new(
-            spec(a.clone(), 2, 64),
-            spec(b.clone(), 2, 64),
-            AbLevel::fixed(0.0),
-        )
-        .unwrap();
-        ab.set_harmonics_tap(true);
-        ab.select(side, 0);
-        ab.process_f32(&x, &mut out);
-        assert_eq!(ab.has_harmonics(), want.is_some(), "{side:?} {want:?}");
-        assert_eq!(ab.harmonics_tap().map(|t| t.side), want, "{side:?}");
-    }
-}
+use super::{AbChain, Chain, ChainConfig, RateRatio, Side, quiet_output, spec};
+use crate::level::ab_level::AbLevel;
+use audivane_protocol::RateTarget;
 
 #[test]
 fn ab_applies_never_boost_gains_and_ramps_changes() {
@@ -182,149 +144,68 @@ fn ab_time_aligns_different_latencies() {
 }
 
 #[test]
-fn room_latency_is_independent_of_callback_capacity_and_ab_shares_bundle_origin() {
-    let room = |lead: Option<u32>, capacity: usize| {
-        let mut config = ChainConfig::neutral();
-        config.output = quiet_output();
-        config
-            .convolution
-            .push(audivane_protocol::ConvolutionConfig {
-                name: None,
-                enabled: true,
-                ir_path: Default::default(),
-                gain_db: 0.0,
-                matrix: None,
-                calibration: true,
-                ir_lead: lead.map(|frames| audivane_protocol::CalibrationIrLead {
-                    frames,
-                    rate: 48_000,
-                }),
-            });
-        let mut taps = vec![0.0; 300 - lead.unwrap_or_default() as usize];
-        *taps.last_mut().unwrap() = 0.125;
-        ChainSpec {
-            config,
-            sample_rate: 48_000,
-            channels: 1,
-            max_block: capacity,
-            irs: Some(crate::convolution::matrix::ConvIrs::Channels(vec![taps])),
-        }
-    };
-    let block = crate::convolution::conv::ROOM_CONVOLUTION_BLOCK;
-    for capacity in [64, 512, 1024] {
-        assert_eq!(
-            Chain::new(room(Some(20), capacity)).latency_out_frames(),
-            block
-        );
+fn unselected_codec_fault_cancels_measurement_and_mutes_until_reset() {
+    use crate::level::gain::StereoGainRamp;
+    use audivane_protocol::{CodecConfig, DitherKind, LimiterMode};
+
+    let mut a = ChainConfig::neutral();
+    a.limiter.mode = LimiterMode::Limit;
+    a.output.dither = DitherKind::Tpdf;
+    let mut b = a.clone();
+    b.output.bits = 16;
+    b.output.dither = DitherKind::Shaped;
+    b.codec = Some(CodecConfig {
+        kind: audivane_protocol::LiveCodec::Opus,
+        enabled: true,
+        kbps: 128,
+    });
+    let mut pair = AbChain::new(spec(a, 2, 512), spec(b, 2, 512), AbLevel::fixed(0.)).unwrap();
+    assert!(pair.compares_output());
+    assert_eq!(pair.tail_out_frames(), pair.latency_out_frames());
+    pair.set_measure_epoch(7);
+    let mut out = [0; 1024];
+    let mut tap = [0.; 1024];
+    let mut gain = StereoGainRamp::unity(48_000);
+    let mut input = [0.25; 1024];
+    for _ in 0..24 {
+        pair.process_f32(&input, &mut out);
     }
-    for (a, b) in [(Some(20), Some(90)), (Some(90), Some(20)), (Some(90), None)] {
-        let render = |side| {
-            let mut ab = AbChain::new(room(a, 1024), room(b, 1024), AbLevel::fixed(0.0)).unwrap();
-            assert_eq!(
-                ab.latency_out_frames(),
-                block + a.unwrap_or_default().saturating_sub(b.unwrap_or_default()) as usize
-            );
-            ab.select(side, 0);
-            let mut out = vec![0_i32; 1024];
-            let mut input = vec![0.0; 1024];
-            input[0] = 1.0;
-            ab.process_f32(&input, &mut out);
-            out.iter().position(|x| x.abs() > 100_000).unwrap()
-        };
-        let expected = block + 299 - a.unwrap_or_default().min(b.unwrap_or_default()) as usize;
-        assert_eq!(render(Side::A), expected);
-        assert_eq!(render(Side::B), expected);
+    assert!(out.iter().any(|&x| x != 0));
+    assert!(pair.pop_measure_hop().is_some());
+    input[1023] = f32::NAN;
+    for side in [Side::A, Side::B] {
+        pair.select(side, 0);
+        tap.fill(1.);
+        out.fill(1);
+        pair.process_f32_with_gain_tapped(&input, &mut out, &mut gain, Some(&mut tap));
+        assert!(pair.codec_fault());
+        assert!(out.iter().all(|&x| x == 0));
+        assert!(tap.iter().all(|&x| x == 0.));
+        assert!(pair.pop_measure_hop().is_none());
+        input.fill(0.25);
+        pair.set_measure_epoch(8);
     }
+    pair.reset_to(19);
+    assert!(!pair.codec_fault());
+    for _ in 0..12 {
+        pair.process_f32(&input, &mut out);
+    }
+    assert!(out.iter().any(|&x| x != 0));
+    assert!(pair.pop_measure_hop().is_none());
 }
 
 #[test]
-fn estimate_gains_accepts_a_binaural_crossfeed_with_its_responses() {
-    let pos = |az: f64| BinauralPosition {
-        azimuth_deg: az,
-        elevation_deg: 0.0,
-        requested_azimuth_deg: az,
-        requested_elevation_deg: 0.0,
-        distance_deg: 0.0,
-        distance_m: 1.4,
-    };
-    let set = BinauralSet {
-        irs: [
-            vec![0.5, 0.25, 0.0, 0.0],
-            vec![0.1, 0.05, 0.0, 0.0],
-            vec![0.1, 0.05, 0.0, 0.0],
-            vec![0.5, 0.25, 0.0, 0.0],
-        ],
-        sample_rate: 48_000,
-        left: pos(30.0),
-        right: pos(-30.0),
-        source: "test".into(),
-        note: None,
-    };
-    let cfg = ChainConfig {
-        crossfeed: Some(audivane_protocol::CrossfeedConfig {
-            enabled: true,
-            mode: CrossfeedMode::Binaural,
-            ..Default::default()
-        }),
-        ..ChainConfig::neutral()
-    };
-    let level = AbLevel {
-        offset: AbOffset::Analytic(crate::level::loudness::Weighting::A),
-        headroom: audivane_protocol::ipc::AbHeadroom::Fixed { db: 0.0 },
-    };
-    let gains =
-        AbChain::estimate_gains_with(&cfg, &cfg, 48_000, level, Some(&set), Some(&set)).unwrap();
-    assert!(gains.offset_db.abs() < 1e-12, "{gains:?}");
-    let mut trimmed = cfg.clone();
-    let crossfeed = trimmed.crossfeed.as_mut().unwrap();
-    crossfeed.binaural_left_trim_db = 6.0;
-    crossfeed.binaural_right_trim_db = -3.0;
-    let gains = AbChain::estimate_gains_with(&cfg, &trimmed, 48_000, level, Some(&set), Some(&set))
-        .unwrap();
-    // The two untrimmed ears have equal power at every frequency.
-    let ratio = (10f64.powf(6.0 / 10.0) + 10f64.powf(-3.0 / 10.0)) / 2.0;
-    assert!(
-        (gains.offset_db + 10.0 * ratio.log10()).abs() < 1e-10,
-        "{gains:?}"
-    );
-    let [a, b] = gains.peak_db.unwrap();
-    assert!((b - a - 6.0).abs() < 1e-10, "{gains:?}");
-    // Without the responses the estimate cannot run the stage.
-    assert!(AbChain::estimate_gains(&cfg, &cfg, 48_000, level).is_err());
-}
-
-/// A split stereo chassis on side A keeps the shared channel worker while
-/// side B's per-channel lanes use it too: B's lanes go out after A's
-/// chassis solve, so A solves on the worker as it would alone.
-#[cfg(feature = "test-worker-sync")]
-#[test]
-fn ab_chassis_keeps_the_worker_beside_split_lanes() {
-    use crate::chain::workers::LanePool;
-    use std::sync::atomic::Ordering::Relaxed;
-    let pool = LanePool::spawn(1, |_| ()).unwrap();
-    assert!(pool.wait_started(std::time::Duration::from_secs(10)));
-    pool.synchronize_test_workers();
-    let side = |id| {
-        let harmonics = audivane_protocol::harmonics_system(id).unwrap().to_config();
-        let config = ChainConfig {
-            harmonics: Some(harmonics),
-            ..ChainConfig::neutral()
-        };
-        spec(config, 2, 256)
-    };
-    let mut ab = AbChain::new(
-        side("set_amp_cathode_bias"),
-        side("set_amp"),
-        AbLevel::fixed(0.0),
-    )
-    .unwrap();
-    assert!(ab.attach_workers(&pool));
-    assert!(ab.a.has_chassis_worker() && ab.b.split.is_some() && !ab.b.has_chassis_worker());
-    let x: Vec<f32> = (0..512).map(|i| (0.01 * i as f32).sin() * 0.5).collect();
-    let mut out = vec![0; 512];
-    for block in 1..=8 {
-        ab.process_f32(&x, &mut out);
-        let replies = pool.stats().test_feedback_replies.load(Relaxed);
-        assert!(replies >= block, "block {block}: {replies} replies");
+fn new_codec_needs_warmup_on_either_side_of_a_single_handover() {
+    let plain = spec(ChainConfig::neutral(), 2, 512);
+    let mut opus = plain.clone();
+    opus.config.codec = Some(audivane_protocol::CodecConfig {
+        kind: audivane_protocol::LiveCodec::Opus,
+        enabled: true,
+        kbps: 96,
+    });
+    for (a, b) in [(plain.clone(), opus.clone()), (opus, plain.clone())] {
+        let mut pair = AbChain::new(a, b, AbLevel::fixed(0.)).unwrap();
+        let mut single = Chain::new(plain.clone());
+        assert!(!pair.inherit_filter_state_from_single(&mut single, usize::MAX));
     }
 }

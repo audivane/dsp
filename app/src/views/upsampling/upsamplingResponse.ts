@@ -4,7 +4,7 @@ import type { ResponseWindow, ResponseWindowRequest, UpsamplerConfig, UpsamplerR
 import { nextWindowToFetch, sameWindow } from "../../lib/upsampling/upsamplerPlot";
 import { errorText } from "../../store/shared";
 
-type MeasureResponse = (config: UpsamplerConfig | null, sourceRate: number, window?: ResponseWindowRequest) => Promise<UpsamplerResponse>;
+type MeasureResponse = (config: UpsamplerConfig | null, sourceRate: number, window?: ResponseWindowRequest, stage?: number | null) => Promise<UpsamplerResponse>;
 
 const RESPONSE_DEBOUNCE_MS = 140;
 const WINDOW_DEBOUNCE_MS = 220;
@@ -14,7 +14,7 @@ function superseded(e: unknown): boolean {
 }
 
 /** Debounce the base measurement and ignore a reply after its effect is replaced. */
-export function scheduleBaseResponse(
+function scheduleBaseResponse(
   send: () => Promise<UpsamplerResponse>,
   onResponse: (response: UpsamplerResponse) => void,
   onError: (message: string) => void,
@@ -38,15 +38,21 @@ export function scheduleBaseResponse(
   };
 }
 
-/** Keep the last completed measurement visible while its replacement is pending. */
+/**
+ * Keep the last completed measurement visible while its replacement is
+ * pending. `stage` measures one stage of a tunable cascade alone.
+ */
 export function useUpsamplingResponse(
   config: UpsamplerConfig | null,
   deviceKey: string,
   sourceRate: number,
   measure: MeasureResponse,
+  stage: number | null = null,
 ) {
   const designKey = config ? JSON.stringify(config) + deviceKey : "";
-  const key = `${designKey}@${sourceRate}`;
+  const key = `${designKey}@${sourceRate}${stage === null ? "" : `#${stage}`}`;
+  const stageRef = useRef(stage);
+  stageRef.current = stage;
   const configRef = useRef(config);
   configRef.current = config;
   const [result, setResult] = useState<{ response: UpsamplerResponse; key: string } | null>(null);
@@ -61,7 +67,7 @@ export function useUpsamplingResponse(
     setLoading(true);
     setErr(null);
     return scheduleBaseResponse(
-      () => measure(config, sourceRate),
+      () => measure(config, sourceRate, undefined, stageRef.current),
       (response) => {
         setResult({ response, key });
         setLoading(false);
@@ -73,7 +79,7 @@ export function useUpsamplingResponse(
     );
   }, [key, sourceRate, measure, retryTick]);
 
-  const fetchWindow = useCallback((request: ResponseWindowRequest) => measure(configRef.current, sourceRate, request), [measure, sourceRate]);
+  const fetchWindow = useCallback((request: ResponseWindowRequest) => measure(configRef.current, sourceRate, request, stageRef.current), [measure, sourceRate]);
   return {
     response: result?.response ?? null,
     responseKey: result?.key ?? "",

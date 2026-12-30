@@ -30,9 +30,11 @@ impl AlsaFollowerPcm {
         open.probe(2, &rates)
     }
 
-    /// Refresh a closed follower's capabilities without configuring its PCM.
+    /// Refresh a closed follower's capabilities without configuring its PCM
+    /// (every width from two: one probe serves any output pair).
     pub(in crate::engine::follower) fn probe(
         device: &str,
+        _pair: Option<OutputChannels>,
         controls: &Arc<FollowerControls>,
     ) -> Option<Arc<DeviceCapabilities>> {
         let (_reservation, release_pcm) = Self::reserve(device, controls);

@@ -117,19 +117,20 @@ copy samples unchanged at unity volume and a matching rate and format.
 
 Chain order:
 
-1. Varispeed
-2. DC block
-3. Pitch shift
-4. Stereo image
-5. Parametric EQ (bands, tone and tilt)
-6. Convolution
-7. Upsampler
-8. Harmonics
-9. Master volume and balance
-10. Output limiter
-11. Quantizer and dither
+1. Stems (optional remix of the separated source)
+2. Varispeed
+3. Codec (optional Opus round trip)
+4. Pitch shift and then virtual speaker
+5. Stereo image
+6. Parametric EQ (bands, tone and tilt)
+7. Convolution
+8. Upsampler
+9. Harmonics
+10. Master volume and balance
+11. Output limiter
+12. Quantizer and dither
 
-DSP playback always runs the output limiter. Direct bypasses the entire DSP
+The optional output limiter adds no delay when off. Direct bypasses the entire DSP
 chain. When a Harmonics path places the master volume inside the path, volume
 acts at that position while balance and mute stay at the output.
 
@@ -153,6 +154,23 @@ underruns increment an atomic counter logged by the control thread.
 - MPRIS reports track metadata and native rate. PipeWire input is `f32`, which
   represents signed 24-bit integer audio without precision loss.
 
+### Stems
+
+- One shared stage on the DSP sink's stereo source, ahead of the follower
+  tee, alignment and varispeed: the source delayed by `D` plus each stem's
+  change (`g_k · EQ_k(s_k) − s_k`), so a neutral mix is the delayed source
+  bit for bit (`crates/dsp-core/src/stems.rs`, `crates/stems/src/rt.rs`,
+  `crates/daemon/src/engine/stems.rs`).
+- Separation runs off the audio thread (`crates/stems`): worker threads
+  resample to 44.1 kHz, run the bundled or imported ONNX graphs with tract
+  (pure Rust; graphs are checked against an operator allowlist before
+  loading) and
+  return stems tagged with source index and epoch through lock-free rings.
+  Late stems fade to the delayed source; the audio thread never waits.
+- `D` counts in the reported latency and the clock delay. Configured in
+  `EngineConfig.stems`, controlled live with `set_stems`; see
+  [control-plane/stems.md](control-plane/stems.md#stems).
+
 ### Varispeed
 
 - Scales speed and pitch together by `s` via an adaptive resampler at the graph
@@ -170,19 +188,11 @@ underruns increment an atomic counter logged by the control thread.
   rebuilds and reported in `Status.varispeed`; see
   [control-plane.md](control-plane.md#varispeed).
 
-### DC blocking
-
-- Second-order Butterworth high-pass filter (`Q = 1/sqrt(2)`, prewarped
-  bilinear transform, Direct Form I `f64`, zero latency, per channel) in
-  `crates/dsp-core/src/eq/dc_block.rs`, configurable from 1 to 20 Hz (default
-  5 Hz), off by default.
-- Its bounded-input peak norm is `‖h‖₁ ≈ 2.4345` (+7.73 dB worst case); gain
-  compensation is left to EQ preamp or the limiter.
-
 ### Pitch shift
 
 - Tempo-preserving, phase-coherent multichannel pitch shift in `f64` using
-  Signalsmith Stretch (`crates/dsp-core/src/time/pitch.rs`) at the source rate,
+  the Rust port of Signalsmith Stretch (`crates/dsp-core/src/time/pitch.rs`)
+  at the source rate,
   before EQ and convolution so transducer and room corrections stay at fixed
   physical frequencies.
 - Configured in cents, semitones or tuning-frequency ratio at Low, High or Max
@@ -313,8 +323,10 @@ Supports arbitrary output rates (fractional ratios such as 44.1 to 48 kHz or
   chain A's upsampler, limiter and buildable stages while reporting dropped
   stages, or retries the ladder with that pair held back.
 
-### Harmonic distortion
+### Harmonic distortion (Circuit Lab)
 
+- Shown in the desktop UI as **Circuit Lab**; protocol, IPC, CLI and config
+  keys retain `harmonics` for compatibility.
 - Runs after the upsampler at the output rate (`crates/dsp-core/src/harmonics/mod.rs`)
   so H2 to H9 sit below Nyquist at high ratios. The master volume drives
   devices downstream of its configured position (`harmonics/volume.rs`).
@@ -396,7 +408,7 @@ Supports arbitrary output rates (fractional ratios such as 44.1 to 48 kHz or
   Harmonics volume point when inside the path. Auto headroom shares the
   output's learned cut across both sides.
 - Default analytic matching integrates `|H_A(f)|²` and `|H_B(f)|²` against a
-  20 Hz to 20 kHz K-weighted (BS.1770) pink reference across DC block, EQ,
+  20 Hz to 20 kHz K-weighted (BS.1770) pink reference across EQ,
   stereo image (correlation 0.5), convolution and differing upsamplers (within
   ~0.01 dB LUFS). Track measurement (`ab_measure`) meters both paths live and
   refuses to lock while the limiter reduces gain
@@ -425,7 +437,7 @@ Supports arbitrary output rates (fractional ratios such as 44.1 to 48 kHz or
 - The master delays up to 120 ms to supply followers with look-ahead; followers
   needing more run `unaligned` and re-align once within budget. Master speed
   caps at 1.996× while a follower is within the limit
-  ([control-plane.md](control-plane.md#multi-device-output)).
+  ([control-plane/multi-device.md](control-plane/multi-device.md#multi-device-output)).
 
 ### Sample rate and clock
 
@@ -497,7 +509,7 @@ chain.
 With `channel_workers` enabled (default), per-channel stages run on one worker
 thread per additional channel (`dsp_core::chain::workers`):
 
-- DC block, pitch and stereo image run on the audio thread; EQ, convolution,
+- Codec, pitch and stereo image run on the audio thread; EQ, convolution,
   upsampling and eligible Harmonics stages run as per-channel copies (shared
   read-only spectra, per-thread state) producing output bit-identical to
   single-threaded execution (verified by `bench_channel_workers`); A/B,
@@ -509,8 +521,11 @@ thread per additional channel (`dsp_core::chain::workers`):
   a 20 µs spin and a two-block deadline (at least 2 ms). Busy workers fall back
   inline; missed deadlines beyond one block output digital silence while
   advancing the frame grid until the worker returns and resets; panics poison
-  the chain to silence until rebuilt. Workers drop lanes on the chain's drop
-  thread, never on the worker.
+  the chain to silence. The control side detects a new worker panic from the
+  pool counters and rebuilds the affected chain off the audio thread; a panic
+  that repeats stops retrying after three rebuilds unless the chain played for
+  60 s without another panic, and is reported in status and the log instead.
+  Workers drop lanes on the chain's drop thread, never on the worker.
 - Master workers run at the audio thread's `rtkit` priority and register as
   `SIGXCPU` helpers. On Linux, only registered helpers receive real-time
   priority. If the registration pool fills, additional helpers run at
@@ -538,7 +553,8 @@ render Harmonics (or the audio thread alone for shared-rail Harmonics).
 - Each callback reads previously upsampled frames from two preallocated rings
   into Harmonics while refilling the rings with the new chunk. Master volume
   and live Harmonics analysis align to the played delayed stream. Missed
-  deadlines silence both channels and re-prime once workers return. Compatible
+  deadlines silence both channels and re-prime once workers return. A worker
+  panic poisons the chain and is rebuilt like a channel-worker panic. Compatible
   upstream edits transfer rings and Harmonics state together; other edits use a
   serial fade, carrying unchanged pitch, convolution, upsampler and compatible
   Harmonics supply state across the silent boundary.

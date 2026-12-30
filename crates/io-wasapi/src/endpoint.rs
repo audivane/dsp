@@ -18,12 +18,13 @@ use windows::Win32::Devices::FunctionDiscovery::{
 };
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
-    DEVICE_STATE_ACTIVE, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
+    DEVICE_STATE_ACTIVE, IMMDevice, IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator, eConsole,
+    eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, STGM_READ};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
-use windows::core::{GUID, HSTRING};
+use windows::core::{GUID, HSTRING, Interface};
 
 use crate::com::{ComApartment, os, take_pwstr};
 use crate::error::{Result, WasapiError};
@@ -108,8 +109,13 @@ pub fn default_endpoint() -> Result<Endpoint> {
 /// name that exactly one active endpoint has.
 pub fn resolve(device: &str) -> Result<Endpoint> {
     let all = list_endpoints()?;
-    if let Some(e) = all.iter().find(|e| e.id == device) {
+    if let Some(e) = all.iter().find(|e| e.id.eq_ignore_ascii_case(device)) {
         return Ok(e.clone());
+    }
+    // Never fall through to a friendly name that happens to equal
+    // the stored ID of a disconnected device.
+    if device.starts_with("{0.0.0.") && device.contains("}.{") {
+        return Err(WasapiError::NotFound(device.to_string()));
     }
     let mut named = all.iter().filter(|e| e.name == device);
     match (named.next(), named.next()) {
@@ -138,6 +144,44 @@ pub fn resolve_identity(identity: &EndpointIdentity) -> Result<Endpoint> {
         Err(WasapiError::NotFound(_)) => resolve(&identity.name),
         r => r,
     }
+}
+
+/// The active physical render endpoint with exactly the id `id`: no
+/// friendly-name fallback, never a capture endpoint and never one of
+/// Audivane's own endpoints. A gone or disabled endpoint is
+/// [`WasapiError::NotFound`] (a lost device); one that is not a physical
+/// output is a refusal ([`WasapiError::Unsupported`]).
+pub fn physical_output(id: &str) -> Result<Endpoint> {
+    let _com = ComApartment::mta_or_current()?;
+    let dev = match device(id) {
+        Err(e) if e.is_device_lost() => return Err(WasapiError::NotFound(id.to_string())),
+        r => r?,
+    };
+    // SAFETY: plain COM calls on a live device.
+    let state = unsafe { dev.GetState() }.map_err(|e| os("IMMDevice::GetState", &e))?;
+    if state != DEVICE_STATE_ACTIVE {
+        return Err(WasapiError::NotFound(id.to_string()));
+    }
+    let flow = dev
+        .cast::<IMMEndpoint>()
+        .and_then(|ep| unsafe { ep.GetDataFlow() })
+        .map_err(|e| os("IMMEndpoint::GetDataFlow", &e))?;
+    let endpoint = describe(&dev)?;
+    if flow != eRender || !endpoint.id.eq_ignore_ascii_case(id) {
+        return Err(WasapiError::Unsupported {
+            device: endpoint.name,
+            rejected: "an input endpoint".into(),
+            supported: "a physical output".into(),
+        });
+    }
+    if endpoint.audivane.is_some() {
+        return Err(WasapiError::Unsupported {
+            device: endpoint.name,
+            rejected: "an Audivane input endpoint".into(),
+            supported: "a physical output".into(),
+        });
+    }
+    Ok(endpoint)
 }
 
 /// The `IMMDevice` for an endpoint id (active or not; the caller's open

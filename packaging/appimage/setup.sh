@@ -15,7 +15,7 @@
 #       Stops and disables the service and removes exactly the files and
 #       folders `install` added (listed in ~/.local/lib/audivane-dsp/MANIFEST).
 #       --purge also deletes the settings, presets and state the engine and
-#       the app wrote (what removing a system package deletes).
+#       the app wrote.
 #   setup.sh status
 #
 # Copies, not the AppImage itself: the engine runs as a sandboxed service
@@ -150,9 +150,25 @@ cmd_install() {
   done
   put "$APPDIR/usr/lib/audivane-dsp/setup.sh" "$LIB/setup.sh" 755
   put "$APPDIR/usr/lib/audivane-dsp/VERSION" "$LIB/VERSION" 644
-  for f in "$APPDIR"/usr/share/licenses/audivane-dsp/*; do
-    put "$f" "$LIB/licenses/${f##*/}" 644
+  notices=$APPDIR/usr/share/licenses/audivane-dsp
+  (cd "$notices" && find . -type f | sort) | while IFS= read -r f; do
+    put "$notices/${f#./}" "$LIB/licenses/${f#./}" 644
   done
+  codecs=$APPDIR/usr/lib/audivane-dsp/codecs
+  if [ -d "$codecs" ]; then
+    for tool in ffmpeg ffprobe ldac_helper; do
+      put "$codecs/$tool" "$LIB/codecs/$tool" 755
+    done
+    put "$codecs/libaudivane-codecs.so" "$LIB/codecs/libaudivane-codecs.so" 644
+  fi
+  # The bundled stem model, if this build has one: the engine looks for it
+  # in $LIB/stems.
+  stems=$APPDIR/usr/share/audivane-dsp/stems
+  if [ -d "$stems" ]; then
+    (cd "$stems" && find . -type f | sort) | while IFS= read -r f; do
+      put "$stems/${f#./}" "$LIB/stems/${f#./}" 644
+    done
+  fi
   for b in $BINARIES; do
     link "$LIB/$b" "$BIN/$b"
   done

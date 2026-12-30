@@ -82,6 +82,14 @@ pub(crate) fn validate_engine_config(
     ir_cache: &mut IrCache,
     rate: u32,
 ) -> Result<Vec<audivane_protocol::ipc::ConvWarning>, EngineError> {
+    use crate::control::config::expert;
+    expert::validate(cfg).map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e))?;
+    if expert::on_main(cfg)
+        && let Some(h) = &cfg.chain.harmonics
+    {
+        crate::control::config::validate_live_harmonics("chain.harmonics", h)
+            .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e))?;
+    }
     // The waiting engine where there is no output driver: no device needed.
     if cfg.device.trim().is_empty() && super::HAS_OUTPUT_DRIVER {
         return Err(EngineError::new(
@@ -96,6 +104,12 @@ pub(crate) fn validate_engine_config(
                 "quantum must be a power of two between {MIN_QUANTUM} and {MAX_QUANTUM} (got {})",
                 cfg.quantum
             ),
+        ));
+    }
+    if !matches!(cfg.alsa_periods, 2 | 3) {
+        return Err(EngineError::new(
+            RpcError::INVALID_PARAMS,
+            format!("alsa_periods must be 2 or 3 (got {})", cfg.alsa_periods),
         ));
     }
     if cfg.rate.default_rate < 8_000 {
@@ -120,7 +134,15 @@ pub(crate) fn validate_engine_config(
             format!("balance_db must be in -{BALANCE_MAX_DB}..={BALANCE_MAX_DB}"),
         ));
     }
+    codec::validate_route(cfg).map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e))?;
+    speaker::validate_route(cfg).map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e))?;
     validate_chain_params(&cfg.chain)?;
+    #[cfg(not(target_family = "wasm"))]
+    if cfg.dsp_enabled {
+        ir_cache.prepare_speakers(cfg)?;
+    } else {
+        ir_cache.speakers = Default::default();
+    }
     validate_tilt_at_rate(&cfg.chain, rate)?;
 
     if let Some(ab) = &cfg.ab {
@@ -157,6 +179,7 @@ pub(crate) fn validate_engine_config(
             continue;
         }
         let own = crate::control::follower_chain::config(cfg, f);
+        expert::follower(&own.chain).map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e))?;
         validate_chain_params(&own.chain)?;
         validate_tilt_at_rate(&own.chain, rate)?;
         if own.chain.convolution == cfg.chain.convolution && own.chain.limiter == cfg.chain.limiter
@@ -210,6 +233,12 @@ pub(crate) fn validate_tilt_at_rate(c: &ChainConfig, rate: u32) -> Result<(), En
 }
 
 pub(crate) fn validate_chain_params(c: &ChainConfig) -> Result<(), EngineError> {
+    if let Some(codec) = c.codec {
+        codec
+            .validate()
+            .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e))?;
+    }
+    speaker::validate_chain(c).map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e))?;
     c.limiter
         .validate()
         .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e))?;
@@ -258,13 +287,21 @@ pub(crate) fn estimate_ab_gains(
     let (a, b) = landed
         .as_ref()
         .map_or((&cfg.chain, &ab.chain_b), |(a, b)| (a, b));
-    AbChain::estimate_gains_with(
+    #[cfg(not(target_family = "wasm"))]
+    let single_drivers = ir_cache
+        .speakers
+        .each_ref()
+        .map(|s| s.as_ref().is_some_and(|p| p.single_driver()));
+    #[cfg(target_family = "wasm")]
+    let single_drivers = [false; 2];
+    AbChain::estimate_gains_with_profiles(
         a,
         b,
         rate,
         AbLevel::from_config(&ab.level, ab.headroom),
         brir_a.as_ref(),
         brir_b.as_ref(),
+        single_drivers,
     )
     .map_err(|e| EngineError::new(RpcError::INVALID_PARAMS, e))
 }
@@ -314,112 +351,98 @@ pub(crate) fn with_actual_ratio(
 }
 
 #[cfg(test)]
-#[test]
-fn circuit_fallback_rechecks_source_when_the_dac_rate_is_unchanged() {
-    let mut harmonics = audivane_protocol::harmonics_system("tube_output_stage")
-        .unwrap()
-        .to_config();
-    harmonics.active_circuits_mut().next().unwrap().solver_rate = CircuitSolverRate::Reduced;
-    let config = ChainConfig {
-        harmonics: Some(harmonics),
-        ..ChainConfig::neutral()
-    };
-    let solver = |source, ratio| {
-        with_actual_ratio(
-            config.clone(),
-            source,
-            RateRatio::integer(ratio),
-            Some((48_000, 192_000)),
-        )
-        .harmonics
-        .unwrap()
-        .active_circuit()
-        .unwrap()
-        .solver_rate
-    };
-    assert_eq!(solver(48_000, 4), CircuitSolverRate::Reduced);
-    assert_eq!(solver(96_000, 2), CircuitSolverRate::Auto);
-    assert_eq!(solver(44_100, 4), CircuitSolverRate::Auto);
-    assert_eq!(solver(48_000, 16), CircuitSolverRate::Auto);
-}
+mod tests {
+    use super::*;
 
-#[cfg(test)]
-pub(super) fn match_output_amp(active: bool) -> audivane_protocol::HarmonicsConfig {
-    let mut graph = audivane_protocol::harmonics_system("class_ab_ss_amp")
-        .unwrap()
-        .to_config();
-    graph.enabled = true;
-    crate::harmonics_test_wiring::set_circuit(&mut graph, active);
-    crate::harmonics_test_wiring::amplifier(&mut graph)
-        .circuit
-        .as_mut()
-        .unwrap()
-        .solver_rate = audivane_protocol::CircuitSolverRate::Output;
-    graph
-}
+    #[test]
+    fn circuit_fallback_rechecks_source_when_the_dac_rate_is_unchanged() {
+        let mut harmonics = audivane_protocol::harmonics_system("tube_output_stage")
+            .unwrap()
+            .to_config();
+        harmonics.active_circuits_mut().next().unwrap().solver_rate = CircuitSolverRate::Reduced;
+        let config = ChainConfig {
+            harmonics: Some(harmonics),
+            ..ChainConfig::neutral()
+        };
+        let solver = |source, ratio| {
+            with_actual_ratio(
+                config.clone(),
+                source,
+                RateRatio::integer(ratio),
+                Some((48_000, 192_000)),
+            )
+            .harmonics
+            .unwrap()
+            .active_circuit()
+            .unwrap()
+            .solver_rate
+        };
+        assert_eq!(solver(48_000, 4), CircuitSolverRate::Reduced);
+        assert_eq!(solver(96_000, 2), CircuitSolverRate::Auto);
+        assert_eq!(solver(44_100, 4), CircuitSolverRate::Auto);
+        assert_eq!(solver(48_000, 16), CircuitSolverRate::Auto);
+    }
 
-#[cfg(test)]
-#[test]
-fn saved_match_output_is_checked_on_edit_but_not_on_rebuild() {
-    let mut graph = audivane_protocol::harmonics_system("class_ab_ss_amp")
-        .unwrap()
-        .to_config();
-    crate::harmonics_test_wiring::set_circuit(&mut graph, false);
-    let mut cfg = EngineConfig::default();
-    cfg.chain.harmonics = Some(graph);
-    let old = cfg.clone();
-    crate::harmonics_test_wiring::amplifier(cfg.chain.harmonics.as_mut().unwrap())
-        .circuit
-        .as_mut()
-        .unwrap()
-        .solver_rate = CircuitSolverRate::Output;
+    #[test]
+    fn saved_match_output_is_checked_on_edit_but_not_on_rebuild() {
+        let mut graph = audivane_protocol::harmonics_system("class_ab_ss_amp")
+            .unwrap()
+            .to_config();
+        crate::harmonics_test_wiring::set_circuit(&mut graph, false);
+        let mut cfg = EngineConfig::default();
+        cfg.chain.harmonics = Some(graph);
+        let old = cfg.clone();
+        crate::harmonics_test_wiring::amplifier(cfg.chain.harmonics.as_mut().unwrap())
+            .circuit
+            .as_mut()
+            .unwrap()
+            .solver_rate = CircuitSolverRate::Output;
 
-    assert!(validate_saved_circuit_edits(&old, &cfg, 48_000).is_err());
-    validate_saved_circuit_edits(&old, &cfg, 192_000).unwrap();
-    validate_saved_circuit_edits(&cfg, &cfg, 48_000).unwrap();
-    validate_fixed_circuit_at(&cfg.chain, 48_000, RateRatio::ONE).unwrap();
-    crate::harmonics_test_wiring::set_circuit(cfg.chain.harmonics.as_mut().unwrap(), true);
-    assert!(validate_fixed_circuit_at(&cfg.chain, 48_000, RateRatio::ONE).is_err());
-}
+        assert!(validate_saved_circuit_edits(&old, &cfg, 48_000).is_err());
+        validate_saved_circuit_edits(&old, &cfg, 192_000).unwrap();
+        validate_saved_circuit_edits(&cfg, &cfg, 48_000).unwrap();
+        validate_fixed_circuit_at(&cfg.chain, 48_000, RateRatio::ONE).unwrap();
+        crate::harmonics_test_wiring::set_circuit(cfg.chain.harmonics.as_mut().unwrap(), true);
+        assert!(validate_fixed_circuit_at(&cfg.chain, 48_000, RateRatio::ONE).is_err());
+    }
 
-#[cfg(test)]
-#[test]
-fn preflight_checks_selected_and_saved_alternatives_at_the_live_rate() {
-    let mut config = audivane_protocol::harmonics_system("tube_output_stage")
-        .unwrap()
-        .to_config();
-    let mut chain = ChainConfig {
-        harmonics: Some(config.clone()),
-        ..ChainConfig::neutral()
-    };
-    let preflight =
-        |chain: &ChainConfig| validate_fixed_circuit_at(chain, 48_000, RateRatio::integer(3));
-    preflight(&chain).unwrap();
-    config.active_circuits_mut().next().unwrap().solver_rate = CircuitSolverRate::High;
-    crate::harmonics_test_wiring::set_circuit(&mut config, false);
-    config.enabled = false;
-    chain.harmonics = Some(config);
-    assert!(preflight(&chain).is_err());
-}
+    #[test]
+    fn preflight_checks_selected_and_saved_alternatives_at_the_live_rate() {
+        let mut config = audivane_protocol::harmonics_system("tube_output_stage")
+            .unwrap()
+            .to_config();
+        let mut chain = ChainConfig {
+            harmonics: Some(config.clone()),
+            ..ChainConfig::neutral()
+        };
+        let preflight =
+            |chain: &ChainConfig| validate_fixed_circuit_at(chain, 48_000, RateRatio::integer(3));
+        preflight(&chain).unwrap();
+        config.active_circuits_mut().next().unwrap().solver_rate = CircuitSolverRate::High;
+        crate::harmonics_test_wiring::set_circuit(&mut config, false);
+        config.enabled = false;
+        chain.harmonics = Some(config);
+        assert!(preflight(&chain).is_err());
+    }
 
-#[cfg(test)]
-#[test]
-fn standard_rate_preflight_checks_the_explicit_terminal_load() {
-    use audivane_protocol::LoadRef;
+    #[test]
+    fn standard_rate_preflight_checks_the_explicit_terminal_load() {
+        use audivane_protocol::LoadRef;
 
-    let mut config = audivane_protocol::harmonics_system("set_amp")
-        .unwrap()
-        .to_config();
-    crate::harmonics_test_wiring::load(&mut config).impedance = LoadRef::Archetype {
-        id: "missing_output_load".into(),
-    };
-    let chain = ChainConfig {
-        harmonics: Some(config),
-        ..ChainConfig::neutral()
-    };
-    assert!(
-        validate_fixed_circuit_at(&chain, 48_000, RateRatio::ONE)
-            .unwrap_err()
-            .contains("missing_output_load")
-    );
+        let mut config = audivane_protocol::harmonics_system("set_amp")
+            .unwrap()
+            .to_config();
+        crate::harmonics_test_wiring::load(&mut config).impedance = LoadRef::Archetype {
+            id: "missing_output_load".into(),
+        };
+        let chain = ChainConfig {
+            harmonics: Some(config),
+            ..ChainConfig::neutral()
+        };
+        assert!(
+            validate_fixed_circuit_at(&chain, 48_000, RateRatio::ONE)
+                .unwrap_err()
+                .contains("missing_output_load")
+        );
+    }
 }

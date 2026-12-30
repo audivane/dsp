@@ -134,6 +134,7 @@ pub struct Supervisor {
 
 #[derive(Debug)]
 struct FloorNotice {
+    custom_warning: bool,
     landing: super::class_ab::CapLanding,
     harmonics: Option<audivane_protocol::HarmonicsConfig>,
     report: OverloadReport,
@@ -161,6 +162,10 @@ impl Supervisor {
     /// ([`crate::api::Engine::applied_generation`]). Ends the fallback when
     /// the request changed what it replaced; returns whether it did.
     pub fn commit_request(&mut self, requested: &EngineConfig, generation: u64) -> bool {
+        if self.last.is_some_and(|s| s.custom_hold_token != 0) {
+            self.window.clear();
+            self.clear_custom_warning();
+        }
         let ended = self
             .active
             .as_ref()
@@ -372,7 +377,14 @@ impl Supervisor {
         self.last_good.as_ref().map(|g| &g.upsampler)
     }
 
+    fn clear_custom_warning(&mut self) {
+        if self.floor_notice.as_ref().is_some_and(|n| n.custom_warning) {
+            self.floor_notice = None;
+        }
+    }
+
     fn reset_window(&mut self, settle: usize) {
+        self.clear_custom_warning();
         self.window.clear();
         self.settle = settle;
         self.calm = 0;

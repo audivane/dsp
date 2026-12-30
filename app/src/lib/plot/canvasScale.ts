@@ -3,12 +3,24 @@
 // zoom in `devicePixelRatio` (WebView2, and WebKitGTK 2.50 as measured).
 // Canvases size themselves on a resize of their own box; a canvas whose CSS
 // size stays put (the meters) also needs to hear when only the ratio
-// changed: `onCanvasScaleChange`.
+// changed: `onCanvasScaleChange`. In the compact layout (a phone) the scale
+// stops at 2: a 3x screen would fill 9 device pixels per CSS pixel for no
+// visible gain at plot line widths.
+
+import { layoutClassNow, type LayoutClass } from "../layoutClass";
+
+/** The most device pixels per CSS pixel a canvas gets in the compact layout. */
+const COMPACT_MAX_SCALE = 2;
+
+/** The scale for this device pixel ratio in this layout. */
+function scaleFor(ratio: number, layout: LayoutClass): number {
+  const d = Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
+  return layout === "compact" ? Math.min(d, COMPACT_MAX_SCALE) : d;
+}
 
 export function canvasScale(): number {
   if (typeof window === "undefined") return 1;
-  const d = window.devicePixelRatio;
-  return Number.isFinite(d) && d > 0 ? d : 1;
+  return scaleFor(window.devicePixelRatio, layoutClassNow());
 }
 
 /**
@@ -32,10 +44,11 @@ export function onCanvasScaleChange(cb: () => void): () => void {
     check();
   };
   // A resolution query only fires once, on leaving that resolution:
-  // watch the new one each time.
+  // watch the new one each time (the screen's own ratio, which the compact
+  // cap may hide; a resize covers the cap coming and going).
   const watch = () => {
     mq?.removeEventListener("change", onMq);
-    mq = typeof matchMedia === "function" ? matchMedia(`(resolution: ${canvasScale()}dppx)`) : null;
+    mq = typeof matchMedia === "function" ? matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`) : null;
     mq?.addEventListener("change", onMq);
   };
   watch();

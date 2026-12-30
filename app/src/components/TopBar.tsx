@@ -4,7 +4,9 @@ import { fmtDb, fmtLevelDb } from "../lib/format";
 import { dacHeadroomText } from "../lib/harmonics/signalPath";
 import { balanceTaper, volumeSliderTaper } from "../lib/volume/taper";
 import { abStoppedByOverload, topBarLabel } from "../lib/ab/abCompare";
-import { store, useApp, volumeWritable, type VolumeDraft, type VolumeGesture } from "../store/store";
+import { volumeWritable, type VolumeGesture } from "../store/slices/volume";
+import type { VolumeDraft } from "../store/types";
+import { store, useApp } from "../store/store";
 import { SKINS, setSkin, useSkin } from "../theme";
 import { FineSlider } from "./FineSlider";
 import { useDacHeadroom, useHeadroomCovered } from "./useLimiterMeter";
@@ -13,6 +15,7 @@ import { Arrow, Brand, Check, Device, Speaker, ThemeIcon } from "./Icons";
 import { PresetControl } from "./PresetMenu";
 import { deviceLabel } from "../lib/device/devices";
 import { clipMarks } from "../lib/volume/volumeSettings";
+import { browserOutputs, isEngineUi, supportsSinkSelection } from "../lib/engineUi";
 
 export { deviceLabel } from "../lib/device/devices";
 
@@ -21,6 +24,29 @@ export function DevicePicker({ className = "chip", id = "device" }: { className?
   const device = useApp((s) => s.config?.device ?? "");
   const devices = useApp((s) => s.devices);
   const caps = useApp((s) => s.caps.devices);
+  const browser = isEngineUi(useApp((s) => s.transport));
+  if (browser) {
+    const canSelect = supportsSinkSelection();
+    const options = browserOutputs(devices, canSelect);
+    const wanted = (devices.length && st.currentDevice()?.id) || device || "default";
+    const value = options.some((o) => o.id === wanted) ? wanted : options[0].id;
+    return (
+      <label
+        className={className}
+        htmlFor={id}
+        title={canSelect ? "Browser audio output" : "This browser does not let a page choose the audio output"}
+      >
+        <Device />
+        <select id={id} aria-label="Output device" value={value} disabled={!canSelect} onChange={(e) => void st.setDevice(e.target.value)}>
+          {options.map((o) => (
+            <option key={o.id} value={o.id}>
+              {o.label}
+            </option>
+          ))}
+        </select>
+      </label>
+    );
+  }
   const list = devices.length ? devices : [{ id: device, name: device || "No device", card: "", hdmi: false, loopback: false, active: true }];
   const value = (devices.length && st.currentDevice()?.id) || device;
   const known = list.some((d) => d.id === value);
@@ -31,7 +57,7 @@ export function DevicePicker({ className = "chip", id = "device" }: { className?
         {!known && device && <option value={device}>{device}</option>}
         {list.map((d) => (
           <option key={d.id} value={d.id}>
-            {devices.length ? deviceLabel(d) : d.name}
+            {devices.length ? deviceLabel(d, devices) : d.name}
             {d.hdmi ? " (HDMI)" : d.loopback ? " (loopback)" : ""}
           </option>
         ))}
@@ -67,7 +93,7 @@ export function useVolumeModel() {
   const title = !haveStatus
     ? "Waiting for the engine"
     : legacy
-      ? "Update the engine: this version does not report volume revisions, so the app cannot change the volume safely. Use avdsp ctl volume meanwhile."
+      ? "Update the engine to adjust volume safely here. For now, use the system volume control."
       : vs && !fresh
         ? "Waiting for the engine"
         : !v || !vs ? "Volume needs a newer engine" : undefined;
@@ -91,7 +117,8 @@ export function VolumeModeTag({ vs, v, bitPerfect }: { vs: VolumeStatus | null; 
   );
 }
 
-export function VolumeControls() {
+/** `balance`: false leaves the balance out (the medium top bar; Device keeps it). */
+function VolumeControls({ balance = true }: { balance?: boolean } = {}) {
   const { st, vs, v, epoch, begin, bitPerfect, off, title, volTaper, volText } = useVolumeModel();
   // Digital, like the volume, on every path (DSP, Direct, Bypass).
   const BAL_TIP = "Balance is digital on every path, Direct and Bypass included: off centre the output is not bit-perfect.";
@@ -121,7 +148,7 @@ export function VolumeControls() {
         </div>
         <VolumeModeTag vs={vs} v={v} bitPerfect={bitPerfect} />
       </div>
-      <div className="ctl" title={off ? title : `${BAL_TIP} ${hint} Double-click the slider to centre.`}>
+      {balance && <div className="ctl" title={off ? title : `${BAL_TIP} ${hint} Double-click the slider to centre.`}>
         <label htmlFor="bal">Bal</label>
         <FineSlider
           key={`bal-${epoch}`}
@@ -137,7 +164,7 @@ export function VolumeControls() {
           onChange={(db, mode, g) => st.setVolume({ balance_db: db }, mode, g as VolumeGesture | null)}
           onReset={() => st.setVolume({ balance_db: 0 }, "commit", begin())}
         />
-      </div>
+      </div>}
       <button
         className="icon-btn mute"
         aria-pressed={!!v?.muted}
@@ -161,20 +188,20 @@ export function VolumeCaption({ clipDb, volumeDb }: { clipDb: number | null | un
   return (
     <div className="vol-cap">
       {clipDb != null && (
-        <span className="c" title="From here up a full-scale recording clips the amp in Harmonics. Moves with Gain, the A/B side's level and the learned DAC headroom where the volume does not cover it.">
+        <span className="c" title="From here up a full-scale recording clips the amp in Circuit Lab. Moves with Gain, the A/B side's level and the learned DAC headroom where the volume does not cover it.">
           Amp clips from {fmtDb(clipDb, 1)} dB
         </span>
       )}
       {headroom && (
         <span title={covered
           ? "The virtual DAC turns down for overs from room correction and EQ; the volume gives it back once it is at least that far down. Set on the Limiter page."
-          : "The virtual DAC turns down for overs from room correction and EQ. With the Harmonics volume at a pot, a device's pot or after the path it is a cut at any volume: hot tracks play that much quieter. Set on the Limiter page."}>{headroom}</span>
+          : "The virtual DAC turns down for overs from room correction and EQ. With the Circuit Lab volume at a pot, a device's pot or after the path it is a cut at any volume: hot tracks play that much quieter. Set on the Limiter page."}>{headroom}</span>
       )}
     </div>
   );
 }
 
-function ThemeMenu() {
+export function ThemeMenu() {
   const skin = useSkin();
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
@@ -222,51 +249,115 @@ function ThemeMenu() {
   );
 }
 
-export function TopBar() {
+/** The A/B side buttons and side B's label: shared by the top bars, the drawer and Remote. */
+export function AbSwitch() {
   const st = store();
   const ab = useApp((s) => s.status?.ab ?? null);
   const abConfig = useApp((s) => s.config?.ab ?? null);
   const abCfg = !!abConfig;
   const abOff = useApp((s) => abStoppedByOverload(s.config?.ab, s.status?.overload));
   const bLabel = topBarLabel(abConfig);
+  return (
+    <>
+      <div className="seg ab" role="group" aria-label="A/B compare">
+        {(["a", "b"] as const).map((side) => (
+          <button
+            key={side}
+            aria-pressed={abCfg && !ab?.blind && (ab?.current ?? "a") === side}
+            disabled={!!ab?.blind}
+            title={ab?.blind ? "A blind test is running: use its buttons in A/B compare" : abCfg ? `Listen to side ${side.toUpperCase()} (key ${side.toUpperCase()}; \` flips)` : "Set up side B in A/B compare"}
+            onClick={() => {
+              if (abCfg) return void st.abSelect(side);
+              st.setView("ab");
+            }}
+          >
+            {side.toUpperCase()}
+          </button>
+        ))}
+      </div>
+      {bLabel && (
+        <button
+          type="button"
+          className={"ab-label" + (abOff ? " warn" : "")}
+          title={abOff ? "A/B is off after a DSP overload: only A plays. Open A/B compare for details." : `Side B is ${bLabel.slice(3)}. Press \` to flip between A and B; click for the level and settings.`}
+          onClick={() => {
+            st.setView("ab");
+          }}
+        >
+          {abOff ? "A/B off: overload" : bLabel}
+        </button>
+      )}
+    </>
+  );
+}
+
+const MenuIcon = () => (
+  <svg className="i" viewBox="0 0 24 24" aria-hidden="true">
+    <path d="M4 7h16M4 12h16M4 17h16" />
+  </svg>
+);
+
+/** Opens and closes the drawer (compact and medium layouts). */
+export function MenuButton({ open, onClick, buttonRef }: { open: boolean; onClick: () => void; buttonRef: React.RefObject<HTMLButtonElement | null> }) {
+  return (
+    <button ref={buttonRef} id="menu-btn" className="icon-btn menu-btn" aria-label="Menu" aria-controls="side" aria-expanded={open} onClick={onClick}>
+      <MenuIcon />
+    </button>
+  );
+}
+
+function BypassButton() {
+  const st = store();
   const bypass = useApp((s) => (s.config ? !s.config.dsp_enabled : false));
+  return (
+    <button className="btn bypass" aria-pressed={bypass} onClick={() => st.setBypass(!bypass)} title="Send audio straight to the DAC, untouched">
+      <Arrow />
+      Bypass
+    </button>
+  );
+}
+
+/**
+ * The medium top bar (600 to 900 px), one row: menu, preset, A/B, Bypass,
+ * level, mute and theme. The device chip is in the drawer's head, the
+ * balance on the Device page. Below 760 px A/B and Bypass move to the
+ * drawer's head too (narrow.css), so the level keeps a usable width.
+ */
+export function MediumTopBar({ drawerOpen, onMenu, menuRef }: { drawerOpen: boolean; onMenu: () => void; menuRef: React.RefObject<HTMLButtonElement | null> }) {
+  const music = useApp((s) => !!s.music);
+  const refused = useApp((s) => !!s.music?.refused);
+  return (
+    <header className="top medium-top">
+      <MenuButton open={drawerOpen} onClick={onMenu} buttonRef={menuRef} />
+      {!music && <PresetControl />}
+      <div className="top-group top-switch">
+        {!refused && <AbSwitch />}
+        {!music && <BypassButton />}
+      </div>
+      <div className="top-group top-level">
+        <VolumeControls balance={false} />
+      </div>
+      <ThemeMenu />
+    </header>
+  );
+}
+
+export function TopBar() {
+  // Your music: no simulated device, presets, bypass or balance (and no A/B where it is refused).
+  const music = useApp((s) => !!s.music);
+  const refused = useApp((s) => !!s.music?.refused);
   return (
     <header className="top">
       <Brand />
-      <DevicePicker />
-      <PresetControl />
+      {!music && <DevicePicker />}
+      {!music && <PresetControl />}
       <div className="spacer" />
       <div className="top-group">
-        <div className="seg ab" role="group" aria-label="A/B compare">
-          {(["a", "b"] as const).map((side) => (
-            <button
-              key={side}
-              aria-pressed={abCfg && !ab?.blind && (ab?.current ?? "a") === side}
-              disabled={!!ab?.blind}
-              title={ab?.blind ? "A blind test is running: use its buttons in A/B compare" : abCfg ? `Listen to side ${side.toUpperCase()} (key ${side.toUpperCase()}; \` flips)` : "Set up side B in A/B compare"}
-              onClick={() => (abCfg ? void st.abSelect(side) : st.setView("ab"))}
-            >
-              {side.toUpperCase()}
-            </button>
-          ))}
-        </div>
-        {bLabel && (
-          <button
-            type="button"
-            className={"ab-label" + (abOff ? " warn" : "")}
-            title={abOff ? "A/B is off after a DSP overload: only A plays. Open A/B compare for details." : `Side B is ${bLabel.slice(3)}. Press \` to flip between A and B; click for the level and settings.`}
-            onClick={() => st.setView("ab")}
-          >
-            {abOff ? "A/B off: overload" : bLabel}
-          </button>
-        )}
-        <button className="btn bypass" aria-pressed={bypass} onClick={() => st.setBypass(!bypass)} title="Send audio straight to the DAC, untouched">
-          <Arrow />
-          Bypass
-        </button>
+        {!refused && <AbSwitch />}
+        {!music && <BypassButton />}
       </div>
       <div className="top-group">
-        <VolumeControls />
+        <VolumeControls balance={!music} />
       </div>
       <ThemeMenu />
     </header>

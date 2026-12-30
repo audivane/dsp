@@ -34,8 +34,6 @@ impl Service {
             })
     }
 
-    // ------------------------------------------------------------ routing
-
     pub(super) fn route(
         &self,
         target: audivane_protocol::ipc::RouteTarget,

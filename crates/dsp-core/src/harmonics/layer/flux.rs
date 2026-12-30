@@ -1076,9 +1076,9 @@ fn validate_config(config: &FluxConfig, output_rate: f64) -> Result<(), FluxErro
     Ok(())
 }
 
-/// Filter states below this (`2^-100`, about -602 dBFS, as in `dc_block`)
+/// Filter states below this (`2^-100`, about -602 dBFS)
 /// are snapped to exact zero, so silence never leaves subnormal state.
-const FLUSH_BELOW: f64 = 7.888_609_052_210_118e-31;
+const FLUSH_BELOW: f64 = crate::FLUSH_BELOW_2_POW_MINUS_100;
 
 #[cfg(test)]
 mod link_tests;

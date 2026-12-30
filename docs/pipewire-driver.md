@@ -61,8 +61,11 @@ through priming and steady playback:
 - `scaled_quantum` picks the bounded power of two closest to `q48 / 48000`
   seconds (rounding ties up). On a graph rate change, the ALSA period request
   scales that quantum by the output ratio, and both sinks publish
-  `node.latency = frames/graph_rate` (`1024/44100` at 44.1 kHz, `2048/88200` at
-  88.2 kHz and `4096/176400` at 176.4 kHz for the 1024 default target).
+  `node.latency = frames/graph_rate` (`256/44100` at 44.1 kHz, `512/88200` at
+  88.2 kHz and `1024/176400` at 176.4 kHz for the 256 default target).
+  The main PCM requests three periods by default or two for low latency.
+  Pre-fill uses the number of whole periods the negotiated buffer holds.
+  Follower alignment uses the actual buffer capacity and period when known.
 - When PipeWire chooses a different quantum (due to a low-latency client,
   forced quantum or server bounds where `clock.min-quantum` and
   `clock.max-quantum` scale with the graph rate relative to `clock.rate` and

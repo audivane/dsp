@@ -23,17 +23,16 @@ import speakerTiltBand from "../../assets/research-targets/speaker-tilt-explorat
 
 export type OverlayKind = "target" | "bounds" | "measurement";
 
-/** A point on a curve: frequency in Hz, level in dB. */
+/** `[freqHz, levelDb]`. */
 export type Point = [number, number];
 
-/** Drawn overlays have at least this many points; anything less is a bad file. */
 export const MIN_POINTS = 10;
 
 export const DRAW_F_MIN = 20;
 export const DRAW_F_MAX = 20000;
 const DRAW_STEPS = 240;
 
-/** The log grid every overlay is drawn on: about 1/24 octave, 20 Hz–20 kHz. */
+/** Log grid (~1/24 octave, 20 Hz to 20 kHz). */
 export const DRAW_FREQS: readonly number[] = (() => {
   const out: number[] = [];
   const a = Math.log(DRAW_F_MIN);
@@ -42,21 +41,16 @@ export const DRAW_FREQS: readonly number[] = (() => {
   return out;
 })();
 
-/** What an overlay file holds. Stored as JSON in the app's config directory. */
 export interface OverlayData {
   version: 1;
   name: string;
   kind: OverlayKind;
-  /** Where the curve came from, shown in the overlay menu. */
   source?: string;
-  /** Target or measurement. */
   points?: Point[];
-  /** Bounds: the lower and upper curves (each from a file or one 3-column file). */
   lower?: Point[];
   upper?: Point[];
   /** Generated tilt target: dB per octave through 0 dB at 1 kHz. */
   tilt_db_per_oct?: number;
-  /** How the graph shows it; kept with the file so it survives a restart. */
   view?: OverlayView;
 }
 
@@ -68,9 +62,7 @@ export interface OverlayView {
   predicted: boolean;
 }
 
-/** An overlay as the app holds it: the file plus its display settings. */
 export interface Overlay {
-  /** Stable id; the overlay's name, also its file name. */
   id: string;
   name: string;
   kind: OverlayKind;
@@ -79,11 +71,9 @@ export interface Overlay {
   offsetDb: number;
   predicted: boolean;
   data: OverlayData;
-  /** True for the curves shipped in `src/assets/targets`. */
   builtin: boolean;
 }
 
-/** A problem with a file or a name, phrased for a toast. */
 export class OverlayError extends Error {
   constructor(message: string) {
     super(message);
@@ -101,9 +91,7 @@ export const OVERLAY_KIND_LABEL: Record<OverlayKind, string> = {
 
 const DEFAULT_VIEW: OverlayView = { colour: OVERLAY_COLOURS[0], visible: true, offset_db: 0, predicted: true };
 
-// ------------------------------------------------------------------ parsing
-
-/** Fields of one line: preserve empty cells for comma/tab/semicolon, collapse runs of spaces otherwise. */
+/** Preserve empty cells for comma/tab/semicolon; collapse runs of spaces otherwise. */
 function fields(line: string): string[] {
   const parts = /[,;\t]/.test(line) ? line.split(/[,;\t]/) : line.trim().split(/\s+/);
   return parts.map((s) => s.trim().replace(/^["']|["']$/g, ""));
@@ -186,16 +174,13 @@ export function parseOverlayText(text: string, opts: { kind: OverlayKind; name: 
   return { version: 1, name, kind, points };
 }
 
-/** Preference bounds from two single-curve files. */
 export function boundsFromCurves(lowerText: string, upperText: string, name: string): OverlayData {
   const lower = parseOverlayText(lowerText, { kind: "target", name }).points!;
   const upper = parseOverlayText(upperText, { kind: "target", name }).points!;
   return { version: 1, name, kind: "bounds", lower, upper };
 }
 
-// ------------------------------------------------------------- resampling
-
-/** The curve's level at `f`, linearly interpolated in log frequency. */
+/** Linearly interpolated in log frequency. */
 export function sampleAt(points: readonly Point[], f: number): number | null {
   if (!points.length || !(f > 0)) return null;
   if (f <= points[0][0]) return points[0][1];
@@ -215,41 +200,30 @@ export function sampleAt(points: readonly Point[], f: number): number | null {
   return v0 + (v1 - v0) * t;
 }
 
-/** Sample a curve onto any frequency grid (null when there is no curve). */
 export function resample(points: readonly Point[] | undefined, grid: readonly number[]): (number | null)[] {
   if (!points || points.length < 2) return grid.map(() => null);
   return grid.map((f) => sampleAt(points, f));
 }
 
-/** Level to subtract so the curve reads 0 dB at `refHz`. */
 export function normalisationDb(points: readonly Point[], refHz: number): number {
   return sampleAt(points, refHz) ?? 0;
 }
 
-/** A curve as the graph draws it: normalised at `refHz`, then offset. */
 export function displayPoints(points: readonly Point[], refHz: number, offsetDb = 0): Point[] {
   const norm = normalisationDb(points, refHz);
   return points.map(([f, db]) => [f, db - norm + offsetDb]);
 }
 
 /**
- * Bounds are shifted as one band: their width at the reference frequency must
- * stay visible, so the band is centred on 0 dB there instead of each edge
- * being normalised on its own.
+ * Centre the bounds band on 0 dB at `refHz` rather than normalising each edge
+ * independently so its width at the reference frequency stays visible.
  */
 export function boundsNormalisationDb(lower: readonly Point[], upper: readonly Point[], refHz: number): number {
   return (normalisationDb(lower, refHz) + normalisationDb(upper, refHz)) / 2;
 }
 
-// ------------------------------------------------------------------ EQ link
-
 /**
- * The EQ's response in dB at `freqs`.
- *
- * Layered EQ: the combined response of each channel (global preamp + enabled
- * L+R section + that channel's enabled section). When L and R differ, the
- * predicted curve uses their mean in dB. Nothing else in the overlay code
- * knows how the EQ is shaped.
+ * Combined EQ response in dB at `freqs` (mean of L and R when they differ).
  */
 export function eqResponseDb(eq: EqProfile | null, fs: number, freqs: readonly number[]): number[] {
   if (!eq) return freqs.map(() => 0);
@@ -315,8 +289,6 @@ export function predictedPoints(measurement: readonly Point[], eq: EqProfile | n
   return freqs.map((f, i) => [f, (sampleAt(measurement, f) ?? 0) + eqDb[i] - norm + offsetDb]);
 }
 
-// ---------------------------------------------------------------- built-ins
-
 export function tiltTarget(dbPerOct: number, refHz = 1000): OverlayData {
   const sign = dbPerOct > 0 ? "+" : dbPerOct < 0 ? "−" : "";
   const name = `Tilt ${sign}${Math.abs(dbPerOct).toFixed(1)} dB/oct`;
@@ -360,7 +332,7 @@ interface ResearchCurve {
 /** Curves from the research set (`src/assets/research-targets/SOURCES.md`). */
 function research(raw: unknown): OverlayData | null {
   const r = raw as ResearchCurve;
-  const source = [r.source, r.license, r.url].filter(Boolean).join(" · ");
+  const source = [r.source, r.license, r.url].filter(Boolean).join(" / ");
   if (r.kind === "bounds") {
     return builtin({
       version: 1, name: r.name, kind: "bounds", source,
@@ -371,10 +343,6 @@ function research(raw: unknown): OverlayData | null {
   return builtin({ version: 1, name: r.name, kind: "target", source, points: r.points.map((p) => [p[0], p[1]] as Point) });
 }
 
-/**
- * Built-in curves: targets from the AutoEq project (MIT; `src/assets/targets/SOURCES.md`)
- * plus the researched set (`src/assets/research-targets/SOURCES.md`).
- */
 export const BUILTIN_TARGETS: readonly OverlayData[] = [
   builtin(harmanOverEar2018),
   builtin(harmanInEar2019),
@@ -384,8 +352,6 @@ export const BUILTIN_TARGETS: readonly OverlayData[] = [
   research(optimumHifi),
   research(speakerTiltBand),
 ].filter((d): d is OverlayData => d !== null);
-
-// ------------------------------------------------------------- runtime model
 
 export function overlayData(raw: unknown): OverlayData | null {
   if (!raw || typeof raw !== "object") return null;
@@ -399,7 +365,6 @@ export function overlayData(raw: unknown): OverlayData | null {
 
 const HEX = /^#[0-9a-f]{3,8}$/i;
 
-/** Turn a stored/parsed file into the app's overlay (colour from the palette). */
 export function toOverlay(data: OverlayData, opts: { colour?: string; builtin?: boolean } = {}): Overlay {
   const view = data.view ?? DEFAULT_VIEW;
   const colour = opts.colour ?? view.colour;
@@ -416,12 +381,10 @@ export function toOverlay(data: OverlayData, opts: { colour?: string; builtin?: 
   };
 }
 
-/** The file to store for an overlay: its curve plus the current display settings. */
 export function overlayFile(o: Overlay): OverlayData {
   return { ...o.data, name: o.name, view: { colour: o.colour, visible: o.visible, offset_db: Math.round(o.offsetDb * 10) / 10, predicted: o.predicted } };
 }
 
-/** A name that is not taken yet: "name (2)", "name (3)", … */
 export function uniqueName(name: string, taken: readonly string[]): string {
   const used = new Set(taken);
   if (!used.has(name)) return name;
@@ -431,14 +394,12 @@ export function uniqueName(name: string, taken: readonly string[]): string {
   }
 }
 
-/** A file name → an overlay name: no directory, no extension. */
 export function overlayNameFromFile(fileName: string): string {
   const base = fileName.split(/[\\/]/).pop() ?? fileName;
   const stem = base.replace(/\.[^.]*$/, "").trim();
   return stem || "Imported overlay";
 }
 
-/** Parse what a person types into the reference-frequency field. */
 export function parseRefHz(text: string): number | null {
   const v = parseNumber(text);
   if (v === null || !(v >= 10) || !(v <= 20000)) return null;

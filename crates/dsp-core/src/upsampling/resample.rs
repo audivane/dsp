@@ -34,8 +34,8 @@ pub use cutoff::{
 pub use dft::{dft_complex, dft_magnitudes};
 pub use engine::{MAX_UPSAMPLER_RATIO, Upsampler};
 pub use measure::{
-    DEFAULT_MEASURE_MAX_BLOCK, MeasuredUpsampler, measure_upsampler, measure_upsampler_at,
-    measure_upsampler_for_playback, upsampler_response,
+    DEFAULT_MEASURE_MAX_BLOCK, MeasuredUpsampler, measure_tunable_stage, measure_upsampler,
+    measure_upsampler_at, measure_upsampler_for_playback, upsampler_response,
 };
 pub use offline::{ir_lead_error, resample_ir, resample_offline};
 pub use stopband::STOPBAND_PEAK_TOLERANCE_DB;

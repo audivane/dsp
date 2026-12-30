@@ -196,12 +196,22 @@ impl RealEngine {
                 .error
                 .clone()
                 .or_else(|| self.mirror.chain_error())
-                .or_else(|| bypass_muted_error(&self.meters, &drv)),
+                .or_else(|| bypass_muted_error(&self.meters, &drv))
+                .or_else(|| circuit_unstable_error(&drv)),
             format: drv.format,
             graph_rate: drv.graph_rate,
             output_rate: drv.output_rate,
             ratio: drv.ratio,
             quantum: drv.quantum,
+            alsa_buffer: drv
+                .open_key
+                .filter(|key| drv.state == EngineState::Playing && key.graph_rate == drv.graph_rate)
+                .and_then(|key| {
+                    Some(audivane_protocol::ipc::AlsaBuffer {
+                        period_frames: key.period_out?,
+                        buffer_frames: key.buffer_out?,
+                    })
+                }),
             latency_ms,
             filter_latency_ms,
             conv_latency_ms,
@@ -236,6 +246,10 @@ impl RealEngine {
             gaps: drv.gaps,
             dither_bits: drv.format.map(|f| {
                 effective_dither_bits(self.mirror.output_bits.load(Ordering::Acquire), Some(f))
+            }),
+            dither_bits_b: drv.format.and_then(|f| {
+                let bits = self.mirror.output_bits_b.load(Ordering::Acquire);
+                (bits > 0).then(|| effective_dither_bits(bits, Some(f)))
             }),
             effective_rates: drv
                 .effective_policy

@@ -1,6 +1,6 @@
 // Harmonics: built-in presets and systems, readout, live frames and spectrum queues.
 
-import type { HarmonicsFitStatus } from "../../api/generated";
+import type { CircuitSolverRate, CustomCircuitDraft, HarmonicsFitStatus, LoadRef } from "../../api/generated";
 import type { AppStore } from "../store";
 import { isUnknownMethod } from "../../api/transport";
 import type { CircuitPreset, HarmonicsConfig, HarmonicsLive, HarmonicsPreset, HarmonicsReadout, HarmonicsSpectrum, HarmonicsSpectrumBins, HarmonicsSpectrumTrace, HarmonicsSystem } from "../../api/types";
@@ -56,6 +56,20 @@ export const harmonicsMethods = {
 
   harmonicsFitSources(config: HarmonicsConfig): Promise<Record<string, string>> {
     return this.call("harmonics_fit_sources", { config });
+  },
+
+  /**
+   * `harmonics_custom_import`: deck text to a daemon-checked draft (slow; a
+   * newer import answers an older one `SUPERSEDED`). Nothing in the config
+   * changes.
+   */
+  harmonicsCustomImport(params: { text: string; expert?: "full" | "bounded"; quick_fit?: boolean; solver_rate?: CircuitSolverRate; output_rate?: number; load?: LoadRef }): Promise<CustomCircuitDraft> {
+    return this.call<CustomCircuitDraft>("harmonics_custom_import", params);
+  },
+
+  /** `harmonics_custom_reset`: clears every custom circuit's latched mute; the number of devices that were latched. */
+  harmonicsCustomReset(): Promise<number> {
+    return this.call<number>("harmonics_custom_reset");
   },
 
   harmonicsFitStart(config: HarmonicsConfig, device_id: string): Promise<string> {

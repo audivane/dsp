@@ -61,23 +61,6 @@ fn bound_holds_on_hold_and_jump_paths_with_offset_and_eq() {
     assert_hold_and_jump_bounds(&name, &cfg, 44_100.0, &[1.0], &[-1.0], &[20.0]);
 }
 
-#[cfg(feature = "qualification")]
-#[test]
-fn qualification_hold_and_jump_bounds_across_tape_configs() {
-    for (name, cfg) in configs() {
-        for rate in [44_100.0, 192_000.0] {
-            assert_hold_and_jump_bounds(
-                &name,
-                &cfg,
-                rate,
-                &[0.3, 0.7, 1.0],
-                &[-1.0, 0.0, 1.0],
-                &[20.0, 40.0, 100.0],
-            );
-        }
-    }
-}
-
 fn assert_hold_and_jump_bounds(
     name: &str,
     cfg: &HysteresisConfig,

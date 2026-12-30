@@ -454,6 +454,9 @@ pub(crate) fn runtime_preset(d: &FilterDesign) -> Option<FilterPreset> {
     use FilterPreset::*;
     Some(match d {
         FilterDesign::Kernel(_) => return None,
+        FilterDesign::TunableCascade(t) => {
+            return runtime_preset(&FilterDesign::Cascade(t.legacy()?));
+        }
         FilterDesign::Cascade(stage) => match stage {
             CascadeStage::Fir => CascadeFir,
             CascadeStage::FirMinimum => CascadeFirMp,

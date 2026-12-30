@@ -1,4 +1,3 @@
-#[cfg(feature = "qualification")]
 use super::super::{Amp, CircuitStage};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -21,7 +20,6 @@ impl FallbackAudit {
 }
 
 // Read by the optional music corpus qualification run.
-#[cfg(feature = "qualification")]
 impl CircuitStage {
     /// Total fallback circuit samples across lanes, and the longest
     /// contiguous run on a single lane.
@@ -29,8 +27,8 @@ impl CircuitStage {
         let mut result = (0, 0);
         for lane in &self.chans {
             if let Amp::SsFeedback(amp) = &lane.solver.amp {
-                result.0 += amp.fallback_audit.samples;
-                result.1 = result.1.max(amp.fallback_audit.longest);
+                result.0 += amp.audit().samples;
+                result.1 = result.1.max(amp.audit().longest);
             }
         }
         result
@@ -39,7 +37,7 @@ impl CircuitStage {
     pub(crate) fn clear_feedback_fallback_counts(&mut self) {
         for lane in &mut self.chans {
             if let Amp::SsFeedback(amp) = &mut lane.solver.amp {
-                amp.fallback_audit = FallbackAudit::default();
+                *amp.audit_mut() = FallbackAudit::default();
             }
         }
     }

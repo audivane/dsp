@@ -20,8 +20,6 @@
 use crate::Complex64;
 use std::f64::consts::PI;
 
-// ---------------------------------------------------------------- A-weighting
-
 /// The textbook formula adds +2 dB to normalise at 1 kHz.  That leaves a
 /// residual of 0.00014 dB at 1 kHz; using the exact value (2 dB - residual)
 /// makes 1 kHz exactly 0 dB without moving anything else.
@@ -133,8 +131,6 @@ pub fn weighted_offset_db(
         0.0
     }
 }
-
-// ---------------------------------------------------------------- A-weighted meter
 
 /// Internal oversampling factor of `AWeightedMeter`.
 const OVERSAMPLE: usize = 4;
@@ -336,8 +332,6 @@ impl AWeightedMeter {
         self.samples_in = 0;
     }
 }
-
-// ---------------------------------------------------------------- LUFS
 
 /// BS.1770-4 K-weighting shelf design constants.
 const K_SHELF_F0: f64 = 1_681.974_450_955_533;
@@ -561,8 +555,6 @@ impl LufsMeter {
     }
 }
 
-// ---------------------------------------------------------------- stage loudness
-
 /// Rate of the stage loudness simulation ([`stage_loudness_change`]).
 pub(crate) const STAGE_LOUDNESS_RATE: f64 = 48_000.0;
 /// Its reference: pink noise at a loud master's RMS, peaks near full scale.
@@ -595,8 +587,8 @@ pub(crate) fn stage_loudness_change_at(input: &[f64], output: &[f64], rate: f64)
 /// K-weighted mean square of `output` over that of `input` (one channel at
 /// `rate`, after 0.5 s of settling). For small signals, which a loudness
 /// gate would drop (a quiet reference into a lossy load can fall under
-/// BS.1770's absolute gate). 0 when not finite.
-pub(crate) fn stage_level_change_at(input: &[f64], output: &[f64], rate: f64) -> f64 {
+/// BS.1770’s absolute gate). None for an unusable reference or result.
+pub(crate) fn stage_level_change_at(input: &[f64], output: &[f64], rate: f64) -> Option<f64> {
     let skip = (STAGE_LOUDNESS_SKIP_SECONDS * rate) as usize;
     let energy = |x: &[f64]| {
         let (shelf, high_pass) = (k_shelf(rate), k_high_pass(rate));
@@ -611,7 +603,7 @@ pub(crate) fn stage_level_change_at(input: &[f64], output: &[f64], rate: f64) ->
         sum
     };
     let change = 10.0 * (energy(output) / energy(input)).log10();
-    if change.is_finite() { change } else { 0.0 }
+    change.is_finite().then_some(change)
 }
 
 /// Deterministic pink noise (xorshift white through Paul Kellett's economy

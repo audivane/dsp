@@ -8,8 +8,6 @@ const NODES: usize = 64;
 /// Floor in dB, matching `HARMONICS_MIN_DB` in the protocol.
 pub(super) const MIN_DB: f64 = -120.0;
 
-// ------------------------------------------------------- Chebyshev projection
-
 /// DCT-II at Chebyshev nodes: `a[j] = 2/N sum f(cos theta_i) cos(j theta_i)`,
 /// with `a[0]` halved. For a curve of degree <= N-1 this is exact.
 pub(super) fn dct<F>(curve: F) -> [f64; ORDERS + 1]

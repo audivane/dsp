@@ -1,11 +1,15 @@
+import { ExpertSetting } from "../harmonics/ExpertSetting";
 import { useId, useImperativeHandle, useRef, useState, type Ref } from "react";
 import { Chevron } from "../../components/Icons";
-import { DEFAULT_QUANTUM, bufferFrames, bufferLabel, quantumChoices } from "../../lib/device/bufferSize";
-import { DEFAULT_MAX_FOLLOWERS, liveFollowers, validFollowerLimit } from "../../lib/device/followers";
+import { windowsEngine } from "../../lib/device/windowsEngine";
+import { isEngineUi } from "../../lib/engineUi";
+import { DEFAULT_ALSA_PERIODS, DEFAULT_QUANTUM, blockEstimateLabel, bufferFrames, processingBlockTiming, quantumChoices } from "../../lib/device/bufferSize";
+import { DEFAULT_MAX_FOLLOWERS, validFollowerLimit } from "../../lib/device/followers";
 import { fmtInt, fmtRate } from "../../lib/format";
 import { errorText } from "../../store/shared";
 import { store, useApp } from "../../store/store";
 import { FollowerLimitControl } from "./FollowerLimitControl";
+import { Hint } from "../../components/Hint";
 
 /** Independent Apply buttons. Opening from “Also play on” focuses the limit. `advice`: the page's suggested limit. */
 export function DeviceAdvanced({ extraOutputs, advice, ref }: { extraOutputs: boolean; advice?: number; ref: Ref<() => void> }) {
@@ -13,11 +17,12 @@ export function DeviceAdvanced({ extraOutputs, advice, ref }: { extraOutputs: bo
   const epoch = useApp((s) => s.connEpoch);
   const input = useRef<HTMLInputElement>(null);
   const quantum = cfg?.quantum;
-  const defaultRate = useApp((s) => s.status?.effective_default_rate ?? s.config?.rate.default_rate ?? 48000);
-  const graphRate = useApp((s) => (s.status && s.status.state !== "idle" ? s.status.graph_rate : 0));
-  const hasFollowers = liveFollowers(cfg?.outputs).length > 0;
+  const status = useApp((s) => s.status);
+  const transport = useApp((s) => s.transport);
+  const periods = !windowsEngine(status) && !isEngineUi(transport) ? cfg?.alsa_periods : undefined;
   const [open, setOpen] = useState<boolean>(loadOpen);
   const [draft, setDraft] = useState<number | null>(null);
+  const [queueDraft, setQueueDraft] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const id = useId();
@@ -30,15 +35,23 @@ export function DeviceAdvanced({ extraOutputs, advice, ref }: { extraOutputs: bo
     requestAnimationFrame(() => input.current?.focus());
   });
   const hasLimit = extraOutputs && validFollowerLimit(cfg?.outputs?.max_followers);
-  if (!cfg || (quantum === undefined && !hasLimit)) return null;
-  const rate = graphRate > 0 ? graphRate : defaultRate;
+  const native = ["web", "tauri"].includes(store().transport.kind);
+  if (!cfg || (quantum === undefined && !hasLimit && !native)) return null;
+  const { rate, duration } = processingBlockTiming(cfg, status);
   const picked = draft ?? cfg.quantum;
-  const apply = async (next: number) => {
+  const queue = periods === undefined ? undefined : queueDraft ?? periods;
+  const changed = picked !== quantum || queue !== periods;
+  const customQueue = periods !== undefined && periods !== DEFAULT_ALSA_PERIODS;
+  const apply = async (reset = false) => {
     setSaving(true);
     setError(null);
-    await store().setQuantum(next, (e) => setError(errorText(e)));
-    // Applied or refused, the select shows what the engine now holds.
+    await store().setProcessingTiming(
+      reset ? DEFAULT_QUANTUM : draft ?? undefined,
+      periods === undefined ? undefined : reset ? DEFAULT_ALSA_PERIODS : queueDraft ?? undefined,
+      (e) => setError(errorText(e)),
+    );
     setDraft(null);
+    setQueueDraft(null);
     setSaving(false);
   };
 
@@ -48,21 +61,24 @@ export function DeviceAdvanced({ extraOutputs, advice, ref }: { extraOutputs: bo
         <Chevron className={"chev" + (open ? " open" : "")} />
         <span>Advanced</span>
         {!open && hasLimit && cfg.outputs.max_followers !== DEFAULT_MAX_FOLLOWERS && <span className="hint">Maximum extra outputs {cfg.outputs.max_followers}</span>}
-        {!open && quantum !== undefined && quantum !== DEFAULT_QUANTUM && <span className="hint">Buffer size {bufferLabel(quantum)}</span>}
+        {!open && quantum !== undefined && quantum !== DEFAULT_QUANTUM && <span className="hint">Processing block {duration(quantum)}</span>}
+        {!open && customQueue && <span className="hint">Low latency</span>}
       </button>
       {open && (
         <div id={`${id}-body`} className="ups-adv-body">
           {quantum !== undefined && (
             <>
               <div className="row">
-                <label
+                <Hint
+                  as="label"
                   className="k"
                   htmlFor={`${id}-q`}
-                  title="How long one engine cycle lasts. Smaller is lower latency; larger gives the CPU more room."
+                  text="Audio processed in one engine cycle. Smaller blocks can cause dropouts under heavy load."
+                  name="About Processing block"
                 >
-                  Buffer size
-                </label>
-                <div className="row-ctl">
+                  Processing block
+                </Hint>
+                <div className="row-ctl" style={{ flexBasis: "18rem" }}>
                   <select
                     id={`${id}-q`}
                     className="plain"
@@ -76,38 +92,59 @@ export function DeviceAdvanced({ extraOutputs, advice, ref }: { extraOutputs: bo
                   >
                     {quantumChoices(quantum).map((q) => (
                       <option key={q} value={q}>
-                        {bufferLabel(q)}
+                        {duration(q)}
+                        {queue !== undefined && ` · ${blockEstimateLabel(cfg, status, q, queue)}`}
                         {q === DEFAULT_QUANTUM ? " (default)" : ""}
                       </option>
                     ))}
                   </select>
-                  <button type="button" className="btn small primary" disabled={saving || picked === quantum} onClick={() => void apply(picked)}>
+                  <span className="hint">{fmtInt(bufferFrames(picked, rate))} frames at {fmtRate(rate)}</span>
+                </div>
+              </div>
+              <div className="row">
+                {queue !== undefined && (
+                  <Hint as="label" className="k" htmlFor={`${id}-queue`} name="About Main queue"
+                    text="Audio queued for the main output. Two periods reduce latency but can cause dropouts. Extra outputs keep their own queues.">
+                    Main queue
+                  </Hint>
+                )}
+                <div className="row-ctl" style={{ flexBasis: "18rem" }}>
+                  {queue !== undefined && (
+                    <select
+                      id={`${id}-queue`}
+                      className="plain"
+                      value={queue}
+                      disabled={saving}
+                      onChange={(e) => {
+                        const value = Number(e.target.value);
+                        setQueueDraft(value === periods ? null : value);
+                        setError(null);
+                      }}
+                    >
+                      <option value={DEFAULT_ALSA_PERIODS}>Standard (3 periods)</option>
+                      <option value={2}>Low latency (2 periods)</option>
+                    </select>
+                  )}
+                  <button type="button" className="btn small primary" disabled={saving || !changed} onClick={() => void apply()}>
                     Apply
                   </button>
-                  {quantum !== DEFAULT_QUANTUM && (
-                    <button type="button" className="btn small" disabled={saving} title={`Apply the default, ${bufferLabel(DEFAULT_QUANTUM)}`} onClick={() => void apply(DEFAULT_QUANTUM)}>
+                  {(quantum !== DEFAULT_QUANTUM || customQueue) && (
+                    <button type="button" className="btn small" disabled={saving} onClick={() => void apply(true)}>
                       Use default
                     </button>
                   )}
-                  <span className="hint" role="status">
-                    {saving
-                      ? "Reopening the device…"
-                      : `${fmtInt(bufferFrames(picked, rate))} frames at ${fmtRate(rate)}`}
-                  </span>
+                  <span className="hint" role="status">{saving ? "Reopening the device…" : "Applying pauses playback briefly."}</span>
                 </div>
               </div>
-              <p className="hint dev-buffer-note">
-                Smaller buffers can drop out with heavy processing such as the Class AB circuit. Applying pauses playback briefly.
-                {hasFollowers ? " Devices under Also play on keep their own buffer." : ""}
-              </p>
               {error && (
                 <div className="notice warn" role="alert">
-                  Not applied: {error}. The buffer size stays at {bufferLabel(quantum)}.
+                  Not applied: {error}
                 </div>
               )}
             </>
           )}
           {hasLimit && <FollowerLimitControl cfg={cfg} suggested={advice} ref={input} key={`${epoch}:${cfg.outputs.max_followers}`} />}
+          {native && <ExpertSetting disabled={saving} />}
         </div>
       )}
     </div>

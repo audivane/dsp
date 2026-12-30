@@ -121,6 +121,7 @@ impl Supervisor {
             source_rate,
         };
         self.floor_notice = Some(super::FloorNotice {
+            custom_warning: false,
             landing: sample.cap_landing(),
             harmonics: requested.chain.harmonics.clone(),
             report,
@@ -131,6 +132,34 @@ impl Supervisor {
                  ({}); kept running, nothing switched",
                 trip.log()
             ),
+        }
+    }
+
+    /// Browser output (wasm): raise the ring lead next (Live -> Safe ->
+    /// RenderAhead), if it is still lower than RenderAhead and this step has
+    /// not failed for the current request.
+    #[cfg(target_os = "wasi")]
+    fn next_lead_level(&self) -> Option<Level> {
+        if self
+            .failed
+            .iter()
+            .any(|l| matches!(l, Level::RaiseLead { .. }))
+        {
+            return None;
+        }
+        let current = self
+            .last
+            .map_or(audivane_protocol::ipc::LeadMode::Live, |s| s.lead);
+        match current {
+            audivane_protocol::ipc::LeadMode::Live => Some(Level::RaiseLead {
+                to: audivane_protocol::ipc::LeadMode::Safe,
+            }),
+            audivane_protocol::ipc::LeadMode::Safe => Some(Level::RaiseLead {
+                to: audivane_protocol::ipc::LeadMode::RenderAhead {
+                    ms: super::super::LEAD_RENDER_AHEAD_MS,
+                },
+            }),
+            audivane_protocol::ipc::LeadMode::RenderAhead { .. } => None,
         }
     }
 
@@ -149,6 +178,14 @@ impl Supervisor {
         let wanted = HeavyPart::of(requested);
         let upsampling = requested.chain.upsampler.target != RateTarget::Off;
         let mut ladder = Vec::new();
+        // Browser output: raising the lead is the first step, before any
+        // DSP stage is shed.
+        #[cfg(target_os = "wasi")]
+        if (from.is_none() || matches!(from, Some(Level::RaiseLead { .. })))
+            && let Some(lead) = self.next_lead_level()
+        {
+            ladder.push(lead);
+        }
         // Varispeed's steps, while its stage runs: each only where it
         // changes something.
         let vs = self
@@ -194,12 +231,22 @@ impl Supervisor {
                 ladder.push(Level::Bypass);
             }
         }
-        let start = from.map_or(0, |l| {
-            l.rank() + u8::from(!(from_failed && matches!(l, Level::SameRate { .. })))
-        });
+        let start = match from {
+            None => 0,
+            #[cfg(target_os = "wasi")]
+            Some(Level::RaiseLead { .. }) => 0,
+            Some(l) => l.rank() + u8::from(!(from_failed && matches!(l, Level::SameRate { .. }))),
+        };
         let lighter_ran = matches!(from, Some(Level::UpsamplerOff | Level::Bypass)) && !from_failed;
         let playable = |l: Level| {
             if l.rank() < start || self.failed.contains(&l) {
+                return None;
+            }
+            #[cfg(target_os = "wasi")]
+            if matches!(l, Level::RaiseLead { .. }) {
+                return Some((l, Landing::Plays));
+            }
+            if l.drops_protected_stage(requested) {
                 return None;
             }
             match plays(&l.apply(requested)) {

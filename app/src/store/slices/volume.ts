@@ -37,22 +37,17 @@ export interface VolumeChain {
   readonly epoch: number;
   base: VolumeBase;
   dead: boolean;
-  /** Jobs handed to the queue and not yet run. */
   jobs: number;
-  /** Gestures of this chain still held (a drag before its release). */
   held: Set<Gesture>;
 }
 
 export interface Gesture extends VolumeGesture {
   readonly chain: VolumeChain;
-  /** The level shown when it began. */
   readonly start: VolumeDraft;
-  /** The fields this gesture edits, at their latest values (a volume
-   *  gesture edits the volume only, a mute click the mute only). */
+  /** Fields edited by this gesture at their latest values. */
   edits: Partial<VolumeDraft>;
-  /** What of `edits` has been handed on to be written. */
+  /** Subset of `edits` already queued for writing. */
   written: Partial<VolumeDraft>;
-  /** Released (or a one-shot change made): later changes are ignored. */
   done: boolean;
 }
 
@@ -84,13 +79,10 @@ export function volumeWritable(v: VolumeStatus | null | undefined): v is VolumeS
 
 export class VolumeGestureState {
   readonly throttle: Throttle<VolumeJob>;
-  /** The chain whose throttled value is pending, if any. */
   throttleChain: VolumeChain | null = null;
-  /** The value in the throttle, if any. */
   pending: VolumeJob | null = null;
-  /** The chain the shown draft belongs to. */
   draftChain: VolumeChain | null = null;
-  /** The last gesture begun: what a change without a gesture continues. */
+  /** Last gesture begun; continued by changes without an explicit gesture handle. */
   last: Gesture | null = null;
   seq = 0;
   refreshing = false;
@@ -149,8 +141,9 @@ export const volumeMethods = {
         await this.call("set_config", { ...rest, volume: settings });
         await this.refreshConfig();
         const epoch = this.state.connEpoch;
+        const statusOrder = this.beginStatusRead();
         const status = await this.call<Status>("status").catch(() => null);
-        if (status) this.applyStatus(status, epoch);
+        if (status) this.applyStatus(status, epoch, statusOrder);
         this.setStageError("volume", null);
         return true;
       } catch (e) {
@@ -231,12 +224,10 @@ export const volumeMethods = {
     return this.volumeGestures.throttle.pending;
   },
 
-  /** True while `chain` has a change on its way or a gesture held. */
   chainBusy(chain: VolumeChain) {
     return chain.jobs > 0 || chain.held.size > 0 || this.volumeGestures.throttleChain === chain;
   },
 
-  /** Once its chain is idle, the draft gives way to the reported level. */
   settleVolume(chain: VolumeChain) {
     if (this.volumeGestures.draftChain === chain && !this.chainBusy(chain)) {
       this.volumeGestures.draftChain = null;
@@ -319,8 +310,9 @@ export const volumeMethods = {
       while (this.state.conn === "up" && !this.state.volumeFresh) {
         const epoch = this.state.connEpoch;
         try {
+          const statusOrder = this.beginStatusRead();
           const status = await this.call<Status>("status");
-          this.applyStatus(status, epoch);
+          this.applyStatus(status, epoch, statusOrder);
           if (epoch === this.state.connEpoch && !volumeWritable(status.volume)) break;
         } catch {
           /* retried below */

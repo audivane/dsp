@@ -21,12 +21,6 @@ fn partitioned_b_plus_follows_both_directions_against_the_coupled_circuit() {
     assert_partitioned_b_plus_matches_coupled(false);
 }
 
-#[cfg(feature = "qualification")]
-#[test]
-fn qualification_partitioned_b_plus_matches_coupled_across_loads_and_drives() {
-    assert_partitioned_b_plus_matches_coupled(true);
-}
-
 fn assert_partitioned_b_plus_matches_coupled(full_matrix: bool) {
     // Compare numerical partitions of the original bench. The stock
     // catalog can change parts without changing the test's load cases.

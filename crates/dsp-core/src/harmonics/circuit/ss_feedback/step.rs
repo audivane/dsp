@@ -1,13 +1,29 @@
-use super::super::solver::fast_math::Number;
 use super::{
-    BATCH, BIAS_BASE, BIAS_COLLECTOR, BIAS_TOP, BJTS, Connection, DEVICES, DIFF_E_FB, DIFF_E_IN,
-    DRIVER_N_BASE, DRIVER_N_EMITTER, DRIVER_P_BASE, DRIVER_P_EMITTER, EN, EP, FEEDBACK, GROUND,
-    INPUT, LANE, M, MILLER_IN, MIRROR_EN, MIRROR_EP, NEG, OUT, POS, Parts, SOURCE, SPEAKER, TAIL,
-    VAS, VAS_BUFFER, Vector, Voltages, components::*, matrix::Matrix,
+    BATCH, BIAS_TOP, BJTS, Connection, DEVICES, DRIVER_N_EMITTER, DRIVER_P_EMITTER, FEEDBACK,
+    GROUND, INPUT, LANE, M, MILLER_IN, NEG, OUT, POS, Parts, SOURCE, SPEAKER, TAIL, VAS, Vector,
+    Voltages, components::*, matrix::Matrix,
 };
 #[cfg(target_arch = "x86_64")]
 use super::{BATCHES, Simd4};
+use crate::harmonics::circuit::solver::fast_math::Number;
 
+// Expand each stamp in circuit order, with constant device indices.
+macro_rules! each_bjt {
+    ($index:ident => $body:expr) => {{
+        device_indices!(each_bjt, @ $index => $body)
+    }};
+    (@ $index:ident => $body:expr; $($i:literal),*) => {{
+        $({
+            const $index: usize = $i;
+            $body;
+        })*
+    }};
+}
+macro_rules! indexed_array {
+    ($index:ident => $body:expr; $($i:literal),*) => {
+        [$({const $index: usize = $i; $body}),*]
+    };
+}
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Linear {
     pub(super) branch: Connection,
@@ -75,24 +91,7 @@ impl Linear {
     }
 }
 
-pub(super) const FIXED: [Connection; 16] = [
-    Connection(INPUT, GROUND),
-    Connection(TAIL, DIFF_E_IN),
-    Connection(TAIL, DIFF_E_FB),
-    Connection(MIRROR_EN, NEG),
-    Connection(MIRROR_EP, NEG),
-    Connection(VAS_BUFFER, NEG),
-    Connection(BIAS_TOP, BIAS_BASE),
-    Connection(BIAS_BASE, VAS),
-    Connection(BIAS_TOP, BIAS_COLLECTOR),
-    Connection(BIAS_COLLECTOR, DRIVER_N_BASE),
-    Connection(VAS, DRIVER_P_BASE),
-    Connection(DRIVER_N_EMITTER, DRIVER_P_EMITTER),
-    Connection(EN, OUT),
-    Connection(EP, OUT),
-    Connection(OUT, SPEAKER),
-    Connection(OUT, FEEDBACK),
-];
+use super::FIXED;
 pub(super) const REACTIVE_BRANCHES: [Connection; 8] = [
     Connection(INPUT, SOURCE),
     Connection(FEEDBACK, GROUND),
@@ -145,24 +144,7 @@ pub(super) trait LimitVoltages<T: Number> {
 impl Step {
     pub(super) fn new(p: Parts, h: f64, load_g: f64, dc: bool, damp_miller: bool) -> Self {
         let dt = if dc { f64::INFINITY } else { 0.5 * h };
-        let resistance = [
-            p.input_bias_ohm,
-            p.input_emitter_ohm,
-            p.input_emitter_ohm,
-            68.0,
-            68.0,
-            1000.0,
-            p.bias_top_ohm,
-            p.bias_bottom_ohm + p.bias_trim_ohm,
-            p.bias_compensation_ohm,
-            p.driver_base_ohm,
-            p.driver_base_ohm,
-            p.driver_bridge_ohm,
-            p.emitter_ohm,
-            p.emitter_ohm,
-            p.coil_damping_ohm,
-            p.feedback_ohm,
-        ];
+        let resistance = super::resistances(p);
         let fixed = std::array::from_fn(|i| Linear::resistor(FIXED[i], resistance[i]));
         // The bias and driver bypasses and junction charge use backward
         // Euler to damp the fast modes. A failed trapezoidal Miller step
@@ -177,7 +159,8 @@ impl Step {
             ),
             if damp_miller {
                 #[cfg(feature = "classab-research-solver")]
-                let p_miller = p.miller_pf * super::super::research::build().miller_scale;
+                let p_miller =
+                    p.miller_pf * crate::harmonics::circuit::research::build().miller_scale;
                 #[cfg(not(feature = "classab-research-solver"))]
                 let p_miller = p.miller_pf;
                 Linear::damped_cap(REACTIVE_BRANCHES[2], p_miller * 1e-12, dt)
@@ -208,6 +191,20 @@ impl Step {
         }
     }
 
+    // Keep the node indices constant and the additions in circuit order.
+    // Only the conductances and history vary with the build and frame.
+    #[inline(always)]
+    fn stamp_linear(&self, kcl: &mut Voltages, volts: &Voltages, history: &History) {
+        let _: [(); FIXED.len()] = fixed_indices!(indexed_array, I => {
+            let branch = FIXED[I];
+            branch.current(kcl, self.fixed[I].g * branch.voltage(volts))
+        });
+        let _: [(); REACTIVE_BRANCHES.len()] = indexed_array!(I => {
+            let branch = REACTIVE_BRANCHES[I];
+            branch.current(kcl, self.reactive[I].g * branch.voltage(volts) + history.current[I])
+        }; 0, 1, 2, 3, 4, 5, 6, 7);
+    }
+
     #[inline]
     pub(super) fn evaluate(
         &self,
@@ -222,16 +219,7 @@ impl Step {
             compliance: [0.0; 2],
         };
         result.kcl[SPEAKER] = self.load_g * volts[SPEAKER] + frame.load_current - frame.injection;
-        for item in &self.fixed {
-            item.branch
-                .current(&mut result.kcl, item.g * item.branch.voltage(volts));
-        }
-        for (item, history) in self.reactive.iter().zip(history.current) {
-            item.branch.current(
-                &mut result.kcl,
-                item.g * item.branch.voltage(volts) + history,
-            );
-        }
+        self.stamp_linear(&mut result.kcl, volts, history);
         for (j, (node, current, resistor)) in [
             (TAIL, self.parts.tail_ma * 0.001, 150.0),
             (BIAS_TOP, self.parts.vas_ma * 0.001, 100.0),
@@ -257,17 +245,7 @@ impl Step {
                 result.batched(volts, history, self.charge_g, limits);
             }
         } else {
-            result.bjt::<0>(volts, history, self.charge_g, limits);
-            result.bjt::<1>(volts, history, self.charge_g, limits);
-            result.bjt::<2>(volts, history, self.charge_g, limits);
-            result.bjt::<3>(volts, history, self.charge_g, limits);
-            result.bjt::<4>(volts, history, self.charge_g, limits);
-            result.bjt::<5>(volts, history, self.charge_g, limits);
-            result.bjt::<6>(volts, history, self.charge_g, limits);
-            result.bjt::<7>(volts, history, self.charge_g, limits);
-            result.bjt::<8>(volts, history, self.charge_g, limits);
-            result.bjt::<9>(volts, history, self.charge_g, limits);
-            result.bjt::<10>(volts, history, self.charge_g, limits);
+            each_bjt!(INDEX => result.bjt::<INDEX>(volts, history, self.charge_g, limits));
         }
         result
     }
@@ -276,17 +254,7 @@ impl Step {
         let mut a = self.linear_matrix;
         *a.at_mut(TAIL, TAIL) += ev.compliance[0];
         *a.at_mut(BIAS_TOP, BIAS_TOP) += ev.compliance[1];
-        ev.stamp_bjt::<0>(&mut a);
-        ev.stamp_bjt::<1>(&mut a);
-        ev.stamp_bjt::<2>(&mut a);
-        ev.stamp_bjt::<3>(&mut a);
-        ev.stamp_bjt::<4>(&mut a);
-        ev.stamp_bjt::<5>(&mut a);
-        ev.stamp_bjt::<6>(&mut a);
-        ev.stamp_bjt::<7>(&mut a);
-        ev.stamp_bjt::<8>(&mut a);
-        ev.stamp_bjt::<9>(&mut a);
-        ev.stamp_bjt::<10>(&mut a);
+        each_bjt!(INDEX => ev.stamp_bjt::<INDEX>(&mut a));
         a
     }
 
@@ -295,7 +263,7 @@ impl Step {
         History {
             current: std::array::from_fn(|i| {
                 let item = self.reactive[i];
-                item.history(item.branch.voltage(&state.volts), state.current[i])
+                item.history(REACTIVE_BRANCHES[i].voltage(&state.volts), state.current[i])
             }),
             transistor: state.charge.map(|q| q.map(|q| -self.charge_g * q)),
         }
@@ -310,7 +278,7 @@ impl Step {
     ) -> Point {
         let current = std::array::from_fn(|i| {
             let item = self.reactive[i];
-            item.g * item.branch.voltage(&volts) + history.current[i]
+            item.g * REACTIVE_BRANCHES[i].voltage(&volts) + history.current[i]
         });
         Point {
             volts,
@@ -328,20 +296,9 @@ pub(super) struct Evaluation {
     pub(super) compliance: [f64; 2],
 }
 
-/// Repeat a statement for each transistor index as a constant.
-macro_rules! each_bjt {
-    ($index:ident => $body:expr) => {{
-        each_bjt!(@ $index => $body; 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
-    }};
-    (@ $index:ident => $body:expr; $($i:literal),*) => {{
-        $({
-            const $index: usize = $i;
-            $body;
-        })*
-    }};
-}
-
 /// Each transistor's two junction voltages (base-emitter, base-collector).
+/// Only the x86_64 AVX2 batched curvature path uses it.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn junction_pairs(volts: &Voltages) -> [[f64; 2]; BJTS.len()] {
     let mut pairs = [[0.0; 2]; BJTS.len()];
@@ -407,9 +364,24 @@ impl Evaluation {
         voltages: &[[[f64; 2]; 2]; BJTS.len()],
         charge_g: f64,
     ) {
-        let [be, bc] =
-            [0, 1].map(|j| Simd4::from_array(BATCH[B].map(|index| voltages[index][1][j])));
-        self.devices[B] = BATCHES[B].eval(be, bc, charge_g).map(Simd4::to_array);
+        let pair = |batch: [usize; 4]| {
+            [0, 1].map(|j| Simd4::from_array(batch.map(|index| voltages[index][1][j])))
+        };
+        const LAST: usize = BATCH.len() - 1;
+        const MIRROR: bool = BJTS[BATCH[0][1]].diode() && BATCH[LAST][2] == BATCH[LAST][3];
+        if MIRROR && B == 0 {
+            let [mirror, output] = BATCHES[0].eval_mirror_pair(
+                &BATCHES[LAST],
+                pair(BATCH[0]),
+                pair(BATCH[LAST]),
+                charge_g,
+            );
+            self.devices[0] = mirror.map(Simd4::to_array);
+            self.devices[LAST] = output.map(Simd4::to_array);
+        } else if !MIRROR || B != LAST {
+            let [be, bc] = pair(BATCH[B]);
+            self.devices[B] = BATCHES[B].eval(be, bc, charge_g).map(Simd4::to_array);
+        }
     }
 
     /// Evaluate all transistors four wide.
@@ -426,23 +398,8 @@ impl Evaluation {
         charge_g: f64,
         limits: &mut impl LimitVoltages<f64>,
     ) {
-        let voltages = [
-            Self::junction_voltages::<0>(volts, limits),
-            Self::junction_voltages::<1>(volts, limits),
-            Self::junction_voltages::<2>(volts, limits),
-            Self::junction_voltages::<3>(volts, limits),
-            Self::junction_voltages::<4>(volts, limits),
-            Self::junction_voltages::<5>(volts, limits),
-            Self::junction_voltages::<6>(volts, limits),
-            Self::junction_voltages::<7>(volts, limits),
-            Self::junction_voltages::<8>(volts, limits),
-            Self::junction_voltages::<9>(volts, limits),
-            Self::junction_voltages::<10>(volts, limits),
-        ];
-        const { assert!(BATCH.len() == 3) };
-        self.eval_batch::<0>(&voltages, charge_g);
-        self.eval_batch::<1>(&voltages, charge_g);
-        self.eval_batch::<2>(&voltages, charge_g);
+        let voltages = device_indices!(indexed_array, INDEX => Self::junction_voltages::<INDEX>(volts, limits));
+        batch_indices!(indexed_array, B => self.eval_batch::<B>(&voltages, charge_g));
         each_bjt!(INDEX => {
             let [raw, limited] = voltages[INDEX];
             let t = self.device::<INDEX>();
@@ -494,17 +451,7 @@ impl Evaluation {
                 self.curvature_batched(volts, displacement, charge_g, &mut kcl);
             }
         } else {
-            self.stamp_curvature::<0>(volts, displacement, charge_g, &mut kcl);
-            self.stamp_curvature::<1>(volts, displacement, charge_g, &mut kcl);
-            self.stamp_curvature::<2>(volts, displacement, charge_g, &mut kcl);
-            self.stamp_curvature::<3>(volts, displacement, charge_g, &mut kcl);
-            self.stamp_curvature::<4>(volts, displacement, charge_g, &mut kcl);
-            self.stamp_curvature::<5>(volts, displacement, charge_g, &mut kcl);
-            self.stamp_curvature::<6>(volts, displacement, charge_g, &mut kcl);
-            self.stamp_curvature::<7>(volts, displacement, charge_g, &mut kcl);
-            self.stamp_curvature::<8>(volts, displacement, charge_g, &mut kcl);
-            self.stamp_curvature::<9>(volts, displacement, charge_g, &mut kcl);
-            self.stamp_curvature::<10>(volts, displacement, charge_g, &mut kcl);
+            each_bjt!(INDEX => self.stamp_curvature::<INDEX>(volts, displacement, charge_g, &mut kcl));
         }
         std::array::from_fn(|i| kcl[i])
     }
@@ -522,12 +469,8 @@ impl Evaluation {
         kcl: &mut Voltages,
     ) {
         let (at, step) = (junction_pairs(volts), junction_pairs(delta));
-        const { assert!(BATCH.len() == 3) };
-        let currents = [
-            self.curvature_batch::<0>(&at, &step, charge_g),
-            self.curvature_batch::<1>(&at, &step, charge_g),
-            self.curvature_batch::<2>(&at, &step, charge_g),
-        ];
+        let currents =
+            batch_indices!(indexed_array, B => self.curvature_batch::<B>(&at, &step, charge_g));
         each_bjt!(INDEX => {
             let q = &BJTS[INDEX];
             let (b, l) = LANE[INDEX];
@@ -597,6 +540,57 @@ impl Evaluation {
         if !q.diode() {
             q.ce.slope(q.bc, a, transport_bc);
             q.bc.slope(q.bc, a, base_bc);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn linear_stamps_match_ordered_branch_walk_bit_for_bit() {
+    use audivane_protocol::circuit::{SS_FEEDBACK_REFERENCE, SS_FEEDBACK_VINTAGE};
+    let parts = if super::BUFFERED {
+        SS_FEEDBACK_REFERENCE
+    } else {
+        SS_FEEDBACK_VINTAGE
+    };
+    for (rate, dc, damped) in [
+        (192_000.0, false, false),
+        (176_400.0, false, true),
+        (96_000.0, true, false),
+    ] {
+        let step = Step::new(parts, 1.0 / rate, 0.125, dc, damped);
+        for trial in 0..32 {
+            let signal = |i: usize| ((trial * (i + 1)) as f64).sin();
+            let point = Point {
+                volts: std::array::from_fn(|i| 37.0 * signal(i)),
+                current: std::array::from_fn(|i| 0.125 * signal(i + 3)),
+                charge: [[0.0; 2]; BJTS.len()],
+                draw: [0.0; 2],
+            };
+            let history = step.history(&point);
+            let volts = std::array::from_fn(|i| 42.0 * signal(i + 7));
+            let mut expected = [0.0; M];
+            expected[SPEAKER] = signal(9);
+            let mut actual = expected;
+            step.stamp_linear(&mut actual, &volts, &history);
+            let ev = Evaluation {
+                kcl: actual,
+                devices: [Junctions::ZERO; BATCH.len()],
+                compliance: [0.0; 2],
+            };
+            let next = step.point_from_evaluation(volts, &history, &ev);
+            for item in step.fixed {
+                item.branch
+                    .current(&mut expected, item.g * item.branch.voltage(&volts));
+            }
+            for (i, item) in step.reactive.iter().enumerate() {
+                let old = item.history(item.branch.voltage(&point.volts), point.current[i]);
+                assert_eq!(history.current[i].to_bits(), old.to_bits());
+                let current = item.g * item.branch.voltage(&volts) + old;
+                assert_eq!(next.current[i].to_bits(), current.to_bits());
+                item.branch.current(&mut expected, current);
+            }
+            assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
         }
     }
 }

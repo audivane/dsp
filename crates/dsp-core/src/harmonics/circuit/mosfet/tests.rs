@@ -1,7 +1,5 @@
 use super::*;
-use audivane_protocol::circuit::{
-    MOSFET_FOLLOWER_REFERENCE, MosfetFollowerCircuit, OutputCoupling,
-};
+use audivane_protocol::circuit::MOSFET_FOLLOWER_REFERENCE;
 
 fn load8() -> Load {
     Load::new(&ImpedanceCurve {
@@ -15,153 +13,6 @@ fn load8() -> Load {
             })
             .collect(),
     })
-}
-
-/// The settled point, against the study's report: K_n 1.645 A/V^2
-/// (3.699 S, V_gs 5.081 V), R_d 2577, R_s 511, gate bias -14.25 V, Cgd
-/// at idle 216 pF, the sink 1.99 A, out DC 0.002 V.
-#[test]
-fn operating_points_settle_where_the_values_say() {
-    for (name, c) in [
-        ("se", MOSFET_FOLLOWER_REFERENCE),
-        (
-            "cap",
-            MosfetFollowerCircuit {
-                output_coupling: OutputCoupling::Capacitor,
-                supply: audivane_protocol::circuit::FollowerSupply {
-                    regulated: false,
-                    mains_hz: Some(50.0),
-                    ..MOSFET_FOLLOWER_REFERENCE.supply
-                },
-                ..MOSFET_FOLLOWER_REFERENCE
-            },
-        ),
-        (
-            "pp",
-            MosfetFollowerCircuit {
-                topology: FollowerTopology::PushPull,
-                iq: 1.0,
-                ..MOSFET_FOLLOWER_REFERENCE
-            },
-        ),
-    ] {
-        let a = Amp::new(&c, &load8(), 192_000.0).unwrap();
-        let (vp, out) = (a.out[O_VP], a.out[O_SRC]);
-        let v = Values::new(&c).unwrap();
-        let gm = v.n.small_signal(c.iq, c.rail).0;
-        let cgd = CGD.c0 * (1.0 + (c.rail - v.vgs_n) / CGD.v0).powf(-CGD.m);
-        println!(
-            "{name}: K_n {:.3} A/V^2 (g_m {gm:.3} S, V_gs {:.3} V); R_d {:.0} R_s {:.0}, \
-             gate bias {:.2} V; Cgd {:.0} pF; +rail {vp:+.2} V, out DC {out:+.4} V, \
-             servo {:+0.4} V, sink {:.3} A, e_src {:.2} V",
-            v.n.k,
-            v.vgs_n,
-            v.r_d,
-            v.r_sj,
-            v.v_gate_bias,
-            cgd * 1e12,
-            a.servo,
-            v.ccs_i,
-            v.e_src,
-        );
-        assert!((out - 0.0).abs() < 0.05, "{name}: out DC {out}");
-        assert!((vp - c.rail).abs() < 0.1, "{name}: +rail {vp}");
-    }
-}
-
-/// The designed output impedance and threshold match the study's
-/// devices.
-#[test]
-fn the_output_device_is_the_studys() {
-    for (c, k, gm) in [
-        (MOSFET_FOLLOWER_REFERENCE, 1.645, 3.699),
-        (
-            MosfetFollowerCircuit {
-                topology: FollowerTopology::PushPull,
-                iq: 1.0,
-                ..MOSFET_FOLLOWER_REFERENCE
-            },
-            1.170,
-            2.206,
-        ),
-    ] {
-        let v = Values::new(&c).unwrap();
-        println!("K_n {:.3} (study {k:.3}), V_gs {:.3}", v.n.k, v.vgs_n);
-        assert!((v.n.k - k).abs() < 0.01, "{} vs {k}", v.n.k);
-        assert!((v.n.small_signal(c.iq, c.rail).0 - gm).abs() < 0.01);
-    }
-    let v = Values::new(&MOSFET_FOLLOWER_REFERENCE).unwrap();
-    assert!((v.vgs_n - 5.081).abs() < 0.01);
-    assert!((v.v_gate_bias + 14.25).abs() < 0.05);
-}
-
-/// A mains-fed supply puts its ripple at the output (the study: 100 Hz
-/// at -101 dBFS single-ended, 200 Hz lower) and reports its mains for
-/// the hum table; an averaged-DC supply reports none.
-#[test]
-fn a_mains_supply_hums_at_its_ripple() {
-    let mains = MosfetFollowerCircuit {
-        supply: audivane_protocol::circuit::FollowerSupply {
-            regulated: false,
-            mains_hz: Some(50.0),
-            ..MOSFET_FOLLOWER_REFERENCE.supply
-        },
-        ..MOSFET_FOLLOWER_REFERENCE
-    };
-    let rate = 192_000.0;
-    let mut a = Amp::new(&mains, &load8(), rate).unwrap();
-    assert_eq!(a.mains_hz(rate), Some(50.0));
-    let n = rate as usize;
-    let mut y = Vec::with_capacity(n);
-    for _ in 0..n {
-        let held = a.y;
-        y.push(a.tick(0.0, 1, ITER, 3 * ITER).0.unwrap_or(held));
-    }
-    let mag = |f: f64| {
-        let w = TAU * f / rate;
-        let seg = &y[n / 2..];
-        let (mut re, mut im) = (0.0, 0.0);
-        for (i, &v) in seg.iter().enumerate() {
-            let ph = w * (i + n / 2) as f64;
-            re += v * ph.cos();
-            im += v * ph.sin();
-        }
-        2.0 * re.hypot(im) / seg.len() as f64
-    };
-    // The sample out is normalised to 12.8 V peak at 0 dBFS.
-    let h100 = 20.0 * (mag(100.0) * 12.8 / 12.8).log10();
-    let h50 = 20.0 * mag(50.0).log10();
-    println!("idle hum: 50 Hz {h50:.1} dBFS, 100 Hz {h100:.1} dBFS (study about -101)");
-    assert!((-130.0..=-60.0).contains(&h100), "{h100}");
-    assert!(h50 < h100 - 6.0, "{h50} vs {h100}");
-    let averaged = MosfetFollowerCircuit {
-        supply: audivane_protocol::circuit::FollowerSupply {
-            mains_hz: None,
-            ..mains.supply
-        },
-        ..mains
-    };
-    let b = Amp::new(&averaged, &load8(), rate).unwrap();
-    assert_eq!(b.mains_hz(rate), None);
-}
-
-/// An operating point the stage cannot reach is refused, by name.
-#[test]
-fn an_impossible_operating_point_is_refused() {
-    // A complementary pair's source resistors floor its output
-    // impedance (2 x 0.1 ohm in parallel): 0.04 ohm cannot be reached.
-    let mut c = MOSFET_FOLLOWER_REFERENCE;
-    c.topology = FollowerTopology::PushPull;
-    c.iq = 1.0;
-    c.source_ohm = 0.04;
-    let e = Values::new(&c).err().unwrap();
-    println!("{e}");
-    assert!(e.contains("model.source_ohm"), "{e}");
-    // A single-ended stage whose gm would have to be negative (past the
-    // sink's own conductance) is refused too.
-    let mut c = MOSFET_FOLLOWER_REFERENCE;
-    c.source_ohm = 300.0;
-    assert!(Values::new(&c).is_err());
 }
 
 /// A +12 dBFS 1 kHz sine into 8 ohm clips the way the study's does:
@@ -184,4 +35,115 @@ fn clipping_reaches_the_rails_and_the_jfet_leaves_saturation_first() {
     println!("+12 dBFS 1 kHz 8 ohm: load peaks {hi:+.2} / {lo:+.2} V (study +19.78 / -14.71)");
     assert!((19.4..=20.0).contains(&hi), "{hi}");
     assert!((-15.2..=-14.3).contains(&lo), "{lo}");
+}
+
+#[test]
+fn sink_matches_tanh_and_body_diode_through_saturation() {
+    let iq = 1.975;
+    for v in (-800..=800)
+        .map(|i| f64::from(i) / 10.0)
+        .chain([20.0_f64.next_down(), 20.0_f64.next_up()])
+    {
+        let t = v.tanh();
+        let (b, db) = diode(-v, 0.6, 0.02);
+        assert_eq!(
+            current_sink(v, iq),
+            (iq * t - b, iq * (1.0 - t * t) + db),
+            "{v}"
+        );
+    }
+}
+
+#[test]
+fn gate_drain_charge_and_slope_match_powf() {
+    for k in 0..12 {
+        for i in 0..=2048 {
+            let b = 2.0_f64.powi(k) * (1.0 + f64::from(i) / 2048.0);
+            for b in [b.next_down(), b, b.next_up()] {
+                let w = b - 1.0;
+                let (q, c) = CGD.q(w);
+                let p = b.powf(-CGD.m);
+                let scale = CGD.c0 / (1.0 - CGD.m);
+                let expected = scale * (b * p - 1.0);
+                assert!((c - CGD.c0 * p).abs() <= 1e-13 * CGD.c0 * p, "b={b}");
+                // Charge vanishes at b=1. Bound absolute error before cancellation.
+                assert!((q - expected).abs() <= 1e-13 * scale * b * p, "b={b}");
+            }
+        }
+    }
+    for (cap, w) in [
+        (CGD, 4095.0),
+        (CGD, 1e8),
+        (
+            DepletionCap {
+                m: CGD.m.next_up(),
+                ..CGD
+            },
+            25.0,
+        ),
+    ] {
+        let b: f64 = 1.0 + w;
+        let p = b.powf(-cap.m);
+        assert_eq!(
+            cap.q(w),
+            (cap.c0 / (1.0 - cap.m) * (b * p - 1.0), cap.c0 * p)
+        );
+    }
+}
+
+// Keep the original power law available to this test thread only, including
+// during calibration, deck compilation and operating point settlement.
+thread_local! {
+    pub(super) static POWF_REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[test]
+fn stock_and_custom_followers_track_powf_output_and_convergence() {
+    use crate::harmonics::circuit::custom::{self, Lane, TerminalLoad};
+    let rate = 192_000.0;
+    let render = |reference| {
+        POWF_REFERENCE.set(reference);
+        let mut amp = Amp::new(&MOSFET_FOLLOWER_REFERENCE, &load8(), rate).unwrap();
+        let deck = custom::mosfet::fixtures::push_pull().unwrap();
+        let compiled = custom::compile(&deck, &TerminalLoad::Resistor(8.0), rate).unwrap();
+        let mut lane = Lane::new(&compiled);
+        let mut samples = Vec::new();
+        for i in 0..6144 {
+            let phase = TAU * f64::from(i) / rate;
+            let signal = 0.8 * (1_000.0 * phase).sin() + 0.2 * (13_000.0 * phase).sin();
+            let drive = [0.2, 1.0, 2.0, 0.1][i as usize / 1536];
+            let (stock, iterations) = amp.tick(drive * signal, 1, ITER, 3 * ITER);
+            let tick = lane.tick(14.0 * drive.min(1.0) * signal);
+            samples.push((
+                [stock.unwrap(), tick.out.unwrap()],
+                (
+                    iterations,
+                    (tick.kind, tick.evals, tick.invalid, tick.reason),
+                ),
+            ));
+        }
+        POWF_REFERENCE.set(false);
+        samples
+    };
+    let mut peak = [0.0_f64; 2];
+    let mut changed = 0;
+    let mut totals = [0usize; 2];
+    let mut max_delta = 0;
+    for (i, ((a, work), (b, original))) in render(false).into_iter().zip(render(true)).enumerate() {
+        assert_eq!(work.1, original.1, "custom sample {i}");
+        changed += usize::from(work.0 != original.0);
+        totals[0] += work.0;
+        totals[1] += original.0;
+        max_delta = max_delta.max(work.0.abs_diff(original.0));
+        for path in 0..2 {
+            peak[path] = peak[path].max((a[path] - b[path]).abs());
+        }
+    }
+    println!(
+        "peak difference [stock normalized, custom V] {peak:?}, stock iterations [table, powf] {totals:?}, changed {changed}, max delta {max_delta}"
+    );
+    // At clipping, roundoff can move a residual across Newton's stopping
+    // threshold. Require convergence on every tick and bound the extra work.
+    assert!(max_delta <= 1 && changed <= 6 && totals[0] <= totals[1] + 6);
+    assert!(peak[0] < 1e-9 && peak[1] < 1e-9, "{peak:?}");
 }

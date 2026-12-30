@@ -1,9 +1,9 @@
 //! Commands for daemon requests, the engine's systemd service, overlay
-//! files and impedance imports.
+//! files, impedance imports and desktop companions.
 
 use super::shared::AppState;
 use crate::client::CallError;
-use crate::{irinfo, overlays, systemd};
+use crate::{companions, irinfo, overlays, systemd};
 use serde_json::Value;
 use tauri::{State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
@@ -181,4 +181,36 @@ pub(crate) async fn impedance_import(
         code: -32603,
         message: e.to_string(),
     })?
+}
+
+#[tauri::command]
+pub(crate) async fn desktop_library() -> Result<companions::DesktopLibrary, CallError> {
+    tauri::async_runtime::spawn_blocking(companions::discover)
+        .await
+        .map_err(|e| CallError {
+            code: -32603,
+            message: e.to_string(),
+        })
+}
+
+#[tauri::command]
+pub(crate) async fn companion_open(app: companions::Companion) -> Result<(), CallError> {
+    tauri::async_runtime::spawn_blocking(move || app.open())
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r)
+        .map_err(|message| CallError { code: 2, message })
+}
+
+#[tauri::command]
+pub(crate) async fn speaker_response(
+    path: String,
+    level: f64,
+    gains: [f64; 2],
+) -> Result<audivane_dsp_core::coupled_fit::response::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::speaker_response::read(std::path::Path::new(&path), level, gains)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

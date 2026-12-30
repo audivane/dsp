@@ -77,8 +77,6 @@ fn summary() {
     println!("events in 2 s: {:?}", counts.lock().unwrap());
 }
 
-// ---------------------------------------------------------------- exercise
-
 struct Checks {
     failed: usize,
 }

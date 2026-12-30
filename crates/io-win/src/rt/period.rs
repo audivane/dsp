@@ -120,6 +120,9 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
             // Clock the DAC without reporting a driver transition as
             // varispeed underfeed or advancing audio held by the stage.
             self.dac.as_mut().expect("open device").write_silence()?;
+            // Silence between the processor's blocks: a gap followers
+            // cannot follow.
+            self.processor.output_gap(period);
             self.trailing_silence = self.trailing_silence.saturating_add(period);
             s.frames_out.fetch_add(period as u64, Ordering::Relaxed);
             return Ok(());
@@ -410,6 +413,8 @@ impl<S: DacSystem, P: EngineAudioProcessor> Rt<S, P> {
             .drain_silence_periods
             .fetch_add(1, Ordering::Relaxed);
         self.dac.as_mut().expect("open device").write_silence()?;
+        // After the tail: the master's position ends with it.
+        self.processor.output_gap(p.period_frames as usize);
         self.trailing_silence = self
             .trailing_silence
             .saturating_add(p.period_frames as usize);

@@ -11,7 +11,6 @@ use crate::convolution::conv::Convolver;
 use crate::convolution::fade_bound::FadeBound;
 use crate::convolution::matrix::MatrixConvolver;
 use crate::eq::biquad::Eq;
-use crate::eq::dc_block::DcBlock;
 use crate::harmonics::Harmonics;
 use crate::harmonics::circuit::FeedbackWork;
 use crate::harmonics::process::CircuitTiming;
@@ -25,7 +24,7 @@ use audivane_protocol::{ChainConfig, RateRatio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// The f64 part of one chain: DC block → pitch → crossfeed → EQ →
+/// The f64 part of one chain: codec → pitch → speaker → crossfeed → EQ →
 /// convolution → upsampler → harmonics, with all scratch.
 pub(super) struct Pipeline {
     pub(super) channels: usize,
@@ -35,8 +34,11 @@ pub(super) struct Pipeline {
     /// Input frames processed since construction or reset, modulo
     /// `ratio.down` (the position on the rational frame grid).
     pub(super) pos: u64,
-    pub(super) dc_block: Option<DcBlock>,
+    pub(super) codec: Option<super::codec::RoundTrip>,
+    codec_pad: super::ab::DelayLine,
+    pub(super) codec_fault: bool,
     pub(super) pitch: Option<PitchShifter>,
+    pub(super) speaker: Option<super::Speaker>,
     pub(super) crossfeed: Option<Crossfeed>,
     pub(super) eq: Option<Eq>,
     pub(super) conv: Option<Convolver>,
@@ -69,6 +71,9 @@ pub(super) struct Pipeline {
     /// The level the stage's knob plays, dB: `harm_volume`, or 0 dB with
     /// the volume after the path.
     pub(super) stage_volume: f64,
+    /// A skipped block may have hidden a volume change from the stage.
+    /// Remains set across an explicit grid reset until the workers return.
+    missed_volume: bool,
     /// The wired Harmonics path's Source point (the virtual DAC,
     /// [`crate::harmonics::volume`]); `None` without one.
     pub(super) source: Option<SourceState>,
@@ -97,6 +102,9 @@ pub(super) struct Pipeline {
     /// [`Self::latency_out`] plus how long the convolution still rings
     /// after it (its IR), output frames: what the stream-end flush feeds.
     pub(super) tail_out: usize,
+    /// Additional output frames for muted input to settle before a
+    /// measurement. Retained across state handovers and channel splits.
+    pub(super) pre_mute_extra: usize,
     /// The stages after crossfeed, split into per-channel lanes for the
     /// channel workers ([`Pipeline::split`]). Shared Harmonics stays here
     /// and runs on the whole output block.
@@ -157,6 +165,30 @@ impl Pipeline {
         }
     }
 
+    /// A tap from a completed side or an inline stage cannot describe a
+    /// block discarded because a different worker missed its deadline.
+    pub(super) fn discard_block(&mut self) {
+        self.clear_harmonics_tap();
+        self.missed_volume = true;
+    }
+
+    /// All workers have handed back their state. Set the latest knob and
+    /// drive-follow targets *before* reset settles them. Otherwise the
+    /// first recovered block ramps from the old (possibly much louder) knob.
+    pub(super) fn prepare_recovery(
+        &mut self,
+        knob: f64,
+        trim: crate::harmonics::volume::MatchTrim,
+    ) {
+        self.missed_volume = false;
+        let volume = if self.source.is_some_and(|s| s.place == KnobPlace::After) {
+            0.0
+        } else {
+            knob
+        };
+        self.each_harmonics(|h| h.set_volume_with_trim(volume, trim));
+    }
+
     /// Worker deadline misses and inline fallbacks that exceeded the budget.
     pub(super) fn late_blocks(&self) -> u64 {
         self.split.as_ref().map_or(0, |s| s.late)
@@ -196,18 +228,19 @@ impl Pipeline {
             .map(|o| o.block_frames)
     }
 
-    /// The lanes of this pipeline whose workers are idle now, as a bit mask
-    /// (bit `k` for lane `k`). A lane whose worker is still busy (with a late
-    /// job) runs on the audio thread instead.
-    /// A joint Harmonics stage with a split stereo chassis on the workers.
+    /// A joint Harmonics stage needs worker 0 during finish for a
+    /// chassis solve or an independent line stage.
     pub(super) fn has_chassis_worker(&self) -> bool {
         self.split.is_some()
             && self
                 .harmonics
                 .as_ref()
-                .is_some_and(Harmonics::has_split_chassis)
+                .is_some_and(Harmonics::has_circuit_worker)
     }
 
+    /// The lanes of this pipeline whose workers are idle now, as a bit mask
+    /// (bit `k` for lane `k`). A lane whose worker is still busy (with a late
+    /// job) runs on the audio thread instead.
     pub(super) fn idle_lanes(&self) -> u64 {
         self.split.as_ref().map_or(0, |s| {
             (1..s.lanes.len())
@@ -219,14 +252,18 @@ impl Pipeline {
     /// Whether the next block can run: always without workers.
     pub(super) fn ready(&self) -> Readiness {
         let Some(split) = &self.split else {
-            return Readiness::Ready;
+            return if self.missed_volume {
+                Readiness::Recovered
+            } else {
+                Readiness::Ready
+            };
         };
         // Idle first: a lane's return publishes its poison flag, so a late
         // lane that panicked is seen poisoned the moment it is seen back.
         let idle = split.all_idle();
         if idle && split.poisoned() {
             Readiness::Silent
-        } else if !split.stalled {
+        } else if !split.stalled && !self.missed_volume {
             Readiness::Ready
         } else if idle {
             Readiness::Recovered
@@ -266,7 +303,6 @@ impl Pipeline {
         };
         Ok(SideTerms {
             sample_rate: f64::from(self.sample_rate),
-            dc: self.dc_block.as_ref(),
             crossfeed: self.crossfeed.as_ref(),
             eq: self.eq.as_ref(),
             eq_profile: config.eq.as_ref(),
@@ -278,8 +314,8 @@ impl Pipeline {
         })
     }
 
-    /// The first part of a block: the stages before the split point (DC
-    /// block, pitch, crossfeed) on the first `frames` samples of `planar`
+    /// The first part of a block: the stages before the split point
+    /// (pitch, speaker, crossfeed) on the first `frames` samples of `planar`
     /// and, on a split pipeline, the lanes in `idle` handed to their
     /// workers. Returns the block's output frames, [`Self::output_frames`]
     /// `(frames)`; [`Self::finish`] runs the rest.
@@ -292,7 +328,6 @@ impl Pipeline {
         self.conv_clean = false;
         self.pos = (self.pos + frames as u64) % u64::from(self.ratio.down);
         let Self {
-            dc_block,
             pitch,
             crossfeed,
             eq,
@@ -314,27 +349,41 @@ impl Pipeline {
             t.frames = 0;
         }
 
+        if let Some(codec) = &mut self.codec {
+            let [left, right] = planar.as_mut_slice() else {
+                unreachable!("stereo codec")
+            };
+            if self.codec_fault || !codec.process(&mut left[..frames], &mut right[..frames]) {
+                self.codec_fault = true;
+                left[..frames].fill(0.);
+                right[..frames].fill(0.);
+            }
+        }
+
+        if !self.codec_fault {
+            self.codec_pad.process(planar, frames);
+        }
+
         // An upstream edit's fade: the outgoing stages on the same input.
         if out.active {
             for (b, p) in fade_buf.iter_mut().zip(planar.iter()).take(*channels) {
                 b[..frames].copy_from_slice(&p[..frames]);
-            }
-            if let Some(dc) = &mut out.dc_block {
-                make_chans!(chans, fade_buf, *channels, frames);
-                dc.process(chans);
             }
             if let Some(cf) = &mut out.crossfeed {
                 make_chans!(chans, fade_buf, *channels, frames);
                 cf.process(chans);
             }
         }
-        if let Some(dc) = dc_block {
-            make_chans!(chans, planar, *channels, frames);
-            dc.process(chans);
-        }
         if let Some(pitch) = pitch {
             make_chans!(chans, planar, *channels, frames);
             pitch.process(chans);
+        }
+        #[cfg(all(
+            feature = "coupled-fit",
+            any(not(target_family = "wasm"), target_os = "wasi")
+        ))]
+        if let Some(speaker) = &mut self.speaker {
+            speaker.process(planar, frames);
         }
         if let Some(cf) = crossfeed {
             make_chans!(chans, planar, *channels, frames);
@@ -360,7 +409,7 @@ impl Pipeline {
                 overlap.started_at = self.stage_timing.as_ref().and(start);
                 overlap.start(
                     &split.pool,
-                    &mut split.input_hp[1],
+                    &mut split.input_hp,
                     out_frames,
                     self.stage_volume,
                     tap,
@@ -378,7 +427,6 @@ impl Pipeline {
             let mut c = 0;
             for (k, lane) in split.lanes.iter_mut().enumerate() {
                 let job = lane.get_mut().expect("a ready pipeline holds every lane");
-                let first_channel = c;
                 for tail in &mut job.tails {
                     tail.input[..frames].copy_from_slice(&planar[c][..frames]);
                     tail.fade = fade.filter(|_| tail.out_input.len() >= frames);
@@ -387,6 +435,8 @@ impl Pipeline {
                     }
                     tail.harm.tap = tap;
                     if let Some(h) = &mut tail.harm.harmonics {
+                        // A timeout discards the inline channel's block too.
+                        split.input_hp[c].capture(h);
                         h.set_volume_with_trim(self.stage_volume, self.match_trim);
                         if let Some(level) = self.class_ab_work_cap {
                             h.set_class_ab_work_cap(level);
@@ -409,16 +459,7 @@ impl Pipeline {
                                 f.assigned.load(std::sync::atomic::Ordering::Acquire)
                                     && f.deadline.is_some_and(|limit| Instant::now() < limit)
                             })
-                            && {
-                                for (tail, saved) in
-                                    job.tails.iter().zip(&mut split.input_hp[first_channel..c])
-                                {
-                                    if let Some(harmonics) = &tail.harm.harmonics {
-                                        saved.capture(harmonics);
-                                    }
-                                }
-                                split.pool.submit(k - 1, lane)
-                            }
+                            && split.pool.submit(k - 1, lane)
                     }
                 };
                 if submitted {
@@ -446,6 +487,21 @@ impl Pipeline {
         &mut self,
         frames: usize,
         out_frames: usize,
+    ) -> Option<(&mut [Vec<f64>], usize)> {
+        self.finish_inner(frames, out_frames, true)
+    }
+
+    /// A/B's coordinator has an outer wait with the same deadline. The
+    /// audio thread accounts for either timeout exactly once at the join.
+    pub(super) fn finish_nested(&mut self, frames: usize, out_frames: usize) -> bool {
+        self.finish_inner(frames, out_frames, false).is_some()
+    }
+
+    fn finish_inner(
+        &mut self,
+        frames: usize,
+        out_frames: usize,
+        charge_timeout: bool,
     ) -> Option<(&mut [Vec<f64>], usize)> {
         let Self {
             out,
@@ -596,7 +652,9 @@ impl Pipeline {
                     follower.stop_dispatching();
                 }
                 split.stalled = true;
-                split.note_silence();
+                if charge_timeout {
+                    split.note_silence();
+                }
                 split.feedback_work = FeedbackWork::Normal;
                 return None;
             }
@@ -644,6 +702,7 @@ impl Pipeline {
             if let Some(overlap) = &mut split.overlap {
                 overlap.advance(out_frames);
             } else if let Some(harm) = harmonics {
+                harm.start_fitted_supply_callback(split.period_start);
                 let elapsed = render_harmonics(
                     harm,
                     harm_tap,
@@ -730,6 +789,11 @@ impl Pipeline {
 }
 
 impl Pipeline {
+    // Even a dry side can carry delayed input from a fractional A/B pair.
+    pub(super) fn has_codec_history(&self) -> bool {
+        self.codec.is_some() || self.codec_pad.active()
+    }
+
     /// Clear all state and continue the rational frame grid at `pos`. A
     /// clean convolution ([`Self::conv_clean`]) is left as it is: a new
     /// chain that joins a running one off its grid costs no clear.
@@ -737,11 +801,22 @@ impl Pipeline {
         // A fade in flight ends: the new stages play from here.
         self.out.active = false;
         let clear_conv = !std::mem::replace(&mut self.conv_clean, true);
-        if let Some(dc) = &mut self.dc_block {
-            dc.reset();
+        if clear_conv {
+            self.codec_pad.reset();
+        }
+        if clear_conv && let Some(codec) = &mut self.codec {
+            codec.reset();
+            self.codec_fault = false;
         }
         if let Some(pitch) = &mut self.pitch {
             pitch.reset();
+        }
+        #[cfg(all(
+            feature = "coupled-fit",
+            any(not(target_family = "wasm"), target_os = "wasi")
+        ))]
+        if clear_conv && let Some(speaker) = &mut self.speaker {
+            speaker.model.reset();
         }
         if let Some(cf) = &mut self.crossfeed {
             cf.reset();

@@ -1,0 +1,35 @@
+.in in 10k 20
+.out out speaker 20
+Vp vp 0 dc 30
+Vn vn 0 dc -30
+Vbn bn in dc 1.215
+Vbp in bp dc 1.215
+R1 bn b1 100
+R2 bp b2 100
+Q1 vp b1 e1 driver_n
+Q2 vn b2 e2 driver_p
+R3 e1 out 220
+R7 e2 out 220
+Q3 vp e1 e3 power_n
+Re3 e3 out 0.22
+Q4 vn e2 e4 power_p
+Re4 e4 out 0.22
+Q5 vp e1 e5 power_n
+Re5 e5 out 0.22
+Q6 vn e2 e6 power_p
+Re6 e6 out 0.22
+Q7 vp e1 e7 power_n
+Re7 e7 out 0.22
+Q8 vn e2 e8 power_p
+Re8 e8 out 0.22
+Q9 vp e1 e9 power_n
+Re9 e9 out 0.22
+Q10 vn e2 e10 power_p
+Re10 e10 out 0.22
+Q11 vp e1 e11 power_n
+Re11 e11 out 0.22
+Q12 vn e2 e12 power_p
+Re12 e12 out 0.22
+R6 out z 10
+C1 z 0 100n
+.end

@@ -21,3 +21,15 @@ export function whyFor(id: string, off: boolean, reason: string | null | undefin
     ),
   };
 }
+
+/**
+ * The same bubble, shown on demand (a tapped `Hint`) instead of on keyboard
+ * focus. `style` places it; it stays in the page's flow otherwise.
+ */
+export function TipBubble({ id, open, style, children }: { id: string; open: boolean; style?: React.CSSProperties; children: React.ReactNode }) {
+  return (
+    <span id={id} role="tooltip" className={open ? "why-tip open" : "why-tip"} style={open ? style : undefined}>
+      {children}
+    </span>
+  );
+}

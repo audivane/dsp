@@ -143,8 +143,6 @@ impl<B: SessionBackend> State<B> {
         }
     }
 
-    // ------------------------------------------------------------ looking
-
     /// Read everything again, then bring routing and the facts in line.
     pub(super) fn rescan(&mut self) {
         self.endpoints = self.backend.endpoints();
@@ -422,8 +420,6 @@ impl<B: SessionBackend> State<B> {
     fn cleared(&mut self, key: &str) {
         self.warned.remove(key);
     }
-
-    // ------------------------------------------------------------ commands
 
     pub(super) fn handle(&mut self, command: Command) {
         match command {

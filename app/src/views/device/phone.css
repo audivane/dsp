@@ -1,0 +1,53 @@
+/* Device → Phone and other computers (the desktop app). The invite card and
+   the device list are the browser's (web.css); this lays them out and adds
+   the checklist, the results and the dialogs. Wide: the invite beside the
+   list. Compact and medium: one column, the invite first. */
+
+.phone-body { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.phone-body p { margin: 0; }
+.phone-body .err { color: var(--bad); }
+.phone-grid { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.phone-grid.with-invite { display: grid; grid-template-columns: minmax(0, 600px) minmax(0, 1fr); align-items: start; }
+.phone-devices { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.phone-invite { min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); }
+.phone-invite .web-qr { width: 216px; }
+.phone-invite .web-code-big { font-size: 26px; letter-spacing: .1em; white-space: nowrap; }
+.phone-invite .web-link-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.phone-invite .web-link-row .web-link { flex: 1 1 200px; min-width: 0; }
+.web-invite-addr { display: flex; align-items: center; gap: 8px; }
+.web-invite-addr select { max-width: 100%; }
+
+.phone-todo { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 8px; }
+.phone-todo h3 { margin: 0; font-size: 13px; font-weight: 600; }
+.phone-todo-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.phone-todo-item { display: flex; align-items: center; gap: 6px 12px; flex-wrap: wrap; }
+.phone-todo-text { flex: 1 1 220px; min-width: 0; }
+.phone-headless summary { cursor: pointer; color: var(--muted); }
+.phone-headless[open] summary { margin-bottom: 6px; }
+
+.phone-outcome { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; }
+.phone-outcome.bad { border-color: var(--bad); }
+.phone-outcome-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.phone-results { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.phone-result { display: flex; gap: 8px; min-width: 0; }
+.phone-result-text { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
+.phone-mark { flex: none; width: 1em; text-align: center; }
+.phone-result.ok .phone-mark { color: var(--ok); }
+.phone-result.fail .phone-mark { color: var(--bad); }
+.phone-result.note .phone-mark, .phone-result.skip .phone-mark { color: var(--faint); }
+
+.phone-dialog p { margin: 0; }
+.phone-dialog { overflow-y: auto; }
+.phone-check { display: flex; align-items: flex-start; gap: 8px; }
+.phone-check input { margin-top: 3px; }
+.phone-ceiling { display: flex; flex-direction: column; gap: 6px; }
+.phone-db { display: flex; align-items: center; gap: 6px; padding-left: 24px; }
+.phone-db .text-input { width: 8ch; }
+.phone-dialog-buttons { justify-content: flex-end; }
+
+.app:is(.compact, .medium) .phone-grid.with-invite { display: flex; flex-direction: column; }
+.app.compact .phone-invite { padding: 10px; }
+.app.compact .phone-invite .web-qr { align-self: center; width: min(240px, 100%); }
+@media (pointer: coarse) {
+  .app:is(.compact, .medium) :is(.phone-todo, .phone-devices, .phone-dialog, .phone-outcome) .btn { min-height: 40px; padding-inline: 14px; }
+}

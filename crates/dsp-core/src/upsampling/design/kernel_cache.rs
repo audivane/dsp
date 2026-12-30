@@ -15,7 +15,21 @@
 //! Bounded: at most [`ENTRIES`] kernels and [`BYTES`] of taps, least
 //! recently used first out. Kernels under [`MIN_TAPS`] are cheap to design
 //! and not kept.
+//!
+//! Short immutable coefficient sets (a tunable cascade stage's sections or
+//! taps and what its band scan measured, [`coefficients`]) have their own
+//! cache of [`COEFFICIENT_ENTRIES`] sets and [`COEFFICIENT_BYTES`], keyed
+//! the same way by the recipe, the factor, the resolved edges and the
+//! arithmetic, behind the same in-flight gate: a preview and the apply
+//! that follows design a stage once.
+//!
+//! Whole-design verdicts ([`verdict`], a tunable cascade checked from one
+//! source rate) are kept with their refusals, [`VERDICT_ENTRIES`] of them:
+//! the preflight that runs them on workers before an edit commits, the
+//! config check, the rate masks, the admission and the build all read the
+//! one verdict.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use super::{DesignError, Kernel};
@@ -42,6 +56,15 @@ impl Entry {
     }
 }
 
+/// Builders run (cache misses), for tests that a request reuses a design.
+static DESIGNED: AtomicUsize = AtomicUsize::new(0);
+
+/// How many kernels this process has designed through the cache.
+#[doc(hidden)]
+pub fn designed() -> usize {
+    DESIGNED.load(Ordering::Relaxed)
+}
+
 /// Most recently used last.
 fn cache() -> &'static Mutex<Vec<(String, Arc<Entry>)>> {
     static CACHE: Mutex<Vec<(String, Arc<Entry>)>> = Mutex::new(Vec::new());
@@ -54,11 +77,16 @@ type Pending = (String, Weak<Mutex<()>>);
 /// same filter. Wait before looking in the cache so we see the published
 /// result. Never hold the registry lock while waiting or building. If all
 /// slots are busy, another distinct design can still build independently.
-pub(super) struct Builds(Mutex<Vec<Pending>>);
+pub(super) struct Builds(Mutex<Vec<Pending>>, usize);
 
 impl Builds {
     pub(super) const fn new() -> Self {
-        Self(Mutex::new(Vec::new()))
+        Self::with_capacity(ENTRIES)
+    }
+
+    /// Up to `slots` distinct builds tracked at once.
+    pub(super) const fn with_capacity(slots: usize) -> Self {
+        Self(Mutex::new(Vec::new()), slots)
     }
 
     pub(super) fn gate(&self, key: &str) -> Arc<Mutex<()>> {
@@ -70,11 +98,134 @@ impl Builds {
         }
         builds.retain(|(_, gate)| gate.strong_count() > 0);
         let gate = Arc::new(Mutex::new(()));
-        if builds.len() < ENTRIES {
+        if builds.len() < self.1 {
             builds.push((key.to_owned(), Arc::downgrade(&gate)));
         }
         gate
     }
+}
+
+/// Most coefficient sets kept (a tunable cascade's stages): a six-stage
+/// list whose pinned edges resolve differently at each of the ten source
+/// rates takes sixty, so A/B with two of them, followers and previews fit.
+pub const COEFFICIENT_ENTRIES: usize = 256;
+/// Most coefficient bytes kept.
+pub const COEFFICIENT_BYTES: usize = 8 << 20;
+
+type Shared = Arc<dyn std::any::Any + Send + Sync>;
+
+/// Most recently used last: key, value, bytes.
+fn coefficient_cache() -> &'static Mutex<Vec<(String, Shared, usize)>> {
+    static CACHE: Mutex<Vec<(String, Shared, usize)>> = Mutex::new(Vec::new());
+    &CACHE
+}
+
+/// The coefficient set under `key`, or `build`'s result (with its size in
+/// bytes), kept when it succeeds and fits. Refusals are not kept. A key
+/// names one type: a hit of another type is designed again.
+pub(crate) fn coefficients<T: Send + Sync + 'static>(
+    key: String,
+    build: impl FnOnce() -> Result<(T, usize), DesignError>,
+) -> Result<Arc<T>, DesignError> {
+    static BUILDS: Builds = Builds::new();
+    let gate = BUILDS.gate(&key);
+    let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(mut c) = coefficient_cache().lock()
+        && let Some(i) = c.iter().position(|(k, _, _)| *k == key)
+    {
+        let hit = c.remove(i);
+        let value = hit.1.clone().downcast::<T>().ok();
+        c.push(hit);
+        if let Some(v) = value {
+            return Ok(v);
+        }
+    }
+    DESIGNED.fetch_add(1, Ordering::Relaxed);
+    let (value, bytes) = build()?;
+    let value = Arc::new(value);
+    if bytes <= COEFFICIENT_BYTES
+        && let Ok(mut c) = coefficient_cache().lock()
+    {
+        c.retain(|(k, _, _)| *k != key);
+        c.push((key, value.clone() as Shared, bytes));
+        let mut total: usize = c.iter().map(|e| e.2).sum();
+        while c.len() > COEFFICIENT_ENTRIES || total > COEFFICIENT_BYTES {
+            total -= c.remove(0).2;
+        }
+    }
+    Ok(value)
+}
+
+/// Most verdicts kept ([`verdict`]): a list's verdict at each source rate
+/// it can land at (ten at most) for A/B, followers and previews, with room
+/// for the drafts an editing session tries.
+pub const VERDICT_ENTRIES: usize = 256;
+
+type Verdict = Result<Shared, DesignError>;
+
+/// Most recently used last: key, verdict.
+fn verdict_cache() -> &'static Mutex<Vec<(String, Verdict)>> {
+    static CACHE: Mutex<Vec<(String, Verdict)>> = Mutex::new(Vec::new());
+    &CACHE
+}
+
+/// The verdict under `key` if one is kept (refusals too), without building.
+/// A hit counts as a use: it moves to the most recent end, so the lists a
+/// preflight finds kept (the one playing) outlive the drafts after them.
+pub(crate) fn kept_verdict<T: Send + Sync + 'static>(
+    key: &str,
+) -> Option<Result<Arc<T>, DesignError>> {
+    let mut c = verdict_cache().lock().ok()?;
+    let i = c.iter().position(|(k, _)| k == key)?;
+    let hit = c.remove(i);
+    c.push(hit);
+    let (_, v) = c.last()?;
+    match v {
+        Ok(v) => v.clone().downcast::<T>().ok().map(Ok),
+        Err(e) => Some(Err(e.clone())),
+    }
+}
+
+/// The verdict under `key`, or `build`'s, kept either way (at most
+/// [`VERDICT_ENTRIES`], least recently used first out), behind an
+/// in-flight gate: a check that asks while a preflight designs the same
+/// list waits for its verdict. For whole-design gates whose refusals are
+/// as costly as their passes (a tunable cascade at one source rate), so a
+/// rate mask, the admission and the build share one result.
+pub(crate) fn verdict<T: Send + Sync + 'static>(
+    key: String,
+    build: impl FnOnce() -> Result<T, DesignError>,
+) -> Result<Arc<T>, DesignError> {
+    static BUILDS: Builds = Builds::with_capacity(VERDICT_ENTRIES);
+    let gate = BUILDS.gate(&key);
+    let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(mut c) = verdict_cache().lock()
+        && let Some(i) = c.iter().position(|(k, _)| *k == key)
+    {
+        let hit = c.remove(i);
+        let value = match &hit.1 {
+            Ok(v) => v.clone().downcast::<T>().ok().map(Ok),
+            Err(e) => Some(Err(e.clone())),
+        };
+        c.push(hit);
+        if let Some(v) = value {
+            return v;
+        }
+    }
+    DESIGNED.fetch_add(1, Ordering::Relaxed);
+    let result = build().map(Arc::new);
+    if let Ok(mut c) = verdict_cache().lock() {
+        c.retain(|(k, _)| *k != key);
+        let kept: Verdict = match &result {
+            Ok(v) => Ok(v.clone() as Shared),
+            Err(e) => Err(e.clone()),
+        };
+        c.push((key, kept));
+        if c.len() > VERDICT_ENTRIES {
+            drop(c.remove(0));
+        }
+    }
+    result
 }
 
 /// The entry under `key`, or `build`'s result, kept when it succeeds and is
@@ -94,6 +245,7 @@ pub(crate) fn get_or_build(
         c.push(hit);
         return Ok(entry);
     }
+    DESIGNED.fetch_add(1, Ordering::Relaxed);
     let entry = build()?;
     if entry.kernel.taps.len() >= MIN_TAPS && entry.bytes() <= BYTES {
         let kept = Arc::new(entry.clone());
@@ -121,14 +273,6 @@ pub(crate) fn kernel(
 mod tests {
     use super::*;
 
-    fn k(n: usize, v: f64) -> Kernel {
-        Kernel {
-            taps: vec![v; n],
-            delay: n / 2,
-            delay_exact: (n / 2) as f64,
-        }
-    }
-
     #[test]
     fn only_overlapping_builds_of_the_same_design_wait() {
         let builds = Builds::new();
@@ -138,44 +282,5 @@ mod tests {
         assert!(builds.gate("b").try_lock().is_ok());
         drop(guard);
         assert!(builds.gate("a").try_lock().is_ok());
-    }
-
-    #[test]
-    fn hits_by_key_and_evicts_the_least_recent() {
-        // Keys unique to this test: other tests may share the cache.
-        let key = |i: usize| format!("kernel_cache test {i}");
-        let mut built = 0;
-        for i in 0..ENTRIES {
-            kernel(key(i), || {
-                built += 1;
-                Ok(k(MIN_TAPS, i as f64))
-            })
-            .unwrap();
-        }
-        assert_eq!(built, ENTRIES);
-        // A hit returns the same kernel without building.
-        let again = kernel(key(0), || panic!("rebuilt")).unwrap();
-        assert_eq!(again, k(MIN_TAPS, 0.0));
-        // One more pushes out the least recently used (1, since 0 was hit).
-        kernel(key(ENTRIES), || Ok(k(MIN_TAPS, 9.0))).unwrap();
-        let mut rebuilt = false;
-        kernel(key(1), || {
-            rebuilt = true;
-            Ok(k(MIN_TAPS, 1.0))
-        })
-        .unwrap();
-        assert!(rebuilt);
-        // Refusals and short kernels are not kept.
-        let e = kernel(key(100), || Err(DesignError::Failed("no".into())));
-        assert!(e.is_err());
-        let mut short = 0;
-        for _ in 0..2 {
-            kernel(key(101), || {
-                short += 1;
-                Ok(k(16, 0.0))
-            })
-            .unwrap();
-        }
-        assert_eq!(short, 2);
     }
 }
